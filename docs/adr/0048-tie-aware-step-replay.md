@@ -91,20 +91,33 @@ That changes forward values by no more than the tie gap. The auditor (check
   the pool input and the pre-activation, so the host on the positive side
   records the same window as an ordinary winner tie. Every branch is still a
   genuine execution of the revealed step.
+- **Standalone gate ties (ReLU with no pool after it).** The `cpu-v3`
+  validation corpus failed one honest round (Intel → AMD, round 101109,
+  step 25, deviation 2.88e-4 against ε 1.23e-4) with no max-pool tie in the
+  step. A replay on both VMs showed one `classifier.2` pre-activation at
+  +4.8e-8 on Intel and −1.0e-7 on AMD: the hidden unit was open on one host
+  and closed on the other, which moved `classifier.1.weight` by a
+  learning-rate-sized amount. The auditor now records every element of a
+  ReLU input within `TIE_TOLERANCE` (of that input's largest magnitude) of
+  zero, for ReLUs whose output no tileable max-pool takes, at layer
+  `relu_layer(r)` with branches `GATE_KEEP` and `GATE_TOGGLE`. The toggle
+  opens a closed element with `x − x.detach()` or drops an open one, so the
+  forward value moves by at most the tolerance while the backward pass takes
+  the other host's branch. These ties share the caps and guided search;
+  past the cap the routed mask covers the parameters feeding the ReLU.
 - **Cost.** One extra step per branch on the rare steps that have a
   near-tie; none otherwise. On 120 locally audited `mnist-cnn` steps the
   wider ReLU-scaled tolerance and gate ties raised the mean from 3.1 to 4.1
-  replays per audited step, with no new overflows.
+  replays per audited step, with no new overflows. Standalone gate ties
+  added 8 ties over another 120 local steps (3.93 → 4.09 replays per step,
+  same 5 overflows).
 
 ## Limits
 
-- A ReLU sign flip is enumerated only where a max-pool follows it (gate
-  ties). A near-zero unit in a ReLU with no pool after it (`mnist-cnn`'s
-  classifier ReLU) still moves one unit's contribution when it flips; no
-  such event has appeared in calibration evidence, and the classifier
-  deviations in the `cpu-v2` reproduction were about 2e-8.
-- Gate ties assume the ReLU module directly feeds the pool (as in
-  `nn.Sequential`); an in-place or functional ReLU is not seen.
+- Gate ties (pooled and standalone) cover `nn.ReLU` modules only; an
+  in-place or functional ReLU, or another kinked activation, is not seen.
+  Pooled gate ties assume the ReLU module directly feeds the pool (as in
+  `nn.Sequential`).
 - Two different points whose values coincide in every channel are treated
   as the same point. That needs all channels to collide at once.
 - With gradient clipping active, a branch flip changes the global norm and so
