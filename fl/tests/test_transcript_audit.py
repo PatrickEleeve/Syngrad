@@ -50,7 +50,7 @@ WORKER = "worker-0"
 STEPS = 4
 
 
-def _model(torch):
+def _model(torch, frozen=False):
     class Demo(torch.nn.Module):
         def __init__(self) -> None:
             super().__init__()
@@ -59,7 +59,19 @@ def _model(torch):
         def forward(self, input, **kwargs):  # noqa: A002
             return self.linear(input)
 
-    return Demo()
+    class FrozenBase(torch.nn.Module):
+        """A frozen "base" under a trainable head, as LoRA has (ADR 0052)."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.base = torch.nn.Linear(2, 2)
+            self.linear = torch.nn.Linear(2, 1)
+            self.base.requires_grad_(False)
+
+        def forward(self, input, **kwargs):  # noqa: A002
+            return self.linear(self.base(input))
+
+    return FrozenBase() if frozen else Demo()
 
 
 class _Dataset:
@@ -79,16 +91,18 @@ class _Dataset:
         return self._items[index]
 
 
-def _factory(torch):
+def _factory(torch, frozen=False, seed=0):
     """The auditor's rebuild of the worker's model family.
 
     Deterministic seeding matters only for the architecture; the audit loads
-    the revealed parameters over whatever this initialises.
+    the revealed parameters over whatever this initialises. Under PoTT v4 the
+    frozen parameters are NOT revealed, so with `frozen` the seed also fixes
+    the base the auditor re-executes on.
     """
 
     def build():
-        torch.manual_seed(0)
-        model = _model(torch)
+        torch.manual_seed(seed)
+        model = _model(torch, frozen)
         optimizer = torch.optim.SGD(model.parameters(), lr=0.1, momentum=0.9)
         loss_fn = lambda output, batch: torch.nn.functional.mse_loss(  # noqa: E731
             output, batch["target"]
@@ -105,7 +119,7 @@ UPDATE_CLIP = 1.0
 AUDIT_BEACON = b"\x99" * 32
 
 
-def _make_round(tmp_path, *, pott_version=None, clip=UPDATE_CLIP):
+def _make_round(tmp_path, *, pott_version=None, clip=UPDATE_CLIP, frozen=False):
     """A real PoTT round plus the worker's committed V2 update (ADR 0045)."""
     torch = pytest.importorskip("torch")
     import flchain_fl.pott_session as pott_session_module
@@ -116,7 +130,7 @@ def _make_round(tmp_path, *, pott_version=None, clip=UPDATE_CLIP):
     from flchain_fl.trainer import LocalTrainer, TrainerConfig
 
     torch.manual_seed(0)
-    model = _model(torch)
+    model = _model(torch, frozen)
     optimizer = torch.optim.SGD(model.parameters(), lr=0.1, momentum=0.9)
     dataset = _Dataset(torch, 8)
     trainer = LocalTrainer(
@@ -211,6 +225,7 @@ def _make_round(tmp_path, *, pott_version=None, clip=UPDATE_CLIP):
         "coordinates": coordinates,
         "meta": meta,
         "torch": torch,
+        "frozen": frozen,
         "quantized": quantized,
         "salts": salts,
         "update_root": update_root,
@@ -223,6 +238,12 @@ def _make_round(tmp_path, *, pott_version=None, clip=UPDATE_CLIP):
 def honest_round(tmp_path):
     """A real PoTT v2 round: chain state, reveal payload, audited steps."""
     return _make_round(tmp_path)
+
+
+@pytest.fixture
+def honest_v3_round(tmp_path):
+    """The same round committed by a PoTT v3 (ADR 0049) worker."""
+    return _make_round(tmp_path, pott_version=3)
 
 
 @pytest.fixture
@@ -243,7 +264,9 @@ def _audit(fixture, reveal=_UNSET, steps=_UNSET, **kwargs):
 
     auditor = TranscriptAuditor(
         fixture["chain"],
-        reexecutor=TorchStepReexecutor(_factory(fixture["torch"])),
+        reexecutor=TorchStepReexecutor(
+            _factory(fixture["torch"], fixture.get("frozen", False))
+        ),
         **kwargs,
     )
     return auditor.audit(
@@ -278,7 +301,12 @@ def test_a_fabricated_step_is_caught(honest_round):
     # separates this from an honest round.
     import copy
 
-    from flchain_fl.pott import merkle_path, state_hash, transcript_leaf
+    from flchain_fl.pott import (
+        merkle_path,
+        optimizer_state_hash,
+        state_hash,
+        transcript_leaf,
+    )
 
     # Deep-copy only the payload: the fixture also carries the torch module
     # and live chain/session objects, which are not copyable and must stay
@@ -301,7 +329,7 @@ def test_a_fabricated_step_is_caught(honest_round):
         state_hash(
             victim["state_before"], scale_log2=reveal["scale_log2"], version=version
         ),
-        state_hash(
+        optimizer_state_hash(
             victim["optimizer_before"], scale_log2=reveal["scale_log2"], version=version
         ),
         state_hash(
@@ -1431,6 +1459,9 @@ class _OptimizerTamperingReexecutor:
     def parameter_layouts(self):
         return self._inner.parameter_layouts()
 
+    def frozen_root(self):
+        return self._inner.frozen_root()
+
     def step_candidates_with_optimizer(self, **step):
         return [
             (theta, self._alter(optimizer, markers), markers)
@@ -1469,26 +1500,42 @@ def _non_last(fixture):
     ]
 
 
-def test_v3_round_starts_empty_and_opens_successor_optimizer_state(honest_round):
-    from flchain_fl.pott import state_hash
+@pytest.mark.parametrize("version", [3, 4])
+def test_v3_round_starts_empty_and_opens_successor_optimizer_state(
+    honest_round, honest_v3_round, version
+):
+    from flchain_fl.pott import optimizer_state_hash
+    from flchain_fl.step_reexec import TorchStepReexecutor
 
-    reveal = honest_round["reveal"]
-    assert reveal["hyper_params"]["pott_version"] == 3
-    assert reveal["trajectory"][0]["optimizer_before"] == state_hash(
-        [], version=3
+    fixture = honest_v3_round if version == 3 else honest_round
+    reveal = fixture["reveal"]
+    assert reveal["hyper_params"]["pott_version"] == version
+    assert reveal["trajectory"][0]["optimizer_before"] == optimizer_state_hash(
+        [], version=version
     ).hex()
     for entry in reveal["steps"]:
         successor = entry["optimizer_after"]
-        if entry["index"] + 1 < honest_round["meta"]["num_leaves"]:
+        if entry["index"] + 1 < fixture["meta"]["num_leaves"]:
             # SGD momentum: every step leaves a buffer behind.
             assert successor
             assert (
-                state_hash(successor, version=3).hex()
+                optimizer_state_hash(successor, version=version).hex()
                 == reveal["trajectory"][entry["index"] + 1]["optimizer_before"]
             )
         else:
             assert successor is None
-    assert _non_last(honest_round), "fixture must audit a step with a successor"
+    assert _non_last(fixture), "fixture must audit a step with a successor"
+    assert TranscriptAuditor(
+        fixture["chain"],
+        reexecutor=TorchStepReexecutor(_factory(fixture["torch"])),
+    ).audit(
+        worker="",
+        task_id=TASK,
+        epoch=EPOCH,
+        shard_index=0,
+        steps=fixture["steps"],
+        reveal=reveal,
+    ).verdict is AuditVerdict.PASS
 
 
 def test_v3_missing_successor_opening_fails(honest_round):
@@ -1517,9 +1564,13 @@ def test_v3_successor_opening_must_match_the_next_leaf(honest_round):
         for entry in reveal["steps"]
         if entry["index"] + 1 < honest_round["meta"]["num_leaves"]
     )
-    victim["optimizer_after"] = [
-        value + 0.5 for value in victim["optimizer_after"]
-    ]
+    # Change one buffer value (the layout's last entry) to another float32,
+    # so the opening stays well formed under v4's lossless encoding.
+    import struct
+
+    tampered = list(victim["optimizer_after"])
+    tampered[-1] = struct.unpack("<f", struct.pack("<f", tampered[-1] + 0.5))[0]
+    victim["optimizer_after"] = tampered
     result = _audit(honest_round, reveal=reveal)
     assert result.verdict is AuditVerdict.FAIL
     assert (FINDING_OPTIMIZER_SUCCESSOR_MISMATCH, victim["index"]) in {
@@ -1603,6 +1654,9 @@ def test_v3_reexecutor_without_optimizer_state_abstains(honest_round):
 
         def parameter_layouts(self):
             return self._inner.parameter_layouts()
+
+        def frozen_root(self):
+            return self._inner.frozen_root()
 
     result = _audit_with(
         honest_round,
@@ -1706,6 +1760,9 @@ class _GuidedOverflowReexecutor:
     def parameter_layouts(self):
         return self._inner.parameter_layouts()
 
+    def frozen_root(self):
+        return self._inner.frozen_root()
+
     def step_candidates(self, *, claimed=None, **step):
         # The last leaf has no successor state: parameters only.
         from flchain_fl.step_reexec import TieOverflowError
@@ -1756,3 +1813,88 @@ def test_v3_guided_replay_with_wrong_momentum_does_not_pass(honest_round):
     # Every coordinate is "routed" here, so nothing is branch-independent:
     # the step abstains rather than passing on θ alone.
     assert result.verdict is AuditVerdict.INCONCLUSIVE, result.findings
+
+
+# --- PoTT v4: trainable-only state, frozen_root (ADR 0052) ---------------
+
+
+@pytest.fixture
+def frozen_base_round(tmp_path):
+    """A v4 round whose model has a frozen base under a trainable head."""
+    return _make_round(tmp_path, frozen=True)
+
+
+def test_v4_state_holds_trainable_parameters_and_binds_the_frozen_root(
+    frozen_base_round,
+):
+    from flchain_fl.trainer import LocalTrainer
+
+    reveal = frozen_base_round["reveal"]
+    torch = frozen_base_round["torch"]
+    assert reveal["hyper_params"]["pott_version"] == 4
+    # The head is Linear(2, 1): 3 trainable values; the frozen 2x2 base is
+    # not in any revealed state.
+    assert all(len(entry["state_before"]) == 3 for entry in reveal["steps"])
+    model, _optimizer, _loss = _factory(torch, frozen=True)()
+    assert reveal["hyper_params"]["frozen_root"] == (
+        LocalTrainer.frozen_parameters_root(model).hex()
+    )
+    result = _audit(frozen_base_round)
+    assert result.verdict is AuditVerdict.PASS, result.findings
+    assert result.steps_reexecuted == len(frozen_base_round["steps"])
+
+
+def test_v4_verifier_with_another_frozen_base_abstains(frozen_base_round):
+    from flchain_fl.step_reexec import TorchStepReexecutor
+
+    torch = frozen_base_round["torch"]
+    result = _audit_with(
+        frozen_base_round,
+        TorchStepReexecutor(_factory(torch, frozen=True, seed=1)),
+    )
+    # The verifier cannot tell a cheating worker from its own wrong base.
+    assert result.verdict is AuditVerdict.INCONCLUSIVE, result.findings
+    assert result.findings
+    assert {finding.kind for finding in result.findings} == {FINDING_NOT_REEXECUTABLE}
+    assert all("frozen_root" in finding.detail for finding in result.findings)
+
+
+def test_v4_reexecutor_without_a_frozen_root_abstains(frozen_base_round):
+    from flchain_fl.step_reexec import TorchStepReexecutor
+
+    inner = TorchStepReexecutor(_factory(frozen_base_round["torch"], frozen=True))
+
+    class NoFrozenRoot:
+        def step_candidates(self, **step):
+            return inner.step_candidates(**step)
+
+        def step_candidates_with_optimizer(self, **step):
+            return inner.step_candidates_with_optimizer(**step)
+
+        def parameter_layouts(self):
+            return inner.parameter_layouts()
+
+    result = _audit_with(frozen_base_round, NoFrozenRoot())
+    assert result.verdict is AuditVerdict.INCONCLUSIVE
+    assert {finding.kind for finding in result.findings} == {FINDING_NOT_REEXECUTABLE}
+
+
+def test_v4_chain_pinned_frozen_root_mismatch_is_a_worker_failure(
+    frozen_base_round,
+):
+    result = _audit(
+        frozen_base_round,
+        epsilon=_profile_policy({"frozen_root": "00" * 32}, chain_bound=True),
+    )
+    assert result.verdict is AuditVerdict.FAIL
+    assert [f.kind for f in result.findings] == [FINDING_EXECUTION_PROFILE_MISMATCH]
+
+
+def test_v4_frozen_root_is_bound_by_the_training_commitment(frozen_base_round):
+    import copy
+
+    reveal = copy.deepcopy(frozen_base_round["reveal"])
+    reveal["hyper_params"]["frozen_root"] = "11" * 32
+    result = _audit(frozen_base_round, reveal=reveal)
+    assert result.verdict is AuditVerdict.FAIL
+    assert [f.kind for f in result.findings] == [FINDING_COMMITMENT_MISMATCH]

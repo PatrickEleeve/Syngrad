@@ -366,7 +366,7 @@ def _freeze_plan(
             task_id=task_id,
             epoch=EPOCH,
             shard_index=SHARD_INDEX,
-            protocol_version=7,
+            protocol_version=8,
             context_id=context_id,
         )
     )
@@ -437,7 +437,7 @@ def _reveal_request(
         task_id=task_id,
         epoch=EPOCH,
         shard_index=SHARD_INDEX,
-        protocol_version=7,
+        protocol_version=8,
         context_id=context_id,
         plan_hash=bytes(plan_hash),
         reveals=[reveal],
@@ -555,7 +555,7 @@ def test_live_grpc_threshold_unmask_all_workers_survive(tmp_path):
                 task_id=task_id,
                 epoch=EPOCH,
                 shard_index=SHARD_INDEX,
-                protocol_version=7,
+                protocol_version=8,
                 context_id=context_id,
             )
         )

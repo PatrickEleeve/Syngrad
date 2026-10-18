@@ -250,18 +250,26 @@ class PottSession:
                 "batch selection cannot be made reproducible"
             )
         batch_size = _infer_batch_size(trainer.data_loader)
-        initial_state = LocalTrainer.flatten_parameters(trainer.model)
+        version = POTT_VERSION_CURRENT
+        #: PoTT v4 (ADR 0052): the per-step state is the trainable parameters
+        #: only; the frozen ones are bound once, through `frozen_root` below.
+        v4 = version >= 4
+        initial_state = LocalTrainer.flatten_parameters(
+            trainer.model, trainable_only=v4
+        )
         model_root = state_hash(
             initial_state,
             scale_log2=self._config.scale_log2,
-            version=POTT_VERSION_CURRENT,
+            version=version,
         )
 
         # Decide retention BEFORE training. An audit's check 1 is an exact
         # hash match, so a round whose states we cannot keep is one we cannot
         # defend — and the honest response is to skip the transcript binding
         # entirely, not to advertise one and fail the audit.
-        optimizer_len = len(LocalTrainer.flatten_optimizer_state(trainer.optimizer))
+        optimizer_len = len(
+            LocalTrainer.flatten_optimizer_state(trainer.optimizer, typed=v4)
+        )
         self.last_round_retained_states = not RoundStateStore.would_exceed_budget(
             num_steps=int(num_steps),
             state_len=len(initial_state),
@@ -286,10 +294,17 @@ class PottSession:
             "dtype": _dtype(trainer.model),
             "scale_log2": self._config.scale_log2,
             # Bound through `hyper_hash`: selects the v2 coordinate-openable
-            # state commitment (ADR 0045) and makes the v3 optimizer-state
-            # openings mandatory (ADR 0049).
-            "pott_version": POTT_VERSION_CURRENT,
+            # state commitment (ADR 0045), makes the v3 optimizer-state
+            # openings mandatory (ADR 0049) and the v4 trainable-only state
+            # with a lossless optimizer section (ADR 0052).
+            "pott_version": version,
         }
+        if v4:
+            # The leaves no longer carry frozen parameters, so this is the
+            # only binding of the base model (ADR 0052).
+            hyper_params["frozen_root"] = LocalTrainer.frozen_parameters_root(
+                trainer.model
+            ).hex()
         hyper = hyper_hash(**hyper_params)
         # The update vector is flattened from `state_dict()` sorted by name,
         # the PoTT state from `named_parameters()`; the reveal needs both
@@ -313,7 +328,7 @@ class PottSession:
         #
         # ADR 0049: every round starts from an empty optimizer state. The
         # auditor cannot rebuild a state carried over from earlier rounds, so
-        # a v3 transcript must show `optimizer_before == H([])` at step 0;
+        # a v3+ transcript must show `optimizer_before == H([])` at step 0;
         # momentum warms up again within each round.
         optimizer_state = getattr(trainer.optimizer, "state", None)
         if optimizer_state is not None:
@@ -406,7 +421,12 @@ class PottSession:
             return None
 
     def _update_binding(
-        self, epoch: int, coordinates: Sequence[int], states: dict[int, Any]
+        self,
+        epoch: int,
+        coordinates: Sequence[int],
+        states: dict[int, Any],
+        *,
+        trainable_only: bool = False,
     ) -> dict[str, Any] | None:
         from .sketch import coordinate_merkle_proof
 
@@ -431,6 +451,7 @@ class PottSession:
                 vector_len=len(values),
                 num_shards=int(record["num_shards"]),
                 shard_index=self._config.shard_index,
+                trainable_only=trainable_only,
             )
             entry: dict[str, Any] = {
                 "index": coordinate,
@@ -570,7 +591,9 @@ class PottSession:
             )
 
         update_binding = (
-            self._update_binding(epoch, update_coordinates, states)
+            self._update_binding(
+                epoch, update_coordinates, states, trainable_only=version >= 4
+            )
             if update_coordinates is not None
             else None
         )

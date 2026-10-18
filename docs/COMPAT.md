@@ -3,8 +3,14 @@
 Baseline snapshot for the production-testnet program (M0). **Every PR that
 changes an interface listed here must update this file in the same commit.**
 
-The current interface boundary is runtime `spec_version` 41 and
-`FL_PROTOCOL_VERSION` 7. Spec 41 changes no storage, SCALE layout, call or
+The current interface boundary is runtime `spec_version` 42 and
+`FL_PROTOCOL_VERSION` 8. Spec 42 changes no storage, SCALE layout, call or
+event; it carries protocol 8, whose signed audit reveal holds PoTT v4
+transcripts (ADR 0052): trainable-parameter states, a `frozen_root` in the
+hyper preimage and a typed, lossless optimizer-state layout. v7 and v8 peers
+refuse each other instead of a v7 auditor hashing a v4 reveal under v3 rules,
+and `SelectiveOmissionV3` completion evidence keeps its protocol-6 meaning
+under protocol 8 as well. Spec 41 changes no storage, SCALE layout, call or
 event; it carries protocol 7, whose signed audit reveal gains the mandatory
 PoTT v3 `optimizer_after` field (ADR 0049). v6 and v7 peers refuse each other
 instead of a v6 auditor failing an honest v3 transcript as malformed, and the
@@ -197,6 +203,37 @@ should regenerate rather than copying those values into another manifest.
   count; `{"has_update": False}` for a norm-only V1 commitment, which has
   nothing to bind); new `TorchStepReexecutor.parameter_layouts()`. PoTT now
   refuses non-dense (`FLCHAIN_COMPRESSION`) updates.
+- **PoTT v4 transcript format** (ADR 0052; runtime spec 42,
+  `FL_PROTOCOL_VERSION` 8). Worker hyper preimages carry `"pott_version": 4`
+  and a mandatory `"frozen_root"` (64 lowercase hex digits: SHA-256 over the
+  `requires_grad=False` parameters' names, dtypes, shapes and raw
+  little-endian bytes, sorted by name); `hyper_hash` rejects `frozen_root`
+  below v4, so v1–v3 preimage bytes are unchanged. Parameter states
+  (`model_root`, `state_before`, `state_after`, update-binding openings) hold
+  trainable parameters only, in `named_parameters()` order, hashed exactly as
+  v2. Optimizer states use the typed layout
+  `position, entry_count, (tag, length, values…)*` from
+  `LocalTrainer.flatten_optimizer_state(..., typed=True)` and are hashed by
+  the new `pott.optimizer_state_hash` as IEEE-754 bit patterns (tags: 1 f32,
+  2 bf16, 3 f16, 4 f64, 5 u64 `step`); values that are not finite or not
+  exactly representable in their tag's dtype are malformed. New
+  `LocalTrainer.frozen_parameters_root()`,
+  `TorchStepReexecutor.frozen_root()`, `pott.frozen_root_digest()`;
+  `model_layouts()` gains a `frozen` name list and `map_update_coordinate()`
+  a `trainable_only` flag, under which a frozen update coordinate maps to
+  kind `frozen` and must be exactly 0. A v4 audit whose verifier model has a
+  different `frozen_root` abstains (`not_reexecutable` on every step); a
+  chain profile may pin `frozen_root` (now an allowed expected field), making
+  a worker-side mismatch `execution_profile_mismatch`. Verifiers built from
+  this source pin `pott_version: 4`. Calibration bundles move to schema 4;
+  schema-3 bundles are rejected. Protocol constants (`audit_reveal_v5`
+  `FL_PROTOCOL_VERSION`, `COMPLETION_RECEIPT_PROTOCOL_VERSION`, the
+  threshold-unmask `protocol_version`) move to 8; completion receipts of
+  protocols 6–8 stay prunable and submittable; `SubstrateRPCClient` supports
+  exactly spec 42. The runtime constant `FL_PROTOCOL_VERSION` is bound into
+  round contexts and receipts, so the bump needs the spec change even though
+  the chain stores only transcript roots. Rollout as for v3: drain admission,
+  deploy workers and verifiers together, then publish v4-calibrated policies.
 - **PoTT v3 transcript format** (ADR 0049; versioned in-band, runtime spec
   41, `FL_PROTOCOL_VERSION` 7). Worker hyper preimages carry `"pott_version": 3`. State hashes,
   leaves, `transcript_root` and `training_commitment` are computed exactly as

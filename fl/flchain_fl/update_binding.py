@@ -7,7 +7,8 @@ numbers in different orders:
   keys sorted by NAME, optionally cut to one shard's uniform window
   (`model_sharding.shard_slice`);
 * the PoTT state is `LocalTrainer.flatten_parameters(model)`, walking
-  `named_parameters()` in registration order.
+  `named_parameters()` in registration order (PoTT v4: trainable parameters
+  only, ADR 0052).
 
 An audit binds update coordinate `c` to the transcript's start/final state by
 mapping `c` into state order. Both sides derive the mapping from the model
@@ -45,16 +46,20 @@ def layouts_have_no_buffers(layouts: Any) -> bool:
     return parameters == state
 
 
-def model_layouts(model: Any) -> dict[str, list[list[Any]]]:
-    """`{"parameters": [[name, numel], ...], "state": [[name, numel], ...]}`.
+def model_layouts(model: Any) -> dict[str, list[Any]]:
+    """`{"parameters": [[name, numel], ...], "state": [[name, numel], ...],
+    "frozen": [name, ...]}`.
 
-    `parameters` is in `named_parameters()` order (the PoTT state order);
-    `state` is `state_dict()` sorted by name (the update order).
+    `parameters` is in `named_parameters()` order (the PoTT v1-v3 state
+    order); `state` is `state_dict()` sorted by name (the update order);
+    `frozen` names the `requires_grad=False` parameters, which the PoTT v4
+    state leaves out (ADR 0052).
     """
     parameters = [[name, int(p.numel())] for name, p in model.named_parameters()]
     state_dict = model.state_dict()
     state = [[name, int(state_dict[name].numel())] for name in sorted(state_dict)]
-    return {"parameters": parameters, "state": state}
+    frozen = [name for name, p in model.named_parameters() if not p.requires_grad]
+    return {"parameters": parameters, "state": state, "frozen": frozen}
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +70,8 @@ class CoordinateTarget:
       * ``"state"``   — `state_index` is the PoTT coordinate to open;
       * ``"padding"`` — beyond the model in a zero-padded last shard window;
         the committed value must be exactly 0;
+      * ``"frozen"``  — a frozen parameter, outside the PoTT v4 state; it
+        never changes, so the committed value must be exactly 0;
       * ``"unbound"`` — a non-parameter buffer, or a layout this binding does
         not model (adapter-only, unknown slicing); nothing can be checked.
     """
@@ -83,12 +90,20 @@ def map_update_coordinate(
     vector_len: int,
     num_shards: int,
     shard_index: int,
+    trainable_only: bool = False,
 ) -> CoordinateTarget:
-    """Map one committed update coordinate into PoTT state order."""
+    """Map one committed update coordinate into PoTT state order.
+
+    `trainable_only` selects the PoTT v4 state (ADR 0052): frozen parameters
+    are not in it, so they occupy no state offset and map to ``"frozen"``.
+    """
     try:
         parameters = [(str(n), int(k)) for n, k in layouts["parameters"]]
         state = [(str(n), int(k)) for n, k in layouts["state"]]
-    except (KeyError, TypeError, ValueError):
+        frozen = (
+            {str(n) for n in layouts.get("frozen", [])} if trainable_only else set()
+        )
+    except (KeyError, TypeError, ValueError, AttributeError):
         return CoordinateTarget("unbound")
     if any(k < 0 for _, k in parameters + state):
         return CoordinateTarget("unbound")
@@ -108,6 +123,8 @@ def map_update_coordinate(
     parameter_offset: dict[str, int] = {}
     cursor = 0
     for name, count in parameters:
+        if name in frozen:
+            continue
         parameter_offset[name] = cursor
         cursor += count
     parameter_size = dict(parameters)
@@ -116,6 +133,8 @@ def map_update_coordinate(
     for name, count in state:
         if full_index < cursor + count:
             inner = full_index - cursor
+            if name in frozen and parameter_size.get(name) == count:
+                return CoordinateTarget("frozen", -1, full_index)
             if name not in parameter_offset or parameter_size[name] != count:
                 return CoordinateTarget("unbound")
             return CoordinateTarget("state", parameter_offset[name] + inner, full_index)

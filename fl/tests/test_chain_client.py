@@ -264,7 +264,7 @@ def _protocol_6_completion_evidence():
     return {
         "SelectiveOmissionV3": {
             "worker": "5WorkerAddressThatIsLongEnoughForResolution",
-            "protocol_version": 7,
+            "protocol_version": 8,
             "payload_root": b"p" * 32,
             "chunk_index": (1 << 32) - 1,
             "chunk_hash": b"h" * 32,
@@ -286,7 +286,7 @@ def _validation_only_challenge_client():
         ("protocol_version", 6.0),
         ("protocol_version", "6"),
         ("protocol_version", 5),
-        ("protocol_version", 8),
+        ("protocol_version", 9),
         ("chunk_index", True),
         ("chunk_index", float((1 << 32) - 1)),
         ("chunk_index", str((1 << 32) - 1)),
@@ -1713,17 +1713,17 @@ def test_rpc_audit_reveal_digest_read_is_finalized_and_commit_shape_is_strict():
         client.commit_audit_reveal_digest(7, "5Worker", 9, 2, b"short")
 
 
-def test_protocol_v7_chain_client_requires_runtime_spec_41():
-    assert SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION == 41
-    assert SubstrateRPCClient.MAX_SUPPORTED_SPEC_VERSION == 41
+def test_protocol_v8_chain_client_requires_runtime_spec_42():
+    assert SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION == 42
+    assert SubstrateRPCClient.MAX_SUPPORTED_SPEC_VERSION == 42
 
 
 @pytest.mark.parametrize(
     ("spec_version", "error"),
     [
-        (40, "older than"),
-        (41, None),
-        (42, "newer than"),
+        (41, "older than"),
+        (42, None),
+        (43, "newer than"),
     ],
 )
 def test_runtime_capability_enforces_exact_supported_window(

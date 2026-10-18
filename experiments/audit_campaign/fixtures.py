@@ -24,6 +24,7 @@ from flchain_fl.pott import (
     derive_audit_steps,
     derive_update_coordinates,
     merkle_root,
+    optimizer_state_hash,
     state_hash,
     transcript_leaf,
 )
@@ -166,14 +167,15 @@ def train_with_skips(trainer, recorder, k, skipped_steps):
     """
     loader = trainer.data_loader
     skipped = set(skipped_steps)
+    v4 = recorder.pott_version >= 4
     for index in range(k):
         if index in skipped:
-            state = LocalTrainer.flatten_parameters(trainer.model)
+            state = LocalTrainer.flatten_parameters(trainer.model, trainable_only=v4)
             recorder.record_step(
                 index=index,
                 state_before=state,
                 optimizer_before=LocalTrainer.flatten_optimizer_state(
-                    trainer.optimizer
+                    trainer.optimizer, typed=v4
                 ),
                 state_after=state,
                 grad_norm_quantized=0,
@@ -282,8 +284,11 @@ def splice(config, session, recorder, chain, round_id, *, optimizer=False):
     version = recorder.transcript.hyper_params.get("pott_version", 1)
     hashes = {
         key: state_hash(entry[key], scale_log2=config["scale_log2"], version=version)
-        for key in ("state_before", "optimizer_before", "state_after")
+        for key in ("state_before", "state_after")
     }
+    hashes["optimizer_before"] = optimizer_state_hash(
+        entry["optimizer_before"], scale_log2=config["scale_log2"], version=version
+    )
     leaves[index] = transcript_leaf(
         index,
         hashes["state_before"],

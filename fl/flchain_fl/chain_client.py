@@ -1753,11 +1753,13 @@ class SubstrateRPCClient:
     #: submission layout is unchanged, but an older runtime spends ~1.25 s of
     #: block execution per commitment while charging 120 ms, which a
     #: production block cannot sustain.
-    MIN_SUPPORTED_SPEC_VERSION = 41
+    #: Spec 42 carries FL protocol 8 (PoTT v4, ADR 0052); a spec-41 runtime
+    #: binds protocol 7 into every round context and receipt.
+    MIN_SUPPORTED_SPEC_VERSION = 42
     #: Newer runtimes may change DP-policy bounds or commitment semantics.
     #: Refuse unknown versions until this client has been reviewed against
     #: their capability manifest.
-    MAX_SUPPORTED_SPEC_VERSION = 41
+    MAX_SUPPORTED_SPEC_VERSION = 42
 
     def _check_runtime_capability(self) -> None:
         mode = normalize_deployment_mode(os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local"))
@@ -2744,8 +2746,8 @@ class SubstrateRPCClient:
                 raise TypeError("SelectiveOmissionV3 protocol_version must be an int")
             if protocol_version not in COMPLETION_RECEIPT_PROTOCOL_VERSIONS:
                 raise ValueError(
-                    "SelectiveOmissionV3 protocol_version must be a protocol-6 "
-                    "or protocol-7 completion-receipt version"
+                    "SelectiveOmissionV3 protocol_version must be a protocol-6, "
+                    "-7 or -8 completion-receipt version"
                 )
             chunk_index = payload["chunk_index"]
             if isinstance(chunk_index, bool) or not isinstance(chunk_index, int):

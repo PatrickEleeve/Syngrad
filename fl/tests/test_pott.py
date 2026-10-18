@@ -339,3 +339,149 @@ def test_audit_steps_are_distinct_and_unpredictable_without_the_beacon():
     # UNAUDITABLE — a failure, never a pass.
     assert derive_audit_steps(b"\x00" * 32, 0, 3) == []
     assert derive_audit_steps(b"\x00" * 32, 10, 0) == []
+
+
+# --- PoTT v4 (ADR 0052) ----------------------------------------------------
+
+import hashlib  # noqa: E402
+import struct  # noqa: E402
+
+from flchain_fl.pott import (  # noqa: E402
+    OPTIMIZER_TAG_BF16,
+    OPTIMIZER_TAG_F32,
+    OPTIMIZER_TAG_U64,
+    frozen_root_digest,
+    optimizer_state_hash,
+)
+
+_V4_HYPER = dict(
+    learning_rate=0.1,
+    batch_size=2,
+    num_steps=4,
+    optimizer="SGD",
+    clip_norm=1.0,
+    dp_sigma=0.0,
+    dtype="torch.float32",
+)
+
+
+def _f32(value: float) -> float:
+    return struct.unpack("<f", struct.pack("<f", value))[0]
+
+
+def _sgd_layout(*buffer: float) -> list[float]:
+    """One parameter (position 1) with a float32 momentum buffer."""
+    return [1.0, 1.0, float(OPTIMIZER_TAG_F32), float(len(buffer)), *buffer]
+
+
+def test_v4_optimizer_hash_up_to_v3_is_the_state_hash():
+    values = [1.0, 0.25, -0.5]
+    for version in (1, 2, 3):
+        assert optimizer_state_hash(values, version=version) == state_hash(
+            values, version=version
+        )
+
+
+def test_v4_optimizer_hash_pins_the_canonical_bytes():
+    # An independent implementation must produce exactly these bytes.
+    layout = _sgd_layout(0.5, -2.0)
+    domain = b"flchain-pott-optimizer-v4"
+    expected = hashlib.sha256(
+        len(domain).to_bytes(4, "big")
+        + domain
+        + (1).to_bytes(8, "big")
+        + (1).to_bytes(4, "big")
+        + (1).to_bytes(4, "big")
+        + bytes([OPTIMIZER_TAG_F32])
+        + (2).to_bytes(8, "big")
+        + struct.pack("<2f", 0.5, -2.0)
+    ).digest()
+    assert optimizer_state_hash(layout, version=4) == expected
+    empty = hashlib.sha256(
+        len(domain).to_bytes(4, "big") + domain + (0).to_bytes(8, "big")
+    ).digest()
+    assert optimizer_state_hash([], version=4) == empty
+
+
+def test_v4_optimizer_hash_closes_the_grid_cell():
+    # Two float32 buffers inside one 2^-16 cell: v3 cannot tell them apart,
+    # v4 can (ADR 0051 / ADR 0052).
+    small, smaller = _f32(1e-7), _f32(2e-7)
+    assert state_hash([small], version=3) == state_hash([smaller], version=3)
+    assert optimizer_state_hash(_sgd_layout(small), version=4) != (
+        optimizer_state_hash(_sgd_layout(smaller), version=4)
+    )
+
+
+def test_v4_optimizer_hash_encodes_bf16_and_u64_exactly():
+    layout = [
+        3.0,
+        2.0,
+        float(OPTIMIZER_TAG_BF16),
+        2.0,
+        1.5,
+        -0.15625,
+        float(OPTIMIZER_TAG_U64),
+        1.0,
+        7.0,
+    ]
+    digest = optimizer_state_hash(layout, version=4)
+    assert len(digest) == 32
+    with pytest.raises(ValueError):
+        # 0.1 has no exact bfloat16 representation.
+        optimizer_state_hash(layout[:4] + [0.1] + layout[5:], version=4)
+    with pytest.raises(ValueError):
+        optimizer_state_hash(layout[:-1] + [7.5], version=4)
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        _sgd_layout(0.1),  # 0.1 is not a float32
+        _sgd_layout(float("nan")),
+        _sgd_layout(float("inf")),
+        [1.0, 1.0, float(OPTIMIZER_TAG_F32), 3.0, 0.5],  # length overruns
+        [1.0, 1.0, 9.0, 1.0, 0.5],  # unknown tag
+        [1.0, 0.0],  # a group without entries
+        [1.0],  # truncated header
+        _sgd_layout(0.5) + _sgd_layout(0.5),  # positions must increase
+        [1.5, 1.0, float(OPTIMIZER_TAG_F32), 1.0, 0.5],  # non-integer position
+    ],
+)
+def test_v4_optimizer_hash_rejects_malformed_layouts(layout):
+    with pytest.raises(ValueError):
+        optimizer_state_hash(layout, version=4)
+
+
+def test_v4_hyper_hash_requires_frozen_root_and_keeps_v3_bytes():
+    root = "ab" * 32
+    with pytest.raises(ValueError):
+        hyper_hash(**_V4_HYPER, pott_version=4)
+    with pytest.raises(ValueError):
+        hyper_hash(**_V4_HYPER, pott_version=4, frozen_root="AB" * 32)
+    with pytest.raises(ValueError):
+        hyper_hash(**_V4_HYPER, pott_version=3, frozen_root=root)
+    v4 = hyper_hash(**_V4_HYPER, pott_version=4, frozen_root=root)
+    assert v4 != hyper_hash(**_V4_HYPER, pott_version=4, frozen_root="cd" * 32)
+    # v3 preimages carry no frozen_root, so their bytes did not change.
+    assert hyper_hash(**_V4_HYPER, pott_version=3) == hyper_hash(
+        **_V4_HYPER, pott_version=3, frozen_root=None
+    )
+
+
+def test_v4_frozen_root_binds_names_shapes_and_bytes():
+    entries = [("a.weight", "torch.float32", (2,), struct.pack("<2f", 1.0, 2.0))]
+    base = frozen_root_digest(entries)
+    assert base == frozen_root_digest(list(entries))
+    assert base != frozen_root_digest(
+        [("a.weight", "torch.float32", (2,), struct.pack("<2f", 1.0, 2.5))]
+    )
+    assert base != frozen_root_digest(
+        [("b.weight", "torch.float32", (2,), struct.pack("<2f", 1.0, 2.0))]
+    )
+    assert base != frozen_root_digest(
+        [("a.weight", "torch.float32", (1, 2), struct.pack("<2f", 1.0, 2.0))]
+    )
+    assert frozen_root_digest([]) != base
+    with pytest.raises(ValueError):
+        frozen_root_digest([("b", "x", (), b""), ("a", "x", (), b"")])

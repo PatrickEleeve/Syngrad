@@ -216,6 +216,16 @@ class LocalTrainer:
         steps_done = 0
 
         data_iter = iter(self.data_loader)
+        #: PoTT v4 (ADR 0052) records trainable parameters only and the
+        #: optimizer state in its typed, lossless layout. The committed hyper
+        #: params decide, so recorder wrappers cannot silently fall back.
+        pott_v4 = (
+            self.transcript_recorder is not None
+            and int(
+                self.transcript_recorder.transcript.hyper_params.get("pott_version", 1)
+            )
+            >= 4
+        )
 
         while steps_done < num_steps:
             # Fetch next batch, cycling the data loader if exhausted.
@@ -262,8 +272,12 @@ class LocalTrainer:
             state_before = optimizer_before = None
             batch_indices = None
             if self.transcript_recorder is not None:
-                state_before = self.flatten_parameters(self.model)
-                optimizer_before = self.flatten_optimizer_state(self.optimizer)
+                state_before = self.flatten_parameters(
+                    self.model, trainable_only=pott_v4
+                )
+                optimizer_before = self.flatten_optimizer_state(
+                    self.optimizer, typed=pott_v4
+                )
                 indices_for_step = getattr(self.data_loader, "indices_for_step", None)
                 if callable(indices_for_step):
                     batch_indices = indices_for_step(steps_done)
@@ -312,7 +326,9 @@ class LocalTrainer:
                     index=steps_done,
                     state_before=state_before,
                     optimizer_before=optimizer_before,
-                    state_after=self.flatten_parameters(self.model),
+                    state_after=self.flatten_parameters(
+                        self.model, trainable_only=pott_v4
+                    ),
                     grad_norm_quantized=quantize_norm(
                         step_grad_norm,
                         scale_log2=self.transcript_recorder.transcript.scale_log2,
@@ -396,22 +412,59 @@ class LocalTrainer:
             visit(state, f"parameter[{index}]")
 
     @staticmethod
-    def flatten_parameters(model: nn.Module) -> list[float]:
+    def flatten_parameters(
+        model: nn.Module, *, trainable_only: bool = False
+    ) -> list[float]:
         """Model parameters as one flat vector, in `named_parameters` order.
 
         Order is the binding: an auditor rebuilding `state_hash` must walk the
         same parameters in the same sequence. `named_parameters()` is
         registration-ordered and stable for a fixed architecture, which
         `model_root` already pins.
+
+        `trainable_only` (PoTT v4, ADR 0052) skips `requires_grad=False`
+        parameters, keeping the same order for the rest. A frozen LoRA base
+        is bound once per round by `frozen_parameters_root` instead of being
+        copied into every step's state.
         """
         _require_torch()
         flat: list[float] = []
         for _name, param in model.named_parameters():
+            if trainable_only and not param.requires_grad:
+                continue
             flat.extend(param.detach().reshape(-1).tolist())
         return flat
 
     @staticmethod
-    def flatten_optimizer_state(optimizer: torch.optim.Optimizer) -> list[float]:
+    def frozen_parameters_root(model: nn.Module) -> bytes:
+        """`frozen_root` of the model's `requires_grad=False` parameters.
+
+        SHA-256 over each frozen parameter's name, dtype, shape and raw
+        storage bytes, sorted by name (ADR 0052). A model with nothing frozen
+        has a well-defined root too.
+        """
+        _require_torch()
+        from .pott import frozen_root_digest
+
+        frozen = sorted(
+            (name, param)
+            for name, param in model.named_parameters()
+            if not param.requires_grad
+        )
+        return frozen_root_digest(
+            (
+                name,
+                str(param.dtype),
+                tuple(param.shape),
+                _raw_storage_bytes(param),
+            )
+            for name, param in frozen
+        )
+
+    @staticmethod
+    def flatten_optimizer_state(
+        optimizer: torch.optim.Optimizer, *, typed: bool = False
+    ) -> list[float]:
         """Optimizer state as one flat vector, in parameter order.
 
         Without this an audit of `mnist-cnn` (SGD with momentum) or `lora`
@@ -428,6 +481,12 @@ class LocalTrainer:
         Each stateful parameter is prefixed with its position, so which
         parameters carried state is recoverable from the flattening rather
         than inferred from its length.
+
+        `typed` (PoTT v4, ADR 0052) makes the layout self-describing so it can
+        be hashed losslessly without the model: each stateful parameter is
+        `position, entry_count`, and each entry `tag, length, values...`,
+        where the tag names the stored dtype (`pott.OPTIMIZER_TAG_*`) and a
+        `step` counter is an exact u64.
         """
         _require_torch()
         flat: list[float] = []
@@ -439,6 +498,19 @@ class LocalTrainer:
                 if not state:
                     continue
                 flat.append(float(position))
+                if typed:
+                    entries = [
+                        (key, state[key])
+                        for key in sorted(state, key=str)
+                        if isinstance(state[key], (torch.Tensor, int, float))
+                    ]
+                    flat.append(float(len(entries)))
+                    for key, value in entries:
+                        tag, values = _typed_optimizer_entry(str(key), value)
+                        flat.append(float(tag))
+                        flat.append(float(len(values)))
+                        flat.extend(values)
+                    continue
                 for key in sorted(state, key=str):
                     value = state[key]
                     if isinstance(value, torch.Tensor):
@@ -455,6 +527,54 @@ class LocalTrainer:
             if isinstance(v, torch.Tensor) and v.dim() > 0:
                 return v.size(0)
         return 1
+
+
+def _raw_storage_bytes(tensor: Any) -> bytes:
+    """The tensor's values as raw native-endian bytes, without numpy.
+
+    A fresh clone owns exactly `numel · element_size` bytes from offset 0, so
+    the storage holds this tensor and nothing a view might share.
+    """
+    owned = tensor.detach().cpu().clone(memory_format=torch.contiguous_format)
+    raw = bytes(owned.untyped_storage())
+    expected = owned.numel() * owned.element_size()
+    if len(raw) != expected:  # pragma: no cover - defensive
+        raise RuntimeError("tensor storage does not match its element count")
+    return raw
+
+
+def _typed_optimizer_entry(key: str, value: Any) -> tuple[int, list[float]]:
+    """`(tag, values)` of one optimizer-state entry in the v4 layout."""
+    from .pott import (
+        OPTIMIZER_TAG_BF16,
+        OPTIMIZER_TAG_F16,
+        OPTIMIZER_TAG_F32,
+        OPTIMIZER_TAG_F64,
+        OPTIMIZER_TAG_U64,
+    )
+
+    if isinstance(value, torch.Tensor):
+        values = value.detach().reshape(-1).tolist()
+        if key == "step":
+            return OPTIMIZER_TAG_U64, [float(v) for v in values]
+        tags = {
+            torch.float32: OPTIMIZER_TAG_F32,
+            torch.bfloat16: OPTIMIZER_TAG_BF16,
+            torch.float16: OPTIMIZER_TAG_F16,
+            torch.float64: OPTIMIZER_TAG_F64,
+        }
+        tag = tags.get(value.dtype)
+        if tag is None:
+            raise TypeError(
+                f"optimizer state {key!r} has dtype {value.dtype}, which PoTT v4 "
+                "cannot encode losslessly"
+            )
+        return tag, [float(v) for v in values]
+    if isinstance(value, bool):
+        raise TypeError(f"optimizer state {key!r} is a bool")
+    if isinstance(value, int) or key == "step":
+        return OPTIMIZER_TAG_U64, [float(value)]
+    return OPTIMIZER_TAG_F64, [float(value)]
 
 
 def _require_torch() -> None:

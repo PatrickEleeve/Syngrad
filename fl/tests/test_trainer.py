@@ -320,3 +320,86 @@ class TestGradientClipping:
         assert clipped_norm <= max_norm + 1e-6, (
             f"Clipped norm {clipped_norm} exceeds max_norm {max_norm}"
         )
+
+
+# --- PoTT v4 state helpers (ADR 0052) ------------------------------------
+
+
+def _frozen_base_model():
+    torch.manual_seed(0)
+    model = torch.nn.Sequential(torch.nn.Linear(2, 2), torch.nn.Linear(2, 1))
+    model[0].requires_grad_(False)
+    return model
+
+
+def test_trainable_only_flatten_skips_frozen_parameters_in_order():
+    model = _frozen_base_model()
+    full = LocalTrainer.flatten_parameters(model)
+    trainable = LocalTrainer.flatten_parameters(model, trainable_only=True)
+    assert len(full) == 9
+    assert trainable == full[6:]
+
+
+def test_frozen_root_tracks_frozen_parameters_only():
+    model = _frozen_base_model()
+    root = LocalTrainer.frozen_parameters_root(model)
+    with torch.no_grad():
+        model[1].weight.add_(1.0)
+    assert LocalTrainer.frozen_parameters_root(model) == root
+    with torch.no_grad():
+        model[0].weight[0, 0] += 1.0
+    assert LocalTrainer.frozen_parameters_root(model) != root
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_typed_optimizer_layout_round_trips_through_the_v4_hash(dtype):
+    from flchain_fl.pott import (
+        OPTIMIZER_TAG_BF16,
+        OPTIMIZER_TAG_F32,
+        OPTIMIZER_TAG_U64,
+        optimizer_state_hash,
+    )
+    from flchain_fl.step_reexec import _optimizer_markers
+
+    torch.manual_seed(0)
+    model = torch.nn.Linear(2, 1).to(dtype)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=0.01)
+    model(torch.ones(1, 2, dtype=dtype)).sum().backward()
+    optimizer.step()
+    layout = LocalTrainer.flatten_optimizer_state(optimizer, typed=True)
+    tag = OPTIMIZER_TAG_F32 if dtype is torch.float32 else OPTIMIZER_TAG_BF16
+    # weight: position 1, three entries (exp_avg, exp_avg_sq, step).
+    assert layout[:4] == [1.0, 3.0, float(tag), 2.0]
+    step_header = 2 + 2 * (2 + 2)
+    assert layout[step_header : step_header + 3] == [
+        float(OPTIMIZER_TAG_U64),
+        1.0,
+        1.0,
+    ]
+    assert len(optimizer_state_hash(layout, version=4)) == 32
+    markers = _optimizer_markers(optimizer, typed=True)
+    assert [layout[i] for i in markers[:4]] == [1.0, 3.0, float(tag), 2.0]
+    assert LocalTrainer.flatten_optimizer_state(optimizer) != layout
+
+
+def test_typed_optimizer_layout_restores_bit_exactly():
+    from flchain_fl.step_reexec import _prime_optimizer_state
+
+    torch.manual_seed(0)
+    model = torch.nn.Linear(2, 1)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1, momentum=0.9)
+    for _ in range(2):
+        optimizer.zero_grad()
+        model(torch.ones(1, 2)).sum().backward()
+        optimizer.step()
+    layout = LocalTrainer.flatten_optimizer_state(optimizer, typed=True)
+
+    torch.manual_seed(0)
+    other = torch.nn.Linear(2, 1)
+    restored = torch.optim.SGD(other.parameters(), lr=0.1, momentum=0.9)
+    _prime_optimizer_state(other, restored, layout, typed=True)
+    assert LocalTrainer.flatten_optimizer_state(restored, typed=True) == layout
+    corrupted = list(layout)
+    corrupted[1] = 2.0  # entry count
+    with pytest.raises(ValueError):
+        _prime_optimizer_state(other, restored, corrupted, typed=True)

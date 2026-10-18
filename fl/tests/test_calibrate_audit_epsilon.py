@@ -1191,7 +1191,9 @@ def test_momentum_calibration_measures_the_combined_deviation():
         for entry in shifted["steps"]
         if entry["optimizer_after"] and (entry["round"], entry["index"]) in untied
     )
-    first["optimizer_after"][1] += 1.0
+    # The last value is a buffer entry; under PoTT v4 the leading fields are
+    # the typed layout header (ADR 0052), which must match exactly.
+    first["optimizer_after"][-1] += 1.0
     shifted.pop("bundle_sha256")
     cal._attach_digest(shifted, "bundle_sha256")
     deviations = cal.audit(shifted)

@@ -31,8 +31,10 @@ def test_v2_differs_from_v1_and_binds_the_length():
     assert state_hash(values, version=2) != state_hash(values + [0.0], version=2)
     # v3 (ADR 0049) changes only the reveal, so it hashes exactly like v2.
     assert state_hash(values, version=3) == state_hash(values, version=2)
+    # v4 (ADR 0052) changes which parameters the vector holds, not the hash.
+    assert state_hash(values, version=4) == state_hash(values, version=2)
     with pytest.raises(ValueError):
-        state_hash(values, version=4)
+        state_hash(values, version=5)
 
 
 @pytest.mark.parametrize(
@@ -102,3 +104,22 @@ def test_an_unmodelled_layout_is_unbound_not_guessed(vector_len):
     # e.g. an adapter-only vector: neither the full state nor a shard window.
     t = map_update_coordinate(LAYOUTS, 0, vector_len=vector_len, num_shards=1, shard_index=0)
     assert t.kind == "unbound"
+
+
+def test_v4_frozen_parameters_map_to_zero_only_coordinates():
+    from flchain_fl.update_binding import map_update_coordinate
+
+    layouts = {
+        "parameters": [["base.weight", 4], ["head.weight", 2]],
+        "state": [["base.weight", 4], ["head.weight", 2]],
+        "frozen": ["base.weight"],
+    }
+    kwargs = dict(vector_len=6, num_shards=1, shard_index=0)
+    # v3: the frozen base is part of the state.
+    assert map_update_coordinate(layouts, 0, **kwargs).state_index == 0
+    assert map_update_coordinate(layouts, 4, **kwargs).state_index == 4
+    # v4: the state holds only the head, and base coordinates must be zero.
+    frozen = map_update_coordinate(layouts, 1, trainable_only=True, **kwargs)
+    assert (frozen.kind, frozen.full_index) == ("frozen", 1)
+    head = map_update_coordinate(layouts, 5, trainable_only=True, **kwargs)
+    assert (head.kind, head.state_index, head.full_index) == ("state", 1, 5)
