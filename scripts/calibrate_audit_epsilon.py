@@ -44,7 +44,9 @@ from flchain_fl.pott import (  # noqa: E402
 from flchain_fl.runtime_profile import (  # noqa: E402
     NUMERIC_ENV_KEYS,
     PORTABLE_NUMERICS_ENV,
+    apply_numeric_profile,
     build_runtime_profile,
+    execution_device,
     runtime_profile_fingerprint,
     source_digests,
     torch_facts,
@@ -357,21 +359,27 @@ def _normalise_model_name(model_name: str) -> str:
 
 
 def build(model_name: str, batch_size: int, max_grad_norm: float):
-    """Build the fixed CPU/synthetic calibration profile.
+    """Build the fixed synthetic calibration profile.
 
     ``MNIST_DATA_DIR`` is deliberately ignored. A reveal bundle is a raw-data
     export; silently following that variable could exfiltrate a local corpus.
-    """
-    name = _normalise_model_name(model_name)
-    if name == "mnist-cnn":
-        from flchain_fl.model_zoo import build_mnist_trainer
 
-        return build_mnist_trainer(
+    Every model takes the same numeric profile and execution device as the
+    workers and verifiers it calibrates (`model_zoo.build_trainer`): a
+    harness that skipped `apply_numeric_profile` would measure a different
+    kernel path (oneDNN left on) than production runs.
+    """
+    from flchain_fl.model_zoo import build_mnist_trainer, finish_trainer
+
+    name = _normalise_model_name(model_name)
+    apply_numeric_profile()
+    if name == "mnist-cnn":
+        trainer = build_mnist_trainer(
             batch_size=batch_size,
             max_grad_norm=max_grad_norm,
             data_dir=None,
         )
-    if name == "demo-v2":
+    elif name == "demo-v2":
         from flchain_fl.model_zoo import build_trainer
 
         return build_trainer(
@@ -379,9 +387,13 @@ def build(model_name: str, batch_size: int, max_grad_norm: float):
             batch_size=batch_size,
             max_grad_norm=max_grad_norm,
         )
-    from flchain_fl.worker import build_demo_trainer
+    else:
+        from flchain_fl.worker import build_demo_trainer
 
-    return build_demo_trainer(batch_size=batch_size, max_grad_norm=max_grad_norm)
+        trainer = build_demo_trainer(batch_size=batch_size, max_grad_norm=max_grad_norm)
+    return finish_trainer(
+        trainer, key=("calibration", name, batch_size, max_grad_norm)
+    )
 
 
 def _cpu_model() -> str:
@@ -417,7 +429,7 @@ def _host_fingerprint(host_id: str | None = None) -> dict[str, Any]:
         "cpu_model": _cpu_model(),
         "python": platform.python_version(),
         "python_implementation": platform.python_implementation(),
-        "execution_device": "cpu",
+        "execution_device": execution_device(),
         "numeric_environment": {
             key: os.environ[key] for key in _NUMERIC_ENV_KEYS if key in os.environ
         },
