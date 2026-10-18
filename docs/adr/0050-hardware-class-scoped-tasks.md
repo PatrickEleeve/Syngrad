@@ -2,10 +2,12 @@
 
 ## Status
 
-**Proposed.** Design only; nothing here is implemented. Implementation waits
-until the first x86-64 CPU fleet calibration (`cpu-v1`) finishes, because it
-touches fingerprinted runtime sources (`chain_client.py`, `worker.py`,
-`verifier_loop.py`, `runtime_profile.py`) and would invalidate that evidence.
+**Accepted; the chain side is implemented in runtime spec 42.** Rollout step 2
+below is done: fingerprint declarations, filtered assignment and filtered
+committees. Steps 3 and 4 (CUDA runtime-profile facts and deterministic mode,
+then the arm64 image) are separate work. The change touches fingerprinted
+runtime sources (`chain_client.py`, `worker.py`, `verifier_loop.py`), so
+existing calibrated policies must be re-signed on the new sources.
 
 ## Problem
 
@@ -70,6 +72,40 @@ a verdict: PASS/FAIL still requires a genuine fingerprint-matched replay.
 replay sources), so daemons re-declare on start. A task keeps its locked
 policy; new releases need a new calibrated policy, as today.
 
+## As implemented (spec 42)
+
+- Storage: two separate maps, `TaskRegistry.WorkerRuntimeFingerprints` and
+  `TaskRegistry.VerifierRuntimeFingerprints`
+  (`AccountId -> BoundedVec<[u8; 32], ConstU32<8>>`). Keeping them out of the
+  worker/verifier records means no storage migration.
+- Calls: `set_worker_runtime_fingerprints` (19, active registered worker) and
+  `set_verifier_runtime_fingerprints` (20, account in `VerifierList`). Each
+  replaces the set; entries are non-zero and distinct; empty clears. A worker's
+  set is cleared by `set_worker_active(false)` and `deregister_worker`, a
+  verifier's by `unbond_verifier` and `claim_unbonded_verifier`. There is no
+  slash path that removes a verifier from the pool, so none needs a cleanup.
+- Undeclared accounts are **ineligible** (strict). A lenient rule would let an
+  undeclared verifier into a 7/7 committee and recreate the INCONCLUSIVE
+  problem this ADR fixes.
+- Assignment: `assign_task` and the auto-assign crank ask the runtime-wired
+  `TaskRuntimeFingerprint` (fl-pow) for the task's requirement. fl-pow resolves
+  `TaskAuditPolicies[task]` else `DefaultAuditPolicy` and **pins** the resolved
+  id into `TaskAuditPolicies` when absent, so assignment and the later audit
+  snapshot cannot resolve different policies. No policy at all means no
+  filter. A policy id without a stored policy keeps the task Pending. The
+  full-schedule check runs on the filtered workers, so too few matching
+  workers is `NotEnoughWorkers`, never a partial schedule.
+- Committees: `draw_audit_committee` and `draw_challenge_committee` keep only
+  verifiers that declared the fingerprint of the policy snapshotted for that
+  audit. The bootstrap latch `DelegateFallbackClosed` closes only when the
+  matching candidates reach `MinAuditCommitteeSize`.
+- Daemons: the worker declares its locally derived fingerprint before it
+  waits for shards (plus the public-testnet seed placeholder when the task
+  policy is that seed, which its preflight already accepts).
+  `verifier_loop` declares one fingerprint per `VERIFIER_SCALE_LOG2S` scale
+  (default `16`) when its account is pooled. In production both refuse to
+  start when the declaration fails.
+
 ## Platform notes
 
 ### Apple M-series
@@ -120,10 +156,19 @@ cross-platform spreads say otherwise.
 ## Rollout
 
 1. Finish `cpu-v1` on the current code.
-2. Implement the fingerprint-set registration, filtered assignment and
-   filtered committees. This is a runtime change (`spec_version` bump plus a
-   storage migration for the worker/verifier records; see COMPAT) and
-   re-calibrates x86.
+2. **Done (spec 42).** Fingerprint-set registration, filtered assignment and
+   filtered committees. No storage migration was needed (separate maps).
+   Deploy workers and verifiers on spec-42 daemons together with the runtime
+   upgrade: until an account declares, the chain will not schedule it or draw
+   it. Re-sign the x86 policies on the new sources.
+
+   **The bootstrap delegate fallback is not fingerprint-filtered.** While the
+   latch is open, a task whose platform has fewer than
+   `MinAuditCommitteeSize` matching verifiers is audited by the active
+   delegates (`T::AuditCommittee::members()`). Delegates on another platform
+   abstain, so those audits are INCONCLUSIVE: never a wrong slash, but never a
+   PASS either. Open GPU or arm64 tasks only after at least seven verifiers
+   have declared that platform's fingerprint.
 3. Add CUDA runtime-profile facts and a deterministic mode, then run one
    GPU-class campaign.
 4. Build and calibrate the arm64 image, then run the M-series campaign.

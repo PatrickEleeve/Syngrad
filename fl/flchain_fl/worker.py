@@ -7107,6 +7107,93 @@ def _load_verified_global_model(
 _SEED_POLICY_FINGERPRINT = b"\x01" * 32
 
 
+def declare_worker_runtime_fingerprints(
+    chain_client: Any,
+    *,
+    task_id: int,
+    trainer: Any,
+    model_name: str,
+    batch_size: int,
+    max_grad_norm: float,
+    scale_log2: int,
+    deployment_mode: str,
+) -> dict[str, Any]:
+    """ADR 0050: tell the chain which runtime this worker trains under.
+
+    The chain only assigns a task to workers whose declaration holds the task
+    policy's `model_runtime_fingerprint`, so this runs before shard
+    resolution. The declaration is this process's locally derived fingerprint,
+    plus the public-testnet seed placeholder when the task's policy is that
+    seed (the preflight already lets workers train under it; without the
+    declaration no worker could be scheduled on an uncalibrated testnet).
+
+    Production refuses to start when the fingerprint cannot be derived or the
+    declaration fails: a worker that never declares is never scheduled, and
+    it should say so at startup rather than wait silently for shards.
+    """
+    setter = getattr(chain_client, "set_worker_runtime_fingerprints", None)
+    if not callable(setter):
+        if deployment_mode == "production":
+            raise RuntimeError(
+                "runtime-fingerprint declaration failed: chain client cannot "
+                "declare runtime fingerprints (ADR 0050)"
+            )
+        return {"event": "runtime_fingerprints_unsupported_client"}
+
+    from .runtime_profile import build_runtime_profile, runtime_profile_fingerprint
+
+    declared: list[bytes] = []
+    try:
+        declared.append(
+            bytes.fromhex(
+                runtime_profile_fingerprint(
+                    build_runtime_profile(
+                        trainer,
+                        model_name=model_name,
+                        batch_size=batch_size,
+                        max_grad_norm=max_grad_norm,
+                        scale_log2=scale_log2,
+                    )
+                )
+            )
+        )
+    except Exception as exc:  # noqa: BLE001 - raised in production below
+        # e.g. a non-auditable optimizer (AdamW): no calibrated policy can
+        # match it, so there is nothing truthful to declare.
+        if deployment_mode == "production":
+            raise RuntimeError(
+                f"runtime-fingerprint declaration failed: {exc}; this worker "
+                "could never be scheduled on a calibrated task"
+            ) from exc
+        return {"event": "runtime_fingerprints_underivable", "detail": str(exc)}
+
+    reader = getattr(chain_client, "task_audit_policy", None)
+    policy = None
+    if callable(reader):
+        try:
+            policy = reader(int(task_id))
+        except Exception:  # noqa: BLE001 - the seed extra is best-effort
+            policy = None
+    if policy and bytes(policy.get("model_runtime_fingerprint") or b"") == (
+        _SEED_POLICY_FINGERPRINT
+    ):
+        declared.append(_SEED_POLICY_FINGERPRINT)
+
+    try:
+        setter(declared)
+    except Exception as exc:  # noqa: BLE001 - reported or raised below
+        if deployment_mode == "production":
+            raise RuntimeError(
+                f"runtime-fingerprint declaration failed: {str(exc)[:200]}; "
+                "refusing to start a worker the chain cannot schedule"
+            ) from exc
+        return {"event": "runtime_fingerprints_declare_failed", "error": str(exc)[:200]}
+    return {
+        "event": "runtime_fingerprints_declared",
+        "fingerprints": [value.hex() for value in declared],
+    }
+
+
 def preflight_execution_profile(
     chain_client: Any,
     *,
@@ -7615,6 +7702,27 @@ def main() -> int:
         task_profile=task_profile,
         has_baseline=global_baseline is not None,
         fetcher=global_da_fetcher,
+    )
+
+    # ADR 0050: declare this runtime BEFORE waiting for an assignment. The
+    # chain only schedules a task on workers that declared the fingerprint
+    # of the task's audit policy.
+    from .pott import DEFAULT_SCALE_LOG2
+
+    print(
+        json.dumps(
+            declare_worker_runtime_fingerprints(
+                chain_client,
+                task_id=int(config.chain.task_id),
+                trainer=trainer,
+                model_name=model_name,
+                batch_size=int(config.worker.batch_size),
+                max_grad_norm=float(config.privacy.max_gradient_norm),
+                scale_log2=DEFAULT_SCALE_LOG2,
+                deployment_mode=deployment_mode,
+            )
+        ),
+        flush=True,
     )
 
     # Without an explicit SHARD_INDEX, follow the on-chain shard assignment for

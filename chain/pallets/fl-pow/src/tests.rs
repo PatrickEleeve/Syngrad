@@ -82,6 +82,7 @@ impl flchain_task_registry::Config for Test {
     type EpochProvider = ConstU32<0>;
     type TaskEpochObserver = ();
     type TaskCompletionGuard = ();
+    type TaskRuntimeFingerprint = FlPow;
     type TaskCompletionObserver = ();
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
     type AllowV1Tasks = ConstBool<true>;
@@ -926,6 +927,7 @@ fn pallet_verifies_and_stores_commitments() {
             9_900,
             4,
         ));
+        declare_worker_fingerprint(1);
         assert_ok!(TaskRegistry::create_task(
             RuntimeOrigin::signed(1),
             CreateTaskParams {
@@ -1053,6 +1055,7 @@ fn pallet_verifies_and_stores_commitments() {
             9_900,
             4,
         ));
+        declare_worker_fingerprint(1);
         assert_noop!(
             FlPow::submit_commitment(RuntimeOrigin::signed(1), resubmission),
             crate::Error::<Test>::EpochMismatch,
@@ -1145,6 +1148,7 @@ fn parent_hash_only_vrf_submission_is_rejected() {
             9_900,
             4,
         ));
+        declare_worker_fingerprint(1);
         assert_ok!(TaskRegistry::create_task(
             RuntimeOrigin::signed(1),
             CreateTaskParams {
@@ -1219,6 +1223,7 @@ fn pallet_requires_v2_payload_metadata_for_sketch_tasks() {
             9_900,
             4,
         ));
+        declare_worker_fingerprint(1);
         assert_ok!(TaskRegistry::create_task(
             RuntimeOrigin::signed(1),
             CreateTaskParams {
@@ -1433,6 +1438,7 @@ fn epoch_transition_updates_current_difficulty() {
             9_900,
             4,
         ));
+        declare_worker_fingerprint(1);
         assert_ok!(TaskRegistry::create_task(
             RuntimeOrigin::signed(1),
             CreateTaskParams {
@@ -1585,6 +1591,7 @@ fn duplicate_submission_is_rejected() {
             9_900,
             4,
         ));
+        declare_worker_fingerprint(1);
         assert_ok!(TaskRegistry::create_task(
             RuntimeOrigin::signed(1),
             CreateTaskParams {
@@ -1736,6 +1743,7 @@ fn advance_task_epoch_requires_current_epoch_commitment_then_advances() {
             9_900,
             4,
         ));
+        declare_worker_fingerprint(1);
         assert_ok!(TaskRegistry::create_task(
             RuntimeOrigin::signed(1),
             CreateTaskParams {
@@ -2410,6 +2418,7 @@ fn setup_worker1_v1_task(params: &PublicParams, vrf_pair: &sr25519::Pair) {
         9_900,
         4,
     ));
+    declare_worker_fingerprint(1);
     assert_ok!(TaskRegistry::create_task(
         RuntimeOrigin::signed(1),
         CreateTaskParams {
@@ -2756,6 +2765,7 @@ fn advance_task_epoch_rejects_v2_sketch_tasks() {
             9_900,
             4,
         ));
+        declare_worker_fingerprint(1);
         assert_ok!(TaskRegistry::create_task(
             RuntimeOrigin::signed(1),
             CreateTaskParams {
@@ -2793,9 +2803,26 @@ fn bond_verifiers(count: u64) -> Vec<u64> {
         .map(|i| {
             let who = 60 + i;
             assert_ok!(TaskRegistry::bond_verifier(RuntimeOrigin::signed(who)));
+            declare_verifier_fingerprint(who);
             who
         })
         .collect()
+}
+
+/// ADR 0050: declare the genesis default policy's runtime fingerprint.
+fn declare_worker_fingerprint(who: u64) {
+    assert_ok!(TaskRegistry::set_worker_runtime_fingerprints(
+        RuntimeOrigin::signed(who),
+        BoundedVec::try_from(vec![[1u8; 32]]).expect("fingerprint bound"),
+    ));
+}
+
+/// ADR 0050: declare the genesis default policy's runtime fingerprint.
+fn declare_verifier_fingerprint(who: u64) {
+    assert_ok!(TaskRegistry::set_verifier_runtime_fingerprints(
+        RuntimeOrigin::signed(who),
+        BoundedVec::try_from(vec![[1u8; 32]]).expect("fingerprint bound"),
+    ));
 }
 
 #[test]
@@ -2907,7 +2934,9 @@ fn delegate_fallback_is_a_latch_not_a_switch() {
         // Once the verifier pool recovers, the same permissionless call opens
         // the normal commit/reveal window without re-scheduling the audit.
         assert_ok!(TaskRegistry::bond_verifier(RuntimeOrigin::signed(60)));
+        declare_verifier_fingerprint(60);
         assert_ok!(TaskRegistry::bond_verifier(RuntimeOrigin::signed(61)));
+        declare_verifier_fingerprint(61);
         assert_ok!(FlPow::retry_audit_committee(
             RuntimeOrigin::signed(99),
             0,
@@ -2956,6 +2985,7 @@ fn audited_worker_is_excluded_before_minimum_pool_and_latch_checks() {
         // A fourth verifier makes three eligible accounts. The next audit uses
         // exactly the configured sampled committee and closes the latch.
         assert_ok!(TaskRegistry::bond_verifier(RuntimeOrigin::signed(63)));
+        declare_verifier_fingerprint(63);
         assert!(FlPow::schedule_audit(0, &worker, 2, 0, 0, 1));
         let next_key = crate::audit_key(0, &worker, 2, 0);
         crate::AuditBeacons::<Test>::insert(next_key, ([0x45; 32], 50));
@@ -4539,6 +4569,7 @@ fn audit_execution_policy_is_registered_assigned_and_locked() {
             9_900,
             4,
         ));
+        declare_worker_fingerprint(1);
         assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
         assert_noop!(
             FlPow::assign_task_audit_policy(RuntimeOrigin::signed(1), 0, 1),
@@ -4567,5 +4598,172 @@ fn degenerate_audit_execution_policy_is_rejected() {
             ),
             crate::Error::<Test>::InvalidAuditPolicy
         );
+    });
+}
+
+// === ADR 0050: hardware-class-scoped committees and assignment ============
+
+const OTHER_FINGERPRINT: [u8; 32] = [9u8; 32];
+
+fn declare_other_verifier_fingerprint(who: u64) {
+    assert_ok!(TaskRegistry::set_verifier_runtime_fingerprints(
+        RuntimeOrigin::signed(who),
+        BoundedVec::try_from(vec![OTHER_FINGERPRINT]).expect("fingerprint bound"),
+    ));
+}
+
+#[test]
+fn adr0050_audit_committee_only_draws_matching_verifiers() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        // Three verifiers on another platform do not make a pool for this
+        // audit: the bootstrap fallback still applies and the latch stays open.
+        for who in [70u64, 71, 72] {
+            assert_ok!(TaskRegistry::bond_verifier(RuntimeOrigin::signed(who)));
+            declare_other_verifier_fingerprint(who);
+        }
+        // An undeclared bonded verifier is not eligible either (strict).
+        assert_ok!(TaskRegistry::bond_verifier(RuntimeOrigin::signed(73)));
+        let key = crate::audit_key(0, &1u64, 1, 0);
+        crate::AuditBeacons::<Test>::insert(key, ([0x31; 32], 50));
+        assert!(FlPow::draw_audit_committee(0, &1u64, 1, 0));
+        assert_eq!(
+            FlPow::audit_committee_members(key)
+                .expect("bootstrap snapshot")
+                .into_inner(),
+            vec![90, 91, 92]
+        );
+        assert!(!FlPow::delegate_fallback_closed());
+
+        // Three matching verifiers close the latch and are the whole committee.
+        let matching = bond_verifiers(3);
+        let key2 = crate::audit_key(0, &2u64, 1, 0);
+        crate::AuditBeacons::<Test>::insert(key2, ([0x32; 32], 50));
+        assert!(FlPow::draw_audit_committee(0, &2u64, 1, 0));
+        assert!(FlPow::delegate_fallback_closed());
+        let mut members = FlPow::audit_committee_members(key2)
+            .expect("committee")
+            .into_inner();
+        members.sort();
+        assert_eq!(members, matching);
+    });
+}
+
+#[test]
+fn adr0050_challenge_committee_only_draws_matching_verifiers() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        const WORKER: u64 = 47;
+        let verifiers = bond_verifiers(6);
+        let base = settle_verdict(WORKER, true, &[(verifiers[0], true)]);
+        let challenge = crate::challenge_key(&base);
+        let challenger = verifiers[5];
+        for who in [verifiers[1], verifiers[2], verifiers[4]] {
+            declare_other_verifier_fingerprint(who);
+        }
+        // One matching candidate cannot make a committee larger than the
+        // original one, so the challenge is refused rather than opened.
+        assert!(!FlPow::draw_challenge_committee(
+            challenge,
+            0,
+            &WORKER,
+            1,
+            0,
+            &challenger,
+            0
+        ));
+
+        declare_verifier_fingerprint(verifiers[4]);
+        assert!(FlPow::draw_challenge_committee(
+            challenge,
+            0,
+            &WORKER,
+            1,
+            0,
+            &challenger,
+            0
+        ));
+        let mut members = FlPow::audit_committee_members(challenge)
+            .expect("challenge committee")
+            .into_inner();
+        members.sort();
+        assert_eq!(members, vec![verifiers[3], verifiers[4]]);
+    });
+}
+
+#[test]
+fn adr0050_assignment_pins_the_policy_and_filters_workers() {
+    new_test_ext().execute_with(|| {
+        let create = |creator: u64| {
+            assert_ok!(TaskRegistry::create_task(
+                RuntimeOrigin::signed(creator),
+                CreateTaskParams {
+                    task_profile: Default::default(),
+                    epoch: 1,
+                    model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
+                    parameter_count: 7_000_000_000,
+                    num_shards: 2,
+                    model_hash: [3u8; 32],
+                    min_train_steps: 50,
+                    crt_primes: BoundedVec::try_from(vec![59u64, 61]).expect("crt primes"),
+                    verification_profile: VerificationProfile::V1Norm,
+                    sketch_config: None,
+                    expected_round_cost: 0,
+                    privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
+                },
+                10_000,
+            ));
+        };
+        for who in [1u64, 2] {
+            assert_ok!(TaskRegistry::register_worker(
+                RuntimeOrigin::signed(who),
+                80,
+                5_000,
+                9_900,
+                4,
+            ));
+        }
+        declare_worker_fingerprint(1);
+        assert_ok!(TaskRegistry::set_worker_runtime_fingerprints(
+            RuntimeOrigin::signed(2),
+            BoundedVec::try_from(vec![OTHER_FINGERPRINT]).expect("fingerprint bound"),
+        ));
+
+        // Task 0 has no explicit policy: assignment resolves the genesis
+        // default, pins it to the task, and uses only worker 1.
+        create(1);
+        assert_eq!(FlPow::task_audit_policy(0), None);
+        assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
+        assert_eq!(FlPow::task_audit_policy(0), Some(0));
+        assert!(
+            TaskRegistry::task_assignments(0)
+                .iter()
+                .all(|assignment| assignment.worker_id == 1)
+        );
+
+        // Task 1 locks a policy on the other platform: only worker 2.
+        assert_ok!(FlPow::set_audit_execution_policy(
+            RuntimeOrigin::root(),
+            crate::AuditExecutionPolicyData {
+                epsilon_quantized: 8_000_000,
+                epsilon_scale: 6,
+                min_reexecuted_steps: 3,
+                model_runtime_fingerprint: OTHER_FINGERPRINT,
+                calibration_manifest_hash: [2u8; 32],
+            }
+        ));
+        create(1);
+        assert_ok!(FlPow::assign_task_audit_policy(
+            RuntimeOrigin::signed(1),
+            1,
+            1
+        ));
+        assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 1));
+        assert!(
+            TaskRegistry::task_assignments(1)
+                .iter()
+                .all(|assignment| assignment.worker_id == 2)
+        );
+        assert_eq!(TaskRegistry::task_assignments(1).len(), 2);
     });
 }

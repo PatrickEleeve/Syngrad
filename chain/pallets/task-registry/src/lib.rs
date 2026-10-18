@@ -77,6 +77,43 @@ impl TaskCompletionGuard for () {
     }
 }
 
+/// ADR 0050: most runtime fingerprints one worker or verifier may declare.
+/// One fingerprint covers one (model, batch, clip, scale, platform) replay
+/// configuration, so a machine serving a few configurations needs a few.
+pub const MAX_RUNTIME_FINGERPRINTS: u32 = 8;
+
+/// ADR 0050: the runtime fingerprints an account declares it can reproduce.
+pub type RuntimeFingerprints =
+    BoundedVec<[u8; 32], frame_support::traits::ConstU32<MAX_RUNTIME_FINGERPRINTS>>;
+
+/// ADR 0050: which workers a task may be scheduled on.
+#[derive(Clone, Copy, Eq, PartialEq, RuntimeDebug)]
+pub enum TaskRuntimeRequirement {
+    /// The chain has no audit policy for the task: no hardware filter.
+    Unrestricted,
+    /// Only workers that declared this runtime fingerprint.
+    Fingerprint([u8; 32]),
+    /// A policy id resolves but its policy cannot be read. The task stays
+    /// Pending rather than being scheduled on unknown hardware.
+    Unresolvable,
+}
+
+/// Runtime-owned bridge to the audit policy a task's audits replay under.
+/// The policy lives in fl-pow, which depends on this pallet, so the runtime
+/// wires fl-pow's implementation in here.
+pub trait TaskRuntimeFingerprint {
+    /// Resolve the task's audit-policy fingerprint for scheduling, and pin
+    /// the resolved policy id to the task when it has none yet, so that
+    /// assignment and later audits cannot resolve different policies.
+    fn pin_task_runtime_fingerprint(task_id: TaskId) -> TaskRuntimeRequirement;
+}
+
+impl TaskRuntimeFingerprint for () {
+    fn pin_task_runtime_fingerprint(_task_id: TaskId) -> TaskRuntimeRequirement {
+        TaskRuntimeRequirement::Unrestricted
+    }
+}
+
 /// Runtime-owned lifecycle hook for pallets that must snapshot bounded drain
 /// state when completion starts and reclaim that snapshot after completion.
 /// The request hook is fallible and runs transactionally with the request, so
@@ -301,6 +338,10 @@ pub mod pallet {
         /// remove at the next task-registry Config break.
         #[pallet::constant]
         type RoundLeaderTimeoutBlocks: Get<u32>;
+
+        /// ADR 0050: resolves (and pins) the runtime fingerprint a task's
+        /// audits replay under, so assignment only picks matching workers.
+        type TaskRuntimeFingerprint: super::TaskRuntimeFingerprint;
     }
 
     #[pallet::pallet]
@@ -473,6 +514,26 @@ pub mod pallet {
     #[pallet::getter(fn verifier_list)]
     pub type VerifierList<T: Config> =
         StorageValue<_, BoundedVec<T::AccountId, T::MaxVerifiers>, ValueQuery>;
+
+    /// ADR 0050: runtime fingerprints each worker declared it can train
+    /// under. `assign_task` only schedules a task on workers whose set holds
+    /// the task policy's fingerprint. A separate map (not a field of
+    /// `WorkerCapabilities`) so existing records need no migration. Cleared
+    /// when the worker deactivates or deregisters; daemons re-declare on
+    /// start.
+    #[pallet::storage]
+    #[pallet::getter(fn worker_runtime_fingerprints)]
+    pub type WorkerRuntimeFingerprints<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, super::RuntimeFingerprints, ValueQuery>;
+
+    /// ADR 0050: runtime fingerprints each bonded verifier declared it can
+    /// replay under. fl-pow draws audit and challenge committees only from
+    /// verifiers whose set holds the audit's snapshotted policy fingerprint.
+    /// Cleared when the verifier starts unbonding.
+    #[pallet::storage]
+    #[pallet::getter(fn verifier_runtime_fingerprints)]
+    pub type VerifierRuntimeFingerprints<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, super::RuntimeFingerprints, ValueQuery>;
 
     /// Verifiers waiting out the unbonding delay. Unlike the worker and
     /// aggregator paths, `unbond_verifier` ALWAYS parks here — even when the
@@ -754,6 +815,16 @@ pub mod pallet {
             complete_after: BlockNumberFor<T>,
             drain_epoch: u32,
         },
+        /// ADR 0050: a worker replaced its declared runtime fingerprints.
+        WorkerRuntimeFingerprintsSet {
+            account: T::AccountId,
+            count: u32,
+        },
+        /// ADR 0050: a verifier replaced its declared runtime fingerprints.
+        VerifierRuntimeFingerprintsSet {
+            account: T::AccountId,
+            count: u32,
+        },
     }
 
     #[pallet::error]
@@ -866,6 +937,10 @@ pub mod pallet {
         TaskCompletionNotRequested,
         TaskCompletionDelayActive,
         TaskCompletionInFlight,
+        /// ADR 0050: a declared runtime fingerprint is all zero.
+        InvalidRuntimeFingerprint,
+        /// ADR 0050: the same runtime fingerprint was declared twice.
+        DuplicateRuntimeFingerprint,
     }
 
     #[pallet::call]
@@ -971,6 +1046,8 @@ pub mod pallet {
                         workers.remove(index);
                     }
                 });
+                // ADR 0050: an inactive worker leaves the matching sets.
+                WorkerRuntimeFingerprints::<T>::remove(&who);
             }
 
             WorkerCapabilities::<T>::try_mutate(&who, |worker| -> DispatchResult {
@@ -1124,7 +1201,8 @@ pub mod pallet {
         }
 
         #[pallet::call_index(3)]
-        #[pallet::weight(T::WeightInfo::assign_task(T::MaxAssignmentsPerTask::get()))]
+        #[pallet::weight(T::WeightInfo::assign_task(T::MaxAssignmentsPerTask::get())
+            .saturating_add(Pallet::<T>::runtime_fingerprint_filter_weight()))]
         pub fn assign_task(origin: OriginFor<T>, task_id: TaskId) -> DispatchResult {
             Self::ensure_root_or_task_creator(origin, task_id)?;
 
@@ -1139,6 +1217,12 @@ pub mod pallet {
 
             let workers = Self::active_worker_capabilities();
             ensure!(!workers.is_empty(), Error::<T>::NoWorkersRegistered);
+            // ADR 0050: only workers that declared the task policy's runtime
+            // fingerprint. The full-schedule check below runs on the filtered
+            // set, so too few matching workers is `NotEnoughWorkers`, never a
+            // partial schedule.
+            let workers = Self::workers_for_task(task_id, Self::with_runtime_fingerprints(workers))
+                .ok_or(Error::<T>::NotEnoughWorkers)?;
 
             let expected_assignments = u32::from(task.model.num_shards)
                 .checked_mul(T::MinWorkersPerShard::get())
@@ -1165,6 +1249,64 @@ pub mod pallet {
             Self::deposit_event(Event::TaskAssigned {
                 task_id,
                 num_assignments,
+            });
+            Ok(())
+        }
+
+        /// ADR 0050: replace the runtime fingerprints this active worker can
+        /// train under. An empty list clears them. Self-declared: the set is
+        /// an eligibility filter, not evidence. A worker that lies fails its
+        /// own execution-profile preflight and misses rounds.
+        #[pallet::call_index(19)]
+        #[pallet::weight(Weight::from_parts(25_000_000, 0)
+            .saturating_add(T::DbWeight::get().reads_writes(1, 1)))]
+        pub fn set_worker_runtime_fingerprints(
+            origin: OriginFor<T>,
+            fingerprints: crate::RuntimeFingerprints,
+        ) -> DispatchResult {
+            let who = ensure_signed(origin)?;
+            let capability =
+                WorkerCapabilities::<T>::get(&who).ok_or(Error::<T>::WorkerNotRegistered)?;
+            ensure!(capability.active, Error::<T>::WorkerInactive);
+            Self::validate_runtime_fingerprints(&fingerprints)?;
+            let count = fingerprints.len() as u32;
+            if fingerprints.is_empty() {
+                WorkerRuntimeFingerprints::<T>::remove(&who);
+            } else {
+                WorkerRuntimeFingerprints::<T>::insert(&who, fingerprints);
+            }
+            Self::deposit_event(Event::WorkerRuntimeFingerprintsSet {
+                account: who,
+                count,
+            });
+            Ok(())
+        }
+
+        /// ADR 0050: replace the runtime fingerprints this pooled verifier
+        /// can replay under. An empty list clears them. A verifier that lies
+        /// abstains when it replays, so it cannot move a verdict.
+        #[pallet::call_index(20)]
+        #[pallet::weight(Weight::from_parts(25_000_000, 0)
+            .saturating_add(T::DbWeight::get().reads_writes(1, 1)))]
+        pub fn set_verifier_runtime_fingerprints(
+            origin: OriginFor<T>,
+            fingerprints: crate::RuntimeFingerprints,
+        ) -> DispatchResult {
+            let who = ensure_signed(origin)?;
+            ensure!(
+                VerifierList::<T>::get().contains(&who),
+                Error::<T>::NotBondedVerifier
+            );
+            Self::validate_runtime_fingerprints(&fingerprints)?;
+            let count = fingerprints.len() as u32;
+            if fingerprints.is_empty() {
+                VerifierRuntimeFingerprints::<T>::remove(&who);
+            } else {
+                VerifierRuntimeFingerprints::<T>::insert(&who, fingerprints);
+            }
+            Self::deposit_event(Event::VerifierRuntimeFingerprintsSet {
+                account: who,
+                count,
             });
             Ok(())
         }
@@ -1322,6 +1464,7 @@ pub mod pallet {
                 *max_tasks,
                 T::MaxAssignmentsPerTask::get(),
             )
+            .saturating_add(Pallet::<T>::runtime_fingerprint_filter_weight())
         })]
         /// Permissionless bounded assignment crank: anybody may push pending
         /// tasks of `epoch` through the deterministic scheduler.
@@ -1372,6 +1515,7 @@ pub mod pallet {
                 }
             });
             WorkerCapabilities::<T>::remove(&who);
+            WorkerRuntimeFingerprints::<T>::remove(&who);
 
             let delay = UnbondingDelay::<T>::get();
             if delay.is_zero() {
@@ -1568,6 +1712,9 @@ pub mod pallet {
                     list.remove(index);
                 }
             });
+            // ADR 0050: a verifier leaving the pool leaves the matching sets;
+            // a re-bond must re-declare.
+            VerifierRuntimeFingerprints::<T>::remove(&who);
             let release_at = frame_system::Pallet::<T>::block_number()
                 .saturating_add(UnbondingDelay::<T>::get());
             PendingVerifierUnbonds::<T>::insert(&who, release_at);
@@ -1591,6 +1738,7 @@ pub mod pallet {
             );
             PendingVerifierUnbonds::<T>::remove(&who);
             VerifierBonds::<T>::remove(&who);
+            VerifierRuntimeFingerprints::<T>::remove(&who);
             let reserved = <T::Currency as frame_support::traits::NamedReservableCurrency<
                 T::AccountId,
             >>::reserved_balance_named(&VERIFIER_RESERVE_ID, &who);
@@ -2140,6 +2288,74 @@ pub mod pallet {
                 .collect()
         }
 
+        /// ADR 0050: pair each worker with its declared runtime fingerprints.
+        fn with_runtime_fingerprints(
+            workers: Vec<WorkerCapabilityOf<T>>,
+        ) -> Vec<(WorkerCapabilityOf<T>, super::RuntimeFingerprints)> {
+            workers
+                .into_iter()
+                .map(|worker| {
+                    let declared = WorkerRuntimeFingerprints::<T>::get(&worker.worker_id);
+                    (worker, declared)
+                })
+                .collect()
+        }
+
+        /// ADR 0050: the workers `task_id` may be scheduled on. Pins the
+        /// task's audit policy as a side effect (see
+        /// [`super::TaskRuntimeFingerprint`]). `None` means the task's policy
+        /// cannot be read and the task must stay Pending.
+        fn workers_for_task(
+            task_id: TaskId,
+            workers: Vec<(WorkerCapabilityOf<T>, super::RuntimeFingerprints)>,
+        ) -> Option<Vec<WorkerCapabilityOf<T>>> {
+            match <T::TaskRuntimeFingerprint as super::TaskRuntimeFingerprint>::pin_task_runtime_fingerprint(task_id) {
+                super::TaskRuntimeRequirement::Unrestricted => {
+                    Some(workers.into_iter().map(|(worker, _)| worker).collect())
+                }
+                super::TaskRuntimeRequirement::Fingerprint(fingerprint) => Some(
+                    workers
+                        .into_iter()
+                        .filter(|(_, declared)| declared.contains(&fingerprint))
+                        .map(|(worker, _)| worker)
+                        .collect(),
+                ),
+                super::TaskRuntimeRequirement::Unresolvable => None,
+            }
+        }
+
+        /// ADR 0050: extra weight of the fingerprint filter on top of the
+        /// benchmarked assignment weight: one fingerprint read per active
+        /// worker, plus the policy resolution and pin (3 reads, 1 write).
+        pub(crate) fn runtime_fingerprint_filter_weight() -> Weight {
+            T::DbWeight::get().reads_writes(
+                u64::from(T::MaxAssignmentsPerTask::get()).saturating_add(3),
+                1,
+            )
+        }
+
+        /// ADR 0050: whether `who` is a pooled verifier that declared
+        /// `fingerprint`. fl-pow uses this to filter audit committees.
+        pub fn verifier_declares_fingerprint(who: &T::AccountId, fingerprint: &[u8; 32]) -> bool {
+            VerifierRuntimeFingerprints::<T>::get(who).contains(fingerprint)
+        }
+
+        fn validate_runtime_fingerprints(
+            fingerprints: &super::RuntimeFingerprints,
+        ) -> DispatchResult {
+            for (index, fingerprint) in fingerprints.iter().enumerate() {
+                ensure!(
+                    fingerprint.iter().any(|byte| *byte != 0),
+                    Error::<T>::InvalidRuntimeFingerprint
+                );
+                ensure!(
+                    !fingerprints[..index].contains(fingerprint),
+                    Error::<T>::DuplicateRuntimeFingerprint
+                );
+            }
+            Ok(())
+        }
+
         fn remove_pending_task(epoch: u32, task_id: TaskId) {
             PendingTasksByEpoch::<T>::mutate(epoch, |pending| {
                 if let Some(index) = pending.iter().position(|pending_id| *pending_id == task_id) {
@@ -2233,6 +2449,9 @@ pub mod pallet {
             if workers.is_empty() {
                 return 0;
             }
+            // ADR 0050: read every worker's declared fingerprints once; each
+            // task below filters this in memory.
+            let workers = Self::with_runtime_fingerprints(workers);
 
             let limit = max_tasks.min(T::MaxAssignmentsPerTask::get()).max(1) as usize;
             let mut tasks_assigned = 0u32;
@@ -2258,8 +2477,12 @@ pub mod pallet {
                     Self::deposit_event(Event::TaskAssignmentFailed { task_id });
                     continue;
                 };
+                let Some(eligible) = Self::workers_for_task(task_id, workers.clone()) else {
+                    // Policy unreadable: leave the task Pending.
+                    continue;
+                };
                 let Some(assignments) =
-                    assign_shards(&task, &workers, T::MinWorkersPerShard::get())
+                    assign_shards(&task, &eligible, T::MinWorkersPerShard::get())
                 else {
                     // No complete distinct-worker matching exists. Leave the
                     // task Pending so a later capacity/worker change can make

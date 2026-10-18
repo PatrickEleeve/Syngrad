@@ -6,6 +6,19 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Protocol
+
+- Runtime spec 42 scopes tasks to one hardware class (ADR 0050). Workers
+  and verifiers declare up to eight runtime fingerprints
+  (`set_worker_runtime_fingerprints`, `set_verifier_runtime_fingerprints`).
+  Assignment only schedules workers that declared the task policy's
+  fingerprint and pins the resolved policy to the task; audit and challenge
+  committees only draw verifiers that declared it, and the delegate-fallback
+  latch counts matching verifiers only. Undeclared accounts are ineligible.
+  The worker daemon and `verifier_loop` declare at start and refuse to start
+  in production when that fails. The Python client supports exactly spec 42.
+  Changes fingerprinted runtime sources: recalibrate.
+
 ### Research
 
 - Add a source-pinned, local CPU audit campaign with complete-round costs,

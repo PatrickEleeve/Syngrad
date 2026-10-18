@@ -11,7 +11,7 @@ do not prove every claimed training step or the provenance of every update.
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
 | Capability | Value |
 |---|---:|
-| Runtime `spec_version` | `41` |
+| Runtime `spec_version` | `42` |
 | FL protocol version | `7` |
 | Consensus | `aura, grandpa` |
 | Validator source | `dpos-session` |
@@ -56,7 +56,7 @@ do not prove every claimed training step or the provenance of every update.
 | Protobuf package | `flchain.v1` |
 | Protobuf `protocol_version` fields | `18` |
 | Protobuf `protocol_version` read defaults | `0` |
-| Python min supported runtime spec | `41` |
+| Python min supported runtime spec | `42` |
 | PoTT required in production | `True` |
 | Payload root required in production | `True` |
 | Default audit policy configured in production | `True` |
