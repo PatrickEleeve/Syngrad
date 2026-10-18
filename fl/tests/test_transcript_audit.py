@@ -1855,7 +1855,11 @@ def test_v4_verifier_with_another_frozen_base_abstains(frozen_base_round):
     # The verifier cannot tell a cheating worker from its own wrong base.
     assert result.verdict is AuditVerdict.INCONCLUSIVE, result.findings
     assert result.findings
-    assert {finding.kind for finding in result.findings} == {FINDING_NOT_REEXECUTABLE}
+    # Re-execution and the update binding both use this verifier's model.
+    assert {finding.kind for finding in result.findings} == {
+        FINDING_NOT_REEXECUTABLE,
+        FINDING_UPDATE_BINDING_UNAVAILABLE,
+    }
     assert all("frozen_root" in finding.detail for finding in result.findings)
 
 
@@ -1876,7 +1880,10 @@ def test_v4_reexecutor_without_a_frozen_root_abstains(frozen_base_round):
 
     result = _audit_with(frozen_base_round, NoFrozenRoot())
     assert result.verdict is AuditVerdict.INCONCLUSIVE
-    assert {finding.kind for finding in result.findings} == {FINDING_NOT_REEXECUTABLE}
+    assert {finding.kind for finding in result.findings} == {
+        FINDING_NOT_REEXECUTABLE,
+        FINDING_UPDATE_BINDING_UNAVAILABLE,
+    }
 
 
 def test_v4_chain_pinned_frozen_root_mismatch_is_a_worker_failure(
@@ -1898,3 +1905,25 @@ def test_v4_frozen_root_is_bound_by_the_training_commitment(frozen_base_round):
     result = _audit(frozen_base_round, reveal=reveal)
     assert result.verdict is AuditVerdict.FAIL
     assert [f.kind for f in result.findings] == [FINDING_COMMITMENT_MISMATCH]
+
+
+def test_v4_verifier_with_another_frozen_set_abstains_on_the_update_binding(
+    frozen_base_round,
+):
+    """A verifier freezing other parameters cannot locate the worker's
+    trainable coordinates; that is its own misconfiguration, not guilt."""
+    from flchain_fl.step_reexec import TorchStepReexecutor
+
+    torch = frozen_base_round["torch"]
+    build = _factory(torch, frozen=True)
+
+    def unfrozen():
+        model, _optimizer, loss_fn = build()
+        model.base.requires_grad_(True)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.1, momentum=0.9)
+        return model, optimizer, loss_fn
+
+    result = _audit_with(frozen_base_round, TorchStepReexecutor(unfrozen))
+    assert result.verdict is AuditVerdict.INCONCLUSIVE, result.findings
+    kinds = {finding.kind for finding in result.findings}
+    assert kinds == {FINDING_NOT_REEXECUTABLE, FINDING_UPDATE_BINDING_UNAVAILABLE}

@@ -403,3 +403,27 @@ def test_typed_optimizer_layout_restores_bit_exactly():
     corrupted[1] = 2.0  # entry count
     with pytest.raises(ValueError):
         _prime_optimizer_state(other, restored, corrupted, typed=True)
+
+
+def test_raw_storage_bytes_match_the_values_and_ignore_views():
+    import struct
+
+    torch = pytest.importorskip("torch")
+    from flchain_fl.trainer import _raw_storage_bytes
+
+    values = torch.tensor([[1.5, -2.0, 3.25], [0.5, 4.0, -0.75]])
+    assert _raw_storage_bytes(values) == struct.pack("<6f", *values.flatten().tolist())
+    # A strided view hashes as its own values, not the storage it shares.
+    column = values[:, 1]
+    assert _raw_storage_bytes(column) == struct.pack("<2f", -2.0, 4.0)
+    assert _raw_storage_bytes(values.to(torch.bfloat16)) == b"".join(
+        struct.pack("<f", v)[2:] for v in values.flatten().tolist()
+    )
+    assert _raw_storage_bytes(torch.zeros(0)) == b""
+    # A 1B-parameter base must hash in one pass; 64 MiB stays well under a second.
+    big = torch.zeros(16 * 1024 * 1024)
+    import time
+
+    start = time.perf_counter()
+    assert len(_raw_storage_bytes(big)) == 64 * 1024 * 1024
+    assert time.perf_counter() - start < 5.0

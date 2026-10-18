@@ -532,15 +532,17 @@ class LocalTrainer:
 def _raw_storage_bytes(tensor: Any) -> bytes:
     """The tensor's values as raw native-endian bytes, without numpy.
 
-    A fresh clone owns exactly `numel · element_size` bytes from offset 0, so
-    the storage holds this tensor and nothing a view might share.
+    A fresh contiguous CPU clone owns exactly `numel · element_size` bytes
+    from its data pointer; one memcpy reads them (iterating the storage in
+    Python costs microseconds per byte, hours for a 1B base).
     """
+    import ctypes
+
     owned = tensor.detach().cpu().clone(memory_format=torch.contiguous_format)
-    raw = bytes(owned.untyped_storage())
-    expected = owned.numel() * owned.element_size()
-    if len(raw) != expected:  # pragma: no cover - defensive
-        raise RuntimeError("tensor storage does not match its element count")
-    return raw
+    nbytes = owned.numel() * owned.element_size()
+    if nbytes == 0:
+        return b""
+    return ctypes.string_at(owned.data_ptr(), nbytes)
 
 
 def _typed_optimizer_entry(key: str, value: Any) -> tuple[int, list[float]]:

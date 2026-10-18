@@ -568,6 +568,20 @@ class TranscriptAuditor:
             payload["trajectory"] if v3 and not trajectory_findings else None
         )
 
+        # A v4 step is re-executed on THIS verifier's frozen parameters (the
+        # reveal carries only trainable ones), so they must be the base the
+        # worker bound in `frozen_root`. The worker's value is already bound
+        # by `training_commitment`; a verifier holding another base cannot
+        # tell a cheat from its own misconfiguration, so it abstains (ADR
+        # 0052). The update binding below maps coordinates through the same
+        # layout, so it abstains too. A chain policy that pins `frozen_root` turns a worker-side
+        # mismatch into an execution-profile FAIL instead.
+        reexecution_blocked: str | None = None
+        if v4 and self._reexecutor is not None:
+            reexecution_blocked = _frozen_root_mismatch(
+                self._reexecutor, hyper_params.get("frozen_root")
+            )
+
         # --- update binding: the submitted update IS this trajectory's ----
         if v2:
             if trajectory_findings:
@@ -587,6 +601,7 @@ class TranscriptAuditor:
                     final_state_hash=final_state_hash,
                     scale_log2=scale_log2,
                     trainable_only=v4,
+                    layout_blocked=reexecution_blocked,
                 )
             )
 
@@ -669,19 +684,6 @@ class TranscriptAuditor:
             )
 
         # --- v4: the frozen parameters are the committed ones ----------
-        # A v4 step is re-executed on THIS verifier's frozen parameters (the
-        # reveal carries only trainable ones), so they must be the base the
-        # worker bound in `frozen_root`. The worker's value is already bound
-        # by `training_commitment`; a verifier holding another base cannot
-        # tell a cheat from its own misconfiguration, so it abstains (ADR
-        # 0052). A chain policy that pins `frozen_root` turns a worker-side
-        # mismatch into an execution-profile FAIL above instead.
-        reexecution_blocked: str | None = None
-        if v4 and self._reexecutor is not None:
-            reexecution_blocked = _frozen_root_mismatch(
-                self._reexecutor, hyper_params.get("frozen_root")
-            )
-
         if len(expected_steps) < min_reexecuted_steps:
             findings.append(
                 AuditFinding(
@@ -1008,6 +1010,7 @@ class TranscriptAuditor:
         final_state_hash: bytes | None,
         scale_log2: int,
         trainable_only: bool = False,
+        layout_blocked: str | None = None,
     ) -> list[AuditFinding]:
         """ADR 0045: the committed update equals `clip · (θ_k − θ_0)`.
 
@@ -1040,6 +1043,10 @@ class TranscriptAuditor:
             # The trajectory is already a hard finding; there is no committed
             # final state to bind against.
             return []
+        if layout_blocked is not None:
+            # v4: this verifier's frozen set is not the worker's, so its
+            # trainable offsets cannot locate the worker's coordinates.
+            return unavailable(layout_blocked)
         layouts_reader = getattr(self._reexecutor, "parameter_layouts", None)
         if not callable(layouts_reader):
             return unavailable("verifier cannot derive the model layout")

@@ -65,11 +65,16 @@ reveal carries only trainable ones). Before check 4 it compares its model's
 different base than the worker bound; the verifier cannot tell a cheating
 worker from its own misconfiguration, so every audited step is
 `not_reexecutable` (INCONCLUSIVE, invariant 5). Hard structural findings in
-the same audit still FAIL. A chain policy may pin `frozen_root` in its
-expected execution profile (`_execution_profile_mismatch` accepts the field);
-then a worker-side mismatch is an `execution_profile_mismatch` FAIL. Pinning
-it waits for M3, which puts the base weights' SHA-256 in the runtime
-fingerprint.
+the same audit still FAIL, and the update binding (which maps coordinates
+through the same layout) reports `update_binding_unavailable` rather than a
+mismatch. Abstaining alone would hand a cheating worker a free option (commit
+a made-up `frozen_root`, never be slashed), so the production verifier pins
+it: `scripts/verifier_loop.py` adds its own model's `frozen_root` to the
+chain-bound expected execution profile, which it only uses after its runtime
+fingerprint equals the chain policy's. A worker-side mismatch is then an
+`execution_profile_mismatch` FAIL. M3 additionally puts the base weights'
+SHA-256 in the runtime fingerprint, so two verifiers with different bases can
+no longer share a policy.
 
 Update binding: v4 layouts list trainable parameters as `parameters` and the
 rest as `frozen`. An update coordinate on a frozen parameter maps to kind
