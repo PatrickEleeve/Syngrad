@@ -35,10 +35,12 @@ __all__ = [
     "MAX_TIE_BRANCHES",
     "MAX_TIE_WINDOWS",
     "GATE_KEEP",
+    "GATE_TOGGLE",
     "TIE_TOLERANCE",
     "TieOverflowError",
     "TorchStepReexecutor",
     "gate_open",
+    "relu_layer",
 ]
 
 #: A max-pool window is a *near-tie* when its runner-up is within this
@@ -86,6 +88,23 @@ MAX_GUIDED_RUNS = 96
 #: `GATE_KEEP` replays it as this host computed it (closed), and
 #: `gate_open(p)` forces position `p` to pass its ReLU and win the window.
 GATE_KEEP = -1
+
+#: Standalone gate ties (a ReLU whose output no max-pool takes, e.g. the
+#: hidden layer of a classifier). An element of the ReLU input within
+#: `TIE_TOLERANCE` (of that input's largest magnitude) of zero is open on one
+#: host and closed on another, and only the open side passes its gradient to
+#: the layer below. cpu-v3 hit this (round 101109 step 25: classifier
+#: pre-activation +4.8e-8 on Intel, -1.0e-7 on AMD, deviation 2.88e-4 with no
+#: max-pool tie anywhere). Such an element is recorded at layer
+#: `relu_layer(r)` (negative, so it never collides with a pool index) with
+#: positions `(GATE_KEEP, GATE_TOGGLE)`: replay it as computed, or with the
+#: gate on the other side of zero.
+GATE_TOGGLE = -2
+
+
+def relu_layer(index: int) -> int:
+    """Tie layer code of the `index`-th standalone ReLU (see GATE_TOGGLE)."""
+    return -1 - int(index)
 
 
 def gate_open(position: int) -> int:
@@ -273,7 +292,7 @@ class TorchStepReexecutor:
                     ties=ties, primary=primary, claimed=claimed,
                 )
             raise TieOverflowError(
-                f"{len(ties)} near-tied max-pool windows ({branches} branches) "
+                f"{len(ties)} near-tied windows and gates ({branches} branches) "
                 f"exceed the replay cap of {MAX_TIE_WINDOWS} windows / "
                 f"{MAX_TIE_BRANCHES} branches",
                 primary=primary[0],
@@ -382,23 +401,48 @@ class TorchStepReexecutor:
             for module in model.modules()
             if isinstance(module, torch.nn.MaxPool2d) and _tileable(module)
         ]
+        relus = [
+            module
+            for module in model.modules()
+            if isinstance(module, torch.nn.ReLU) and not module.inplace
+        ]
         handles = []
+        # Standalone gate flips go first: forward hooks run in registration
+        # order, so the recorder below then sees the output that flows on.
+        for index, relu in enumerate(relus):
+            toggles = [
+                element
+                for (layer, element, code) in flips
+                if layer == relu_layer(index) and code == GATE_TOGGLE
+            ]
+            if toggles:
+                handles.append(relu.register_forward_hook(_gate_toggler(toggles)))
         # ReLU output -> its input, so a pool can see whether a zero it pools
         # is a near-zero pre-activation (a gate tie). Holding the tensors keeps
         # their ids from being reused within this one execution.
         relu_inputs: dict[int, tuple[Any, Any]] = {}
+        # Standalone gate candidates, kept only if no tileable pool takes the
+        # ReLU output (a pool records its own gate ties).
+        pending: list[tuple[int, Any, list[int]]] = []
+        pooled: set[int] = set()
         if record_ties is not None or flips:
-            for module in model.modules():
-                if isinstance(module, torch.nn.ReLU) and not module.inplace:
-                    handles.append(
-                        module.register_forward_hook(
-                            lambda _m, args, output: relu_inputs.__setitem__(
-                                id(output), (output, args[0])
-                            )
+            for index, relu in enumerate(relus):
+                handles.append(
+                    relu.register_forward_hook(
+                        lambda _m, args, output: relu_inputs.__setitem__(
+                            id(output), (output, args[0])
                         )
                     )
+                )
+                if record_ties is not None:
+                    handles.append(relu.register_forward_hook(_gate_recorder(index, pending)))
         for layer, pool in enumerate(pools):
             if record_ties is not None:
+                handles.append(
+                    pool.register_forward_pre_hook(
+                        lambda _m, args: pooled.add(id(args[0]))
+                    )
+                )
                 handles.append(
                     pool.register_forward_pre_hook(
                         _tie_recorder(layer, pool, record_ties, relu_inputs)
@@ -412,7 +456,7 @@ class TorchStepReexecutor:
                     )
                 )
         try:
-            return self._execute(
+            result = self._execute(
                 model,
                 optimizer,
                 loss_fn,
@@ -425,11 +469,20 @@ class TorchStepReexecutor:
         finally:
             for handle in handles:
                 handle.remove()
+        if record_ties is not None:
+            for index, output, elements in pending:
+                if id(output) in pooled:
+                    continue
+                record_ties.extend(
+                    (relu_layer(index), element, (GATE_KEEP, GATE_TOGGLE))
+                    for element in elements
+                )
+        return result
 
     def _routed_mask(
         self, state_before: Sequence[float], batch: Sequence[Any], layers: list[int]
     ) -> list[bool]:
-        """Flat mask of the parameters that feed any of the given pools."""
+        """Flat mask of the parameters that feed any of the given tie layers."""
         import torch
 
         model, _optimizer, _loss_fn = self._factory()
@@ -439,10 +492,23 @@ class TorchStepReexecutor:
             for module in model.modules()
             if isinstance(module, torch.nn.MaxPool2d) and _tileable(module)
         ]
+        relus = [
+            module
+            for module in model.modules()
+            if isinstance(module, torch.nn.ReLU) and not module.inplace
+        ]
         captured: list[Any] = []
+        # A standalone gate (negative layer, see GATE_TOGGLE) routes into
+        # whatever feeds its ReLU input, as a pool routes into its own.
         handles = [
-            pools[layer].register_forward_pre_hook(
-                lambda _m, args: captured.append(args[0])
+            (
+                pools[layer].register_forward_pre_hook(
+                    lambda _m, args: captured.append(args[0])
+                )
+                if layer >= 0
+                else relus[-1 - layer].register_forward_pre_hook(
+                    lambda _m, args: captured.append(args[0])
+                )
             )
             for layer in layers
         ]
@@ -655,6 +721,49 @@ def _tie_flipper(
                 raise RuntimeError("gate tie replayed without its ReLU input")
             out = out + _unwindow(pool, gate_mask, h) * (x - x.detach())
         return (out,)
+
+    return hook
+
+
+def _gate_recorder(index: int, pending: list[tuple[int, Any, list[int]]]) -> Any:
+    """ReLU forward hook: note input elements within tolerance of zero."""
+    import torch
+
+    def hook(_module: Any, args: tuple[Any, ...], output: Any) -> None:
+        x = args[0]
+        with torch.no_grad():
+            scale = x.abs().max()
+            if not scale > 0:
+                return
+            near = (x.abs() <= TIE_TOLERANCE * scale).flatten().nonzero().flatten().tolist()
+        if near:
+            pending.append((index, output, near))
+
+    return hook
+
+
+def _gate_toggler(elements: Sequence[int]) -> Any:
+    """ReLU forward hook: put the given input elements' gates on the other side.
+
+    A closed element (input <= 0 here) is opened: `x - x.detach()` adds zero
+    to the value but lets the pre-activation's gradient through, as on a host
+    where it was positive. An open element is closed: its tiny value and its
+    gradient are dropped, as on a host where it was negative. Either way the
+    forward value moves by at most the tolerance, while the backward pass
+    takes the other host's branch.
+    """
+    import torch
+
+    def hook(_module: Any, args: tuple[Any, ...], output: Any) -> Any:
+        x = args[0]
+        with torch.no_grad():
+            mask = torch.zeros(x.numel(), dtype=x.dtype, device=x.device)
+            mask[list(elements)] = 1.0
+            mask = mask.view_as(x)
+            opened = (x > 0).to(x.dtype)
+            close = mask * opened
+            open_ = mask * (1.0 - opened)
+        return output * (1.0 - close) + open_ * (x - x.detach())
 
     return hook
 

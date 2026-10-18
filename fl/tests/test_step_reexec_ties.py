@@ -403,3 +403,118 @@ def test_a_dead_window_far_from_zero_is_not_a_gate_tie():
     step = _gate_step()
     step["batch"] = [{"input": torch.tensor([[[0.0, 0.0], [0.0, 0.5]]]), "target": 1.0}]
     assert len(TorchStepReexecutor(_gate_factory()).step_candidates(**step)) == 1
+
+
+class _HiddenNet(torch.nn.Module):
+    """Linear -> ReLU -> Linear: a gate no max-pool follows (MnistCNN head)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.hidden = torch.nn.Linear(1, 2)
+        self.relu = torch.nn.ReLU()
+        self.head = torch.nn.Linear(2, 1)
+        with torch.no_grad():
+            self.hidden.weight.fill_(1.0)
+            # Unit 0 sits at the input minus one (near zero for input ~1);
+            # unit 1 is clearly open, so the step always moves.
+            self.hidden.bias.copy_(torch.tensor([-1.0, 1.0]))
+            self.head.weight.fill_(1.0)
+            self.head.bias.fill_(0.0)
+
+    def forward(self, input, target=None):  # noqa: A002 - matches record keys
+        return self.head(self.relu(self.hidden(input)))
+
+
+def _hidden_factory(host_shift: float = 0.0):
+    def build():
+        model = _HiddenNet()
+        if host_shift:
+            model.hidden.register_forward_hook(lambda _m, _a, out: out + host_shift)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.1, momentum=0.9)
+
+        def loss_fn(output, batch):
+            return ((output.squeeze(1) - batch["target"]) ** 2).mean()
+
+        return model, optimizer, loss_fn
+
+    return build
+
+
+def _hidden_step(value: float = 1.0 - 1.0e-7):
+    # Unit 0's pre-activation is -1.0e-7 here, as in cpu-v3 round 101109
+    # step 25 on the AMD host (+4.8e-8 on Intel).
+    model, _optimizer, _loss = _hidden_factory()()
+    return {
+        "state_before": LocalTrainer.flatten_parameters(model),
+        "optimizer_before": [],
+        "batch": [{"input": torch.tensor([value]), "target": 0.0}],
+        "hyper_params": {"optimizer": "SGD", "learning_rate": 0.1},
+    }
+
+
+@pytest.mark.parametrize("here_shift,there_shift", [(0.0, 1.5e-7), (1.5e-7, 0.0)])
+def test_a_near_zero_gate_without_a_pool_is_replayed_both_ways(here_shift, there_shift):
+    step = _hidden_step()
+    here = TorchStepReexecutor(_hidden_factory(here_shift))
+    there = TorchStepReexecutor(_hidden_factory(there_shift))
+    claimed, claimed_momentum, _ = there.step_candidates_with_optimizer(**step)[0]
+    assert _linf(here.step(**step), claimed) > 1e-2  # without the toggle: a false positive
+
+    candidates = here.step_candidates_with_optimizer(**step)
+    assert len(candidates) == 1 + 2  # primary, gate kept, gate toggled
+    assert min(
+        max(_linf(theta, claimed), 0.1 * _linf(momentum, claimed_momentum))
+        for theta, momentum, _ in candidates
+    ) < 1e-5
+
+
+def test_a_standalone_gate_cannot_pass_a_skipped_step():
+    step = _hidden_step()
+    candidates = TorchStepReexecutor(_hidden_factory()).step_candidates(**step)
+    assert min(_linf(theta, step["state_before"]) for theta in candidates) > 1e-2
+
+
+def test_a_hidden_unit_far_from_zero_is_not_a_gate_tie():
+    step = _hidden_step(value=0.5)
+    assert len(TorchStepReexecutor(_hidden_factory()).step_candidates(**step)) == 1
+
+
+def test_a_relu_feeding_a_pool_records_no_standalone_gate():
+    # The pool's own gate tie covers it; a second record would double the
+    # branches (and, once toggled, break the pool's view of its ReLU input).
+    candidates = TorchStepReexecutor(_gate_factory()).step_candidates(**_gate_step())
+    assert len(candidates) == 1 + 2
+
+
+def test_past_the_cap_standalone_gates_route_into_the_layer_below():
+    def build():
+        model, optimizer, loss_fn = _hidden_factory()()
+        # One near-zero unit past the cap, plus one open unit that sets the
+        # tolerance scale.
+        model.hidden = torch.nn.Linear(1, MAX_TIE_WINDOWS + 2)
+        model.head = torch.nn.Linear(MAX_TIE_WINDOWS + 2, 1)
+        with torch.no_grad():
+            model.hidden.weight.fill_(1.0)
+            model.hidden.bias.fill_(-1.0)
+            model.hidden.bias[-1] = 1.0
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+        return model, optimizer, loss_fn
+
+    torch.manual_seed(0)
+    model, _optimizer, _loss = build()
+    state = LocalTrainer.flatten_parameters(model)
+    replay = TorchStepReexecutor(lambda: _seeded(build))
+    with pytest.raises(TieOverflowError) as raised:
+        replay.step_candidates(
+            state_before=state,
+            optimizer_before=[],
+            batch=[{"input": torch.tensor([1.0 - 1.0e-7]), "target": 0.0}],
+            hyper_params={},
+        )
+    hidden = 2 * (MAX_TIE_WINDOWS + 2)
+    assert raised.value.routed == [True] * hidden + [False] * (len(state) - hidden)
+
+
+def _seeded(build):
+    torch.manual_seed(0)
+    return build()

@@ -22,6 +22,12 @@ Version tags use the `vX.Y.Z` format.
 
 ### Security
 
+- Step replay also enumerates *standalone gate ties* (ADR 0048): an
+  element of a ReLU input within tolerance of zero, in a ReLU no max-pool
+  follows, is replayed both as computed and with its gate on the other side
+  of zero. The `cpu-v3` fleet validation failed one honest round on exactly
+  this (`mnist-cnn` classifier, Intel +4.8e-8 vs AMD −1.0e-7, deviation
+  2.88e-4 > ε 1.23e-4). Changes fingerprinted replay sources: recalibrate.
 - Step replay enumerates *gate ties* (ADR 0048): an all-zero max-pool
   window behind a ReLU whose input is within tolerance of zero is replayed
   both as computed and with that position passing its ReLU and winning.
