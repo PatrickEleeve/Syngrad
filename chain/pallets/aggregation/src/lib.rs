@@ -2928,7 +2928,7 @@ pub mod pallet {
                         // fail closed until they define their own semantics
                         // instead of inheriting it.
                         ensure!(
-                            matches!(protocol_version, 6 | 7 | 8),
+                            matches!(protocol_version, 6..=8),
                             Error::<T>::ChallengeInvalid
                         );
                         ensure!(
