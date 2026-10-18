@@ -32,6 +32,9 @@ NUMERIC_ENV_KEYS = (
     "MKL_ENABLE_INSTRUCTIONS",
     "ONEDNN_MAX_CPU_ISA",
     "FLCHAIN_PORTABLE_NUMERICS",
+    # cuBLAS picks a reduction workspace per call unless this pins it; with
+    # it unset, deterministic mode refuses cuBLAS ops (see CUDA_NUMERICS_ENV).
+    "CUBLAS_WORKSPACE_CONFIG",
 )
 
 #: Portable-numerics profile: every host takes the same kernel path, so a
@@ -63,6 +66,86 @@ def portable_numerics_requested() -> bool:
     return os.environ.get("FLCHAIN_PORTABLE_NUMERICS", "0") == "1"
 
 
+#: Devices a runtime profile can name. The device is chosen by deployment
+#: configuration, never detected: a verifier that silently fell back to CPU
+#: would fingerprint differently from its task's policy and abstain from
+#: every audit, and a worker that silently picked up a GPU would train a
+#: profile no auditor calibrated.
+EXECUTION_DEVICES = ("cpu", "cuda")
+
+#: Environment the CUDA profile needs before CUDA initialises. cuBLAS only
+#: reduces in a fixed order with a pinned workspace; without it,
+#: ``torch.use_deterministic_algorithms(True)`` raises on the first matmul.
+CUDA_NUMERICS_ENV = {"CUBLAS_WORKSPACE_CONFIG": ":4096:8"}
+
+#: Matmul precision every CUDA profile must run at. "high" or "medium" let
+#: float32 matmuls run in TF32 or bf16, which drops mantissa bits and moves
+#: results by ~1e-3, thousands of times the audit tolerance.
+CUDA_MATMUL_PRECISION = "highest"
+
+_COMPUTE_CAPABILITY_RE = re.compile(r"^sm_[0-9]{2,3}$")
+
+
+def execution_device() -> str:
+    """The device this process trains and replays on (``FLCHAIN_EXECUTION_DEVICE``).
+
+    Defaults to ``cpu``. Anything outside `EXECUTION_DEVICES` is rejected
+    rather than mapped to a default, so a typo cannot move a host onto a
+    profile nobody configured.
+    """
+    device = os.environ.get("FLCHAIN_EXECUTION_DEVICE", "cpu").strip().lower()
+    if device not in EXECUTION_DEVICES:
+        raise RuntimeError(
+            f"FLCHAIN_EXECUTION_DEVICE must be one of {list(EXECUTION_DEVICES)}, "
+            f"got {device!r}"
+        )
+    return device
+
+
+def torch_device() -> Any:
+    """The torch device for `execution_device`; CUDA always means device 0.
+
+    Hosts with several GPUs select one with ``CUDA_VISIBLE_DEVICES``.
+    """
+    import torch
+
+    return torch.device("cuda", 0) if execution_device() == "cuda" else torch.device("cpu")
+
+
+def _apply_cuda_numerics() -> None:
+    """Put this process on the deterministic CUDA path, or refuse to run.
+
+    Every setting here is also recorded in the runtime profile, and
+    `validate_runtime_profile` rejects a CUDA profile in which any of them
+    is off.
+    """
+    wrong = {
+        key: os.environ.get(key)
+        for key, value in CUDA_NUMERICS_ENV.items()
+        if os.environ.get(key) != value
+    }
+    if wrong:
+        raise RuntimeError(
+            "FLCHAIN_EXECUTION_DEVICE=cuda requires "
+            + ", ".join(f"{key}={value}" for key, value in CUDA_NUMERICS_ENV.items())
+            + f" before CUDA initialises; got {wrong}"
+        )
+    import torch
+
+    if not torch.cuda.is_available():
+        raise RuntimeError(
+            "FLCHAIN_EXECUTION_DEVICE=cuda but torch sees no CUDA device; "
+            "refusing to fall back to CPU"
+        )
+    torch.use_deterministic_algorithms(True)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+    # cuDNN defaults to TF32 on Ampere and later (the L4 is sm_89).
+    torch.backends.cudnn.allow_tf32 = False
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.set_float32_matmul_precision(CUDA_MATMUL_PRECISION)
+
+
 def apply_numeric_profile() -> None:
     """Put this process on the portable-numerics kernel path when requested.
 
@@ -71,6 +154,8 @@ def apply_numeric_profile() -> None:
     host that asked for portable numerics but loaded torch with a different
     dispatch level would fingerprint as portable while computing natively.
     """
+    if execution_device() == "cuda":
+        _apply_cuda_numerics()
     if not portable_numerics_requested():
         return
     wrong = {
@@ -87,6 +172,123 @@ def apply_numeric_profile() -> None:
     import torch
 
     torch.backends.mkldnn.enabled = False
+
+
+def place_on_execution_device(trainer: Any) -> Any:
+    """Move a freshly built trainer's model to the configured device.
+
+    Must run before the first optimizer step. ``Module.to`` moves parameters
+    in place, so the optimizer keeps pointing at the same tensors; that is
+    checked rather than assumed, because an optimizer left holding stale CPU
+    copies would train nothing while the model reported progress.
+    """
+    device = torch_device()
+    if device.type == "cpu":
+        return trainer
+    params = [param for group in trainer.optimizer.param_groups for param in group["params"]]
+    if any(trainer.optimizer.state.get(param) for param in params):
+        raise RuntimeError("place_on_execution_device needs an optimizer with no state yet")
+    trainer.model.to(device)
+    model_params = {id(param) for param in trainer.model.parameters()}
+    if any(id(param) not in model_params for param in params):
+        raise RuntimeError(
+            "moving the model to the execution device replaced its parameters; "
+            "the optimizer no longer trains this model"
+        )
+    if any(param.device != device for param in trainer.model.parameters()):
+        raise RuntimeError(f"model did not move to {device}")
+    return trainer
+
+
+def _bit_exact(left: Any, right: Any) -> bool:
+    """Same dtype, shape and bit pattern (so -0.0 != 0.0 and NaN == NaN)."""
+    import torch
+
+    if left.dtype != right.dtype or left.shape != right.shape:
+        return False
+
+    def raw(tensor: Any) -> Any:
+        return tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
+
+    return torch.equal(raw(left), raw(right))
+
+
+def determinism_self_test(trainer: Any) -> None:
+    """Run one training step twice from the same state; demand identical bits.
+
+    Deterministic mode makes ops with no deterministic kernel raise, but it
+    cannot see nondeterminism it does not know about: a kernel that only
+    some torch builds implement deterministically, or a dropout layer left
+    active (each replay draws a fresh mask). Either would make every audit
+    of this host undecidable. Running the check at startup surfaces it
+    before a round is trained instead of at audit time.
+
+    Leaves the model, optimizer and random-number generators as it found
+    them.
+    """
+    import copy
+
+    import torch
+    from torch import nn
+
+    model, optimizer = trainer.model, trainer.optimizer
+    first = next(model.parameters(), None)
+    if first is None:
+        raise ValueError("model must have at least one parameter")
+    device = first.device
+
+    cpu_rng = torch.get_rng_state()
+    cuda_rng = torch.cuda.get_rng_state_all() if device.type == "cuda" else None
+    model_state = copy.deepcopy(model.state_dict())
+    optimizer_state = copy.deepcopy(optimizer.state_dict())
+    was_training = model.training
+    try:
+        batch = next(iter(trainer.data_loader))
+        if isinstance(batch, dict):
+            batch = {
+                key: value.to(device) if isinstance(value, torch.Tensor) else value
+                for key, value in batch.items()
+            }
+        elif isinstance(batch, torch.Tensor):
+            batch = batch.to(device)
+        max_grad_norm = getattr(trainer.config, "max_grad_norm", None)
+
+        def one_step() -> list[Any]:
+            model.load_state_dict(model_state)
+            optimizer.load_state_dict(optimizer_state)
+            model.train()
+            optimizer.zero_grad(set_to_none=True)
+            output = model(**batch) if isinstance(batch, dict) else model(batch)
+            trainer.loss_fn(output, batch).backward()
+            if max_grad_norm is not None:
+                nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+            optimizer.step()
+            result = [param.detach().clone() for param in model.parameters()]
+            for param in model.parameters():
+                for key in sorted(optimizer.state.get(param, {}), key=str):
+                    value = optimizer.state[param][key]
+                    if isinstance(value, torch.Tensor):
+                        result.append(value.detach().clone())
+            return result
+
+        first_run = one_step()
+        second_run = one_step()
+    finally:
+        model.load_state_dict(model_state)
+        optimizer.load_state_dict(optimizer_state)
+        optimizer.zero_grad(set_to_none=True)
+        model.train(was_training)
+        torch.set_rng_state(cpu_rng)
+        if cuda_rng is not None:
+            torch.cuda.set_rng_state_all(cuda_rng)
+    if len(first_run) != len(second_run) or not all(
+        _bit_exact(a, b) for a, b in zip(first_run, second_run)
+    ):
+        raise RuntimeError(
+            f"determinism self-test failed on {device}: the same training step "
+            "from the same state gave different results twice. Check for active "
+            "dropout or an op without a deterministic kernel in this torch build"
+        )
 
 # torch.__config__.show() ends its build description with the SIMD level ATen
 # detected on *this* CPU at startup ("CPU capability usage: AVX512" on an
@@ -195,6 +397,67 @@ def torch_facts() -> dict[str, Any]:
     }
 
 
+def _nvidia_driver_major() -> int:
+    """Major version of the NVIDIA kernel driver (e.g. 550).
+
+    torch reports only the CUDA runtime it was built against, not the
+    driver, so ask NVML and fall back to ``nvidia-smi``. Fails closed: a
+    CUDA profile without a driver version is not a complete fingerprint.
+    """
+    version = ""
+    try:
+        import pynvml  # type: ignore[import-not-found]
+
+        pynvml.nvmlInit()
+        try:
+            raw = pynvml.nvmlSystemGetDriverVersion()
+        finally:
+            pynvml.nvmlShutdown()
+        version = raw.decode() if isinstance(raw, bytes) else str(raw)
+    except Exception:  # noqa: BLE001 - optional dependency, try nvidia-smi next
+        import subprocess
+
+        try:
+            completed = subprocess.run(
+                ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
+                capture_output=True,
+                check=True,
+                text=True,
+                timeout=30,
+            )
+            version = completed.stdout.strip().splitlines()[0] if completed.stdout.strip() else ""
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError(f"cannot read the NVIDIA driver version: {exc}") from exc
+    match = re.match(r"^\s*([0-9]+)\.", version)
+    if match is None:
+        raise RuntimeError(f"unrecognised NVIDIA driver version {version!r}")
+    return int(match.group(1))
+
+
+def cuda_facts() -> dict[str, Any]:
+    """Facts about the GPU that can change CUDA replay results.
+
+    The exact device name is recorded, not just the compute capability: an
+    L4 and an RTX 4090 are both sm_89 but have different SM counts, so
+    cuBLAS can split reductions differently. Deterministic mode only
+    promises identical results on the same device model, so a policy is
+    scoped to one (e.g. "NVIDIA L4") until cross-model calibration shows
+    otherwise.
+    """
+    import torch
+
+    major, minor = torch.cuda.get_device_capability(0)
+    return {
+        "device_name": str(torch.cuda.get_device_name(0)),
+        "compute_capability": f"sm_{int(major)}{int(minor)}",
+        "cuda_runtime": str(getattr(torch.version, "cuda", None) or ""),
+        "cudnn_version": int(torch.backends.cudnn.version() or 0),
+        "driver_major": _nvidia_driver_major(),
+        "cudnn_deterministic": bool(torch.backends.cudnn.deterministic),
+        "cudnn_benchmark": bool(torch.backends.cudnn.benchmark),
+    }
+
+
 def package_versions() -> dict[str, str | None]:
     """Bind replay and policy-decoding dependencies from the running image."""
     versions: dict[str, str | None] = {}
@@ -243,7 +506,7 @@ def build_runtime_profile(
     max_grad_norm: float,
     scale_log2: int,
 ) -> dict[str, Any]:
-    """Describe the actual CPU replay runtime used by a policy.
+    """Describe the actual replay runtime (CPU or CUDA) used by a policy.
 
     Trajectory length ``k`` and sampled-step count ``m`` belong to the signed
     calibration evidence, not this static implementation fingerprint. The
@@ -268,9 +531,10 @@ def build_runtime_profile(
                 if key != "params" and isinstance(value, (bool, int, float, str))
             }
         )
-    return {
+    device = execution_device()
+    profile: dict[str, Any] = {
         "schema_version": 2,
-        "execution_device": "cpu",
+        "execution_device": device,
         "architecture": platform.machine(),
         "python": {
             "implementation": platform.python_implementation(),
@@ -300,6 +564,24 @@ def build_runtime_profile(
             ),
         },
     }
+    if device == "cuda":
+        # CPU profiles keep exactly their previous shape, so adding CUDA
+        # support leaves CPU fingerprints as they were (apart from the
+        # source digests every code change moves).
+        profile["cuda"] = cuda_facts()
+        profile["floating_point"]["cuda_matmul_allow_tf32"] = bool(
+            torch.backends.cuda.matmul.allow_tf32
+        )
+        profile["floating_point"]["cudnn_allow_tf32"] = bool(
+            torch.backends.cudnn.allow_tf32
+        )
+    # Families whose weights do not come from the seeded zoo (LoRA's
+    # downloaded base) bind them here; `repr(model)` alone cannot tell two
+    # base snapshots of the same architecture apart.
+    identity = getattr(trainer, "model_identity", None)
+    if identity is not None:
+        profile["model_identity"] = dict(identity)
+    return profile
 
 
 def runtime_profile_fingerprint(profile: dict[str, Any]) -> str:
@@ -316,12 +598,44 @@ def _is_sha256(value: Any) -> bool:
         return False
 
 
+def _validate_model_identity(profile: dict[str, Any]) -> None:
+    identity = profile.get("model_identity")
+    if profile["model"] != "lora":
+        if identity is not None:
+            raise ValueError("only the lora family carries a model_identity")
+        return
+    if not isinstance(identity, dict) or identity.get("family") != "lora":
+        raise ValueError("lora runtime profile must bind its base model identity")
+    for field in ("base_weights_sha256", "base_config_sha256"):
+        if not _is_sha256(identity.get(field)):
+            raise ValueError(f"lora model_identity {field} must be SHA-256 hex")
+    if not isinstance(identity.get("base_dtype"), str) or not identity["base_dtype"]:
+        raise ValueError("lora model_identity base_dtype must be non-empty")
+    for field in ("lora_r", "lora_alpha"):
+        if type(identity.get(field)) is not int or identity[field] <= 0:
+            raise ValueError(f"lora model_identity {field} must be a positive int")
+    if identity.get("lora_dropout") != 0.0:
+        raise ValueError("lora model_identity lora_dropout must be 0")
+    targets = identity.get("target_modules")
+    if (
+        not isinstance(targets, list)
+        or not targets
+        or any(not isinstance(item, str) or not item for item in targets)
+        or targets != sorted(targets)
+    ):
+        raise ValueError("lora model_identity target_modules must be sorted names")
+    if type(identity.get("adapter_only")) is not bool:
+        raise ValueError("lora model_identity adapter_only must be a bool")
+
+
 def validate_runtime_profile(profile: Any) -> None:
     """Reject incomplete/self-invented profiles before they become evidence."""
     if not isinstance(profile, dict) or profile.get("schema_version") != 2:
         raise ValueError("runtime profile must use schema_version 2")
-    if profile.get("execution_device") != "cpu":
-        raise ValueError("runtime profile execution_device must be cpu")
+    if profile.get("execution_device") not in EXECUTION_DEVICES:
+        raise ValueError(
+            f"runtime profile execution_device must be one of {list(EXECUTION_DEVICES)}"
+        )
     for field in ("architecture", "model", "optimizer", "dtype"):
         if not isinstance(profile.get(field), str) or not profile[field]:
             raise ValueError(f"runtime profile {field} must be non-empty")
@@ -333,6 +647,7 @@ def validate_runtime_profile(profile: Any) -> None:
     for field in ("model_structure_sha256",):
         if not _is_sha256(profile.get(field)):
             raise ValueError(f"runtime profile {field} must be SHA-256 hex")
+    _validate_model_identity(profile)
     raw_max_grad_norm = profile.get("max_grad_norm")
     try:
         max_grad_norm = float(raw_max_grad_norm)
@@ -402,7 +717,52 @@ def validate_runtime_profile(profile: Any) -> None:
         raise ValueError("runtime profile optimizer_groups must be a list")
     if not isinstance(profile.get("floating_point"), dict):
         raise ValueError("runtime profile floating-point facts are malformed")
+    if profile["execution_device"] == "cuda":
+        _validate_cuda_profile(profile)
+    elif "cuda" in profile:
+        raise ValueError("a cpu runtime profile must not carry CUDA facts")
     try:
         canonical_json_bytes(profile)
     except (TypeError, ValueError, OverflowError, RecursionError) as exc:
         raise ValueError("runtime profile must be finite canonical JSON") from exc
+
+
+def _validate_cuda_profile(profile: dict[str, Any]) -> None:
+    """A CUDA profile is only evidence if every determinism setting is on."""
+    cuda = profile.get("cuda")
+    if not isinstance(cuda, dict):
+        raise ValueError("cuda runtime profile must carry CUDA facts")
+    for field in ("device_name", "cuda_runtime"):
+        if not isinstance(cuda.get(field), str) or not cuda[field].strip():
+            raise ValueError(f"runtime profile cuda.{field} must be non-empty")
+    capability = cuda.get("compute_capability")
+    if not isinstance(capability, str) or _COMPUTE_CAPABILITY_RE.fullmatch(capability) is None:
+        raise ValueError("runtime profile cuda.compute_capability must look like sm_89")
+    for field in ("cudnn_version", "driver_major"):
+        if type(cuda.get(field)) is not int or cuda[field] <= 0:
+            raise ValueError(f"runtime profile cuda.{field} must be a positive integer")
+    if cuda.get("cudnn_deterministic") is not True or cuda.get("cudnn_benchmark") is not False:
+        raise ValueError(
+            "cuda runtime profile needs cudnn.deterministic=True and cudnn.benchmark=False"
+        )
+    if not profile["torch"].get("cuda_build"):
+        raise ValueError("cuda runtime profile needs a CUDA build of torch")
+    floating = profile["floating_point"]
+    if (
+        floating.get("deterministic_algorithms") is not True
+        or profile["torch"].get("deterministic_algorithms") is not True
+    ):
+        raise ValueError("cuda runtime profile needs torch deterministic algorithms on")
+    if floating.get("matmul_precision") != CUDA_MATMUL_PRECISION:
+        raise ValueError(
+            f"cuda runtime profile needs float32 matmul precision {CUDA_MATMUL_PRECISION!r}"
+        )
+    if (
+        floating.get("cuda_matmul_allow_tf32") is not False
+        or floating.get("cudnn_allow_tf32") is not False
+    ):
+        raise ValueError("cuda runtime profile must have TF32 off for matmul and cuDNN")
+    numeric = profile["numeric_environment"]
+    for key, value in CUDA_NUMERICS_ENV.items():
+        if numeric.get(key) != value:
+            raise ValueError(f"cuda runtime profile needs {key}={value}")
