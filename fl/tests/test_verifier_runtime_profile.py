@@ -277,7 +277,7 @@ def test_portable_numerics_refuses_a_half_configured_host(monkeypatch):
 
 
 def test_portable_numerics_disables_onednn_and_is_fingerprinted(monkeypatch):
-    import torch
+    torch = pytest.importorskip("torch", reason="exercised by the CPU calibration CI job")
 
     from flchain_fl import runtime_profile
 
