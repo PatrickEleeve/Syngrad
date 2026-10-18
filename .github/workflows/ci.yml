@@ -1,5 +1,9 @@
 name: CI
 
+# Runs on the self-hosted runner `patrick-wsl` (WSL2 Ubuntu on the always-on Windows laptop). The runner has no sudo:
+# protoc/clang/cmake/libssl-dev and rustup are preinstalled, the Rust build tree lives in a persistent cache dir
+# outside the workspace, and the heavy jobs (rust, privacy-wheel, calibration) take a machine-wide lock via the
+# runner's job-started hook so only one of them runs at a time (10 GB memory cap).
 on:
   push:
     branches: ["main", "claude/**", "feat/**", "fix/**"]
@@ -19,7 +23,7 @@ jobs:
   # ─── Rust: check, lint, test ─────────────────────────────────────────────────
   rust:
     name: Rust tests
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, patrick-wsl]
     # Cold builds after a toolchain bump invalidate the build cache and the
     # full workspace (node client + consensus pallets) exceeds 40 minutes;
     # observed cancelled at 45m on the spec 9-11 merge.
@@ -31,39 +35,11 @@ jobs:
       # "No space left on device" building cranelift-codegen on spec 16).
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
+      CARGO_TARGET_DIR: /home/runner/cache/flchain-target
+      CARGO_BUILD_JOBS: "6"
 
     steps:
       - uses: actions/checkout@v4
-
-      # Reclaim ~25 GB of preinstalled toolchains the Rust job never uses, so
-      # the wasmtime/cranelift build tree fits on the hosted runner.
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
-            /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
-          df -h /
-
-      - name: Install system dependencies
-        run: sudo apt-get update -q && sudo apt-get install -y protobuf-compiler
-
-      - name: Cache cargo registry
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-registry-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-registry-
-
-      - name: Cache cargo build
-        uses: actions/cache@v4
-        with:
-          path: target
-          key: cargo-build-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            cargo-build-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-
-            cargo-build-${{ runner.os }}-
 
       - name: cargo fmt
         run: cargo fmt --all -- --check
@@ -98,14 +74,14 @@ jobs:
           cargo build -p flchain-node
           FLCHAIN_TESTNET_SUDO_SEED="0x$(printf '11%.0s' {1..32})" \
           FLCHAIN_TESTNET_VALIDATOR_SEEDS="0x$(printf '22%.0s' {1..32}),0x$(printf '33%.0s' {1..32}),0x$(printf '44%.0s' {1..32})" \
-            ./target/debug/flchain-node build-spec --chain testnet --raw \
+            "$CARGO_TARGET_DIR/debug/flchain-node" build-spec --chain testnet --raw \
             > /tmp/flchain-public-testnet-raw.json
           python3 scripts/check_prod_spec.py /tmp/flchain-public-testnet-raw.json
 
   # ─── Python: lint, unit tests, operations tests ──────────────────────────────
   python:
     name: Python tests
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, patrick-wsl]
     timeout-minutes: 10
     defaults:
       run:
@@ -154,7 +130,7 @@ jobs:
   # mismatch cannot be hidden behind an optional import.
   flower-contract:
     name: Flower 1.27 contract
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, patrick-wsl]
     timeout-minutes: 10
     defaults:
       run:
@@ -181,7 +157,7 @@ jobs:
   # real CPU re-execution path in a small, explicit job.
   calibration:
     name: Training + privacy calibration (CPU torch)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, patrick-wsl]
     timeout-minutes: 10
 
     steps:
@@ -234,33 +210,14 @@ jobs:
   # wheel and exercises the production crypto path so it cannot regress unnoticed.
   privacy-wheel:
     name: Privacy PyO3 wheel
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, patrick-wsl]
     timeout-minutes: 40
+    env:
+      CARGO_TARGET_DIR: /home/runner/cache/flchain-target
+      CARGO_BUILD_JOBS: "6"
 
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install system dependencies
-        run: sudo apt-get update -q && sudo apt-get install -y protobuf-compiler
-
-      - name: Cache cargo registry
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-registry-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-registry-
-
-      - name: Cache cargo build
-        uses: actions/cache@v4
-        with:
-          path: target
-          key: cargo-build-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            cargo-build-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-
-            cargo-build-${{ runner.os }}-
 
       - uses: actions/setup-python@v5
         with:
@@ -285,7 +242,7 @@ jobs:
   # ─── Phase 4 operations: chaos + convergence ─────────────────────────────────
   phase4-ops:
     name: Phase 4 operations tests
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, patrick-wsl]
     timeout-minutes: 10
     defaults:
       run:
@@ -320,7 +277,7 @@ jobs:
   # ─── Docker compose config validation ────────────────────────────────────────
   docker-config:
     name: Docker Compose config
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, patrick-wsl]
     timeout-minutes: 5
 
     steps:
@@ -447,7 +404,7 @@ jobs:
   # ─── Security audit ───────────────────────────────────────────────────────────
   security:
     name: Security audit
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, patrick-wsl]
     timeout-minutes: 5
     defaults:
       run:
