@@ -234,7 +234,10 @@ should regenerate rather than copying those values into another manifest.
   `TorchStepReexecutor.frozen_root()`, `pott.frozen_root_digest()`;
   `model_layouts()` gains a `frozen` name list and `map_update_coordinate()`
   a `trainable_only` flag, under which a frozen update coordinate maps to
-  kind `frozen` and must be exactly 0. A v4 audit whose verifier model has a
+  kind `frozen` and must be exactly 0 and an adapter-only update vector
+  (`flatten_trainable_state` order) is bound onto the trainable state;
+  `CoordinateTarget` gains `global_index` (trainable order) for the
+  global-model start check. A v4 audit whose verifier model has a
   different `frozen_root` abstains (`not_reexecutable` on every step); a
   chain profile may pin `frozen_root` (now an allowed expected field), making
   a worker-side mismatch `execution_profile_mismatch`. Verifiers built from

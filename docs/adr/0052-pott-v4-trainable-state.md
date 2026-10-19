@@ -79,7 +79,14 @@ no longer share a policy.
 Update binding: v4 layouts list trainable parameters as `parameters` and the
 rest as `frozen`. An update coordinate on a frozen parameter maps to kind
 `frozen` and must be exactly 0, like padding. (v3 bound those coordinates as
-state; v4 keeps them bound without opening any state.)
+state; v4 keeps them bound without opening any state.) v4 also binds an
+adapter-only update, the one the `lora` family commits
+(`flatten_trainable_state`: trainable parameters sorted by name), whole or
+as a shard window: each coordinate maps onto the registration-ordered
+trainable state. A shard window whose length fits both the full and the
+adapter layout is ambiguous and stays unbound. The global-model start check
+(ADR 0046) indexes the verifier's trainable-order global model, so it uses
+the coordinate's trainable index in both layouts.
 
 ### 3. Optimizer state is hashed losslessly (typed layout)
 

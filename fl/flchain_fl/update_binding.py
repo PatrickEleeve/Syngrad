@@ -73,14 +73,19 @@ class CoordinateTarget:
       * ``"frozen"``  — a frozen parameter, outside the PoTT v4 state; it
         never changes, so the committed value must be exactly 0;
       * ``"unbound"`` — a non-parameter buffer, or a layout this binding does
-        not model (adapter-only, unknown slicing); nothing can be checked.
+        not model (unknown slicing, an ambiguous window); nothing can be
+        checked.
     """
 
     kind: str
     state_index: int = -1
     #: Index in the full-length update order (`state_dict()` sorted by
-    #: name) — the order the global model's `accumulated_delta` uses.
+    #: name); -1 for an adapter-only update, which has no full order.
     full_index: int = -1
+    #: Index in the trainable-parameter order (`flatten_trainable_state`:
+    #: trainable parameters sorted by name), the order of the global model
+    #: the verifier rebuilds (ADR 0046); -1 where no trainable value lives.
+    global_index: int = -1
 
 
 def map_update_coordinate(
@@ -96,13 +101,15 @@ def map_update_coordinate(
 
     `trainable_only` selects the PoTT v4 state (ADR 0052): frozen parameters
     are not in it, so they occupy no state offset and map to ``"frozen"``.
+    Under v4 an adapter-only update (the trainable parameters sorted by
+    name, `flatten_trainable_state`, as the ``lora`` family commits) is
+    mapped too, whole or as a shard window. A shard window whose length
+    fits both the full and the adapter layout is ambiguous and ``"unbound"``.
     """
     try:
         parameters = [(str(n), int(k)) for n, k in layouts["parameters"]]
         state = [(str(n), int(k)) for n, k in layouts["state"]]
-        frozen = (
-            {str(n) for n in layouts.get("frozen", [])} if trainable_only else set()
-        )
+        frozen_names = {str(n) for n in layouts.get("frozen", [])}
     except (KeyError, TypeError, ValueError, AttributeError):
         return CoordinateTarget("unbound")
     if any(k < 0 for _, k in parameters + state):
@@ -110,16 +117,10 @@ def map_update_coordinate(
     full_len = sum(k for _, k in state)
     if full_len <= 0 or not 0 <= update_index < vector_len:
         return CoordinateTarget("unbound")
+    frozen = frozen_names if trainable_only else set()
+    parameter_size = dict(parameters)
 
-    if vector_len == full_len:
-        full_index = update_index
-    elif num_shards > 1 and vector_len == -(-full_len // num_shards):
-        full_index = int(shard_index) * vector_len + update_index
-    else:
-        return CoordinateTarget("unbound")
-    if full_index >= full_len:
-        return CoordinateTarget("padding")
-
+    # The PoTT state: parameters in registration order (v4: trainable only).
     parameter_offset: dict[str, int] = {}
     cursor = 0
     for name, count in parameters:
@@ -127,7 +128,62 @@ def map_update_coordinate(
             continue
         parameter_offset[name] = cursor
         cursor += count
-    parameter_size = dict(parameters)
+
+    # The trainable-parameter update order (global model, adapter vector).
+    trainable_sorted = sorted(
+        (name, count) for name, count in parameters if name not in frozen_names
+    )
+    trainable_len = sum(count for _, count in trainable_sorted)
+
+    def window_of(length: int) -> bool:
+        return num_shards > 1 and vector_len == -(-length // num_shards)
+
+    full_layout = vector_len == full_len or window_of(full_len)
+    adapter_layout = (
+        trainable_only
+        and bool(frozen_names)
+        and trainable_len > 0
+        and (vector_len == trainable_len or window_of(trainable_len))
+    )
+    if full_layout and adapter_layout:
+        return CoordinateTarget("unbound")
+
+    if adapter_layout:
+        adapter_index = (
+            update_index
+            if vector_len == trainable_len
+            else int(shard_index) * vector_len + update_index
+        )
+        if adapter_index >= trainable_len:
+            return CoordinateTarget("padding")
+        cursor = 0
+        for name, count in trainable_sorted:
+            if adapter_index < cursor + count:
+                inner = adapter_index - cursor
+                return CoordinateTarget(
+                    "state",
+                    parameter_offset[name] + inner,
+                    -1,
+                    adapter_index,
+                )
+            cursor += count
+        return CoordinateTarget("unbound")  # pragma: no cover
+
+    if not full_layout:
+        return CoordinateTarget("unbound")
+    full_index = (
+        update_index
+        if vector_len == full_len
+        else int(shard_index) * vector_len + update_index
+    )
+    if full_index >= full_len:
+        return CoordinateTarget("padding")
+
+    global_offset: dict[str, int] = {}
+    cursor = 0
+    for name, count in trainable_sorted:
+        global_offset[name] = cursor
+        cursor += count
 
     cursor = 0
     for name, count in state:
@@ -137,6 +193,11 @@ def map_update_coordinate(
                 return CoordinateTarget("frozen", -1, full_index)
             if name not in parameter_offset or parameter_size[name] != count:
                 return CoordinateTarget("unbound")
-            return CoordinateTarget("state", parameter_offset[name] + inner, full_index)
+            return CoordinateTarget(
+                "state",
+                parameter_offset[name] + inner,
+                full_index,
+                global_offset[name] + inner if name in global_offset else -1,
+            )
         cursor += count
     return CoordinateTarget("unbound")  # pragma: no cover - full_index < full_len

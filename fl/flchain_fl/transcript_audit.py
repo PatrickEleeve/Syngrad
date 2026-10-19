@@ -1144,7 +1144,7 @@ class TranscriptAuditor:
             if start is None or final is None:
                 return mismatch(f"coordinate {index} state openings are invalid", index)
             if global_state is not None:
-                if not 0 <= target.full_index < len(global_state):
+                if not 0 <= target.global_index < len(global_state):
                     global_findings = [
                         AuditFinding(
                             FINDING_GLOBAL_MODEL_UNAVAILABLE,
@@ -1154,7 +1154,7 @@ class TranscriptAuditor:
                     global_state = None
                 else:
                     expected_start = int(
-                        round(global_state[target.full_index] * 2 ** int(scale_log2))
+                        round(global_state[target.global_index] * 2 ** int(scale_log2))
                     )
                     # One unit of slack for fleet float32 rounding; a round
                     # started from another model differs by far more.

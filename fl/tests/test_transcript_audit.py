@@ -119,15 +119,25 @@ UPDATE_CLIP = 1.0
 AUDIT_BEACON = b"\x99" * 32
 
 
-def _make_round(tmp_path, *, pott_version=None, clip=UPDATE_CLIP, frozen=False):
-    """A real PoTT round plus the worker's committed V2 update (ADR 0045)."""
+def _make_round(
+    tmp_path, *, pott_version=None, clip=UPDATE_CLIP, frozen=False, adapter_only=False
+):
+    """A real PoTT round plus the worker's committed V2 update (ADR 0045).
+
+    `adapter_only` commits the trainable-parameter flatten, as the ``lora``
+    family does, instead of the full `state_dict()` delta."""
     torch = pytest.importorskip("torch")
     import flchain_fl.pott_session as pott_session_module
     from flchain_fl.gradient_quantizer import quantize_vector
-    from flchain_fl.model_vector import flatten_state
+    from flchain_fl.model_vector import flatten_state, flatten_trainable_state
     from flchain_fl.pott import UPDATE_BINDING_COORDS, derive_update_coordinates
     from flchain_fl.sketch import coordinate_merkle_root
     from flchain_fl.trainer import LocalTrainer, TrainerConfig
+
+    def update_order(model):
+        if adapter_only:
+            return flatten_trainable_state(model)[0]
+        return flatten_state(model.state_dict())[0]
 
     torch.manual_seed(0)
     model = _model(torch, frozen)
@@ -161,9 +171,9 @@ def _make_round(tmp_path, *, pott_version=None, clip=UPDATE_CLIP, frozen=False):
         )
     finally:
         pott_session_module.POTT_VERSION_CURRENT = original_version
-    before, _ = flatten_state(trainer.model.state_dict())
+    before = update_order(trainer.model)
     trainer.train_steps(STEPS)
-    after, _ = flatten_state(trainer.model.state_dict())
+    after = update_order(trainer.model)
     meta = session.finish_round(recorder)
     assert meta is not None
 
@@ -1927,3 +1937,27 @@ def test_v4_verifier_with_another_frozen_set_abstains_on_the_update_binding(
     assert result.verdict is AuditVerdict.INCONCLUSIVE, result.findings
     kinds = {finding.kind for finding in result.findings}
     assert kinds == {FINDING_NOT_REEXECUTABLE, FINDING_UPDATE_BINDING_UNAVAILABLE}
+
+
+def test_v4_adapter_only_update_is_bound_through_the_trainable_state(tmp_path):
+    """The lora family commits only the trainable (adapter) flatten, sorted by
+    name; v4 maps it onto the registration-ordered trainable state."""
+    round_ = _make_round(tmp_path, frozen=True, adapter_only=True)
+    # Linear(2, 1) head: 3 adapter coordinates, the frozen 2x2 base excluded.
+    assert len(round_["quantized"]) == 3
+    entries = round_["reveal"]["update_binding"]["coordinates"]
+    assert entries and all("start" in e and "final" in e for e in entries)
+    result = _audit(round_)
+    assert result.verdict is AuditVerdict.PASS, result.findings
+
+
+def test_v4_adapter_only_update_rejects_a_forged_coordinate(tmp_path):
+    import copy
+
+    round_ = _make_round(tmp_path, frozen=True, adapter_only=True)
+    reveal = copy.deepcopy(round_["reveal"])
+    entry = reveal["update_binding"]["coordinates"][0]
+    # Open another state coordinate's chunk: the binding must notice.
+    entry["final"] = reveal["update_binding"]["coordinates"][-1]["start"]
+    result = _audit(round_, reveal=reveal)
+    assert result.verdict is AuditVerdict.FAIL

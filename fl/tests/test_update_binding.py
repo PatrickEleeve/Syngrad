@@ -123,3 +123,57 @@ def test_v4_frozen_parameters_map_to_zero_only_coordinates():
     assert (frozen.kind, frozen.full_index) == ("frozen", 1)
     head = map_update_coordinate(layouts, 5, trainable_only=True, **kwargs)
     assert (head.kind, head.state_index, head.full_index) == ("state", 1, 5)
+
+
+# Registration order: z.lora (2), base (4, frozen), a.lora (3).
+ADAPTER_LAYOUTS = {
+    "parameters": [["z.lora", 2], ["base", 4], ["a.lora", 3]],
+    "state": [["a.lora", 3], ["base", 4], ["z.lora", 2]],
+    "frozen": ["base"],
+}
+
+
+def test_v4_adapter_only_update_maps_name_sorted_onto_trainable_state():
+    # v4 state (registration order, trainable only): z.lora 0..1, a.lora 2..4.
+    # Adapter update (name order): a.lora 0..2, z.lora 3..4.
+    targets = [
+        map_update_coordinate(
+            ADAPTER_LAYOUTS, c, vector_len=5, num_shards=1, shard_index=0,
+            trainable_only=True,
+        )
+        for c in range(5)
+    ]
+    assert [t.kind for t in targets] == ["state"] * 5
+    assert [t.state_index for t in targets] == [2, 3, 4, 0, 1]
+    assert [t.global_index for t in targets] == [0, 1, 2, 3, 4]
+    # v3 never models the adapter layout.
+    v3 = map_update_coordinate(
+        ADAPTER_LAYOUTS, 0, vector_len=5, num_shards=1, shard_index=0
+    )
+    assert v3.kind == "unbound"
+
+
+def test_v4_adapter_shard_windows_pad_and_an_ambiguous_window_is_unbound():
+    # 5 adapter values in 2 shards -> window 3; shard 1 holds 3..4 + padding.
+    kwargs = dict(vector_len=3, num_shards=2, shard_index=1, trainable_only=True)
+    assert map_update_coordinate(ADAPTER_LAYOUTS, 0, **kwargs).state_index == 0
+    assert map_update_coordinate(ADAPTER_LAYOUTS, 2, **kwargs).kind == "padding"
+    # A window that fits both layouts cannot be told apart.
+    clash = {
+        "parameters": [["lora", 4], ["base", 1]],
+        "state": [["base", 1], ["lora", 4]],
+        "frozen": ["base"],
+    }
+    # full 5 and adapter 4 both give window 2 with 3 shards.
+    target = map_update_coordinate(
+        clash, 0, vector_len=2, num_shards=3, shard_index=0, trainable_only=True
+    )
+    assert target.kind == "unbound"
+
+
+def test_v4_full_layout_global_index_skips_frozen_parameters():
+    # Full update (name order): a.lora 0..2, base 3..6, z.lora 7..8.
+    kwargs = dict(vector_len=9, num_shards=1, shard_index=0, trainable_only=True)
+    assert map_update_coordinate(ADAPTER_LAYOUTS, 4, **kwargs).kind == "frozen"
+    z0 = map_update_coordinate(ADAPTER_LAYOUTS, 7, **kwargs)
+    assert (z0.state_index, z0.full_index, z0.global_index) == (0, 7, 3)
