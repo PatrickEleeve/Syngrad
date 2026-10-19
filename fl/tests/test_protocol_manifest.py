@@ -136,15 +136,20 @@ def test_manifest_declares_the_live_runtime_capabilities():
     } <= set(manifest["receipt_domain_separators"])
 
 
-def test_spec41_runtime_and_python_floor_keep_protocol_v7():
+def test_spec42_runtime_and_python_floor_keep_protocol_v7():
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     assert (
         manifest["runtime_spec_version"],
         manifest["fl_protocol_version"],
         manifest["python_min_supported_runtime_spec"],
         manifest["python_max_supported_runtime_spec"],
-    ) == (41, 7, 41, 41)
+    ) == (42, 7, 42, 42)
     assert manifest["min_workers_per_shard"] == 3
+    # ADR 0050: hardware-class-scoped assignment and committees.
+    assert manifest["runtime_fingerprint_limit"] == 8
+    assert manifest["set_worker_runtime_fingerprints_call_index"] == 19
+    assert manifest["set_verifier_runtime_fingerprints_call_index"] == 20
+    assert manifest["undeclared_accounts_policy"] == "ineligible"
     # ADR 0047: the VSS NIZKs are no longer verified on chain.
     assert manifest["vss_nizk_onchain_verification"] is False
 

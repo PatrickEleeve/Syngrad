@@ -94,7 +94,16 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // 41: FL_PROTOCOL_VERSION 7 (PoTT v3 audit reveals, ADR 0049). Storage,
     // SCALE layouts and extrinsics are unchanged; the bump makes v6 and v7
     // peers refuse each other instead of mis-auditing v3 transcripts.
-    spec_version: 41,
+    // 42: hardware-class-scoped tasks (ADR 0050). New task-registry calls
+    // `set_worker_runtime_fingerprints` (19) and
+    // `set_verifier_runtime_fingerprints` (20), two new storage maps, two
+    // events and two errors (appended). Assignment only schedules workers
+    // that declared the task policy's runtime fingerprint, and pins the
+    // resolved policy id to the task; audit and challenge committees only
+    // draw verifiers that declared the snapshotted policy's fingerprint.
+    // Existing storage layouts are unchanged (no migration); undeclared
+    // workers and verifiers are ineligible until their daemons declare.
+    spec_version: 42,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 1,
@@ -447,6 +456,7 @@ impl pallet_task_registry::Config for Runtime {
     type EpochProvider = DposEpochProvider;
     type TaskEpochObserver = FlPow;
     type TaskCompletionGuard = RuntimeTaskCompletionGuard;
+    type TaskRuntimeFingerprint = FlPow;
     type TaskCompletionObserver = RuntimeTaskCompletionObserver;
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
     type AllowV1Tasks = ConstBool<false>;
