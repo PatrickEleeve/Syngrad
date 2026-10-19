@@ -1713,17 +1713,18 @@ def test_rpc_audit_reveal_digest_read_is_finalized_and_commit_shape_is_strict():
         client.commit_audit_reveal_digest(7, "5Worker", 9, 2, b"short")
 
 
-def test_protocol_v8_chain_client_requires_runtime_spec_42():
-    assert SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION == 42
-    assert SubstrateRPCClient.MAX_SUPPORTED_SPEC_VERSION == 42
+def test_protocol_v8_chain_client_requires_runtime_spec_43():
+    # Spec 42 (ADR 0050) added the fingerprint calls; spec 43 carries protocol 8.
+    assert SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION == 43
+    assert SubstrateRPCClient.MAX_SUPPORTED_SPEC_VERSION == 43
 
 
 @pytest.mark.parametrize(
     ("spec_version", "error"),
     [
-        (41, "older than"),
-        (42, None),
-        (43, "newer than"),
+        (42, "older than"),
+        (43, None),
+        (44, "newer than"),
     ],
 )
 def test_runtime_capability_enforces_exact_supported_window(

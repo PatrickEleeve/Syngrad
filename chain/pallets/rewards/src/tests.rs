@@ -55,6 +55,7 @@ impl pallet_task_registry::Config for Test {
     type EpochProvider = ConstU32<0>;
     type TaskEpochObserver = ();
     type TaskCompletionGuard = ();
+    type TaskRuntimeFingerprint = ();
     type TaskCompletionObserver = ();
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
     type AllowV1Tasks = ConstBool<true>;

@@ -3,7 +3,7 @@
 ## Status
 
 **Accepted (operator, 2026-10-18).** Implemented as PoTT v4 together with
-`FL_PROTOCOL_VERSION` 7 → 8 and runtime spec 42. It is step M1 of the GPU / LLM
+`FL_PROTOCOL_VERSION` 7 → 8 and runtime spec 43. It is step M1 of the GPU / LLM
 calibration roadmap (`b4/review-gpu-llm-roadmap-2026-10-18.md` §1–§2). It lays
 the format only: AdamW stays outside `AUDITABLE_OPTIMIZERS`, and the AdamW
 tolerance (`D_m`, `D_v`, envelope check) is ADR 0051's work. ADR 0051 takes
@@ -141,12 +141,13 @@ honest diverged run never reaches a v4 leaf.
   rules and FAIL an honest worker, so v7 and v8 peers must refuse each other
   (AGENTS.md invariant 9). Completion-receipt / SelectiveOmissionV3 evidence
   keeps its protocol-6 meaning under 8.
-* Runtime **spec 42**. The roadmap review expected no spec change because the
+* Runtime **spec 43**. The roadmap review expected no spec change because the
   chain stores only transcript roots (true: `fl-pow` has no state-hash twin),
   but the runtime's `FL_PROTOCOL_VERSION` constant is bound into every round
   context and receipt digest, and the aggregation pallet whitelists the
   protocols that inherit protocol-6 evidence. Moving the constant is a runtime
-  change, so spec 41 → 42, exactly as ADR 0049 did for 6 → 7. No storage,
+  change, so spec 42 → 43 (spec 42 went to ADR 0050's hardware-class
+  scoping), exactly as ADR 0049 did for 6 → 7. No storage,
   SCALE layout, call or event changes.
 * Calibration bundles move to schema 4 (v4 states and typed optimizer state).
 * Every runtime fingerprint changes (the fingerprint hashes these sources).

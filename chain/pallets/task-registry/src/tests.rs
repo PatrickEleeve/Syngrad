@@ -20,6 +20,21 @@ thread_local! {
     static COMPLETION_OBSERVER_REJECTS: RefCell<bool> = const { RefCell::new(false) };
     static COMPLETION_REQUESTS_OBSERVED: RefCell<Vec<(crate::TaskId, u32)>> = const { RefCell::new(Vec::new()) };
     static COMPLETIONS_OBSERVED: RefCell<Vec<(crate::TaskId, u32)>> = const { RefCell::new(Vec::new()) };
+    static RUNTIME_REQUIREMENT: RefCell<crate::TaskRuntimeRequirement> =
+        const { RefCell::new(crate::TaskRuntimeRequirement::Unrestricted) };
+}
+
+/// ADR 0050 mock: every task resolves to `RUNTIME_REQUIREMENT`.
+pub struct MockRuntimeFingerprint;
+
+impl crate::TaskRuntimeFingerprint for MockRuntimeFingerprint {
+    fn pin_task_runtime_fingerprint(_task_id: crate::TaskId) -> crate::TaskRuntimeRequirement {
+        RUNTIME_REQUIREMENT.with(|value| *value.borrow())
+    }
+}
+
+fn set_runtime_requirement(requirement: crate::TaskRuntimeRequirement) {
+    RUNTIME_REQUIREMENT.with(|value| *value.borrow_mut() = requirement);
 }
 
 pub struct MockCompletionGuard;
@@ -89,6 +104,7 @@ impl crate::Config for Test {
     type EpochProvider = ConstU32<0>;
     type TaskEpochObserver = ();
     type TaskCompletionGuard = MockCompletionGuard;
+    type TaskRuntimeFingerprint = MockRuntimeFingerprint;
     type TaskCompletionObserver = MockCompletionObserver;
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
     type AllowV1Tasks = frame_support::traits::ConstBool<true>;
@@ -131,6 +147,7 @@ fn new_test_ext() -> sp_io::TestExternalities {
     COMPLETION_OBSERVER_REJECTS.with(|value| *value.borrow_mut() = false);
     COMPLETION_REQUESTS_OBSERVED.with(|values| values.borrow_mut().clear());
     COMPLETIONS_OBSERVED.with(|values| values.borrow_mut().clear());
+    set_runtime_requirement(crate::TaskRuntimeRequirement::Unrestricted);
     let mut storage = frame_system::GenesisConfig::<Test>::default()
         .build_storage()
         .expect("mock storage");
@@ -2616,5 +2633,256 @@ fn the_default_tier_is_spot_check_and_is_stored_on_the_task() {
         ));
         let task = TaskRegistry::tasks(0).expect("task stored");
         assert_eq!(task.privacy_tier, PrivacyTier::SpotCheck);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// ADR 0050: hardware-class-scoped assignment
+// ---------------------------------------------------------------------------
+
+const FINGERPRINT_A: [u8; 32] = [0xA1; 32];
+const FINGERPRINT_B: [u8; 32] = [0xB2; 32];
+
+fn fingerprints(values: &[[u8; 32]]) -> crate::RuntimeFingerprints {
+    BoundedVec::try_from(values.to_vec()).expect("fingerprint bound")
+}
+
+fn create_two_shard_task() {
+    assert_ok!(TaskRegistry::create_task(
+        RuntimeOrigin::signed(CREATOR),
+        CreateTaskParams {
+            task_profile: Default::default(),
+            epoch: 5,
+            model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
+            parameter_count: 7_000_000_000,
+            num_shards: 2,
+            model_hash: [3u8; 32],
+            min_train_steps: 50,
+            crt_primes: BoundedVec::try_from(vec![59, 61]).expect("crt primes"),
+            verification_profile: VerificationProfile::V1Norm,
+            sketch_config: None,
+            expected_round_cost: 0,
+            privacy_tier: PrivacyTier::SpotCheck,
+        },
+        BUDGET,
+    ));
+}
+
+fn register_single_shard_worker(who: u64) {
+    assert_ok!(TaskRegistry::register_worker(
+        RuntimeOrigin::signed(who),
+        24,
+        1_000,
+        9_000,
+        1,
+    ));
+}
+
+#[test]
+fn adr0050_assign_task_only_uses_workers_with_the_task_fingerprint() {
+    new_test_ext().execute_with(|| {
+        for who in [1, 2, 3] {
+            register_single_shard_worker(who);
+        }
+        assert_ok!(TaskRegistry::set_worker_runtime_fingerprints(
+            RuntimeOrigin::signed(1),
+            fingerprints(&[FINGERPRINT_B, FINGERPRINT_A]),
+        ));
+        assert_ok!(TaskRegistry::set_worker_runtime_fingerprints(
+            RuntimeOrigin::signed(2),
+            fingerprints(&[FINGERPRINT_B]),
+        ));
+        assert_ok!(TaskRegistry::set_worker_runtime_fingerprints(
+            RuntimeOrigin::signed(3),
+            fingerprints(&[FINGERPRINT_A]),
+        ));
+        set_runtime_requirement(crate::TaskRuntimeRequirement::Fingerprint(FINGERPRINT_A));
+        create_two_shard_task();
+
+        assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
+
+        let mut workers: Vec<u64> = TaskRegistry::task_assignments(0)
+            .iter()
+            .map(|assignment| assignment.worker_id)
+            .collect();
+        workers.sort();
+        assert_eq!(workers, vec![1, 3]);
+    });
+}
+
+#[test]
+fn adr0050_too_few_matching_workers_is_not_a_partial_schedule() {
+    new_test_ext().execute_with(|| {
+        for who in [1, 2, 3] {
+            register_single_shard_worker(who);
+        }
+        // Undeclared workers (2, 3) are not eligible: strict by design.
+        assert_ok!(TaskRegistry::set_worker_runtime_fingerprints(
+            RuntimeOrigin::signed(1),
+            fingerprints(&[FINGERPRINT_A]),
+        ));
+        set_runtime_requirement(crate::TaskRuntimeRequirement::Fingerprint(FINGERPRINT_A));
+        create_two_shard_task();
+
+        assert_noop!(
+            TaskRegistry::assign_task(RuntimeOrigin::root(), 0),
+            crate::Error::<Test>::NotEnoughWorkers
+        );
+        assert_eq!(TaskRegistry::auto_assign_pending_tasks_bounded(5, 8), 0);
+        assert_eq!(
+            TaskRegistry::tasks(0).expect("task").status,
+            TaskStatus::Pending
+        );
+        assert!(TaskRegistry::task_assignments(0).is_empty());
+    });
+}
+
+#[test]
+fn adr0050_auto_assign_filters_by_fingerprint() {
+    new_test_ext().execute_with(|| {
+        for who in [1, 2, 3] {
+            register_single_shard_worker(who);
+        }
+        for who in [2, 3] {
+            assert_ok!(TaskRegistry::set_worker_runtime_fingerprints(
+                RuntimeOrigin::signed(who),
+                fingerprints(&[FINGERPRINT_B]),
+            ));
+        }
+        set_runtime_requirement(crate::TaskRuntimeRequirement::Fingerprint(FINGERPRINT_B));
+        create_two_shard_task();
+
+        assert_eq!(TaskRegistry::auto_assign_pending_tasks_bounded(5, 8), 1);
+        let mut workers: Vec<u64> = TaskRegistry::task_assignments(0)
+            .iter()
+            .map(|assignment| assignment.worker_id)
+            .collect();
+        workers.sort();
+        assert_eq!(workers, vec![2, 3]);
+    });
+}
+
+#[test]
+fn adr0050_unresolvable_policy_keeps_the_task_pending() {
+    new_test_ext().execute_with(|| {
+        for who in [1, 2] {
+            register_single_shard_worker(who);
+        }
+        set_runtime_requirement(crate::TaskRuntimeRequirement::Unresolvable);
+        create_two_shard_task();
+
+        assert_noop!(
+            TaskRegistry::assign_task(RuntimeOrigin::root(), 0),
+            crate::Error::<Test>::NotEnoughWorkers
+        );
+        assert_eq!(TaskRegistry::auto_assign_pending_tasks_bounded(5, 8), 0);
+        assert_eq!(
+            TaskRegistry::tasks(0).expect("task").status,
+            TaskStatus::Pending
+        );
+    });
+}
+
+#[test]
+fn adr0050_worker_fingerprints_validation_and_cleanup() {
+    new_test_ext().execute_with(|| {
+        assert_noop!(
+            TaskRegistry::set_worker_runtime_fingerprints(
+                RuntimeOrigin::signed(1),
+                fingerprints(&[FINGERPRINT_A]),
+            ),
+            crate::Error::<Test>::WorkerNotRegistered
+        );
+        register_single_shard_worker(1);
+        assert_noop!(
+            TaskRegistry::set_worker_runtime_fingerprints(
+                RuntimeOrigin::signed(1),
+                fingerprints(&[[0u8; 32]]),
+            ),
+            crate::Error::<Test>::InvalidRuntimeFingerprint
+        );
+        assert_noop!(
+            TaskRegistry::set_worker_runtime_fingerprints(
+                RuntimeOrigin::signed(1),
+                fingerprints(&[FINGERPRINT_A, FINGERPRINT_A]),
+            ),
+            crate::Error::<Test>::DuplicateRuntimeFingerprint
+        );
+
+        assert_ok!(TaskRegistry::set_worker_runtime_fingerprints(
+            RuntimeOrigin::signed(1),
+            fingerprints(&[FINGERPRINT_A]),
+        ));
+        assert_eq!(
+            TaskRegistry::worker_runtime_fingerprints(1).into_inner(),
+            vec![FINGERPRINT_A]
+        );
+        // Deactivation clears the declaration and blocks re-declaring.
+        assert_ok!(TaskRegistry::set_worker_active(
+            RuntimeOrigin::signed(1),
+            false
+        ));
+        assert!(TaskRegistry::worker_runtime_fingerprints(1).is_empty());
+        assert_noop!(
+            TaskRegistry::set_worker_runtime_fingerprints(
+                RuntimeOrigin::signed(1),
+                fingerprints(&[FINGERPRINT_A]),
+            ),
+            crate::Error::<Test>::WorkerInactive
+        );
+
+        assert_ok!(TaskRegistry::set_worker_active(
+            RuntimeOrigin::signed(1),
+            true
+        ));
+        assert_ok!(TaskRegistry::set_worker_runtime_fingerprints(
+            RuntimeOrigin::signed(1),
+            fingerprints(&[FINGERPRINT_B]),
+        ));
+        assert_ok!(TaskRegistry::deregister_worker(RuntimeOrigin::signed(1)));
+        assert!(TaskRegistry::worker_runtime_fingerprints(1).is_empty());
+    });
+}
+
+#[test]
+fn adr0050_verifier_fingerprints_require_pool_membership_and_clear_on_unbond() {
+    new_test_ext().execute_with(|| {
+        let verifier = 30u64;
+        assert_noop!(
+            TaskRegistry::set_verifier_runtime_fingerprints(
+                RuntimeOrigin::signed(verifier),
+                fingerprints(&[FINGERPRINT_A]),
+            ),
+            crate::Error::<Test>::NotBondedVerifier
+        );
+        assert_ok!(TaskRegistry::bond_verifier(RuntimeOrigin::signed(verifier)));
+        assert_ok!(TaskRegistry::set_verifier_runtime_fingerprints(
+            RuntimeOrigin::signed(verifier),
+            fingerprints(&[FINGERPRINT_A]),
+        ));
+        assert!(TaskRegistry::verifier_declares_fingerprint(
+            &verifier,
+            &FINGERPRINT_A
+        ));
+        assert!(!TaskRegistry::verifier_declares_fingerprint(
+            &verifier,
+            &FINGERPRINT_B
+        ));
+
+        assert_ok!(TaskRegistry::unbond_verifier(RuntimeOrigin::signed(
+            verifier
+        )));
+        assert!(!TaskRegistry::verifier_declares_fingerprint(
+            &verifier,
+            &FINGERPRINT_A
+        ));
+        // Waiting out the unbond is not pool membership.
+        assert_noop!(
+            TaskRegistry::set_verifier_runtime_fingerprints(
+                RuntimeOrigin::signed(verifier),
+                fingerprints(&[FINGERPRINT_A]),
+            ),
+            crate::Error::<Test>::NotBondedVerifier
+        );
     });
 }

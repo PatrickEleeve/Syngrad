@@ -2947,6 +2947,13 @@ pub mod pallet {
             TaskAuditPolicies::<T>::get(task_id).or_else(DefaultAuditPolicy::<T>::get)
         }
 
+        /// ADR 0050: the runtime fingerprint of the policy snapshotted for
+        /// audit `key`. `None` when the snapshot or its policy is missing.
+        fn audit_runtime_fingerprint(key: [u8; 32]) -> Option<[u8; 32]> {
+            let policy_id = AuditPolicySnapshots::<T>::get(key)?;
+            AuditPolicies::<T>::get(policy_id).map(|policy| policy.model_runtime_fingerprint)
+        }
+
         /// Freeze the task policy for one audit exactly once. Returning
         /// `false` leaves the audit pending/inconclusive; it never invents a
         /// verifier-local fallback policy.
@@ -3456,6 +3463,9 @@ pub mod pallet {
             let Some((entropy, _)) = AuditBeacons::<T>::get(audit) else {
                 return false;
             };
+            let Some(fingerprint) = Self::audit_runtime_fingerprint(audit) else {
+                return false;
+            };
 
             let pool = flchain_task_registry::VerifierList::<T>::get();
             let mut candidates: Vec<T::AccountId> = pool
@@ -3467,6 +3477,14 @@ pub mod pallet {
                 // justified.
                 .filter(|account| {
                     account != worker && account != challenger && !original.contains(account)
+                })
+                // ADR 0050: the second opinion must replay on the same
+                // runtime fingerprint as the first.
+                .filter(|account| {
+                    flchain_task_registry::Pallet::<T>::verifier_declares_fingerprint(
+                        account,
+                        &fingerprint,
+                    )
                 })
                 .collect();
 
@@ -3558,6 +3576,17 @@ pub mod pallet {
                 });
                 return false;
             }
+            let Some(fingerprint) = Self::audit_runtime_fingerprint(key) else {
+                AuditsWithoutCommittee::<T>::mutate(|count| *count = count.saturating_add(1));
+                Self::deposit_event(Event::AuditCommitteeUnavailable {
+                    task_id,
+                    worker: worker.clone(),
+                    epoch,
+                    shard_index,
+                    pool_size: 0,
+                });
+                return false;
+            };
             let pool = flchain_task_registry::VerifierList::<T>::get();
             let target = T::MaxAuditCommittee::get().max(1) as usize;
             let minimum = T::MinAuditCommitteeSize::get().max(1);
@@ -3567,10 +3596,22 @@ pub mod pallet {
             // seven that includes the worker, opening a six-member committee
             // would silently weaken the runtime's advertised exact 7/7
             // threshold and close the bootstrap latch too early.
+            //
+            // ADR 0050: only verifiers that declared the snapshotted policy's
+            // runtime fingerprint can replay this audit; any other member
+            // abstains and makes the 7/7 vote INCONCLUSIVE. The latch below
+            // also counts matching verifiers only, so a large pool on one
+            // platform cannot close the bootstrap for another.
             let mut candidates: Vec<T::AccountId> = pool
                 .into_inner()
                 .into_iter()
                 .filter(|account| account != worker)
+                .filter(|account| {
+                    flchain_task_registry::Pallet::<T>::verifier_declares_fingerprint(
+                        account,
+                        &fingerprint,
+                    )
+                })
                 .collect();
 
             // Latch: the moment the pool is big enough, the fallback is gone.
@@ -3755,6 +3796,33 @@ impl<T: pallet::Config> flchain_task_registry::TaskEpochObserver for pallet::Pal
         }
         pallet::Pallet::<T>::adjust_task_epoch_difficulty(task_id, finished_epoch);
         pallet::Pallet::<T>::sweep_task_cohorts(task_id, finished_epoch);
+    }
+}
+
+/// ADR 0050: task-registry schedules a task only on workers that declared
+/// the runtime fingerprint of the policy its audits will replay under.
+impl<T: pallet::Config> flchain_task_registry::TaskRuntimeFingerprint for pallet::Pallet<T> {
+    fn pin_task_runtime_fingerprint(
+        task_id: flchain_task_registry::TaskId,
+    ) -> flchain_task_registry::TaskRuntimeRequirement {
+        use flchain_task_registry::TaskRuntimeRequirement;
+        let pinned = pallet::TaskAuditPolicies::<T>::get(task_id);
+        let Some(policy_id) = pinned.or_else(pallet::DefaultAuditPolicy::<T>::get) else {
+            return TaskRuntimeRequirement::Unrestricted;
+        };
+        let Some(policy) = pallet::AuditPolicies::<T>::get(policy_id) else {
+            return TaskRuntimeRequirement::Unresolvable;
+        };
+        if pinned.is_none() {
+            // Pin the genesis default so a later default change cannot make
+            // the audit-time policy differ from the one assignment used.
+            pallet::TaskAuditPolicies::<T>::insert(task_id, policy_id);
+            pallet::Pallet::<T>::deposit_event(pallet::Event::TaskAuditPolicyAssigned {
+                task_id,
+                policy_id,
+            });
+        }
+        TaskRuntimeRequirement::Fingerprint(policy.model_runtime_fingerprint)
     }
 }
 

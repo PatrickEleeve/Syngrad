@@ -1234,6 +1234,42 @@ def extract_domain_separators() -> list[str]:
     return sorted(domains)
 
 
+def extract_runtime_fingerprint_contract() -> dict[str, Any]:
+    """ADR 0050: hardware-class-scoped assignment and committees."""
+
+    runtime = RUNTIME_PATH.read_text(encoding="utf-8")
+    task_registry = TASK_REGISTRY_PATH.read_text(encoding="utf-8")
+    fl_pow = FL_POW_PATH.read_text(encoding="utf-8")
+
+    limit = int(
+        _regex_one(
+            r"pub const MAX_RUNTIME_FINGERPRINTS:\s*u32\s*=\s*(\d+);",
+            task_registry,
+            TASK_REGISTRY_PATH,
+        )
+    )
+    if "type TaskRuntimeFingerprint = FlPow;" not in runtime:
+        raise ValueError("runtime no longer wires fl-pow as the task fingerprint source")
+    for function_name in ("assign_task", "auto_assign_pending_tasks_bounded"):
+        body = _rust_function_body(task_registry, function_name, TASK_REGISTRY_PATH)
+        if "workers_for_task" not in body:
+            raise ValueError(f"{function_name} no longer filters workers by fingerprint")
+    for function_name in ("draw_audit_committee", "draw_challenge_committee"):
+        body = _rust_function_body(fl_pow, function_name, FL_POW_PATH)
+        if "verifier_declares_fingerprint" not in body:
+            raise ValueError(f"{function_name} no longer filters verifiers by fingerprint")
+    return {
+        "runtime_fingerprint_limit": limit,
+        "set_worker_runtime_fingerprints_call_index": _pallet_call_index(
+            task_registry, "set_worker_runtime_fingerprints", TASK_REGISTRY_PATH
+        ),
+        "set_verifier_runtime_fingerprints_call_index": _pallet_call_index(
+            task_registry, "set_verifier_runtime_fingerprints", TASK_REGISTRY_PATH
+        ),
+        "undeclared_accounts_policy": "ineligible",
+    }
+
+
 def build_manifest() -> dict[str, Any]:
     manifest = {
         "$comment": (
@@ -1247,6 +1283,7 @@ def build_manifest() -> dict[str, Any]:
     manifest.update(extract_audit_contract())
     manifest.update(extract_reward_contract())
     manifest.update(extract_task_completion_contract())
+    manifest.update(extract_runtime_fingerprint_contract())
     manifest.update(extract_production_flags())
     manifest.update(extract_protobuf())
     manifest.update(extract_python_floor())

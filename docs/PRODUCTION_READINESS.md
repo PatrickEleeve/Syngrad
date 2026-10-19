@@ -180,7 +180,7 @@ honest bounds; in brief:
      prices this poisoning channel yet.
    * The `FL_PROTOCOL_VERSION` 6 → 7 bump (runtime spec 41) ships with
      PoTT v3, so B4 runs on the final fingerprints.
-   * PoTT v4 (ADR 0052, protocol 8 / spec 42) restricts transcript states to
+   * PoTT v4 (ADR 0052, protocol 8 / spec 43) restricts transcript states to
      trainable parameters, binds frozen ones by `frozen_root`, and hashes
      optimizer state losslessly. Without it a 1B-base LoRA worker could not
      commit at all. It changes every runtime fingerprint, so the in-flight

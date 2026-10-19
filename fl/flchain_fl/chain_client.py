@@ -579,6 +579,28 @@ class InMemoryChainClient:
         """In-memory twin of the task-level audit policy lookup."""
         return getattr(self, "task_audit_policies", {}).get(int(task_id))
 
+    def set_worker_runtime_fingerprints(
+        self, fingerprints: Any, *, worker_id: str = ""
+    ) -> str:
+        """In-memory twin of `TaskRegistry::set_worker_runtime_fingerprints`."""
+        declared = normalize_runtime_fingerprints(fingerprints)
+        store = self.__dict__.setdefault("worker_runtime_fingerprints", {})
+        store[str(worker_id)] = declared
+        return "in-memory"
+
+    def set_verifier_runtime_fingerprints(
+        self, fingerprints: Any, *, verifier_id: str = ""
+    ) -> str:
+        """In-memory twin of `TaskRegistry::set_verifier_runtime_fingerprints`."""
+        declared = normalize_runtime_fingerprints(fingerprints)
+        store = self.__dict__.setdefault("verifier_runtime_fingerprints", {})
+        store[str(verifier_id)] = declared
+        return "in-memory"
+
+    def is_pooled_verifier(self, account: str | None = None) -> bool:
+        """In-memory twin of `TaskRegistry.VerifierList` membership."""
+        return str(account or "") in self.__dict__.get("verifier_pool", set())
+
     def audit_execution_policy_epsilon(
         self, task_id: int, worker: str, epoch: int, shard_index: int
     ) -> float | None:
@@ -1753,13 +1775,15 @@ class SubstrateRPCClient:
     #: submission layout is unchanged, but an older runtime spends ~1.25 s of
     #: block execution per commitment while charging 120 ms, which a
     #: production block cannot sustain.
-    #: Spec 42 carries FL protocol 8 (PoTT v4, ADR 0052); a spec-41 runtime
-    #: binds protocol 7 into every round context and receipt.
-    MIN_SUPPORTED_SPEC_VERSION = 42
+    #: Spec 42 (ADR 0050) adds the runtime-fingerprint declaration calls that
+    #: workers and verifiers must make before the chain schedules them.
+    #: Spec 43 carries FL protocol 8 (PoTT v4, ADR 0052); spec 42 binds
+    #: protocol 7 into every round context and receipt.
+    MIN_SUPPORTED_SPEC_VERSION = 43
     #: Newer runtimes may change DP-policy bounds or commitment semantics.
     #: Refuse unknown versions until this client has been reviewed against
     #: their capability manifest.
-    MAX_SUPPORTED_SPEC_VERSION = 42
+    MAX_SUPPORTED_SPEC_VERSION = 43
 
     def _check_runtime_capability(self) -> None:
         mode = normalize_deployment_mode(os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local"))
@@ -2230,6 +2254,54 @@ class SubstrateRPCClient:
             },
         )
         return self._submit_call(call, keypair=self._signer)
+
+    def set_worker_runtime_fingerprints(self, fingerprints: Any) -> str:
+        """ADR 0050: declare the runtime fingerprints this worker trains under.
+
+        Replaces any earlier declaration. The chain only schedules a task on
+        workers whose declaration holds the task policy's fingerprint, and it
+        clears the declaration when the worker deactivates or deregisters.
+        """
+        call = self._substrate.compose_call(
+            call_module="TaskRegistry",
+            call_function="set_worker_runtime_fingerprints",
+            call_params={
+                "fingerprints": [
+                    list(raw) for raw in normalize_runtime_fingerprints(fingerprints)
+                ],
+            },
+        )
+        return self._submit_call(call, keypair=self._signer)
+
+    def set_verifier_runtime_fingerprints(self, fingerprints: Any) -> str:
+        """ADR 0050: declare the runtime fingerprints this verifier replays.
+
+        Requires pool membership (`bond_verifier`). Audit and challenge
+        committees only draw verifiers whose declaration holds the audit's
+        policy fingerprint; unbonding clears it.
+        """
+        call = self._substrate.compose_call(
+            call_module="TaskRegistry",
+            call_function="set_verifier_runtime_fingerprints",
+            call_params={
+                "fingerprints": [
+                    list(raw) for raw in normalize_runtime_fingerprints(fingerprints)
+                ],
+            },
+        )
+        return self._submit_call(call, keypair=self._signer)
+
+    def is_pooled_verifier(self, account: str | None = None) -> bool:
+        """Whether `account` (default: the signer) is in `VerifierList`."""
+        target = self.account_pubkey(account)
+        pool = self._query_value("TaskRegistry", "VerifierList", []) or []
+        for entry in pool:
+            try:
+                if self.account_pubkey(str(entry)) == target:
+                    return True
+            except Exception:  # noqa: BLE001 - malformed entry is not a match
+                continue
+        return False
 
     def submit_commitment(self, task_id: int, payload: dict[str, Any]) -> str:
         call = self._substrate.compose_call(
@@ -5448,6 +5520,32 @@ def _hash32_bytes(value: str | bytes | bytearray | memoryview) -> bytes:
     if len(raw) != 32:
         raw = hashlib.sha256(raw).digest()
     return raw
+
+
+#: ADR 0050: `flchain_task_registry::MAX_RUNTIME_FINGERPRINTS`.
+MAX_RUNTIME_FINGERPRINTS = 8
+
+
+def normalize_runtime_fingerprints(values: Any) -> list[bytes]:
+    """Validate a runtime-fingerprint declaration the way the pallet does.
+
+    Each entry is exactly 32 non-zero bytes, entries are distinct, and there
+    are at most `MAX_RUNTIME_FINGERPRINTS`. Rejecting locally gives a daemon a
+    clear startup error instead of an opaque dispatch failure.
+    """
+    result: list[bytes] = []
+    for value in values:
+        raw = _strict_hash32_bytes(value, field="runtime fingerprint")
+        if not any(raw):
+            raise ValueError("runtime fingerprint must be non-zero")
+        if raw in result:
+            raise ValueError("runtime fingerprints must be distinct")
+        result.append(raw)
+    if len(result) > MAX_RUNTIME_FINGERPRINTS:
+        raise ValueError(
+            f"at most {MAX_RUNTIME_FINGERPRINTS} runtime fingerprints may be declared"
+        )
+    return result
 
 
 def _strict_hash32_bytes(value: Any, *, field: str) -> bytes:

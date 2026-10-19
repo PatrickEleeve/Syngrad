@@ -193,6 +193,65 @@ def _derive_local_runtime_fingerprint(
     return bytes.fromhex(runtime_profile_fingerprint(profile))
 
 
+def _declared_scale_log2s() -> tuple[int, ...]:
+    """Transcript scales this verifier declares (`VERIFIER_SCALE_LOG2S`).
+
+    The runtime fingerprint covers the transcript's `scale_log2`, which each
+    commitment chooses, so one replay setup has one fingerprint per scale.
+    Default: the PoTT default scale only.
+    """
+    from flchain_fl.pott import DEFAULT_SCALE_LOG2
+
+    raw = os.getenv("VERIFIER_SCALE_LOG2S", "").strip()
+    if not raw:
+        return (DEFAULT_SCALE_LOG2,)
+    try:
+        values = tuple(dict.fromkeys(int(part) for part in raw.split(",") if part.strip()))
+    except ValueError as exc:
+        raise RuntimeError("VERIFIER_SCALE_LOG2S must be comma-separated integers") from exc
+    if not values:
+        raise RuntimeError("VERIFIER_SCALE_LOG2S must name at least one scale")
+    return values
+
+
+def declare_verifier_runtime_fingerprints(
+    chain,
+    *,
+    model_name: str,
+    batch_size: int,
+    max_grad_norm: float,
+    scale_log2s: tuple[int, ...],
+) -> dict:
+    """ADR 0050: declare the runtimes this verifier can replay, or refuse.
+
+    Audit and challenge committees are drawn only from pooled verifiers whose
+    declaration holds the audit policy's fingerprint. An account outside the
+    pool (for example a bootstrap delegate) has nothing to declare. A pooled
+    verifier that cannot declare raises, so the daemon refuses to start
+    instead of sitting in the pool where it can never be drawn.
+    """
+    checker = getattr(chain, "is_pooled_verifier", None)
+    if not callable(checker) or not checker(None):
+        return {"event": "runtime_fingerprints_not_pooled_verifier"}
+    try:
+        fingerprints = [
+            _derive_local_runtime_fingerprint(
+                model_name, batch_size, max_grad_norm, scale_log2
+            )
+            for scale_log2 in scale_log2s
+        ]
+        chain.set_verifier_runtime_fingerprints(fingerprints)
+    except Exception as exc:  # noqa: BLE001 - fatal at startup
+        raise RuntimeError(
+            f"runtime-fingerprint declaration failed: {str(exc)[:200]}; refusing "
+            "to start a pooled verifier no committee can draw (ADR 0050)"
+        ) from exc
+    return {
+        "event": "runtime_fingerprints_declared",
+        "fingerprints": [value.hex() for value in fingerprints],
+    }
+
+
 def _build_global_model_provider(chain, trainer, *, deployment_mode):
     """ADR 0046: the float32 model an audited round had to start from.
 
@@ -271,6 +330,18 @@ def build_audit_voter(chain):
         )
 
     profile_trainer = build_verifier_trainer()
+    print(
+        json.dumps(
+            declare_verifier_runtime_fingerprints(
+                chain,
+                model_name=model_name,
+                batch_size=verifier_batch_size,
+                max_grad_norm=verifier_max_grad_norm,
+                scale_log2s=_declared_scale_log2s(),
+            )
+        ),
+        flush=True,
+    )
     expected_static_hyper = {
         "batch_size": verifier_batch_size,
         "clip_norm": verifier_max_grad_norm,

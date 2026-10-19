@@ -3,14 +3,27 @@
 Baseline snapshot for the production-testnet program (M0). **Every PR that
 changes an interface listed here must update this file in the same commit.**
 
-The current interface boundary is runtime `spec_version` 42 and
-`FL_PROTOCOL_VERSION` 8. Spec 42 changes no storage, SCALE layout, call or
+The current interface boundary is runtime `spec_version` 43 and
+`FL_PROTOCOL_VERSION` 8. Spec 43 changes no storage, SCALE layout, call or
 event; it carries protocol 8, whose signed audit reveal holds PoTT v4
 transcripts (ADR 0052): trainable-parameter states, a `frozen_root` in the
 hyper preimage and a typed, lossless optimizer-state layout. v7 and v8 peers
 refuse each other instead of a v7 auditor hashing a v4 reveal under v3 rules,
 and `SelectiveOmissionV3` completion evidence keeps its protocol-6 meaning
-under protocol 8 as well. Spec 41 changes no storage, SCALE layout, call or
+under protocol 8 as well.
+Spec 42 (ADR 0050) scopes tasks to one hardware
+class: task-registry gains calls 19 `set_worker_runtime_fingerprints` and 20
+`set_verifier_runtime_fingerprints`, storage maps `WorkerRuntimeFingerprints`
+and `VerifierRuntimeFingerprints` (`AccountId -> BoundedVec<[u8; 32], 8>`),
+events `WorkerRuntimeFingerprintsSet` / `VerifierRuntimeFingerprintsSet`, and
+appended errors `InvalidRuntimeFingerprint` / `DuplicateRuntimeFingerprint`.
+Existing storage layouts are unchanged, so there is no migration. Assignment
+schedules only workers that declared the task policy's
+`model_runtime_fingerprint` and pins the resolved policy id into
+`FlPow.TaskAuditPolicies`; base and challenge committees draw only verifiers
+that declared the snapshotted policy's fingerprint. Undeclared accounts are
+ineligible, so workers and verifiers must run spec-42 daemons, which declare at
+start and refuse to start when a declaration fails. Spec 41 changes no storage, SCALE layout, call or
 event; it carries protocol 7, whose signed audit reveal gains the mandatory
 PoTT v3 `optimizer_after` field (ADR 0049). v6 and v7 peers refuse each other
 instead of a v6 auditor failing an honest v3 transcript as malformed, and the
@@ -203,7 +216,7 @@ should regenerate rather than copying those values into another manifest.
   count; `{"has_update": False}` for a norm-only V1 commitment, which has
   nothing to bind); new `TorchStepReexecutor.parameter_layouts()`. PoTT now
   refuses non-dense (`FLCHAIN_COMPRESSION`) updates.
-- **PoTT v4 transcript format** (ADR 0052; runtime spec 42,
+- **PoTT v4 transcript format** (ADR 0052; runtime spec 43,
   `FL_PROTOCOL_VERSION` 8). Worker hyper preimages carry `"pott_version": 4`
   and a mandatory `"frozen_root"` (64 lowercase hex digits: SHA-256 over the
   `requires_grad=False` parameters' names, dtypes, shapes and raw
@@ -230,7 +243,7 @@ should regenerate rather than copying those values into another manifest.
   `FL_PROTOCOL_VERSION`, `COMPLETION_RECEIPT_PROTOCOL_VERSION`, the
   threshold-unmask `protocol_version`) move to 8; completion receipts of
   protocols 6–8 stay prunable and submittable; `SubstrateRPCClient` supports
-  exactly spec 42. The runtime constant `FL_PROTOCOL_VERSION` is bound into
+  exactly spec 43. The runtime constant `FL_PROTOCOL_VERSION` is bound into
   round contexts and receipts, so the bump needs the spec change even though
   the chain stores only transcript roots. Rollout as for v3: drain admission,
   deploy workers and verifiers together, then publish v4-calibrated policies.
@@ -1097,6 +1110,8 @@ should regenerate rather than copying those values into another manifest.
 | 16 | `claim_unbonded_verifier()` | **new in spec 24** — signed; releases the matured verifier reserve |
 | 17 | `commit_task_dataset(task_id, data_root, n_records)` | **new in spec 24; immutable since spec 33** — assigned signed worker; changed data requires a new task |
 | 18 | `request_task_completion(task_id)` | **new in spec 34** — task creator or Root; transactionally snapshots `requested_at`, `complete_after = requested_at + 1,400`, `drain_epoch`, and the bounded committed/live shard frontier through `TaskCompletionObserver`; immediately rejects new commitments and leaves admitted work executable for guarded call-4 finalization. Snapshot failure rolls back the request; weight is bounded by the runtime shard/assignment cap |
+| 19 | `set_worker_runtime_fingerprints(fingerprints)` | **new in spec 42 (ADR 0050)** — active registered worker; replaces its declared set (≤ 8 distinct non-zero 32-byte fingerprints; empty clears). Cleared by `set_worker_active(false)` and `deregister_worker` |
+| 20 | `set_verifier_runtime_fingerprints(fingerprints)` | **new in spec 42 (ADR 0050)** — signed account in `VerifierList`; same bounds. Cleared by `unbond_verifier` and `claim_unbonded_verifier` |
 
 Spec 13 storage/helpers: `AggregatorEndpoints: AccountId -> BoundedVec<u8, 128>`;
 `Pallet::slash_aggregator_bond(who, bps)` (slashes the `AGGREGATOR_RESERVE_ID`
@@ -1322,6 +1337,12 @@ election with `pallet_session::SessionManager`.
 - `flchain_task_registry::Pallet::selected_aggregator` — **removed in spec 11**; use `flchain_aggregation::Pallet::round_leader(task, shard, round, attempt)` (**spec 21**: gained the shard parameter) / the `Rounds` storage (leader snapshot).
 - `flchain-aggregation` `Config` supertraits `flchain_task_registry::Config` (reads `AggregatorBonds`/`AggregatorList`/`Tasks`, reuses `MaxCheckpointCidLen`); bond custody stays in task-registry because Rewards also gates on `AggregatorBonds`. On `Finalized` it calls `advance_task_epoch_unchecked` (V2 epoch driver).
 - `flchain_task_registry::Config::RoundLeaderTimeoutBlocks` — deprecated no-op since spec 11 (kept for source compatibility).
+- `flchain_task_registry::TaskRuntimeFingerprint` — **new in spec 42 (ADR
+  0050)**; wired to `FlPow`. `pin_task_runtime_fingerprint(task)` resolves
+  `TaskAuditPolicies[task]` else `DefaultAuditPolicy`, writes the resolved id
+  into `TaskAuditPolicies` when absent, and returns the policy fingerprint
+  (`Unrestricted` when the chain has no policy, `Unresolvable` when the id has
+  no stored policy: the task then stays Pending).
 
 ## Runtime APIs (hand-rolled until M1)
 `sp_session::SessionKeys`, `sp_consensus_aura::AuraApi` (reads
@@ -1331,6 +1352,17 @@ stubs return `None`). **All three are replaced by standard pallets in M1
 (spec 10) — any client depending on the fallback behaviours must migrate.**
 
 ## Python RPC client surface (fl/flchain_fl/chain_client.py)
+
+- **Spec 42 (ADR 0050):** `SubstrateRPCClient.set_worker_runtime_fingerprints(fps)`,
+  `set_verifier_runtime_fingerprints(fps)` and `is_pooled_verifier(account=None)`
+  (in-memory twins record the declaration). `normalize_runtime_fingerprints`
+  applies the pallet's rules locally. The worker daemon calls
+  `declare_worker_runtime_fingerprints` before shard resolution (its local
+  fingerprint, plus the public-testnet seed placeholder when the task policy
+  is that seed); `scripts/verifier_loop.py` declares one fingerprint per
+  `VERIFIER_SCALE_LOG2S` scale (default `16`) when the account is pooled. Both
+  refuse to start in production when the declaration fails. The client
+  supports exactly spec 42.
 Signed: `create_task(reward_budget=…)`, `assign_task` (via auto-assign crank),
 `request_task_completion`, permissionless guarded `complete_task`,
 `register_worker`, `submit_commitment`, `register_vrf_key`,
