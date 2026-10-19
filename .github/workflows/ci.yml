@@ -4,9 +4,14 @@ name: CI
 # protoc/clang/cmake/libssl-dev and rustup are preinstalled, the Rust build tree lives in a persistent cache dir
 # outside the workspace, and the heavy jobs (rust, privacy-wheel, calibration) take a machine-wide lock via the
 # runner's job-started hook so only one of them runs at a time (10 GB memory cap).
+#
+# The runner reaches GitHub through a metered proxy (the China machines' airport plan, 100 GB shared), so: build
+# pushes to main and pull requests only (a pushed claude/feat/fix branch with an open PR used to build twice), and
+# don't use GitHub's cache service (setup-python's pip cache restores/saves over that proxy every job; the runner
+# keeps ~/.cache/pip on its own disk anyway).
 on:
   push:
-    branches: ["main", "claude/**", "feat/**", "fix/**"]
+    branches: ["main"]
   pull_request:
     branches: ["main"]
   workflow_dispatch:
@@ -93,7 +98,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: pip
 
       - name: Install dependencies
         # The general suite owns the authenticated Substrate reveal tests.
@@ -142,7 +146,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: pip
 
       - name: Install exact supported Flower line
         run: pip install -e ".[dev,flower]"
@@ -166,7 +169,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: pip
 
       - name: Install CPU calibration dependencies
         run: |
@@ -222,7 +224,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: pip
 
       - name: Build and install flchain_privacy wheel
         run: |
@@ -254,7 +255,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: pip
 
       - name: Install dependencies
         run: pip install -e ".[dev]"
@@ -266,7 +266,7 @@ jobs:
         run: python3 ../scripts/long_run_convergence.py --rounds 1000 --output /tmp/convergence-report.json
 
       - name: Upload reports
-        if: always()
+        if: always() && github.event_name != 'pull_request'
         uses: actions/upload-artifact@v4
         with:
           name: phase4-reports
@@ -416,7 +416,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: pip
 
       - name: Install dependencies
         run: pip install -e ".[dev]"
