@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from flchain_fl.dp import derive_dp_noise_seed
 from flchain_fl.settlement import AuditorDaemon, AuditReveal, SettlementDriver
-from flchain_fl.vss_prover import DpPolicy, _dp_noise_commitment, quantize_dp_sigma
+from flchain_fl.dp import DpPolicy, _dp_noise_commitment, quantize_dp_sigma
 
 
 POLICY = DpPolicy(sample_rate_milli=1_000, clip_norm_quantized=1_000_000, accountant_id=1)

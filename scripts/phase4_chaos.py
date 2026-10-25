@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 from pathlib import Path
 import sys
 import time
@@ -16,29 +15,24 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "fl"))
 
 
-def _model_hash_bytes(value: str) -> bytes:
-    return hashlib.sha256(value.encode()).digest()
+def _round_bundle(worker_id: str, shard_index: int, gradient_norm: float):
+    from flchain_fl.gradient_quantizer import GradientQuantizer
+    from flchain_fl.round_commitment import build_commitment_bundle
 
-
-def _proof_context(worker_id: str, task_id: int, epoch: int, shard_index: int):
-    from flchain_fl.vss_prover import ProofContext
-
-    return ProofContext(
-        task_id=task_id,
-        epoch=epoch,
+    return build_commitment_bundle(
+        quantized_norm=GradientQuantizer(quantization_bits=16).quantize_norm(
+            gradient_norm
+        ),
         shard_index=shard_index,
-        worker=worker_id.encode(),
-        model_hash=_model_hash_bytes("demo-model"),
+        dp_noise_seed=hashlib.sha256(f"chaos-{worker_id}".encode()).digest(),
+        dp_sigma=0.8,
+        proof_worker=worker_id.encode(),
     )
 
 
 def run_chaos(args: argparse.Namespace) -> dict[str, Any]:
-    os.environ.setdefault("FLCHAIN_ALLOW_LEGACY_VSS", "1")
-    os.environ.setdefault("FLCHAIN_ALLOW_PYTHON_VSS_FALLBACK", "1")
-
     import grpc
     from flchain_fl.aggregator import AggregatorGrpcServer
-    from flchain_fl.vss_prover import PublicParams, VSSConfig, VSSProver
     from flchain_fl.worker import AggregatorClient
 
     if args.dropouts < 1:
@@ -76,20 +70,12 @@ def run_chaos(args: argparse.Namespace) -> dict[str, Any]:
             for worker_id in worker_ids
         }
 
-        params = PublicParams.demo((59, 61, 67, 71))
-        prover = VSSProver(params=params, config=VSSConfig())
         expected_weighted_sum = 0
         total_samples = 0
 
         for index, worker_id in enumerate(survivors):
             shard_index = int(registrations[worker_id].assignment.shard_index)
-            bundle = prover.commit_and_prove(
-                gradient_norm=1.0 + index * 0.25,
-                shard_index=shard_index,
-                dp_noise_seed=hashlib.sha256(f"chaos-{worker_id}".encode()).digest(),
-                dp_sigma=0.8,
-                proof_context=_proof_context(worker_id, task_id, epoch, shard_index),
-            )
+            bundle = _round_bundle(worker_id, shard_index, 1.0 + index * 0.25)
             num_samples = 10 + index * 5
             clients[worker_id].submit_masked_gradient(
                 worker_id=worker_id,

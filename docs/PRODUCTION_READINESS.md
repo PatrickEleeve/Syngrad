@@ -11,8 +11,9 @@ Context: the engineering program through spec 37 delivered the full
 V2Sketch round pipeline (commit → seed → openings → propose → attest →
 finalize → settle), the four-dimension verifier
 (`da`/`participant_root`/`sketch`/`transcript_root`), DP budget
-enforcement, ceremony-bound parameters, DA layer with gzip + chunking,
-worker resilience (round-resume, aggregator failover, DP/VSS preflight),
+enforcement, ceremony-bound parameters (removed with VSS in spec 44),
+DA layer with gzip + chunking, worker resilience (round-resume, aggregator
+failover, DP/VSS preflight, also removed in spec 44),
 protocol-6 threshold unmasking and WeightInfo-backed dispatch weights. Spec 38
 adds a deterministic three-distinct-workers-per-shard assignment rule so the
 threshold path is reachable from ordinary chain assignment. The earlier
@@ -57,32 +58,13 @@ and `scripts/check_prod_spec.py` rejects production specs without a
 positive delay. The delay must stay ≥ the audit-resolution horizon.
 
 ### A3. Multi-party RSA parameter generation
-**Status: verification machinery landed; the MPC itself is external by
-design.** The trust surface is now reduced to exactly ONE fact no
-machine can check — that no party knows the factorization of N — and
-everything else is enforced:
-
-* Generators are trustless-by-derivation: g and h MUST equal the
-  canonical nothing-up-my-sleeve hash-to-QR_N derivation from N
-  (enforced in Rust `validate_with_policy` production admission, the
-  Python production load path, and `scripts/verify_ceremony.py`; a
-  substituted pair with a known discrete-log relation — which passed
-  every legacy check — is rejected). Cross-language byte-parity is
-  golden-tested on both sides.
-* The modulus is structurally screened: odd, composite (MR-64), not a
-  perfect power, no factor < 100,000, at least the declared bits.
-* `scripts/verify_ceremony.py` is the validator's one-command check:
-  binding → cryptography → policy (multi-party method required,
-  ≥ 2 distinct participants, attestation evidence for MPC methods;
-  `--allow-single-party` is the explicit dev-only escape).
-
-The N-generation MPC itself (Boneh-Franklin style) is deliberately NOT
-reimplemented in-repo — hand-rolled MPC crypto without external review
-would weaken, not strengthen, the ceremony. Production runs a vetted
-external multi-party generation and records its evidence in the
-transcript's `participants` + `attestations`, which the tooling above
-verifies and the chain binds via the spec-16 `params_id`. **Class
-Groups remain NOT required** (research upgrade).
+**Status: no longer required (spec 44, ADR 0055).** The RSA group only served
+the VSS integer commitment to a worker-chosen norm scalar. Spec 40 (ADR 0047)
+stopped verifying those proofs on chain, and spec 44 removed the commitment,
+`set_public_params`, the ceremony tooling (`scripts/verify_ceremony.py`,
+`scripts/verify_rsa_ceremony.py`, `scripts/gen_params.py`) and the
+`AllowDemoParams` genesis flag. No production trust now rests on an RSA
+modulus, so there is no ceremony to run.
 
 ### A4. FL-PoW training-correctness verification
 **2026-09-10 research correction:** the local `aeb4faa` campaign reproduced
@@ -186,6 +168,10 @@ honest bounds; in brief:
      commit at all. It changes every runtime fingerprint, so the in-flight
      cpu-v4 mnist evidence validates the audit method only; production
      policies are calibrated on the final release candidate.
+   * Removing VSS (ADR 0055, protocol 9 / spec 44) changes `worker.py`,
+     `chain_client.py`, `config.py` and the runtime source inventory, so it
+     also changes every runtime fingerprint. It lands before B4 for that
+     reason: spec 44 is the freeze line B4 calibrates.
 
 ### A5. Multi-host audit-reveal DA (LAUNCH BLOCKER)
 
@@ -485,7 +471,7 @@ that historical closure. The B-section work below needs target hardware and
 real machines; B2 now exercises the landed A5 transport as part of acceptance.
 
 ### B1. On-hardware weight benchmarks
-**2026-09-26 measurement: `submit_commitment` is NOT over-estimated.** At
+**2026-09-26 measurement (historical; VSS removed in spec 44): `submit_commitment` was NOT over-estimated.** At
 the production 2048-bit width its VSS verification (one range proof and two
 mod proofs) takes about 1.25 s in wasm32 and about 0.24 s natively. The weight
 charges 120 ms, and the default normal-class block budget is 750 ms. The
@@ -496,7 +482,8 @@ parameters. See `docs/BENCHMARKING.md` for the numbers and reproduction.
 **Resolved in spec 40 (ADR 0047).** The verified scalar has been untrusted
 telemetry since spec 39, so the runtime no longer verifies the NIZKs. It still
 decodes and claim-checks the proof fields (~1.1 ms in wasm32), and the
-submission's non-storage weight is 20 ms. A pallet test holds at least ten
+submission's non-storage weight is 20 ms. Spec 44 (ADR 0055) removed the proof
+fields altogether. A pallet test holds at least ten
 submissions inside the normal-class budget.
 
 For the other extrinsics: fl-pow and aggregation dispatch weights are
@@ -605,12 +592,10 @@ does not satisfy B2 or prove independent operators/failure domains.
 
 ## D. Explicitly NOT production-required (research / alternatives exist)
 
-* **Full-gradient-vector VSS commitments** — the architecture is
-  coherent with norm-scalar VSS: vector privacy is Layer-2 secure
-  aggregation, integrity is sketch openings + probabilistic audit.
-  Research upside only.
-* **Class Groups migration** — superseded as a requirement by A3
-  (multi-party ceremony); remains the long-term transparency upgrade.
+* **Vector commitments with zero-knowledge range proofs** — vector privacy
+  is Layer-2 secure aggregation, integrity is sketch openings + probabilistic
+  audit. A proof system over the full vector would be new design work, not a
+  revival of the removed norm-scalar VSS (ADR 0055). Research upside only.
 * **IPFS/Filecoin-specific integration** — the DA layer's
   S3-compatible object store (with retention + replica labels) is a
   production-viable transport; IPFS remains an optional backend, and

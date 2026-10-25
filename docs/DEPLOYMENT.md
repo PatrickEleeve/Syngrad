@@ -15,7 +15,7 @@ at the end of this document.
 
 > **Release status (2026-10-25): `v0.5.0` is not published yet.** The compose
 > files and setup scripts default to `v0.5.0`, the release prepared for the
-> runtime spec 43 / FL protocol 8 freeze line. Until its tag, GitHub Release and
+> runtime spec 44 / FL protocol 9 freeze line. Until its tag, GitHub Release and
 > GHCR images exist (the latest Release is `v0.3.0`, which is not a supported
 > fallback; `v0.4.0` was never published), every `docker compose ... pull`
 > below fails or hangs, and `scripts/setup.sh` exits with "release v0.5.0 is
@@ -317,12 +317,12 @@ catches exactly this.
 Then deploy the training task once (any machine, against its local node):
 
 ```bash
-python scripts/gen_params.py --out params.json          # shared VSS params
-python scripts/deploy_task.py --rpc ws://127.0.0.1:9944 --params-file params.json
+python scripts/deploy_task.py --rpc ws://127.0.0.1:9944 --num-shards 4
 ```
 
-The aggregator must serve the same params: set `FLCHAIN_PARAMS_FILE` for the
-aggregator container to a mounted copy of `params.json`.
+The aggregator must use the same shard count: set `AGGREGATOR_NUM_SHARDS`
+(default 4) for the aggregator container. Since FL protocol 9 (ADR 0055) there
+are no VSS public parameters to generate or share.
 
 ## 4. The 72-hour soak gate
 
@@ -487,7 +487,7 @@ spec's genesis patch too:
 ```bash
 python scripts/check_prod_spec.py testnet-raw.json
 # exit 0 = structurally valid production security posture. It enforces:
-#   flPow.allowInsecureDemoParams  == false (or absent → strict default)
+#   flPow.allowInsecureDemoParams  absent (retired in spec 44, ADR 0055)
 #   aggregation.allowUnattestedFinalize == false (MUST be present + false)
 #   flPow.dpBudgetLimitMilli       present and > 0
 #   flPow.defaultAuditPolicy       present with non-degenerate fields,
@@ -607,8 +607,8 @@ supported by changing only a role ARN.
 
 The digest alone is not a production environment. The private env must also
 enable both PoTT paths, pin matching worker/verifier model and batch settings,
-set all numerical thread variables, provide real signer/TLS/chain-spec and RSA
-ceremony configuration, set `FLCHAIN_CALIBRATION_MANIFEST` to the archived
+set all numerical thread variables, provide real signer/TLS/chain-spec
+configuration, set `FLCHAIN_CALIBRATION_MANIFEST` to the archived
 eligible manifest, and leave the development epsilon override unset. The gate
 re-hashes that finite JSON and requires its recorded container image to equal
 `FLCHAIN_CAL_IMAGE`; enabling either PoTT side also activates the gate, so
@@ -666,8 +666,8 @@ provide failover (leader rotates on timeout/challenge). Per aggregator host:
   url>))` reserves `MinAggregatorBond` and publishes the endpoint workers resolve
   from chain. Serve gRPC over TLS in production (`TLS_CERT_PATH`/`TLS_KEY_PATH`);
   the devnet insecure exception (`FLCHAIN_ALLOW_INSECURE_GRPC=1`) must be unset.
-- **Run the aggregator** (`docker/Dockerfile.aggregator`) with the shared VSS
-  params (`FLCHAIN_PARAMS_FILE`), the round-deadline env, and its signer.
+- **Run the aggregator** (`docker/Dockerfile.aggregator`) with the task's shard
+  count (`AGGREGATOR_NUM_SHARDS`), the round-deadline env, and its signer.
 - **S6b exclusion is fail-closed.** With `FLCHAIN_DEPLOYMENT_MODE=production`
   the aggregator always removes chain-flagged workers from the fold and
   refuses to start if `AGGREGATOR_ENFORCE_EXCLUSION` is set to anything other
@@ -699,9 +699,8 @@ provide failover (leader rotates on timeout/challenge). Per aggregator host:
 | `FLCHAIN_TELEMETRY_URL` / `FLCHAIN_TELEMETRY_VERBOSITY` | chain spec / node | telemetry submit endpoint + verbosity 0..=9 |
 | `FLCHAIN_CAL_IMAGE` / `FLCHAIN_CALIBRATION_MANIFEST` | worker + verifier + leader + operator | immutable digest-qualified calibrated image and absolute eligible-manifest path |
 | `FLCHAIN_UID` / `FLCHAIN_GID` | image build | on native Linux, map only `FLCHAIN_UID` to the owner of mode-0600 binds when needed; keep service GID 10001 and never copy macOS GID 20 into the Linux image |
-| `USE_RUST_VSS=1` / `RSA_SETUP_TRANSCRIPT_PATH` | worker + aggregator | production Rust proof backend and absolute validated ceremony-transcript path |
-| `FLCHAIN_PARAMS_FILE` | aggregator/worker | in-container VSS public-parameter path (`scripts/gen_params.py`) |
-| `FLCHAIN_PARAMS_HOST_PATH` | aggregator production overlay | absolute host path mounted as the non-demo public-parameters JSON |
+| `AGGREGATOR_NUM_SHARDS` | aggregator | shard count of the task the aggregator serves (default 4); must match the on-chain task |
+| ~~`USE_RUST_VSS`, `RSA_SETUP_TRANSCRIPT_PATH`, `RSA_PARAMS_ID`, `FLCHAIN_PARAMS_FILE`, `FLCHAIN_PARAMS_HOST_PATH`~~ | — | retired with VSS in FL protocol 9 (ADR 0055); the production gate names any that remain |
 | `FLCHAIN_AGGREGATOR_TLS_CERT_HOST_PATH`, `FLCHAIN_AGGREGATOR_TLS_KEY_HOST_PATH` | aggregator production overlay | absolute server certificate/key paths; the certificate SAN must match the service DNS name, and the key never goes to worker-only hosts |
 | `FLCHAIN_AGGREGATOR_CA_CERT_HOST_PATH` | worker + leader production overlays | absolute CA path used to verify aggregator TLS |
 | `AGGREGATOR_URL` / `LEADER_AGGREGATOR_URL` | worker / leader | TLS endpoint (base-stack service DNS is `aggregator:8080`) |

@@ -23,18 +23,6 @@ try:
 except ImportError:  # pragma: no cover - exercised when the wheel is not installed
     _rust_privacy = None
 
-from ._encoding import (
-    bytes_to_int as _bytes_to_int,
-)
-from ._encoding import (
-    int_to_bytes as _int_to_bytes,
-)
-from ._encoding import (
-    mapping_get as _mapping_get,
-)
-from ._encoding import (
-    model_hash_bytes as _model_hash_bytes,
-)
 from .audit_reveal_state import (
     DISCLOSURE_BASE_AUDITS_FIELD,
     DISCLOSURE_BASE_RECORDS_FIELD,
@@ -56,12 +44,12 @@ from .chain_client import (
     InMemoryChainClient,
     SubstrateRPCClient,
     _account_identity_bytes,
-    _params_id_from_public_params,
+    default_task_params_id,
 )
 from .config import FLConfig, normalize_deployment_mode
 from .data_loader import TorchDataLoader
-from .dp import DifferentialPrivacy, RDPAccountant, derive_dp_noise_seed
-from .gradient_quantizer import quantize_vector
+from .dp import DifferentialPrivacy, DpPolicy, RDPAccountant, derive_dp_noise_seed
+from .gradient_quantizer import GradientQuantizer, quantize_vector
 from .model_vector import flatten_state
 from .payload_manifest import PAYLOAD_PROTOCOL_VERSION, build_payload_manifest
 from .prepared_payload import (
@@ -97,17 +85,8 @@ from .threshold_unmask import (
     iter_self_mask_stream_batches,
     minimum_release_survivors,
 )
+from .round_commitment import CommitmentBundle, build_commitment_bundle
 from .trainer import LocalTrainer, TrainerConfig
-from .vss_prover import (
-    CommitmentBundle,
-    DpPolicy,
-    ModProof,
-    ProofContext,
-    PublicParams,
-    RangeProof,
-    VSSConfig,
-    VSSProver,
-)
 
 try:
     import grpc
@@ -3294,12 +3273,15 @@ class FLWorker:
             sample_rate=config.privacy.dp_sampling_rate,
             clip_norm=config.privacy.max_gradient_norm,
         )
-        self.params = PublicParams.demo(config.privacy.crt_primes)
-        # Spec 16 distinguishes the legacy group-only parameter hash from the
-        # authoritative ceremony-bound id stored with the task.  V2
-        # commitments must carry the latter.
-        self.params_id = _params_id_from_public_params(self.params)
-        self._check_dp_vss_coherence()
+        # The task's shard count; task-registry still carries one legacy
+        # CRT prime per shard.
+        self.num_shards = len(config.privacy.crt_primes)
+        # V2 commitments carry the task's `SketchConfig::params_id`. Until the
+        # chain value is read at startup, use the default the task creator
+        # derives when it supplies none (spec 44, ADR 0055).
+        self.params_id = default_task_params_id(
+            config.chain.task_id, config.chain.model_hash
+        )
         self._vrf_seed_file = os.getenv("FLCHAIN_VRF_SEED_FILE") or None
         if deployment_mode == "production" and not self._vrf_seed_file:
             raise RuntimeError(
@@ -3318,12 +3300,22 @@ class FLWorker:
             task_id=config.chain.task_id,
             model_hash=config.chain.model_hash,
             crt_primes=config.privacy.crt_primes,
-            threshold=self.params.threshold,
             min_train_steps=max(50, config.worker.local_steps),
             worker_id=config.worker.worker_id,
             vrf_public_key=vrf_pub,
         )
-        self.prover = self._build_prover()
+        if hasattr(self.chain_client, "get_task_params_id"):
+            chain_params_id = self.chain_client.get_task_params_id(
+                config.chain.task_id
+            )
+            if chain_params_id is not None:
+                self.set_params_id(chain_params_id)
+        # Keep the quantizer's clip in lockstep with the DP policy clip, so
+        # the published privatized norm never exceeds MAX_GRADIENT_NORM.
+        self.quantizer = GradientQuantizer(
+            quantization_bits=config.privacy.quantization_bits,
+            max_gradient_norm=config.privacy.max_gradient_norm,
+        )
         # (worker, task_id, epoch, shard_index) -> DP audit reveal material.
         # This MUST survive the delay between commitment inclusion and audit
         # selection.  A worker restart during that window must not turn an
@@ -3826,24 +3818,6 @@ class FLWorker:
             )
         )
         return self.pott_session
-
-    def _build_prover(self) -> VSSProver:
-        return VSSProver(
-            params=self.params,
-            config=VSSConfig(
-                quantization_bits=self.config.privacy.quantization_bits,
-                crt_primes=self.params.crt_primes,
-                use_rust_backend=self.config.privacy.use_rust_vss,
-                # Keep the quantizer's clip in lockstep with the DP policy
-                # clip. Dropping this (the old behaviour) left the quantizer
-                # at its 10.0 dataclass default, so MAX_GRADIENT_NORM never
-                # reached the VSS range check and the committed privatized
-                # norm could overflow the group range no matter how tightly
-                # the operator clipped (found live by the three-daemon
-                # smoke: per-epoch-deterministic overflow coin flips).
-                max_gradient_norm=self.config.privacy.max_gradient_norm,
-            ),
-        )
 
     def consume_audit_reveal(
         self,
@@ -4520,7 +4494,7 @@ class FLWorker:
             quantized_values=v2_update["quantized_values"],
             salts=v2_update["salts"],
             clip_scale=clip_scale,
-            num_shards=len(self.params.crt_primes),
+            num_shards=self.num_shards,
         )
 
     def _pott_audit_reveal(self, epoch: int, shard_index: int) -> dict[str, Any] | None:
@@ -4584,59 +4558,17 @@ class FLWorker:
             )
             return None
 
-    def update_public_params(
-        self,
-        params: PublicParams,
-        *,
-        params_id: bytes | str | None = None,
-    ) -> None:
-        self.params = params
-        if params_id is None:
-            self.params_id = _params_id_from_public_params(params)
-        elif isinstance(params_id, str):
+    def set_params_id(self, params_id: bytes | str) -> None:
+        """Adopt the task's ``SketchConfig::params_id`` for V2 commitments."""
+        if isinstance(params_id, str):
             value = params_id[2:] if params_id.startswith("0x") else params_id
-            self.params_id = bytes.fromhex(value)
-        else:
-            self.params_id = bytes(params_id)
-        if len(self.params_id) != 32:
+            params_id = bytes.fromhex(value)
+        params_id = bytes(params_id)
+        if len(params_id) != 32:
             raise ValueError("params_id must be exactly 32 bytes")
-        self._check_dp_vss_coherence()
-        self.prover = self._build_prover()
-
-    def _check_dp_vss_coherence(self) -> None:
-        """Preflight the (clip, quantization, group-range) triangle.
-
-        The committed value is ``min(clip(privatized_norm), C) * 2^bits``
-        against the group's reconstruction bound ``p_min``. When
-        ``C * 2^bits >= p_min`` a DP noise draw — deterministic per
-        (worker, task, epoch) — can push the commit past the range, and
-        every retry of that epoch fails identically while burning DP
-        budget (found live by the three-daemon smoke). Production refuses
-        to start on an incoherent configuration; dev warns loudly with the
-        exact numbers so the operator can size C or the group."""
-        bits = int(self.config.privacy.quantization_bits)
-        clip = float(self.config.privacy.max_gradient_norm)
-        ceiling = int(round(clip * (1 << bits)))
-        p_min = int(self.params.p_min)
-        if ceiling < p_min:
-            return
-        detail = {
-            "event": "dp_vss_range_incoherent",
-            "max_gradient_norm": clip,
-            "quantization_bits": bits,
-            "quantizer_ceiling": ceiling,
-            "p_min": p_min,
-            "max_safe_clip": (p_min - 1) / (1 << bits),
-        }
-        if self._deployment_mode == "production":
-            raise RuntimeError(
-                "DP/VSS range incoherent: MAX_GRADIENT_NORM * 2^quantization_bits "
-                f"= {ceiling} >= p_min {p_min}; noisy norm commits can overflow "
-                "the group range deterministically per epoch. Lower "
-                f"MAX_GRADIENT_NORM below {detail['max_safe_clip']:.6f} or use a "
-                "larger parameter group."
-            )
-        print(json.dumps(detail), flush=True)
+        if not any(params_id):
+            raise ValueError("params_id must be non-zero")
+        self.params_id = params_id
 
     def _project_privacy_spend(self, num_steps: int) -> float:
         """Fail before local preparation when a round cannot fit the budget."""
@@ -4752,8 +4684,8 @@ class FLWorker:
         transcript_meta: dict[str, Any] | None = None,
     ) -> WorkerResult:
         _require_uint(shard_index, bits=16, name="shard_index")
-        if shard_index >= len(self.params.crt_primes):
-            raise ValueError("shard_index is outside the configured CRT shard set")
+        if shard_index >= self.num_shards:
+            raise ValueError("shard_index is outside the task shard set")
         _require_uint(epoch, bits=32, name="epoch")
         _require_uint(num_samples, bits=32, name="num_samples", positive=True)
         raw_num_steps = (
@@ -4809,23 +4741,18 @@ class FLWorker:
         # Retain the DP audit material so this worker can answer a
         # probabilistic audit for this commitment (see flchain_fl.settlement).
         clipped_norm = max(0.0, min(gradient_norm, self.dp.max_gradient_norm))
-        proof_context = ProofContext(
-            task_id=self.config.chain.task_id,
-            epoch=epoch,
-            shard_index=shard_index,
-            worker=self.chain_client.proof_worker_bytes(self.config.worker.worker_id),
-            model_hash=_model_hash_bytes(self.config.chain.model_hash),
-        )
-        # Proving and all numeric/wire conversion stay before durable state or
-        # privacy spend. A deterministic proof/configuration failure must not
-        # consume a logical round that was never submitted.
-        bundle = self.prover.commit_and_prove(
-            gradient_norm=privatized_norm,
+        # All numeric/wire conversion stays before durable state or privacy
+        # spend. A deterministic configuration failure must not consume a
+        # logical round that was never submitted.
+        bundle = build_commitment_bundle(
+            quantized_norm=self.quantizer.quantize_norm(privatized_norm),
             shard_index=shard_index,
             dp_noise_seed=dp_seed,
             dp_sigma=self.config.privacy.dp_sigma,
-            proof_context=proof_context,
             dp_policy=self.dp_policy,
+            proof_worker=self.chain_client.proof_worker_bytes(
+                self.config.worker.worker_id
+            ),
         )
         if v2_update is not None:
             # The exact masked bytes must survive any crash after the chain
@@ -4870,7 +4797,6 @@ class FLWorker:
             "quantized_norm": bundle.quantized_norm,
             "num_samples": num_samples,
             "num_steps": effective_num_steps,
-            "commitment": bundle.commitment,
             "bundle": bundle,
             "dp_noise_commitment": bundle.dp_noise_commitment,
             "dp_sigma_quantized": bundle.dp_sigma_quantized,
@@ -4884,8 +4810,8 @@ class FLWorker:
         if v2_update is not None:
             # Seal the complete aggregator-side result while every byte is
             # still local. A crash after entering submit_commitment can then
-            # recover this exact proof/vector instead of parking forever with
-            # only chunks and no CommitmentBundle.
+            # recover this exact commitment/vector instead of parking forever
+            # with only chunks and no CommitmentBundle.
             self._seal_prepared_v2_replay(
                 v2_update,
                 epoch=int(epoch),
@@ -4969,8 +4895,8 @@ class FLWorker:
         pott_clip_scale: float | None = None,
     ) -> WorkerResult:
         _require_uint(shard_index, bits=16, name="shard_index")
-        if shard_index >= len(self.params.crt_primes):
-            raise ValueError("shard_index is outside the configured CRT shard set")
+        if shard_index >= self.num_shards:
+            raise ValueError("shard_index is outside the task shard set")
         _require_uint(epoch, bits=32, name="epoch")
         _require_uint(num_samples, bits=32, name="num_samples", positive=True)
         effective_num_steps = _require_uint(
@@ -5127,8 +5053,8 @@ class FLWorker:
         epoch: int,
     ) -> WorkerResult:
         _require_uint(shard_index, bits=16, name="shard_index")
-        if shard_index >= len(self.params.crt_primes):
-            raise ValueError("shard_index is outside the configured CRT shard set")
+        if shard_index >= self.num_shards:
+            raise ValueError("shard_index is outside the task shard set")
         _require_uint(epoch, bits=32, name="epoch")
         planned_steps = _require_uint(
             self.config.worker.local_steps,
@@ -5275,8 +5201,8 @@ class FLWorker:
           window size ``ceil(len/num_shards)``, zero-padded last shard).
         """
         _require_uint(shard_index, bits=16, name="shard_index")
-        if shard_index >= len(self.params.crt_primes):
-            raise ValueError("shard_index is outside the configured CRT shard set")
+        if shard_index >= self.num_shards:
+            raise ValueError("shard_index is outside the task shard set")
         _require_uint(epoch, bits=32, name="epoch")
         planned_steps = _require_uint(
             self.config.worker.local_steps,
@@ -5302,7 +5228,7 @@ class FLWorker:
             after, _ = flatten_state(trainer.model.state_dict())
         delta = [a - b for a, b in zip(after, before, strict=True)]
         _require_finite_vector(delta, name="model delta")
-        num_shards = len(self.params.crt_primes)
+        num_shards = self.num_shards
         if _env_flag("FLCHAIN_SHARD_RANGES") and num_shards > 1:
             from .model_sharding import shard_slice
 
@@ -5586,93 +5512,15 @@ def _sign_vrf(
     }
 
 
-def _proto_integer(value: bytes) -> int:
-    raw = bytes(value)
-    return _bytes_to_int(raw) if raw else 0
-
-
-def _square_proof_from_proto(proof: Any) -> dict[str, int]:
-    return {
-        "root_commitment": _proto_integer(proof.root_commitment),
-        "t_root": _proto_integer(proof.t_root),
-        "t_consistency": _proto_integer(proof.t_consistency),
-        "z_w": _proto_integer(proof.z_w),
-        "z_r": _proto_integer(proof.z_r),
-    }
-
-
-def _auxiliary_from_proto(commitment: Any) -> dict[str, Any]:
-    return {
-        "value": _proto_integer(commitment.value),
-        "invert_blinding": bool(commitment.invert_blinding),
-        "square_proof": _square_proof_from_proto(commitment.square_proof),
-    }
-
-
-def _mod_proof_from_proto(proof: Any) -> ModProof:
-    return ModProof(
-        claimed_value=int(proof.claimed_value),
-        shard_prime=int(proof.shard_prime),
-        shard_residue=int(proof.shard_residue),
-        commitment_t=_proto_integer(proof.commitment_t),
-        response_zk=_proto_integer(proof.response_zk),
-        response_zr=_proto_integer(proof.response_zr),
-    )
-
-
 def _bundle_from_proto_commitment(commitment: Any) -> CommitmentBundle:
-    """Rebuild the transport-relevant bundle from its exact protobuf.
+    """Rebuild the transport-relevant bundle from its exact protobuf."""
 
-    Randomness and the Rust-only convenience ``vss_bundle`` are intentionally
-    absent from the public wire commitment and are not needed for an
-    aggregator replay. Every proof element that the aggregator verifies is
-    retained in the protobuf and reconstructed here.
-    """
-
-    quantized_norm = int(commitment.gradient_norm_quantized)
-    range_kind = commitment.range_proof.WhichOneof("proof")
-    if range_kind == "legacy":
-        proof = commitment.range_proof.legacy
-        range_proof: RangeProof | dict[str, Any] = RangeProof(
-            claimed_value=int(proof.claimed_value),
-            commitment_t=_proto_integer(proof.commitment_t),
-            response_z=_proto_integer(proof.response_z),
-        )
-    elif range_kind == "boudot":
-        proof = commitment.range_proof.boudot
-        range_proof = {
-            "claimed_value": int(proof.claimed_value),
-            "lower": [_auxiliary_from_proto(item) for item in proof.lower],
-            "upper": [_auxiliary_from_proto(item) for item in proof.upper],
-        }
-    else:
-        raise ValueError("commitment range proof is missing")
-    public_mod = (
-        _mod_proof_from_proto(commitment.public_mod_proof)
-        if commitment.HasField("public_mod_proof")
-        else None
-    )
-    if not commitment.HasField("mod_proof"):
-        raise ValueError("commitment mod proof is missing")
-    context = ProofContext(
-        task_id=int(commitment.task_id),
-        epoch=int(commitment.epoch),
-        shard_index=int(commitment.shard_index),
-        worker=bytes(commitment.proof_worker),
-        model_hash=_model_hash_bytes(commitment.model_hash),
-    )
     return CommitmentBundle(
-        quantized_norm=quantized_norm,
-        commitment=_proto_integer(commitment.gradient_commitment.value),
-        randomness=0,
-        range_proof=range_proof,
-        public_mod_proof=public_mod,
-        mod_proof=_mod_proof_from_proto(commitment.mod_proof),
+        quantized_norm=int(commitment.gradient_norm_quantized),
         dp_noise_commitment=bytes(commitment.dp_noise_commitment).hex(),
         shard_index=int(commitment.shard_index),
         dp_sigma_quantized=int(commitment.dp_sigma_quantized),
-        backend="recovered-protobuf",
-        proof_context=context,
+        proof_worker=bytes(commitment.proof_worker),
     )
 
 
@@ -5768,11 +5616,6 @@ def _validate_recovered_chain_commitment(
             int(commitment.vector_meta.chunk_count),
         ),
     }
-    norm = record.get("gradient_norm_quantized", record.get("quantized_norm"))
-    expected_scalars["gradient_norm_quantized"] = (
-        norm,
-        int(commitment.gradient_norm_quantized),
-    )
     for name, (actual, expected) in expected_scalars.items():
         if actual is None or int(actual) != int(expected):
             raise ValueError(f"finalized {name} does not match prepared replay")
@@ -5780,11 +5623,6 @@ def _validate_recovered_chain_commitment(
         commitment.protocol_version
     ):
         raise ValueError("finalized protocol_version does not match prepared replay")
-    if "gradient_commitment" in record:
-        if _chain_field_bytes(record["gradient_commitment"]) != bytes(
-            commitment.gradient_commitment.value
-        ):
-            raise ValueError("finalized VSS commitment does not match replay")
 
 
 def _aggregator_commitment_for_submit(
@@ -5861,21 +5699,13 @@ def _bundle_to_proto_commitment(
         task_id=task_id,
         shard_index=shard_index,
         epoch=epoch,
-        gradient_commitment=flchain_pb2.IntegerCommitment(
-            value=_int_to_bytes(bundle.commitment)
-        ),
-        range_proof=_serialize_range_proof(bundle.range_proof, bundle.quantized_norm),
-        public_mod_proof=_serialize_mod_proof(
-            bundle.public_mod_proof, bundle.quantized_norm
-        ),
-        mod_proof=_serialize_mod_proof(bundle.mod_proof, bundle.quantized_norm),
         gradient_norm_quantized=bundle.quantized_norm,
         num_samples=num_samples,
         num_steps=num_steps,
         dp_noise_commitment=bytes.fromhex(bundle.dp_noise_commitment),
         vrf_output=flchain_pb2.VrfOutputData(output=b"\x00" * 32, proof=b""),
         model_hash=model_hash,
-        proof_worker=bundle.proof_context.worker if bundle.proof_context else b"",
+        proof_worker=bundle.proof_worker,
         verification_profile=(
             flchain_pb2.VERIFICATION_PROFILE_V2_SKETCH
             if metadata.get("verification_profile") == "V2Sketch"
@@ -6320,86 +6150,6 @@ def _verify_threshold_chain_signature(
         )
     except (ImportError, TypeError, ValueError):
         return False
-
-
-def _proto_int(value: Any) -> int:
-    if isinstance(value, int):
-        return value
-    if isinstance(value, (bytes, bytearray, memoryview)):
-        return _bytes_to_int(value)
-    raise TypeError(f"Unsupported integer payload type: {type(value)!r}")
-
-
-def _proto_bytes(value: Any) -> bytes:
-    if isinstance(value, int):
-        return _int_to_bytes(value)
-    if isinstance(value, (bytes, bytearray, memoryview)):
-        return bytes(value)
-    raise TypeError(f"Unsupported byte payload type: {type(value)!r}")
-
-
-def _serialize_square_proof(square_proof: Any):
-    return flchain_pb2.SquareProof(
-        root_commitment=_proto_bytes(_mapping_get(square_proof, "root_commitment")),
-        t_root=_proto_bytes(_mapping_get(square_proof, "t_root")),
-        t_consistency=_proto_bytes(_mapping_get(square_proof, "t_consistency")),
-        z_w=_proto_bytes(_mapping_get(square_proof, "z_w")),
-        z_r=_proto_bytes(_mapping_get(square_proof, "z_r")),
-    )
-
-
-def _serialize_auxiliary_commitment(auxiliary_commitment: Any):
-    return flchain_pb2.AuxiliaryCommitment(
-        value=_proto_bytes(_mapping_get(auxiliary_commitment, "value")),
-        invert_blinding=bool(_mapping_get(auxiliary_commitment, "invert_blinding")),
-        square_proof=_serialize_square_proof(
-            _mapping_get(auxiliary_commitment, "square_proof")
-        ),
-    )
-
-
-def _serialize_range_proof(range_proof: Any, quantized_norm: int):
-    if hasattr(range_proof, "commitment_t"):
-        return flchain_pb2.RangeProof(
-            legacy=flchain_pb2.LegacyRangeProof(
-                claimed_value=_proto_int(_mapping_get(range_proof, "claimed_value")),
-                commitment_t=_proto_bytes(_mapping_get(range_proof, "commitment_t")),
-                response_z=_proto_bytes(_mapping_get(range_proof, "response_z")),
-            )
-        )
-
-    claimed_value = _proto_int(_mapping_get(range_proof, "claimed_value"))
-    if claimed_value != quantized_norm:
-        raise ValueError("range proof claimed_value does not match quantized norm")
-
-    return flchain_pb2.RangeProof(
-        boudot=flchain_pb2.BoudotRangeProof(
-            claimed_value=claimed_value,
-            lower=[
-                _serialize_auxiliary_commitment(commitment)
-                for commitment in _mapping_get(range_proof, "lower")
-            ],
-            upper=[
-                _serialize_auxiliary_commitment(commitment)
-                for commitment in _mapping_get(range_proof, "upper")
-            ],
-        )
-    )
-
-
-def _serialize_mod_proof(mod_proof: Any, quantized_norm: int):
-    claimed_value = _proto_int(_mapping_get(mod_proof, "claimed_value"))
-    if claimed_value != quantized_norm:
-        raise ValueError("mod proof claimed_value does not match quantized norm")
-
-    return flchain_pb2.ModProof(
-        claimed_value=claimed_value,
-        shard_prime=_proto_int(_mapping_get(mod_proof, "shard_prime")),
-        shard_residue=_proto_int(_mapping_get(mod_proof, "shard_residue")),
-        commitment_t=_proto_bytes(_mapping_get(mod_proof, "commitment_t")),
-        response_zk=_proto_bytes(_mapping_get(mod_proof, "response_zk")),
-        response_zr=_proto_bytes(_mapping_get(mod_proof, "response_zr")),
-    )
 
 
 def _normalize_grpc_target(target: str) -> str:
@@ -6866,45 +6616,6 @@ def _is_dh_cohort_stale_error(exc: BaseException) -> bool:
             "cohort changed",
         )
     )
-
-
-def _public_params_from_proto(proto_params) -> PublicParams:
-    crt_primes = tuple(int(prime) for prime in proto_params.crt_primes)
-    threshold = (
-        int(proto_params.threshold) if proto_params.threshold else len(crt_primes)
-    )
-    # p_min travels as big-endian bytes on the wire (the product of T CRT
-    # primes overflows uint64); tolerate int for older peers/tests.
-    raw_p_min = proto_params.p_min
-    if isinstance(raw_p_min, (bytes, bytearray)):
-        p_min = int.from_bytes(raw_p_min, "big") if raw_p_min else 0
-    else:
-        p_min = int(raw_p_min or 0)
-    if p_min == 0:
-        p_min = 1
-        for prime in sorted(crt_primes)[:threshold]:
-            p_min *= prime
-
-    params = PublicParams(
-        rsa_modulus=_bytes_to_int(proto_params.rsa_modulus),
-        generator_g=_bytes_to_int(proto_params.generator_g),
-        generator_h=_bytes_to_int(proto_params.generator_h),
-        lift_prime=int(proto_params.lift_prime),
-        crt_primes=crt_primes,
-        p_min=p_min,
-        threshold=threshold,
-        randomness_bound_l=int(proto_params.randomness_bound_l or 1),
-    )
-    # Defense in depth: the aggregator is only semi-honest, so validate the VSS
-    # public params it hands us before trusting them (production mode rejects the
-    # small demo group). The chain independently re-validates at submission, but
-    # this fails fast rather than wasting a training round on degenerate params.
-    allow_insecure_demo = (
-        normalize_deployment_mode(os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local"))
-        != "production"
-    )
-    params.validate(allow_insecure_demo=allow_insecure_demo)
-    return params
 
 
 def build_demo_trainer(
@@ -7380,7 +7091,7 @@ def _apply_authoritative_sketch_config(
         name="task sketch min_worker_stake",
         positive=True,
     )
-    config.verification.rsa_params_id = params_id.hex()
+    config.verification.params_id = params_id.hex()
     config.verification.validate()
 
 
@@ -7542,10 +7253,7 @@ def main() -> int:
         config.chain.task_id = 0
     config.chain.task_id = int(os.getenv("TASK_ID", str(config.chain.task_id)))
     config.chain.model_hash = os.getenv("MODEL_HASH", config.chain.model_hash)
-    config.privacy.use_rust_vss = os.getenv("USE_RUST_VSS", "0") == "1"
     _apply_privacy_env(config)
-    if chain_backend == "substrate":
-        config.privacy.use_rust_vss = True
     config.worker.worker_id = os.getenv("WORKER_ID", config.worker.worker_id)
     config.worker.local_steps = int(
         os.getenv("LOCAL_STEPS", str(config.worker.local_steps))
@@ -7599,30 +7307,16 @@ def main() -> int:
         deployment_mode=deployment_mode,
     )
 
-    # Prefer the on-chain public parameters when available so the worker proves
-    # against exactly what validators verify. Falls back to whatever the worker
-    # bootstrapped (Register-response params are cross-checked below).
-    if hasattr(chain_client, "get_public_params"):
+    # V2 commitments carry the task's on-chain `SketchConfig::params_id`.
+    if hasattr(chain_client, "get_task_params_id"):
         try:
-            chain_params = chain_client.get_public_params(config.chain.task_id)
+            chain_params_id = chain_client.get_task_params_id(config.chain.task_id)
         except Exception as exc:
             if deployment_mode == "production":
-                raise RuntimeError(
-                    "could not read authoritative task public parameters"
-                ) from exc
-            chain_params = None
-        if chain_params is not None:
-            chain_params.validate(allow_insecure_demo=(deployment_mode != "production"))
+                raise RuntimeError("could not read the task params_id") from exc
             chain_params_id = None
-            if hasattr(chain_client, "get_task_params_id"):
-                chain_params_id = chain_client.get_task_params_id(config.chain.task_id)
-            if deployment_mode == "production" and chain_params_id is None:
-                raise RuntimeError(
-                    "production task is missing ceremony-bound params_id"
-                )
-            worker.update_public_params(chain_params, params_id=chain_params_id)
-        elif deployment_mode == "production":
-            raise RuntimeError("production task public parameters are not configured")
+        if chain_params_id is not None:
+            worker.set_params_id(chain_params_id)
     # Submit with the profile the on-chain task actually requires. Runtimes with
     # AllowV1Tasks=false only accept V2Sketch tasks, and fl-pow rejects any
     # commitment whose profile differs from the task's. Substrate clients read
@@ -7661,7 +7355,7 @@ def main() -> int:
         _validate_v2_model_shape(
             trainer,
             sketch_dim=config.verification.sketch_dim,
-            num_shards=len(worker.params.crt_primes),
+            num_shards=worker.num_shards,
             shard_ranges=_env_flag("FLCHAIN_SHARD_RANGES"),
             model_name=model_name,
         )
@@ -8250,22 +7944,6 @@ def main() -> int:
                         continue
                     raise
                 peer_worker_ids = list(registration.peer_worker_ids)
-                if registration.public_params.crt_primes:
-                    reg_params = _public_params_from_proto(registration.public_params)
-                    # Cross-check against the chain-derived params: a mismatch
-                    # means the aggregator and chain disagree on the group, which
-                    # would make every proof fail on-chain. Fail fast instead.
-                    if reg_params.params_id() != worker.params.params_id():
-                        raise RuntimeError(
-                            "aggregator public params do not match chain params "
-                            f"(params_id {reg_params.params_id().hex()} != "
-                            f"{worker.params.params_id().hex()})"
-                        )
-                    # The Register response proves the aggregator serves the
-                    # same group payload; it does not carry the spec-16
-                    # ceremony binding. Preserve the authoritative id fetched
-                    # from the chain when replacing the local params object.
-                    worker.update_public_params(reg_params, params_id=worker.params_id)
                 if (
                     aggregator_client.secure_agg_protocol == "dh"
                     and not aggregator_client.threshold_unmask_enabled

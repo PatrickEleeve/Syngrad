@@ -1,5 +1,10 @@
 # Aggregator Decentralization — Design Document (M2 → M3)
 
+> **Spec 44 / FL protocol 9 (ADR 0055):** VSS was removed from the production
+> profile. References below to VSS commitments, NIZKs, CRT-prime shard binding,
+> RSA setup or `rsa_params_id` describe spec 43 and earlier. `params_id` is now
+> an opaque task tag, and CRT primes only fix the shard count.
+
 Status (spec_version 13, M4): **Phases A, B and C implemented**; Phase D
 (shard committees) remains open for M6.
 

@@ -1109,10 +1109,10 @@ pub mod pallet {
             );
             // LOW-14: a zero-step task trains nothing; refuse it.
             ensure!(params.min_train_steps > 0, Error::<T>::InvalidMinTrainSteps);
-            // MED-7: CRT primes must be pairwise distinct and prime. A composite
-            // CRT prime would later be rejected by set_public_params, stranding
-            // the task, so reject it while creation can still be aborted
-            // without escrowing a reward budget.
+            // MED-7: CRT primes must be pairwise distinct and prime. Since spec
+            // 44 (ADR 0055) nothing consumes them beyond the shard count, but
+            // the admission rule is kept so the legacy field stays well formed
+            // and the Tasks layout is unchanged.
             ensure!(
                 params.crt_primes.iter().all(|p| super::is_prime_u64(*p))
                     && params.crt_primes.iter().enumerate().all(|(i, p)| params

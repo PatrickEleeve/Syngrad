@@ -290,16 +290,14 @@ class DHMaskingProtocol:
         coordinate index so chunk boundaries do not shift masks). The masked
         vectors from all participants sum coordinate-wise to the plaintext sum.
 
-        The Rust backend is required (``USE_RUST_VSS=1`` / the production path);
-        there is no pure-Python vector-mask fallback, to avoid a second
+        The Rust backend is required on the production path; there is no pure-Python vector-mask fallback, to avoid a second
         implementation silently diverging in its byte layout.
         """
         if _rust_privacy is None or not hasattr(_rust_privacy, "mask_vector"):
             raise ImportError(
                 "vector secure aggregation requires the flchain_privacy Rust "
                 "backend (mask_vector). Install the verified v0.4.0 wheel with "
-                "scripts/setup.sh (or scripts/setup.ps1 on Windows) and set "
-                "USE_RUST_VSS=1; only developers building from source should "
+                "scripts/setup.sh (or scripts/setup.ps1 on Windows); only developers building from source should "
                 "set FLCHAIN_BUILD_FROM_SOURCE=1 before setup"
             )
         return [

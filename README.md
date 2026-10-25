@@ -6,13 +6,19 @@ FL-PoW path checks contribution commitments, schedules sampled audits, and gates
 rewards without participating in fork choice or block finality. These controls
 do not prove every claimed training step or the provenance of every update.
 
-**Cryptographic foundation**: Verifiable Secret Sharing over rings with Integer Commitments in RSA groups (QR_N), adapted from *"A Proof System for Rings"* (Chen, Guo, Liu — NYU Shanghai, 2025).
+**Cryptographic foundation**: salted Merkle commitments to the quantized update
+vector, sr25519 VRF audit selection, pairwise-masked secure aggregation
+(Bonawitz) with threshold dropout recovery, and sampled Proof-of-Training-
+Transcript re-execution. Since FL protocol 9 / runtime spec 44 commitments carry
+no VSS integer commitment or range proof
+([ADR 0055](docs/adr/0055-vss-in-the-production-profile.md)): it bound only a
+worker-chosen scalar and nothing in production verified it after spec 40.
 
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
 | Capability | Value |
 |---|---:|
-| Runtime `spec_version` | `43` |
-| FL protocol version | `8` |
+| Runtime `spec_version` | `44` |
+| FL protocol version | `9` |
 | Consensus | `aura, grandpa` |
 | Validator source | `dpos-session` |
 | Audit probability (bps) | `2500` |
@@ -56,20 +62,21 @@ do not prove every claimed training step or the provenance of every update.
 | Protobuf package | `flchain.v1` |
 | Protobuf `protocol_version` fields | `18` |
 | Protobuf `protocol_version` read defaults | `0` |
-| Python min supported runtime spec | `43` |
+| Python min supported runtime spec | `44` |
 | PoTT required in production | `True` |
 | Payload root required in production | `True` |
 | Default audit policy configured in production | `True` |
 | Unattested finalize allowed in production | `False` |
 | Per-shard aggregation rounds | `True` |
-| Production insecure demo RSA params | `False` |
+| VSS in commitments | `False` |
 | Production unpriced tasks | `False` |
 
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:END -->
 
 The table above is generated from `protocol/current-capabilities.json` and
 describes this unreleased source tree. The release being prepared is `v0.5.0`,
-cut from the runtime spec 43 / FL protocol 8 freeze line (PoTT v4, ADR 0052).
+cut from the runtime spec 44 / FL protocol 9 freeze line (VSS removed,
+ADR 0055; PoTT v4 from ADR 0052 unchanged).
 
 > **Release status (2026-10-25): `v0.5.0` is not published yet.** The setup
 > scripts and Compose files in this checkout default to `v0.5.0`, but its tag,
@@ -85,13 +92,13 @@ cut from the runtime spec 43 / FL protocol 8 freeze line (PoTT v4, ADR 0052).
 ## Project Status
 
 Python FL services are runnable end-to-end: the worker executes a real local
-training loop, the aggregator exposes a gRPC server, and the Rust VSS backend
-submits commitments over gRPC. The PyO3 bindings are designed to ship as a
+training loop, the aggregator exposes a gRPC server, and the worker submits
+commitments over gRPC. The PyO3 bindings are designed to ship as a
 manifest-verified wheel built by release CI (not yet published for `v0.5.0`;
 see the release status above); until then `maturin` builds them from source. The
 Substrate client is validated end-to-end against a live dev node: worker
 registration, sudo task/bootstrap calls, task deployment, multi-round worker
-execution, and Rust VSS commitment submission all work against the running
+execution, and commitment submission all work against the running
 chain. The dev chain now seeds DPoS delegates at genesis and auto-produces
 blocks from delegate slots, while the Python client waits for inclusion on new
 heads instead of forcing `engine_createBlock` in the default script path. A
@@ -136,7 +143,7 @@ safer RPC defaults.
 
 | Component | Mechanism status |
 |---|---|
-| `privacy/` — VSS, NIZK, modular secure aggregation, DP | Implemented; production ceremony and policy gates still apply |
+| `privacy/` — modular secure aggregation, threshold recovery, DP | Implemented; production policy gates still apply |
 | `chain/pallets/fl-pow/` — commitment verification and probabilistic audits | Implemented; fleet calibration and independent verifier capacity remain launch gates |
 | `chain/pallets/task-registry/` — task lifecycle and shard scheduler | Implemented |
 | `chain/pallets/rewards/` — contribution scoring, slashing and reputation | Implemented with bounded settlement |
@@ -145,9 +152,8 @@ safer RPC defaults.
 
 ### Protocol Hardening Now Enforced
 
-- VSS Fiat-Shamir transcripts are bound to `(task_id, epoch, shard_index, worker account bytes, model_hash)`.
-- gRPC submissions carry `proof_worker` so aggregator verification uses the same worker identity as chain verification.
-- The aggregator rejects missing `proof_worker`, context replay, unregistered workers, unassigned shards, missing DH key shares, and invalid DP noise commitments.
+- gRPC submissions carry `proof_worker` so the aggregator binds each registered worker to the same account identity the chain sees.
+- The aggregator rejects missing `proof_worker`, unregistered workers, unassigned shards, missing DH key shares, and invalid DP noise commitments.
 - Payload-root workers (current payload protocol 5) freeze the complete
   chain-assigned DH cohort before
   commitment, fsync the exact masked chunks, and bind them with a canonical
@@ -200,7 +206,7 @@ Two audit rounds plus follow-ups (see `CHANGELOG.md`) hardened the stack:
 
 ```
 Phase 1  Foundation          [##########] complete
-Phase 2  Privacy / VSS       [##########] complete
+Phase 2  Privacy             [##########] complete (VSS later removed, ADR 0055)
 Phase 3  Incentives & Scale  [##########] ~95% (rewards/slashing on real staked bond, VRF audit w/ hardened entropy, adaptive difficulty, model sharding, low-mem multi-node; large-scale multi-machine validation pending)
 Phase 4  Hardening           [#########-] ~90% (security-audit rounds + a project-status remediation pass: ZK-hiding blinding fix, Mironov RDP bound in Rust, real stake slashing, fl-pow weights, verified block authoring + local multi-validator networking; V2 vector-aggregation closed loop foundations in place, Aura + GRANDPA finality wired with DPoS-rotated session keys)
 ```
@@ -256,7 +262,6 @@ Phase 4  Hardening           [#########-] ~90% (security-audit rounds + a projec
   `docker/compose.env.example`, and `production` mode rejects dev authority flags,
   Unsafe RPC, `rpc-cors=all`, and public binds unless an operator explicitly opts
   in.
-- **RSA setup ceremony** still assumes trusted safe-prime generation; public parameter validation and a demo/production admission gate are now in code, but distributed or transparent setup remains future operational work.
 - **Pallet weights** are conservative `DbWeight`-scaled bounds behind a `WeightInfo` trait; the DPoS benchmarks run on-hardware in CI, but generating tuned production weight constants on representative validator hardware remains an ops step (see [docs/BENCHMARKING.md](docs/BENCHMARKING.md)).
 - **Transaction validity** now uses standard `CheckNonce` plus balances and transaction payment in the runtime. Remaining production work is operational funding/key management for non-dev accounts, not a custom nonce bypass.
 - **Distribution size** is role-specific. The standalone node binary is in the
@@ -264,7 +269,7 @@ Phase 4  Hardening           [#########-] ~90% (security-audit rounds + a projec
   is larger because it contains PyTorch and the machine-learning runtime, but
   release images contain no Rust toolchain, `target/` tree, or compiler cache.
   Full source builds remain intentionally developer-only.
-- **Pure-Python VSS fallback** uses a simplified proof. The Rust/PyO3 backend (`USE_RUST_VSS=1`) carries the full Boudot-style range proof and is the production path. Release CI builds the `flchain_privacy` wheels and runs the Rust-backend test suites (`privacy/python/tests/` plus the previously `importorskip`-guarded `fl/tests/` cases), so the production path is exercised before publication.
+- **Rust privacy wheel**: vector masking, sr25519 VRF and threshold unmasking need the `flchain_privacy` PyO3 wheel. Release CI builds it and runs the Rust-backend test suites (`privacy/python/tests/` plus the `importorskip`-guarded `fl/tests/` cases), so the production path is exercised before publication.
 - **DH dropout recovery** is wired through the protocol-6 gRPC control plane.
   Each dealer signs Shamir shares of both its X25519 masking secret and an
   independent self-mask seed (GF(2^8), at most 255 holders), and encrypts them
@@ -283,7 +288,7 @@ Phase 4  Hardening           [#########-] ~90% (security-audit rounds + a projec
 ## Layout
 
 ```
-privacy/                       Rust: integer commitments, VSS, Σ-protocol NIZKs, DP, secure agg
+privacy/                       Rust: secure aggregation, threshold recovery, DP
 chain/
   runtime/                     WASM runtime (construct_runtime! with 4 pallets)
   node/                        Substrate node binary (DPoS-gated dev consensus)
@@ -292,7 +297,7 @@ chain/
     task-registry/             Training task lifecycle & shard assignment
     rewards/                   Per-commitment rewards, worker-local quality factor, slashing, EMA reputation
     dpos/                      Delegate election & slot rotation pallet
-fl/                            Python: FL worker, VSS prover, aggregator, DP, quantizer
+fl/                            Python: FL worker, aggregator, verifier, DP, quantizer
 proto/                         Protobuf message definitions
 docs/                          Architecture, privacy, and API documentation
 scripts/                       Helper scripts (smoke tests)
@@ -589,15 +594,13 @@ worker health probe on top of the earlier non-root and localhost-bind changes.
 |---|---|
 | Blockchain | Substrate (Polkadot SDK), FRAME pallets |
 | Consensus | Aura slot authoring + GRANDPA finality over DPoS-elected session authorities; FL-PoW is a separate contribution-verification path |
-| Cryptography | Integer Commitments over QR_N, Σ-protocol NIZKs (Fiat-Shamir) |
+| Cryptography | Salted Merkle vector commitments, sr25519 VRF, X25519 pairwise masking, Shamir threshold recovery |
 | FL Engine | Python: worker/aggregator with full-width modular secure aggregation (Bonawitz), optional Opacus DP-SGD |
-| Privacy | VSS scalar binding/range proofs, differential privacy (RDP accountant + on-chain minimum-sigma), reproducible DP noise attestation; vector validity uses separate controls |
+| Privacy | Differential privacy (RDP accountant + on-chain declared-policy budget), reproducible DP noise attestation, semi-honest secure aggregation |
 
 ## References
 
-1. Z. Chen, K. Guo, P. Liu. *"A Proof System for Rings."* NYU Shanghai CS Capstone, Fall 2025.
-2. F. Boudot. *"Efficient proofs that a committed number lies in an interval."* EUROCRYPT '00.
-3. K. Bonawitz et al. *"Practical Secure Aggregation for Privacy-Preserving Machine Learning."* CCS '17.
+1. K. Bonawitz et al. *"Practical Secure Aggregation for Privacy-Preserving Machine Learning."* CCS '17.
 
 See [ARCHITECTURE.md](docs/ARCHITECTURE.md), [PRIVACY.md](docs/PRIVACY.md), [API.md](docs/API.md),
 [DEPLOYMENT_SECURITY.md](docs/DEPLOYMENT_SECURITY.md), and [BENCHMARKING.md](docs/BENCHMARKING.md)

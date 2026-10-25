@@ -21,18 +21,11 @@ This concentration creates three compounding problems:
 
 The key architectural insight is the \emph{decoupling} of block production from contribution checks and sampled audits. Block production is handled by a fast Delegated Proof-of-Stake (DPoS) track with 3-second block times, ensuring high transaction throughput for task dispatch and reward settlement. A separate FL-PoW track operates at the natural cadence of training rounds ($\sim$30 seconds), where workers submit cryptographic commitments and sampled evidence for their claimed contributions.
 
-\subsection{The VSS Verification Layer}
+\subsection{Contribution Evidence}
 
-The VSS layer proves two narrow properties of a public scalar commitment. It does not prove that ``the gradient was computed by a specific neural network architecture'' or that the scalar equals the submitted update's norm:
+\flchain{} admits a commitment after structural, policy and binding checks. A salted payload root and sketch bind the submitted update, and a training-transcript root binds the claimed trajectory before any audit is decided. Sampled PoTT re-execution by a bonded committee then provides probabilistic evidence that training ran. None of this proves that ``the gradient was computed by a specific neural network architecture'' or that every claimed step ran.
 
-\begin{enumerate}
-    \item \textbf{Bounded scalar} ($\Rrange{}$): The worker-selected committed integer lies in $[0, P_{\min})$.
-    \item \textbf{Commitment consistency} ($\Rmod{}$): The declared residue is consistent with that same committed scalar for the configured shard modulus.
-\end{enumerate}
-
-These proofs are instantiated using a Verifiable Secret Sharing (VSS) scheme based on Integer Commitments over Groups of Unknown Order~\cite{chen2025rings}, specifically the quadratic residue subgroup $\QRN{}$ of an RSA modulus. The construction uses $\Sigma$-protocols with the Fiat-Shamir heuristic~\cite{damgard2002sigma}, yielding non-interactive proofs that can be verified on-chain in $\sim$50ms without any trusted setup per model architecture.
-
-The deployed secure-aggregation protocol uses a semi-honest masking model. VSS does not justify malicious-input security for the full vector: update Merkle/sketch checks, robust opened-coordinate filtering, and sampled PoTT audits are separate controls, each with residual limits. Runtime spec 39 therefore treats the VSS scalar as telemetry only.
+The deployed secure-aggregation protocol uses a semi-honest masking model. Update Merkle/sketch checks, robust opened-coordinate filtering, and sampled PoTT audits are separate controls, each with residual limits. Earlier protocol versions also carried a scalar VSS commitment with range and modular-consistency NIZKs; it proved only the range of a worker-selected norm, and protocol 9 removed it (ADR~0055).
 
 \subsection{Contributions}
 
@@ -41,13 +34,11 @@ This paper makes the following contributions:
 \begin{enumerate}
     \item We design \flchain{}, an Aura/GRANDPA blockchain over DPoS-elected authorities with a separate FL-PoW contribution-verification protocol. Large-model distributed pre-training remains a design target, not a demonstrated production profile.
 
-    \item We introduce a VSS-based scalar-commitment layer using Integer Commitments over $\QRN{}$ with two NIZK relations ($\Rrange{}$ via Boudot square decomposition~\cite{boudot2000range} and $\Rmod{}$ via shifted-base $\Sigma$-protocols). It verifies range and commitment consistency on-chain without per-circuit trusted setup; it is not a proof of gradient validity or provenance.
-
-    \item We present layered controls comprising differential-privacy policy attestation, semi-honest secure aggregation, scalar VSS commitments, vector bindings, robust opened-coordinate filtering, and probabilistic audits, with each control's trust boundary stated separately.
+    \item We present layered controls comprising differential-privacy policy attestation, semi-honest secure aggregation, vector bindings, robust opened-coordinate filtering, and probabilistic audits, with each control's trust boundary stated separately.
 
     \item We implement per-commitment rewards scaled by audit, reliability, and leave-one-out alignment signals, together with adaptive difficulty, reputation, and slashing. A validation-set-backed model-update Shapley mechanism and a complete negative-expected-value proof remain future work.
 \end{enumerate}
 
 \subsection{Paper Organization}
 
-Section~\ref{sec:architecture} presents the five-layer system architecture. Section~\ref{sec:consensus} details Aura/GRANDPA consensus and the separate FL contribution-verification lifecycle, including adaptive difficulty. Section~\ref{sec:privacy} formally specifies the VSS-based privacy stack. Section~\ref{sec:incentives} describes the token economics and incentive design. Section~\ref{sec:evaluation} provides benchmark results and analysis. Section~\ref{sec:conclusion} discusses limitations and future work.
+Section~\ref{sec:architecture} presents the five-layer system architecture. Section~\ref{sec:consensus} details Aura/GRANDPA consensus and the separate FL contribution-verification lifecycle, including adaptive difficulty. Section~\ref{sec:privacy} specifies the privacy stack. Section~\ref{sec:incentives} describes the token economics and incentive design. Section~\ref{sec:evaluation} provides benchmark results and analysis. Section~\ref{sec:conclusion} discusses limitations and future work.

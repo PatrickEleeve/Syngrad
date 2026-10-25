@@ -19,8 +19,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 
-from .dp import derive_dp_noise_seed, reproduce_privatized_norm
-from .vss_prover import DpPolicy, quantize_dp_sigma, verify_dp_noise_commitment
+from .dp import (
+    DpPolicy,
+    derive_dp_noise_seed,
+    quantize_dp_sigma,
+    reproduce_privatized_norm,
+    verify_dp_noise_commitment,
+)
 
 
 @dataclass(frozen=True)

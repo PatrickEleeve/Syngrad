@@ -33,7 +33,7 @@ Compute nodes are the workers of the \flchain{} network. They range from high-en
 
 \begin{itemize}
     \item A \textbf{worker daemon} that manages the training loop, gradient computation, and commitment generation.
-    \item A \textbf{VSS prover} module that quantizes gradient norms to fixed-point integers and generates the integer commitment $C_S = g^S \cdot h^r \bmod N$ along with NIZK proofs ($\pi_{\mathrm{range}}$ and $\pi_{\mathrm{mod}}$).
+    \item A \textbf{round-commitment} module that quantizes the update to fixed-point integers and binds it with a salted payload root and sketch for on-chain submission.
     \item A \textbf{secure aggregation client} that participates in the pairwise masking protocol for privacy-preserving gradient summation.
     \item A \textbf{chain client} that communicates with the blockchain via RPC for task assignment, commitment submission, and reward collection.
 \end{itemize}
@@ -45,7 +45,7 @@ Workers register on-chain by staking \CMP{} tokens, which serves both as a Sybil
 The blockchain layer provides the trust anchor for the entire system. It is implemented as a Substrate-based chain with four custom pallets:
 
 \begin{description}
-    \item[\texttt{fl-pow}] Manages gradient commitment storage, on-chain NIZK verification ($\Rrange{}$ and $\Rmod{}$), adaptive difficulty adjustment, and VRF-based probabilistic audits.
+    \item[\texttt{fl-pow}] Manages gradient commitment storage, structural, policy and binding admission checks, adaptive difficulty adjustment, and VRF-based probabilistic audits.
     \item[\texttt{task-registry}] Handles the lifecycle of training tasks: creation, shard-to-worker assignment, progress tracking, and completion.
     \item[\texttt{rewards}] Implements per-commitment payouts scaled by a worker-local quality factor, reputation scoring, and slashing execution. A Shapley-style helper exists but is not used by current settlement.
     \item[\texttt{dpos}] Manages delegate election via stake-weighted voting, round-robin block authoring among the top 21 delegates, and epoch transitions.
@@ -60,9 +60,9 @@ The coordination layer orchestrates the interaction between workers and the bloc
 \begin{description}
     \item[Task Scheduler] Assigns model shards to workers based on GPU memory capacity, network bandwidth, and on-chain reputation scores. The scheduler uses a capacity-aware algorithm that ensures each shard has sufficient redundancy (multiple workers per shard) for dropout tolerance.
 
-    \item[Secure Aggregator] Runs the four-phase Bonawitz secure aggregation protocol~\cite{bonawitz2017secure}: registration, key exchange, masked input collection, and unmasking. Pairwise masking provides confidentiality under the documented semi-honest and threshold-collusion assumptions. The scalar VSS relation does not validate masked update vectors, so payload binding, sampled openings, robust filtering, and abort handling remain separate controls.
+    \item[Secure Aggregator] Runs the four-phase Bonawitz secure aggregation protocol~\cite{bonawitz2017secure}: registration, key exchange, masked input collection, and unmasking. Pairwise masking provides confidentiality under the documented semi-honest and threshold-collusion assumptions. Masking does not validate update vectors, so payload binding, sampled openings, robust filtering, and abort handling remain separate controls.
 
-    \item[Validator Pool] Maintains the set of active validators that verify gradient commitments on-chain. Validators execute the NIZK verification pipeline (structural checks, $\Rrange{}$ verification, $\Rmod{}$ verification) and optionally perform probabilistic re-execution audits.
+    \item[Validator Pool] Maintains the set of active validators that verify gradient commitments on-chain. Validators run the admission checks (structural, policy and binding) and, when sampled for a committee, perform probabilistic re-execution audits.
 \end{description}
 
 \subsection{Layer 4: Application}
@@ -77,7 +77,7 @@ The application layer exposes \flchain{}'s capabilities to end users through:
 
 \subsection{Cross-Layer Data Flow}
 
-The architecture deliberately separates data-plane confidentiality from on-chain proof scope. Masked model-update vectors flow between workers and the aggregator, while scalar and vector-root commitments plus narrow cryptographic proofs reach Layer~2. Optional Opacus profiles can add per-sample DP-SGD, but the chain does not prove that execution. Selected T1 audit records are a separate, explicitly bounded disclosure channel. The result keeps on-chain verification narrow without claiming end-to-end privacy beyond the controls that actually ran.
+The architecture deliberately separates data-plane confidentiality from on-chain proof scope. Masked model-update vectors flow between workers and the aggregator, while vector-root and transcript-root commitments reach Layer~2. Optional Opacus profiles can add per-sample DP-SGD, but the chain does not prove that execution. Selected T1 audit records are a separate, explicitly bounded disclosure channel. The result keeps on-chain verification narrow without claiming end-to-end privacy beyond the controls that actually ran.
 
 \begin{table}[htbp]
 \centering
@@ -88,7 +88,7 @@ The architecture deliberately separates data-plane confidentiality from on-chain
 \textbf{Boundary} & \textbf{Upward Data} & \textbf{Downward Data} \\
 \midrule
 L0 $\to$ L1 & Mini-batches (local only) & Model weights (from IPFS) \\
-L1 $\to$ L2 & Commitments + NIZK proofs & Shard assignments, difficulty $k$ \\
+L1 $\to$ L2 & Commitments (update and transcript roots) & Shard assignments, difficulty $k$ \\
 L1 $\to$ L3 & Masked gradients & Aggregated global gradient \\
 L2 $\to$ L3 & Verification results & Task parameters \\
 L3 $\to$ L4 & Model checkpoints (IPFS CIDs) & Task specifications \\

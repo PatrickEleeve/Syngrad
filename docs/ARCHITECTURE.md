@@ -7,8 +7,8 @@ architecture, component interactions, and design decisions.
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
 | Capability | Value |
 |---|---:|
-| Runtime `spec_version` | `43` |
-| FL protocol version | `8` |
+| Runtime `spec_version` | `44` |
+| FL protocol version | `9` |
 | Consensus | `aura, grandpa` |
 | Validator source | `dpos-session` |
 | Audit probability (bps) | `2500` |
@@ -52,13 +52,13 @@ architecture, component interactions, and design decisions.
 | Protobuf package | `flchain.v1` |
 | Protobuf `protocol_version` fields | `18` |
 | Protobuf `protocol_version` read defaults | `0` |
-| Python min supported runtime spec | `43` |
+| Python min supported runtime spec | `44` |
 | PoTT required in production | `True` |
 | Payload root required in production | `True` |
 | Default audit policy configured in production | `True` |
 | Unattested finalize allowed in production | `False` |
 | Per-shard aggregation rounds | `True` |
-| Production insecure demo RSA params | `False` |
+| VSS in commitments | `False` |
 | Production unpriced tasks | `False` |
 
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:END -->
@@ -121,7 +121,7 @@ chain/
 
 | Pallet | Responsibility | Key extrinsics |
 |---|---|---|
-| `fl-pow` | Verify commitments, schedule PoTT audits, manage bonded committee votes and chain-owned audit policies | `submit_commitment`, `set_public_params`, `set_audit_execution_policy`, `assign_task_audit_policy` |
+| `fl-pow` | Verify commitments, schedule PoTT audits, manage bonded committee votes and chain-owned audit policies | `submit_commitment`, `set_audit_execution_policy`, `assign_task_audit_policy` |
 | `task-registry` | Task lifecycle, two-phase guarded completion, assignments, dataset commitments, reward escrow, and worker/aggregator/verifier bonds | `create_task`, `assign_task`, `request_task_completion`, `complete_task`, `register_worker`, `commit_task_dataset`, `bond_aggregator`, `bond_verifier` |
 | `aggregation` | Per-shard round state machine, openings, proposals, attestations, challenges, and epoch barrier | `crank_round`, `submit_openings`, `propose_aggregate`, `attest_round` |
 | `rewards` | Sovereign-pot-backed reward settlement, maturity, claims, slashing, and reputation | `settle_epoch_rewards_batch`, `mature_rewards` (permissionless cranks), `claim_rewards` (beneficiary), `record_epoch_sketch_status` (bonded aggregator), `slash_account` (Root) |
@@ -129,24 +129,19 @@ chain/
 
 ### Privacy Library (`privacy/`)
 
-Pure Rust crate (no `unsafe`, no `std` required for core logic).  Implements the VSS
-scheme from *"A Proof System for Rings"* (Chen, Guo, Liu, 2025).
+Pure Rust crate (no `unsafe`). The VSS integer-commitment, NIZK and CRT-sharing
+modules were removed in FL protocol 9 / runtime spec 44 (ADR 0055).
 
 ```
 privacy/src/
-├── commitment/             # Integer commitments: C_S = g^S · h^r mod N
-├── vss/                    # VSS protocol: Share → Verify → Reconst
-├── nizk/                   # Σ-protocols + Fiat-Shamir: R_range, R_mod
 ├── secure_agg/             # Bonawitz pairwise masking + threshold shares
 └── dp/                     # Gaussian noise generation + RDP accountant
 
-privacy/python/             # PyO3 / maturin bindings (exposes PublicParams,
-                            # prove_secret, verify_commitment to Python)
+privacy/python/             # PyO3 / maturin bindings (vector masking, sr25519
+                            # VRF, threshold key shares, RDP accountant)
 ```
 
-The `fl-pow` pallet links against `privacy` at compile time to decode and
-claim-check the NIZK payload; since spec 40 it no longer verifies the NIZKs on
-chain (ADR 0047). The Python worker loads `privacy/python` at runtime through the
+No pallet links against `privacy` any more. The Python worker loads `privacy/python` at runtime through the
 `flchain_privacy` wheel. Release CI builds that wheel with `maturin`; ordinary
 v0.5.0 installations select and verify the prebuilt wheel from
 `release-manifest.json` and do not carry a Rust toolchain.
@@ -161,8 +156,8 @@ fl/flchain_fl/
 ├── aggregator.py       # gRPC aggregation server (SecureAggregator + AggregatorGrpcServer)
 ├── trainer.py          # LocalTrainer: PyTorch local SGD loop + optional L2 gradient clipping
 ├── chain_client.py     # Substrate RPC bridge: submit extrinsics, query state
-├── vss_prover.py       # VSS commitment + proof generation (Python + Rust path)
-├── gradient_quantizer.py  # float32 gradient norm → fixed-point integer S
+├── round_commitment.py # Per-round commitment bundle (DP attestation, shard, identity)
+├── gradient_quantizer.py  # float32 values → fixed-point integers (vector + telemetry)
 ├── secure_agg.py       # Bonawitz full-width modular masking (Z_2^k) + threshold unmask
 ├── dp.py               # scalar-norm DP + RDP accountant + optional Opacus DP-SGD (attach_dp_to_model)
 ├── strategy.py         # Strict Flower 1.27 simulation-only compatibility adapter
@@ -213,19 +208,16 @@ TaskRegistry pallet                    (on-chain)
 Worker daemon                          (off-chain Python)
     │  1. Pull shard weights from IPFS (model_cid)
     │  2. Train k steps; per-sample DP-SGD is optional, not chain-enforced
-    │  3. Quantize DP-noised per-step mean norm telemetry (not training proof)
-    │  4. Lift: S_lifted = S + u * p_0
-    │  5. Commit: C_S = g^S_lifted · h^r mod N
-    │  6. Prove: π_range (Boudot), π_mod (Σ-protocol)
-    │  7. submit_commitment(C_S, π_range, π_mod, S_lifted, ...) → on-chain
-    │  8. submit_masked_gradient(g_i + mask) → aggregator gRPC
+    │  3. Quantize the update vector; build its salted Merkle root
+    │  4. Commit the DP policy attestation and PoTT transcript root
+    │  5. submit_commitment(update_root, payload_root, transcript, ...) → on-chain
+    │  6. submit_masked_gradient(g_i + mask) → aggregator gRPC
     ▼
 FL-PoW pallet                          (commitment admission checks)
-    │  Phase 1: structural checks (model hash, num_steps)
-    │  Phase 2: decode π_range, check its claimed value (not verified, spec 40)
-    │  Phase 3: decode π_mod, check prime/residue claims (not verified, spec 40)
-    │  Phase 4: delayed VRF audit selection (25% in the current manifest)
-    │  Phase 5: worker/VRF identity checks; norm telemetry has no security role
+    │  Phase 1: structural checks (model hash, shard, num_steps, params_id)
+    │  Phase 2: V2 vector/payload/transcript metadata and DP policy checks
+    │  Phase 3: delayed VRF audit selection (25% in the current manifest)
+    │  Phase 4: worker/VRF identity checks
     │  → store in VerifiedCommitments[task_id]
     │  If selected: retain reward escrow; worker publishes an authenticated
     │  reveal; an exact 7/7 eligible committee votes in separate commit/reveal
@@ -293,8 +285,8 @@ Two tracks run asynchronously and synchronise at **epoch** boundaries.
 - **Participants**: all registered workers
 - **Cycle**: one round per epoch (~10 min = 200 DPoS blocks)
 - **Claimed work**: `k` local SGD steps (adaptive, targeting 30 s/round)
-- **Evidence**: VSS scalar commitment/NIZKs plus separate vector roots/openings
-- **Purpose**: check the submitted scalar/vector bindings and probabilistically
+- **Evidence**: vector update/payload roots, sampled coordinate openings and PoTT transcripts
+- **Purpose**: check the submitted vector bindings and probabilistically
   check useful work by re-executing every selected step. This is an `m`-of-`k`
   spot check, not a cryptographic proof that all claimed training ran.
 
@@ -309,24 +301,25 @@ decoupling also means a stalled training task never halts block production.
 ## Cryptographic Stack
 
 ```
-Worker-selected norm telemetry (float; untrusted by consensus)
-    │  gradient_quantizer.py
+Local update vector (float32)
+    │  gradient_quantizer.py (quantize_vector)
     ▼
-Quantized integer S  (32-bit fixed-point)
-    │  vss_prover.py / privacy/src/vss/share.rs
+Quantized coordinates + per-coordinate salts
+    │  sketch.py
     ▼
-Lifted integer S_lifted = S + u·p_0
-    │  privacy/src/commitment/integer_commit.rs
+update_root (salted Merkle) + payload_root (masked chunks)
+    │  secure_agg.py / privacy/src/secure_agg   →  masked chunks to aggregator
+    │  pott.py                                  →  transcript_root
     ▼
-Integer commitment  C_S = g^S_lifted · h^r mod N  (2048-bit RSA group)
-    │  privacy/src/nizk/range_proof.rs    →  π_range
-    │  privacy/src/nizk/mod_proof.rs      →  π_mod
+submit_commitment → chain/pallets/fl-pow/src/verification.rs
     ▼
-On-chain NIZK transcript (carried; verified off chain only since spec 40)
-    │  chain/pallets/fl-pow/src/verification.rs
-    ▼
-Scalar commitment stored on-chain (telemetry; ADR 0047)
+Sampled openings, aggregate-sum checks and PoTT re-execution audits
 ```
+
+Until spec 44 the commitment also carried a VSS integer commitment to a
+worker-chosen norm scalar with Boudot range and modular-consistency proofs.
+ADR 0055 removed it: the scalar was telemetry and spec 40 had already stopped
+verifying the proofs on chain (ADR 0047).
 
 ---
 
@@ -376,7 +369,7 @@ documented under “Developer Source Build” in the project README.
 ### Production launch gates
 
 The authoritative checklist is `docs/PRODUCTION_READINESS.md`. In particular,
-launch still requires an independently reviewed RSA ceremony, held-out fleet
+launch still requires held-out fleet
 calibration bound into genesis, target-hardware runtime weights and a real Linux
 WASM build, production acceptance of the protocol-5 S3 audit-reveal controls,
 dedicated keys and governance, plus multi-host WAN/finality/failure-injection
@@ -391,7 +384,7 @@ Completing a single-host Compose rehearsal does not satisfy those gates.
 |---|---|---|
 | Blockchain | Substrate (Polkadot SDK) | Pallet modularity; WASM forkless upgrades; future parachain path |
 | Consensus | Aura + GRANDPA, DPoS-elected authorities | Fast tx ordering, BFT finality; session rotation keeps consensus keys aligned with the DPoS election |
-| VSS / NIZKs | Integer commitments over QR_N + Σ-protocols | Bounds and binds public scalar telemetry without trusted setup per circuit; does not prove training provenance |
+| Commitments | Salted Merkle roots over quantized coordinates | Binds the exact update vector and masked payload; sampled openings and PoTT audits check it without a trusted setup |
 | FL framework | Custom gRPC orchestration | Chain-aware round state and secure aggregation; the deprecated Flower 1.27 adapter is simulation-only and rejects production mode |
 | Training | PyTorch + DeepSpeed (optional) | Industry standard; GPU + CPU fallback |
 | DP | Scalar telemetry noise + declared-policy RDP projection (Opacus DP-SGD available) | Worker commits a DP-noised telemetry scalar; the Python RDP accountant tracks the declared-policy epsilon projection. That projection is a DP guarantee only when the matching mechanism actually executes. Opacus per-sample DP-SGD is available via `dp.attach_dp_to_model` but is not the default worker path. |

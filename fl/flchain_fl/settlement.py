@@ -73,7 +73,7 @@ def _as_dp_policy(policy: Any):
     # Normalize a revealed policy (dict or DpPolicy) for the audit check.
     if policy is None:
         return None
-    from .vss_prover import DpPolicy
+    from .dp import DpPolicy
 
     if isinstance(policy, DpPolicy):
         return policy

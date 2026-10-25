@@ -1,5 +1,10 @@
 # SCALING.md — How FLChain Grows to Arbitrary Model Sizes
 
+> **Spec 44 / FL protocol 9 (ADR 0055):** VSS was removed from the production
+> profile. References below to VSS commitments, NIZKs, CRT-prime shard binding,
+> RSA setup or `rsa_params_id` describe spec 43 and earlier. `params_id` is now
+> an opaque task tag, and CRT primes only fix the shard count.
+
 **The end goal**: a network where model capacity grows *with* the network —
 more nodes means more parameters means better models. This document is the
 anchor for that trajectory: what already scales, what structurally does not,
@@ -111,7 +116,7 @@ distributed MoE whose capacity is the network**.
 | `GetGlobalModel` single gRPC message | model | chunked/IPFS checkpoint distribution (CIDs already on-chain) | M2 (paged today; M6 added the streaming UPLOAD plane `WorkerDataPlaneV2` with resume for the worker→aggregator direction) |
 | Probabilistic finality (longest chain) | trust | GRANDPA | ✅ M2 (fixed devnet set; DPoS-rotated set = M3) |
 | Shard index is cosmetic (all workers train the full model) | model | shard = real layer range; per-shard aggregation committees | ✅ M6 groundwork (spec 15): `FLCHAIN_SHARD_RANGES=1` — shard i owns the fixed coordinate window `[i·w, (i+1)·w)`, committed/uploaded as the V2.1 vector; per-shard rounds (`ShardRoundRecord`) + per-shard masking committees = follow-up |
-| RSA trusted setup for VSS | trust | distributed keygen short-term; class groups long-term | M4 |
+| ~~RSA trusted setup for VSS~~ | trust | moot: VSS removed in spec 44 (ADR 0055) | — |
 
 ## The milestone ladder
 
@@ -120,7 +125,7 @@ distributed MoE whose capacity is the network**.
 | **M1** (✅ done) | 3 machines, toy model, live economics | epoch progression, auditor+settlement, dropout recovery, multi-machine tooling + 72h soak gate |
 | **M2** | 10–50 workers, 0.1–10M params | `WORKER_MODEL=mnist-cnn` (first real model — done alongside this doc); numpy/Rust streaming aggregation; aggregator-decentralization design doc; GRANDPA; chunked global-model distribution |
 | **M3** | 100+ workers, 100M–1B params | committee aggregation; compressed-update commitments (top-k / LoRA) with matching audit; DiLoCo outer loop; real per-shard training |
-| **M4** | capacity ∝ network size | distributed MoE: expert registry on-chain, per-expert committees, router training; class-group commitments (drop the RSA setup) |
+| **M4** | capacity ∝ network size | distributed MoE: expert registry on-chain, per-expert committees, router training |
 
 Each milestone keeps the invariant that made M1 work: **every scaling
 mechanism must preserve the commit → mask → audit → settle loop** — a

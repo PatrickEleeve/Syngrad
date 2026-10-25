@@ -1,24 +1,12 @@
 use codec::Encode;
-use flchain_privacy::{
-    AuxiliaryCommitment, IntegerCommitment, ModProof, PublicParams, RangeProof, SquareProof,
-};
 use flchain_task_registry::{TrainingTaskData, VerificationProfile};
-use num_bigint::BigUint;
 use sp_runtime::Perbill;
-use sp_std::vec::Vec;
 use thiserror::Error;
 
-use crate::{
-    GradientCommitmentData, PublicParamsPayloadData, VerificationContext, VerificationOutcome,
-    verify_vrf_proof,
-};
+use crate::{GradientCommitmentData, VerificationContext, VerificationOutcome, verify_vrf_proof};
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum VerificationError {
-    #[error("task public parameters are invalid")]
-    InvalidPublicParams,
-    #[error("commitment payload contains invalid big integer encoding")]
-    InvalidBigUintEncoding,
     #[error("model hash does not match task")]
     ModelMismatch,
     #[error("verification profile does not match task")]
@@ -27,10 +15,8 @@ pub enum VerificationError {
     SketchMetadataMissing,
     #[error("V2 sketch metadata is invalid")]
     SketchMetadataInvalid,
-    #[error("public parameter id does not match task sketch config")]
+    #[error("commitment params_id does not match task sketch config")]
     ParamsIdMismatch,
-    #[error("public parameter id is not bound to a ceremony transcript")]
-    CeremonyBindingInvalid,
     #[error("committed DP policy is degenerate")]
     DpPolicyInvalid,
     #[error("V2.1 vector metadata is invalid")]
@@ -53,19 +39,6 @@ pub enum VerificationError {
     ExcessiveSteps,
     #[error("unknown shard index")]
     UnknownShard,
-    #[error("range proof value does not match commitment metadata")]
-    RangeProofMismatch,
-    /// Retained for stable pallet metadata. Spec 40 no longer verifies the
-    /// VSS NIZKs on chain (ADR 0047), so this is never returned.
-    #[error("range proof failed")]
-    RangeProofInvalid,
-    #[error("mod proof value does not match commitment metadata")]
-    ModProofMismatch,
-    /// Retained for stable pallet metadata; never returned since spec 40.
-    #[error("mod proof failed")]
-    ModProofInvalid,
-    #[error("public gradient norm lies outside Z_p0")]
-    PublicValueOutOfRange,
     #[error("DP attestation is missing or all-zero")]
     DpAttestationInvalid,
     #[error("declared DP sigma is below the required minimum")]
@@ -86,62 +59,20 @@ pub enum VerificationError {
     VrfProofInvalid,
 }
 
-pub fn verify_commitment<AccountId, Bytes, Name, Primes>(
-    commitment: &GradientCommitmentData<AccountId, Bytes>,
+pub fn verify_commitment<AccountId, Name, Primes>(
+    commitment: &GradientCommitmentData<AccountId>,
     task: &TrainingTaskData<Name, Primes>,
-    params_payload: &PublicParamsPayloadData<Bytes>,
     context: &VerificationContext,
 ) -> Result<VerificationOutcome, VerificationError>
 where
     AccountId: Encode,
-    Bytes: AsRef<[u8]>,
-    Primes: AsRef<[u64]>,
 {
-    let params = build_public_params(params_payload, task)?;
-    // Decoded only to reject malformed encodings; spec 40 does not verify
-    // the NIZKs against it on chain (ADR 0047).
-    let _privacy_commitment = IntegerCommitment {
-        value: decode_biguint(&commitment.gradient_commitment.value)?,
-    };
-    let range_proof = RangeProof {
-        claimed_value: BigUint::from(commitment.range_proof.claimed_value),
-        lower: commitment
-            .range_proof
-            .lower
-            .iter()
-            .map(|a| decode_auxiliary_commitment(a))
-            .collect::<Result<Vec<_>, _>>()?,
-        upper: commitment
-            .range_proof
-            .upper
-            .iter()
-            .map(|a| decode_auxiliary_commitment(a))
-            .collect::<Result<Vec<_>, _>>()?,
-    };
-    let mod_proof = ModProof {
-        claimed_value: BigUint::from(commitment.mod_proof.claimed_value),
-        shard_prime: commitment.mod_proof.shard_prime,
-        shard_residue: commitment.mod_proof.shard_residue,
-        commitment_t: decode_biguint(&commitment.mod_proof.commitment_t)?,
-        response_zk: decode_biguint(&commitment.mod_proof.response_zk)?,
-        response_zr: decode_biguint(&commitment.mod_proof.response_zr)?,
-    };
-    let public_mod_proof = ModProof {
-        claimed_value: BigUint::from(commitment.public_mod_proof.claimed_value),
-        shard_prime: commitment.public_mod_proof.shard_prime,
-        shard_residue: commitment.public_mod_proof.shard_residue,
-        commitment_t: decode_biguint(&commitment.public_mod_proof.commitment_t)?,
-        response_zk: decode_biguint(&commitment.public_mod_proof.response_zk)?,
-        response_zr: decode_biguint(&commitment.public_mod_proof.response_zr)?,
-    };
-
     if commitment.model_hash != task.model_hash {
         return Err(VerificationError::ModelMismatch);
     }
     validate_commitment_profile(
         commitment,
         task,
-        params_payload,
         context.max_vector_len,
         context.require_payload_root,
     )?;
@@ -205,48 +136,14 @@ where
         return Err(VerificationError::DpPolicyInvalid);
     }
 
-    let shard_prime = *task
-        .crt_primes
-        .as_ref()
-        .get(commitment.shard_index as usize)
-        .ok_or(VerificationError::UnknownShard)?;
-    let expected_value = BigUint::from(commitment.gradient_norm_quantized);
-    if expected_value >= BigUint::from(params.lift_prime) {
-        return Err(VerificationError::PublicValueOutOfRange);
-    }
-    if range_proof.claimed_value != expected_value {
-        return Err(VerificationError::RangeProofMismatch);
-    }
-    // Spec 40 (ADR 0047): the VSS range/mod NIZKs are NOT verified on chain.
-    // At the production 2048-bit width one submission's verification costs
-    // ~1.25 s of wasm32 execution, more than the whole normal-class block
-    // budget, and since spec 39 the scalar they bind is untrusted telemetry
-    // that no admission, audit, reward or slashing decision reads. The proof
-    // bytes keep their SCALE layout and are still decoded (malformed
-    // encodings are rejected above), and the cheap claim-consistency checks
-    // below keep the payload self-consistent. Anyone may verify the proofs
-    // off chain; nothing on chain depends on the result.
-
-    let expected_secret_residue = commitment.gradient_norm_quantized as u64;
-    if public_mod_proof.claimed_value != expected_value
-        || public_mod_proof.shard_prime != params.lift_prime
-        || public_mod_proof.shard_residue != expected_secret_residue
-    {
-        return Err(VerificationError::ModProofMismatch);
-    }
-
-    if mod_proof.claimed_value != expected_value || mod_proof.shard_prime != shard_prime {
-        return Err(VerificationError::ModProofMismatch);
+    if commitment.shard_index >= task.model.num_shards {
+        return Err(VerificationError::UnknownShard);
     }
 
     let worker_record = context
         .worker_record
         .as_ref()
         .ok_or(VerificationError::WorkerNotRegistered)?;
-    // `gradient_norm_quantized` proves only that a worker-selected scalar is
-    // bounded and commitment-consistent. It does NOT prove that the scalar was
-    // produced by the declared training run, so it must never reject work or
-    // influence admission, audit selection, rewards, reputation or slashing.
     // The pre-spec-39 worker norm fields remain decodable compatibility
     // telemetry only. A future operator override must use a dedicated,
     // explicitly named control instead of repurposing those fields.
@@ -276,125 +173,6 @@ where
     })
 }
 
-/// Domain-separation prefix for the ceremony-bound `params_id` (M7).
-pub const PARAMS_BINDING_DOMAIN: &[u8] = b"FLCHAIN-PARAMS-V1";
-
-/// Ceremony-bound public-parameter identifier (M7).
-///
-/// Byte-level spec (documented in docs/CRYPTO_SETUP.md; Python twin:
-/// `flchain_fl.ceremony.ceremony_params_id`):
-///
-/// ```text
-/// params_id = blake2b-256(
-///     "FLCHAIN-PARAMS-V1"          // 17 raw bytes, no length prefix
-///     ‖ transcript_hash            // 32 bytes (blake2b-256 of the
-///                                  //  canonical ceremony transcript JSON)
-///     ‖ len(N)          (u32, 4B big-endian) ‖ N (canonical big-endian)
-///     ‖ len(g)          (u32, 4B big-endian) ‖ g (canonical big-endian)
-///     ‖ len(h)          (u32, 4B big-endian) ‖ h (canonical big-endian)
-///     ‖ num_crt_primes  (u32, 4B big-endian)
-///     ‖ each p_i        (u64, 8B big-endian, task order)
-///     ‖ lift_prime      (u64, 8B big-endian)
-///     ‖ threshold       (u16, 2B big-endian)
-///     ‖ randomness_bound_l (u64, 8B big-endian)
-/// )
-/// ```
-// Each argument is a distinct field of the ceremony preimage the chain binds;
-// grouping them into a struct would only add an indirection here.
-#[allow(clippy::too_many_arguments)]
-pub fn ceremony_params_id(
-    transcript_hash: &[u8; 32],
-    rsa_modulus: &[u8],
-    generator_g: &[u8],
-    generator_h: &[u8],
-    crt_primes: &[u64],
-    lift_prime: u64,
-    threshold: u16,
-    randomness_bound_l: u64,
-) -> [u8; 32] {
-    fn append_bytes(preimage: &mut Vec<u8>, value: &[u8]) {
-        let len = u32::try_from(value.len()).unwrap_or(u32::MAX);
-        preimage.extend_from_slice(&len.to_be_bytes());
-        preimage.extend_from_slice(value);
-    }
-
-    let mut preimage = Vec::with_capacity(
-        PARAMS_BINDING_DOMAIN.len()
-            + 32
-            + 12
-            + rsa_modulus.len()
-            + generator_g.len()
-            + generator_h.len()
-            + 4
-            + crt_primes.len() * 8
-            + 8
-            + 2
-            + 8,
-    );
-    preimage.extend_from_slice(PARAMS_BINDING_DOMAIN);
-    preimage.extend_from_slice(transcript_hash);
-    append_bytes(&mut preimage, rsa_modulus);
-    append_bytes(&mut preimage, generator_g);
-    append_bytes(&mut preimage, generator_h);
-    preimage.extend_from_slice(&(crt_primes.len() as u32).to_be_bytes());
-    for prime in crt_primes {
-        preimage.extend_from_slice(&prime.to_be_bytes());
-    }
-    preimage.extend_from_slice(&lift_prime.to_be_bytes());
-    preimage.extend_from_slice(&threshold.to_be_bytes());
-    preimage.extend_from_slice(&randomness_bound_l.to_be_bytes());
-    sp_io::hashing::blake2_256(&preimage)
-}
-
-pub(crate) fn validate_public_params_payload<Bytes, Name, Primes>(
-    payload: &PublicParamsPayloadData<Bytes>,
-    task: &TrainingTaskData<Name, Primes>,
-    allow_insecure_demo: bool,
-    transcript_hash: &[u8; 32],
-) -> Result<(), VerificationError>
-where
-    Bytes: AsRef<[u8]>,
-    Primes: AsRef<[u64]>,
-{
-    let params = build_public_params(payload, task)?;
-    if task.verification_profile == VerificationProfile::V2Sketch {
-        let sketch_config = task
-            .sketch_config
-            .ok_or(VerificationError::SketchMetadataMissing)?;
-        if payload.params_id != sketch_config.params_id || payload.params_id.iter().all(|b| *b == 0)
-        {
-            return Err(VerificationError::ParamsIdMismatch);
-        }
-    }
-    params
-        .validate_with_policy(allow_insecure_demo)
-        .map_err(|_| VerificationError::InvalidPublicParams)?;
-
-    // M7 ceremony binding: production chains (AllowDemoParams = false) only
-    // accept parameters whose `params_id` is derived from a supplied ceremony
-    // transcript hash, so the on-chain group is publicly attributable to a
-    // recorded setup ceremony. Demo chains are exempt (existing behavior).
-    if !allow_insecure_demo {
-        if transcript_hash.iter().all(|byte| *byte == 0) {
-            return Err(VerificationError::CeremonyBindingInvalid);
-        }
-        let expected = ceremony_params_id(
-            transcript_hash,
-            payload.rsa_modulus.as_ref(),
-            payload.generator_g.as_ref(),
-            payload.generator_h.as_ref(),
-            task.crt_primes.as_ref(),
-            payload.lift_prime,
-            payload.threshold,
-            payload.randomness_bound_l,
-        );
-        if payload.params_id != expected {
-            return Err(VerificationError::CeremonyBindingInvalid);
-        }
-    }
-    Ok(())
-}
-
 /// Structural validation of the P2a PoTT binding.
 ///
 /// What the chain can check here is deliberately narrow: both roots are
@@ -408,8 +186,8 @@ where
 /// being paid and difficulty-scored for it) while recording 5 leaves would
 /// only ever be probed over those 5 — the audited fraction `m/k` would be
 /// silently 100% of a trajectory 1% as long as the one it was paid for.
-fn validate_transcript_meta<AccountId, Bytes>(
-    commitment: &GradientCommitmentData<AccountId, Bytes>,
+fn validate_transcript_meta<AccountId>(
+    commitment: &GradientCommitmentData<AccountId>,
     context: &VerificationContext,
 ) -> Result<(), VerificationError> {
     let Some(meta) = commitment.transcript_meta.as_ref() else {
@@ -437,16 +215,12 @@ fn validate_transcript_meta<AccountId, Bytes>(
     Ok(())
 }
 
-fn validate_commitment_profile<AccountId, Bytes, Name, Primes>(
-    commitment: &GradientCommitmentData<AccountId, Bytes>,
+fn validate_commitment_profile<AccountId, Name, Primes>(
+    commitment: &GradientCommitmentData<AccountId>,
     task: &TrainingTaskData<Name, Primes>,
-    params_payload: &PublicParamsPayloadData<Bytes>,
     max_vector_len: u32,
     require_payload_root: bool,
-) -> Result<(), VerificationError>
-where
-    Bytes: AsRef<[u8]>,
-{
+) -> Result<(), VerificationError> {
     if commitment.verification_profile != task.verification_profile {
         return Err(VerificationError::VerificationProfileMismatch);
     }
@@ -485,9 +259,7 @@ where
             {
                 return Err(VerificationError::SketchMetadataInvalid);
             }
-            if commitment.params_id != sketch_config.params_id
-                || params_payload.params_id != sketch_config.params_id
-            {
+            if commitment.params_id != sketch_config.params_id {
                 return Err(VerificationError::ParamsIdMismatch);
             }
             // V2.1 vector metadata (optional: None = legacy V2.0). New
@@ -520,65 +292,4 @@ where
             Ok(())
         }
     }
-}
-
-fn build_public_params<Bytes, Name, Primes>(
-    payload: &PublicParamsPayloadData<Bytes>,
-    task: &TrainingTaskData<Name, Primes>,
-) -> Result<PublicParams, VerificationError>
-where
-    Bytes: AsRef<[u8]>,
-    Primes: AsRef<[u64]>,
-{
-    let threshold = payload.threshold as usize;
-    let crt_primes = task.crt_primes.as_ref().to_vec();
-    if threshold == 0 || threshold > crt_primes.len() {
-        return Err(VerificationError::InvalidPublicParams);
-    }
-
-    let mut smallest = crt_primes.clone();
-    smallest.sort_unstable();
-    let p_min = smallest
-        .iter()
-        .take(threshold)
-        .fold(BigUint::from(1u8), |acc, prime| acc * BigUint::from(*prime));
-
-    let params = PublicParams {
-        rsa_modulus: decode_biguint(&payload.rsa_modulus)?,
-        generator_g: decode_biguint(&payload.generator_g)?,
-        generator_h: decode_biguint(&payload.generator_h)?,
-        lift_prime: payload.lift_prime,
-        crt_primes,
-        threshold,
-        p_min,
-        randomness_bound_l: payload.randomness_bound_l,
-    };
-    params
-        .validate_structure()
-        .map_err(|_| VerificationError::InvalidPublicParams)?;
-    Ok(params)
-}
-
-fn decode_biguint<Bytes: AsRef<[u8]>>(bytes: &Bytes) -> Result<BigUint, VerificationError> {
-    let raw = bytes.as_ref();
-    if raw.is_empty() {
-        return Err(VerificationError::InvalidBigUintEncoding);
-    }
-    Ok(BigUint::from_bytes_be(raw))
-}
-
-fn decode_auxiliary_commitment<Bytes: AsRef<[u8]>>(
-    payload: &crate::AuxiliaryCommitmentPayloadData<Bytes>,
-) -> Result<AuxiliaryCommitment, VerificationError> {
-    Ok(AuxiliaryCommitment {
-        value: decode_biguint(&payload.value)?,
-        invert_blinding: payload.invert_blinding,
-        square_proof: SquareProof {
-            root_commitment: decode_biguint(&payload.square_proof.root_commitment)?,
-            t_root: decode_biguint(&payload.square_proof.t_root)?,
-            t_consistency: decode_biguint(&payload.square_proof.t_consistency)?,
-            z_w: decode_biguint(&payload.square_proof.z_w)?,
-            z_r: decode_biguint(&payload.square_proof.z_r)?,
-        },
-    })
 }

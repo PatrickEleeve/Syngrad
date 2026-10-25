@@ -386,7 +386,7 @@ release spec with at least three distinct validators only when those nodes and
 their operators actually exist.
 
 Before starting these production-mode rehearsal roles, build an untracked private `.env` that
-contains the real chain spec, signer, TLS and ceremony values plus the complete
+contains the real chain spec, signer and TLS values plus the complete
 calibrated runtime profile. At minimum, the relevant values look like this
 (replace every placeholder; do not copy development keys into the file):
 
@@ -434,8 +434,6 @@ VERIFIER_DA_URL=https://independent-da-replica.example/flchain
 FLCHAIN_GLOBAL_DA_URL=https://independent-da-replica.example/flchain
 CHAIN_ALLOW_DEV_KEYS=0
 FLCHAIN_ALLOW_INSECURE_GRPC=0
-USE_RUST_VSS=1
-RSA_SETUP_TRANSCRIPT_PATH=/absolute/host/path/validated-ceremony-transcript.json
 FLCHAIN_DP_STATE_FILE=/var/lib/flchain/dp-accountant.json
 FLCHAIN_VRF_SEED_FILE=/var/lib/flchain/vrf-seed.bin
 FLCHAIN_PREPARED_AUDIT_REVEAL_DIR=/var/lib/flchain/audit-reveal-envelopes
@@ -591,8 +589,7 @@ docker compose \
 
 **REHEARSAL ONLY:** this starts the processes on one trusted host, but a fresh
 chain still needs explicit on-chain bootstrap before an FL round can run:
-create/fund the task, admit the ceremony
-parameters, register and assign the worker, bond/register the aggregator and
+create/fund the task, register and assign the worker, bond/register the aggregator and
 its endpoint, keep `VERIFIER_SIGNER_URI` in the active DPoS delegate set for
 aggregation attestations, and separately bond it in the PoTT verifier registry.
 The production runtime's PoTT committee size is 7/7; this one-validator

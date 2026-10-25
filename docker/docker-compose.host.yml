@@ -169,7 +169,6 @@ services:
       # The aggregator host's address, from gen_deployment.py.
       AGGREGATOR_URL: ${AGGREGATOR_URL:-}
       TASK_ID: ${TASK_ID:-0}
-      USE_RUST_VSS: ${USE_RUST_VSS:-1}
       WORKER_ID: ${WORKER_ID:-worker-host}
       WORKER_MODEL: ${WORKER_MODEL:-demo-v2}
       MNIST_DATA_DIR: ${MNIST_DATA_DIR:-}

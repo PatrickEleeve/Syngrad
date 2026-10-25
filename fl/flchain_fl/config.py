@@ -115,7 +115,6 @@ class PrivacyConfig:
     dp_delta: float = 1e-5
     dp_sampling_rate: float = 1.0
     crt_primes: tuple[int, ...] = (59, 61, 67, 71)
-    use_rust_vss: bool = False
 
     def __post_init__(self) -> None:
         self.validate()
@@ -167,7 +166,7 @@ class VerificationConfig:
     v2_quantization_bits: int = 24
     max_l2_norm: float = 10.0
     min_worker_stake: int = 0
-    rsa_params_id: str = ""
+    params_id: str = ""
 
     def __post_init__(self) -> None:
         self.validate()

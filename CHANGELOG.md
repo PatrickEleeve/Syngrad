@@ -8,6 +8,20 @@ Version tags use the `vX.Y.Z` format.
 
 ### Protocol
 
+- Runtime spec 44 / FL protocol 9 removes VSS from the production profile
+  (ADR 0055). `GradientCommitment` drops the integer commitment, range proof,
+  both mod proofs and the on-chain `gradient_norm_quantized`; FlPow call 0
+  `set_public_params`, `TaskPublicParams`, `AllowDemoParams`,
+  `allowInsecureDemoParams` and `PublicParamsStored` are gone;
+  `transaction_version` is 2. There is no migration: drain and reset a
+  spec-43 chain. The `privacy` crate keeps only `dp` and `secure_agg`;
+  `vss_prover.py`, `ceremony.py`, `gen_params.py` and both ceremony verifiers
+  are deleted, and the RSA ceremony (A3) is no longer a launch gate. Task
+  `params_id` is an opaque task tag (`default_task_params_id`). Proto
+  `GradientCommitment` reserves fields 5, 6, 7 and 14. The DP budget and
+  `quantize_vector` stay; the DP helpers move to `flchain_fl.dp`. The Python
+  client supports exactly spec 44. This lands before B4 calibration and is
+  the new freeze line.
 - Runtime spec 42 scopes tasks to one hardware class (ADR 0050). Workers
   and verifiers declare up to eight runtime fingerprints
   (`set_worker_runtime_fingerprints`, `set_verifier_runtime_fingerprints`).

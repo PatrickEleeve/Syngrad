@@ -8,7 +8,6 @@ from flchain_fl.chain_client import InMemoryChainClient
 from flchain_fl.config import ChainConfig, FLConfig, PrivacyConfig, WorkerConfig
 from flchain_fl.worker import FLWorker, WorkerResult
 from flchain_fl.aggregator import SecureAggregator
-from flchain_fl.vss_prover import PublicParams
 
 
 def _make_worker(chain_client, worker_id, task_id=1, model_hash="test-model"):
@@ -57,13 +56,10 @@ class TestFullTrainingRound:
         submissions = chain_client.list_commitments(task_id=1)
         assert len(submissions) == 3
 
-        # 5. Verify each worker's result has a valid bundle.
-        params = PublicParams.demo((59, 61, 67, 71))
+        # 5. Verify each worker's result carries its round bundle.
         for result in [result_a, result_b, result_c]:
             assert isinstance(result, WorkerResult)
-            assert result.bundle.verify(params), (
-                f"Commitment bundle for submission {result.submission_index} failed verification"
-            )
+            assert result.bundle.shard_index == shard_index
             assert result.epoch == epoch
             assert result.num_samples > 0
 
@@ -92,7 +88,7 @@ class TestFullTrainingRound:
         assert sub["epoch"] == 3
         assert sub["shard_index"] == 1
         assert sub["num_samples"] == 50
-        assert "commitment" in sub
+        assert "commitment" not in sub  # VSS commitment removed in protocol 9
         assert "quantized_norm" in sub
         assert "dp_noise_commitment" in sub
         assert "model_hash" in sub
@@ -113,10 +109,9 @@ class TestFullTrainingRound:
         epochs = [s["epoch"] for s in submissions]
         assert epochs == [1, 2, 3]
 
-    def test_commitment_bundles_verify_correctly(self):
-        """All generated commitment bundles pass cryptographic verification."""
+    def test_commitment_bundles_bind_shard_and_dp_attestation(self):
+        """Every bundle names its shard and carries a DP noise commitment."""
         chain_client = InMemoryChainClient()
-        params = PublicParams.demo((59, 61, 67, 71))
         workers = [_make_worker(chain_client, f"w-{i}") for i in range(5)]
 
         bundles = []
@@ -130,4 +125,5 @@ class TestFullTrainingRound:
             bundles.append(result.bundle)
 
         for idx, bundle in enumerate(bundles):
-            assert bundle.verify(params), f"Bundle {idx} failed verification"
+            assert bundle.shard_index == idx % 4, f"Bundle {idx} shard mismatch"
+            assert len(bytes.fromhex(bundle.dp_noise_commitment)) == 32

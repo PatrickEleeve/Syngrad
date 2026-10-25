@@ -18,8 +18,6 @@ services:
       FLCHAIN_AGGREGATOR_ROUND_STATE_FILE: ${FLCHAIN_AGGREGATOR_ROUND_STATE_FILE:?set the absolute private active-round SQLite file path}
       TLS_CERT_PATH: /run/flchain-secrets/aggregator.crt
       TLS_KEY_PATH: /run/flchain-secrets/aggregator.key
-      FLCHAIN_PARAMS_FILE: /run/flchain-secrets/public-params.json
     volumes:
       - ${FLCHAIN_AGGREGATOR_TLS_CERT_HOST_PATH:?set an absolute host path to the aggregator TLS certificate}:/run/flchain-secrets/aggregator.crt:ro
       - ${FLCHAIN_AGGREGATOR_TLS_KEY_HOST_PATH:?set an absolute host path to the aggregator TLS private key}:/run/flchain-secrets/aggregator.key:ro
-      - ${FLCHAIN_PARAMS_HOST_PATH:?set an absolute host path to the non-demo public parameters}:/run/flchain-secrets/public-params.json:ro

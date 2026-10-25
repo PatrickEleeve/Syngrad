@@ -2,30 +2,18 @@
 
 extern crate alloc;
 
-pub mod commitment;
+// The VSS integer-commitment, NIZK and CRT-sharing modules (`commitment`,
+// `nizk`, `vss`) were removed with FL protocol 9 / runtime spec 44 (ADR 0055).
+// Nothing in production verified them after spec 40 (ADR 0047), and the
+// scalar they bound was worker-selected telemetry.
+
 #[cfg(feature = "std")]
 pub mod dp;
-pub mod nizk;
 #[cfg(feature = "std")]
 pub mod secure_agg;
-#[cfg(feature = "std")]
-pub mod vss;
 
-pub use commitment::{IntegerCommitment, ParamError, PublicParams, commit_integer, verify_opening};
-#[cfg(feature = "std")]
-pub use commitment::{
-    RsaModulus, generate_rsa_modulus, generate_safe_prime, is_safe_prime, select_generators,
-};
-pub use commitment::{biguint_bytes, is_prime_u64, largest_demo_lift_prime};
 #[cfg(feature = "std")]
 pub use dp::{RdpAccountant, calibrate_gaussian_sigma, clip_scalar};
-pub use nizk::{
-    AuxiliaryCommitment, ModProof, ProofContext, RangeProof, SquareProof, generate_mod_proof,
-    generate_mod_proof_with_context, generate_range_proof, generate_range_proof_with_context,
-    try_generate_range_proof_with_context, verify_commitment_bundle,
-    verify_commitment_bundle_with_context, verify_mod_proof, verify_mod_proof_with_context,
-    verify_range_proof, verify_range_proof_with_context,
-};
 #[cfg(feature = "std")]
 pub use secure_agg::{
     DEFAULT_MASK_BYTES, DEFAULT_MASK_MODULUS_BITS, DealerInfo, DealerInfoV2, DhKeypair,
@@ -40,10 +28,4 @@ pub use secure_agg::{
     reconstruct_threshold_secret_v2, recover_aggregate, recover_aggregate_mod, sign_key_share_v2,
     sign_key_shares, split_secret, stream_mask_at, sum_masked_values, sum_masked_values_mod,
     verify_key_share, verify_key_share_v2,
-};
-#[cfg(feature = "std")]
-pub use vss::{
-    ReconstructionError, ShardShare, VssBundle, VssError, derive_shares, prove_secret,
-    prove_secret_with_context, reconstruct_master_secret, reconstruct_secret, verify_bundle,
-    verify_bundle_with_context,
 };

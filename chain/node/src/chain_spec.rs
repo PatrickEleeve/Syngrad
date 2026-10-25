@@ -233,11 +233,7 @@ pub fn development_config() -> Result<ChainSpec, String> {
                 "allowUnpricedTasks": true,
                 "unbondingDelayBlocks": 0,
             },
-            // Dev chain accepts the fast insecure demo RSA group so the local
-            // smoke path works without minutes-long safe-prime generation.
-            // Production chain specs omit this (defaults to strict / false).
             "flPow": {
-                "allowInsecureDemoParams": true,
                 // M7: dev/local chains disable the conservative on-chain DP
                 // budget ceiling. The public testnet uses an explicit
                 // 100000 milli-epsilon ceiling matching the checked-in
@@ -297,10 +293,7 @@ pub fn local_testnet_config() -> Result<ChainSpec, String> {
                 "allowUnpricedTasks": true,
                 "unbondingDelayBlocks": 0,
             },
-            // Local testnet accepts the fast insecure demo RSA group. Production
-            // chain specs omit this (defaults to strict / false).
             "flPow": {
-                "allowInsecureDemoParams": true,
                 // M7: dev/local chains disable the conservative on-chain DP
                 // budget ceiling. The public testnet uses an explicit
                 // 100000 milli-epsilon policy, which admits ~1 default
@@ -830,10 +823,8 @@ fn public_testnet_genesis_patch_from_public(
             "keys": session_keys,
         },
         // Production security posture (must match production-genesis-patch.json):
-        // strict RSA params (no fast insecure demo group), an explicit
-        // nonzero on-chain DP budget ceiling.
+        // an explicit nonzero on-chain DP budget ceiling.
         "flPow": {
-            "allowInsecureDemoParams": false,
             // Match the checked-in production patch: an explicit,
             // conservative nonzero budget ceiling. Operators may choose
             // a deployment-specific task policy below this chain limit.

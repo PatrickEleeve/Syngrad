@@ -7,11 +7,9 @@ license.workspace = true
 [dependencies]
 codec.workspace = true
 flchain-dpos = { path = "../dpos", default-features = false }
-flchain-privacy = { path = "../../../privacy", default-features = false }
 flchain-task-registry = { path = "../task-registry", default-features = false }
 frame-support.workspace = true
 frame-system.workspace = true
-num-bigint.workspace = true
 scale-info.workspace = true
 serde.workspace = true
 sha2.workspace = true
@@ -31,11 +29,9 @@ default = ["std"]
 std = [
     "codec/std",
     "flchain-dpos/std",
-    "flchain-privacy/std",
     "flchain-task-registry/std",
     "frame-support/std",
     "frame-system/std",
-    "num-bigint/std",
     "scale-info/std",
     "serde/std",
     "sha2/std",

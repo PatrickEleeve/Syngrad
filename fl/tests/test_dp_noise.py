@@ -12,7 +12,7 @@ from flchain_fl.dp import (
     gaussian_from_seed,
     reproduce_privatized_norm,
 )
-from flchain_fl.vss_prover import verify_dp_noise_commitment, _dp_noise_commitment
+from flchain_fl.dp import verify_dp_noise_commitment, _dp_noise_commitment
 
 import pytest
 

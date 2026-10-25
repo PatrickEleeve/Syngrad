@@ -1,6 +1,5 @@
 {
   "flPow": {
-    "allowInsecureDemoParams": false,
     "dpBudgetLimitMilli": 100000,
     "requireTranscript": true,
     "requirePayloadRoot": true,

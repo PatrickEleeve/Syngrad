@@ -2,6 +2,12 @@
 
 ## Status
 
+**Implemented (2026-10-25) in runtime spec 44 / `FL_PROTOCOL_VERSION` 9,
+before B4 calibration, so spec 44 / protocol 9 is the new freeze line.** The
+commitment layout change has no migration: a spec-43 chain is drained and
+reset (docs/COMPAT.md). The DP budget and `gradient_quantizer.quantize_vector`
+stay; the DP helpers moved from `vss_prover.py` to `dp.py`.
+
 **Accepted (2026-10-25): remove.** The project owner decided to drop the VSS
 integer-commitment layer because nothing uses it. Implementation is a separate
 change: it alters the `submit_commitment` SCALE layout, the protobuf schema and

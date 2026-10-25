@@ -180,7 +180,7 @@ def test_runtime_profile_hashes_policy_and_transport_critical_sources():
         "fl/flchain_fl/settlement.py",
         "fl/flchain_fl/sketch.py",
         "fl/flchain_fl/transcript_audit.py",
-        "fl/flchain_fl/vss_prover.py",
+        "fl/flchain_fl/round_commitment.py",
         "scripts/verifier_loop.py",
     }.issubset(RUNTIME_SOURCE_FILES)
 

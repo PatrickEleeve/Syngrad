@@ -75,8 +75,8 @@ def _l2_norm(values: Sequence[float]) -> float:
 def clip_vector(values: Sequence[float], max_norm: float) -> list[float]:
     """Scale ``values`` down so their L2 norm is at most ``max_norm``.
 
-    This transport-level bound is independent of the scalar VSS norm
-    telemetry; no deployed proof binds that scalar to the model delta vector.
+    This transport-level bound is independent of the scalar norm telemetry;
+    nothing binds that scalar to the model delta vector.
     """
     normalized_max_norm = _finite_real(max_norm, "max_norm")
     if normalized_max_norm <= 0:

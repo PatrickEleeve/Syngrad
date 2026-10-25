@@ -493,7 +493,6 @@ def test_patch_spec_production_ok():
 @pytest.mark.parametrize(
     ("section", "field", "value"),
     [
-        ("flPow", "allowInsecureDemoParams", 0),
         ("aggregation", "allowUnattestedFinalize", "false"),
         ("flPow", "requireTranscript", 1),
         ("flPow", "requirePayloadRoot", 1),
@@ -703,7 +702,7 @@ def test_patch_spec_missing_payload_root_flag_fails():
 
 
 def _raw_spec(
-    demo: str | None,
+    demo: str | None,  # retired FlPow.AllowDemoParams: present = stale spec
     unattested: str | None,
     budget: str | None = None,
     delay: str | None = "0x8013030000000000",  # SCALE u64 LE: 201_600
@@ -743,7 +742,7 @@ def _raw_spec(
 def test_raw_spec_production_ok():
     # SCALE u64 little-endian: 100_000.
     violations, warnings = check_spec(
-        _raw_spec("0x00", "0x00", budget="0xa086010000000000")
+        _raw_spec(None, "0x00", budget="0xa086010000000000")
     )
     assert violations == []
     assert warnings == []
@@ -752,7 +751,6 @@ def test_raw_spec_production_ok():
 @pytest.mark.parametrize(
     ("pallet", "item", "encoded"),
     [
-        ("FlPow", "AllowDemoParams", "0x0000"),
         ("Aggregation", "AllowUnattested", "0x02"),
         ("FlPow", "RequireTranscript", "0x0100"),
         ("FlPow", "RequirePayloadRoot", "0x02"),
@@ -760,7 +758,7 @@ def test_raw_spec_production_ok():
     ],
 )
 def test_raw_spec_rejects_malformed_scale_bool(pallet, item, encoded):
-    spec = _raw_spec("0x00", "0x00", budget="0xa086010000000000")
+    spec = _raw_spec(None, "0x00", budget="0xa086010000000000")
     spec["genesis"]["raw"]["top"]["0x" + storage_key(pallet, item)] = encoded
 
     violations, _ = check_spec(spec)
@@ -774,7 +772,7 @@ def test_raw_spec_rejects_malformed_scale_bool(pallet, item, encoded):
 @pytest.mark.parametrize("encoded", [None, "0x00000000", "0x01", "0x02000000"])
 def test_raw_spec_requires_exact_audit_policy_count_one(encoded):
     spec = _raw_spec(
-        "0x00",
+        None,
         "0x00",
         budget="0xa086010000000000",
         audit_policy_count=encoded,
@@ -787,7 +785,7 @@ def test_raw_spec_requires_exact_audit_policy_count_one(encoded):
 
 def test_raw_spec_rejects_extra_audit_policy_entry_structural_and_strict():
     manifest, candidate, policy = _valid_provenance()
-    spec = _raw_spec("0x00", "0x00", budget="0xa086010000000000")
+    spec = _raw_spec(None, "0x00", budget="0xa086010000000000")
     top = spec["genesis"]["raw"]["top"]
     top["0x" + _audit_policy_map_storage_key(0)] = (
         "0x" + _encode_scale_audit_policy(policy).hex()
@@ -804,7 +802,7 @@ def test_raw_spec_rejects_extra_audit_policy_entry_structural_and_strict():
 
 
 def test_raw_spec_requires_exact_policy_zero_key_and_default_id():
-    spec = _raw_spec("0x00", "0x00", budget="0xa086010000000000")
+    spec = _raw_spec(None, "0x00", budget="0xa086010000000000")
     top = spec["genesis"]["raw"]["top"]
     exact_key = "0x" + _audit_policy_map_storage_key(0)
     encoded = top.pop(exact_key)
@@ -813,7 +811,7 @@ def test_raw_spec_requires_exact_policy_zero_key_and_default_id():
     violations, _ = check_spec(spec)
     assert any("exact FlPow.AuditPolicies[0]" in item for item in violations)
 
-    spec = _raw_spec("0x00", "0x00", budget="0xa086010000000000")
+    spec = _raw_spec(None, "0x00", budget="0xa086010000000000")
     spec["genesis"]["raw"]["top"][
         "0x" + storage_key("FlPow", "DefaultAuditPolicy")
     ] = "0x01000000"
@@ -832,7 +830,7 @@ def test_raw_spec_requires_exact_policy_zero_key_and_default_id():
     ],
 )
 def test_raw_spec_rejects_every_degenerate_policy_field(field, value):
-    spec = _raw_spec("0x00", "0x00", budget="0xa086010000000000")
+    spec = _raw_spec(None, "0x00", budget="0xa086010000000000")
     policy = _valid_audit_policy()
     policy[field] = value
     spec["genesis"]["raw"]["top"][
@@ -844,7 +842,7 @@ def test_raw_spec_rejects_every_degenerate_policy_field(field, value):
 
 
 def test_raw_spec_rejects_malformed_policy_payload():
-    spec = _raw_spec("0x00", "0x00", budget="0xa086010000000000")
+    spec = _raw_spec(None, "0x00", budget="0xa086010000000000")
     spec["genesis"]["raw"]["top"][
         "0x" + _audit_policy_map_storage_key(0)
     ] = "0x01"
@@ -889,7 +887,7 @@ def test_raw_spec_missing_keys_fail():
             audit_policy=None,
         )
     )
-    assert len(violations) == 9
+    assert len(violations) == 8
 
 
 def test_unrecognized_spec_raises():
@@ -1108,7 +1106,7 @@ def test_structural_checker_rejects_policy_above_runtime_audited_steps():
 
 def test_strict_provenance_decodes_exact_raw_audit_policy_zero():
     manifest, candidate, policy = _valid_provenance()
-    spec = _raw_spec("0x00", "0x00", budget="0xa086010000000000")
+    spec = _raw_spec(None, "0x00", budget="0xa086010000000000")
     top = spec["genesis"]["raw"]["top"]
     # Remove the structural test's prefix-only stand-in and install the real
     # Blake2_128Concat key + fixed-width SCALE value.

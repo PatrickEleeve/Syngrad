@@ -1,16 +1,13 @@
 \section{Evaluation}
 \label{sec:evaluation}
 
-We evaluate \flchain{} along four axes: cryptographic proof performance,
-consensus dynamics, model-training convergence under Byzantine workers, and
+We evaluate \flchain{} along three axes: consensus dynamics, model-training convergence under Byzantine workers, and
 privacy-budget consumption.
 
-\paragraph{Methodology and honesty caveat.} The results below are of two kinds,
-and every table is labelled accordingly. \emph{Measured} results are
-micro-benchmarks of the real Rust/Python implementation run on a single
-commodity CPU (\texttt{scripts/benchmark.py}); they measure the cryptographic
-primitives in isolation, not a live multi-node deployment. \emph{Simulation}
-and \emph{analytic} results come from the discrete-event and cost models under
+\paragraph{Methodology and honesty caveat.} All results below are
+\emph{simulation} or \emph{analytic}, and every table is labelled accordingly.
+(Earlier versions also reported micro-benchmarks of the VSS proof primitives;
+those were dropped with VSS in protocol 9.) They come from the discrete-event and cost models under
 \texttt{simulation/} (round timing, adaptive difficulty, Byzantine-filtered
 convergence on a small surrogate objective, RDP privacy accounting, and
 secure-aggregation message sizes). We have \emph{not} run a large-scale GPU
@@ -20,26 +17,6 @@ protocol's Byzantine-filtering and DP machinery, not the target-scale workload.
 All tables are regenerated from reproducible CSV data by
 \texttt{scripts/make\_whitepaper\_tables.py}; see \texttt{docs/BENCHMARKING.md}
 for the exact commands.
-
-\subsection{VSS Proof Performance}
-
-Table~\ref{tab:proof-perf} reports measured proof generation and verification
-times for the VSS $\Sigma$-protocol system, and Table~\ref{tab:proof-breakdown}
-breaks proving down by component. These are micro-benchmarks of the proof
-primitives; the headline figures should be produced with production 2048-bit
-parameters (\texttt{scripts/gen\_params.py}), and each table is annotated with
-the parameter set actually used so demo-parameter runs cannot be mistaken for
-production numbers.
-
-\input{sections/generated/proof_perf}
-\input{sections/generated/proof_breakdown}
-
-For context, published zk-SNARK gradient-verification approaches (e.g.\ EZKL
-with a Groth16 backend) report prover times on the order of seconds and constant
-$\sim$128-byte proofs but require a per-circuit trusted setup; the VSS approach
-trades a larger ($\sim$2--4~KB) proof for no trusted setup and native integer
-arithmetic. We cite those as external literature values rather than
-re-measuring a different system here.
 
 \subsection{Consensus Dynamics}
 
@@ -91,11 +68,6 @@ The evaluation supports several properties of the \flchain{} design, within the
 scope of what we measured and simulated:
 
 \begin{enumerate}
-    \item \textbf{Proof efficiency}: The VSS-based proof system generates and
-    verifies commitments on commodity CPU hardware without a per-circuit trusted
-    setup, at the cost of a larger ($\sim$2--4~KB) proof --- acceptable given the
-    low submission frequency (one per worker per epoch).
-
     \item \textbf{Adaptive difficulty}: The simulated controller drives the
     training-step count $k$ toward the target round time in the correct
     direction and saturates at the configured bound when the surrogate workload
@@ -115,7 +87,6 @@ scope of what we measured and simulated:
 
 \paragraph{Threats to validity.} The convergence and consensus results are
 simulations of small surrogate models and idealised timing distributions, not a
-production deployment; the secure-aggregation figures are analytic; and the
-proof benchmarks are single-machine micro-benchmarks. A multi-machine,
+production deployment; the secure-aggregation figures are analytic. A multi-machine,
 multi-validator, GPU-scale evaluation --- including GRANDPA finality behaviour
 under faults and reorgs --- remains future work.

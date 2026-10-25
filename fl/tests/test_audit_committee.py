@@ -910,7 +910,7 @@ class _DpChain(_StepChain):
 def _dp_fixture():
     from flchain_fl.dp import derive_dp_noise_seed
     from flchain_fl.settlement import AuditReveal
-    from flchain_fl.vss_prover import DpPolicy, _dp_noise_commitment, quantize_dp_sigma
+    from flchain_fl.dp import DpPolicy, _dp_noise_commitment, quantize_dp_sigma
 
     local_entropy = b"\x11" * 32
     chain_beacon = b"\x22" * 32

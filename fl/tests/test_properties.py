@@ -6,12 +6,11 @@ These tests verify algebraic and correctness properties across random inputs.
 import pytest
 
 hypothesis = pytest.importorskip("hypothesis")
-from hypothesis import given, settings, assume
+from hypothesis import given
 from hypothesis import strategies as st
 
 from flchain_fl.gradient_quantizer import GradientQuantizer
 from flchain_fl.secure_agg import SimpleMaskingProtocol
-from flchain_fl.vss_prover import PublicParams, VSSConfig, VSSProver
 
 
 class TestQuantizeDequantizeApproximate:
@@ -81,52 +80,3 @@ class TestMaskCancellationAnyValues:
         masked_a = SimpleMaskingProtocol.mask_value("alice", ["bob"], round_id, val_a)
         masked_b = SimpleMaskingProtocol.mask_value("bob", ["alice"], round_id, val_b)
         assert masked_a + masked_b == val_a + val_b
-
-
-class TestCommitmentVerifyRoundtrip:
-    """For any small gradient norm, commit+prove -> verify should succeed."""
-
-    @given(
-        gradient_norm=st.floats(min_value=0.01, max_value=3.0, allow_nan=False, allow_infinity=False),
-        shard_index=st.integers(min_value=0, max_value=3),
-    )
-    @settings(max_examples=50)
-    def test_commitment_verify_roundtrip(self, gradient_norm, shard_index):
-        crt_primes = (59, 61, 67, 71)
-        config = VSSConfig(quantization_bits=8, crt_primes=crt_primes)
-        params = PublicParams.demo(crt_primes)
-        prover = VSSProver(params=params, config=config)
-
-        # Quantize and check it's within p_min before committing.
-        quantized = prover.quantize_gradient_norm(gradient_norm)
-        assume(quantized < params.p_min)
-
-        bundle = prover.commit_and_prove(
-            gradient_norm=gradient_norm,
-            shard_index=shard_index,
-            dp_noise_seed=b"\x01" * 32,
-            dp_sigma=0.8,
-        )
-
-        assert bundle.verify(params), (
-            f"Verification failed for gradient_norm={gradient_norm}, shard_index={shard_index}"
-        )
-
-    @given(
-        gradient_norm=st.floats(min_value=0.1, max_value=2.0, allow_nan=False, allow_infinity=False),
-    )
-    @settings(max_examples=30)
-    def test_commitment_quantized_norm_is_positive(self, gradient_norm):
-        crt_primes = (59, 61, 67, 71)
-        config = VSSConfig(quantization_bits=8, crt_primes=crt_primes)
-        params = PublicParams.demo(crt_primes)
-        prover = VSSProver(params=params, config=config)
-
-        bundle = prover.commit_and_prove(
-            gradient_norm=gradient_norm,
-            shard_index=0,
-            dp_noise_seed=b"\x02" * 32,
-            dp_sigma=0.8,
-        )
-
-        assert bundle.quantized_norm > 0

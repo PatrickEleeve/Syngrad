@@ -969,8 +969,8 @@ fn create_task_rejects_composite_crt_primes() {
     new_test_ext().execute_with(|| {
         let mut params = default_task_params(1);
         params.num_shards = 2;
-        // 77 = 7 * 11: the old admission rule accepted this, but
-        // set_public_params would later reject it and strand the task.
+        // 77 = 7 * 11: the original admission rule accepted this; the
+        // legacy CRT-prime field must still hold distinct primes.
         params.crt_primes = BoundedVec::try_from(vec![59u64, 77u64]).expect("crt primes");
         assert_noop!(
             TaskRegistry::create_task(RuntimeOrigin::signed(CREATOR), params, BUDGET,),

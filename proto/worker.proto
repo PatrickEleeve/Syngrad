@@ -239,7 +239,8 @@ message WorkerRegisterResponse {
   bool accepted = 1;
   ShardAssignment assignment = 2;
   repeated string peer_worker_ids = 3;     // Peers in this epoch for key exchange
-  PublicParams public_params = 4;
+  reserved 4;                              // public_params, removed in protocol 9 (ADR 0055)
+  reserved "public_params";
   string global_model_cid = 5;             // Latest global model checkpoint to train from
   uint32 global_model_epoch = 6;           // Epoch that checkpoint corresponds to
 }

@@ -22,18 +22,21 @@ pluggable and benchmark-ready.
   `chain/pallets/dpos/src/weights.rs` (`SubstrateWeight<T>`). They are a safe
   over-estimate — appropriate for the testnet — not machine-measured numbers.
 - The **FL-PoW pallet** (`chain/pallets/fl-pow`) now exposes the same
-  `WeightInfo` trait (`chain/pallets/fl-pow/src/weights.rs`). Since spec 40
-  (ADR 0047) `submit_commitment` no longer verifies the VSS NIZKs on chain; its
-  non-storage weight is `SUBMIT_VERIFY_REF_TIME` = 20 ms (proof decoding and
-  structural validation, measured ~1.1 ms in wasm32) plus a `proof_size`
-  allowance. This is still a bound pending on-hardware benchmarking, not a
+  `WeightInfo` trait (`chain/pallets/fl-pow/src/weights.rs`). Since spec 44
+  (ADR 0055) commitments carry no VSS proofs at all; `submit_commitment`'s
+  non-storage weight is still `SUBMIT_VERIFY_REF_TIME` = 20 ms (structural
+  validation; the spec-40 proof decoding it was sized for measured ~1.1 ms in
+  wasm32) plus a `proof_size` allowance. This is still a bound pending on-hardware benchmarking, not a
   measured constant.
 
 > **Why not commit measured numbers?** Weight constants are only meaningful when
 > measured on representative validator hardware. Numbers measured on a CI runner
 > are not representative and must not be shipped as production weights.
 
-## Measured: on-chain VSS verification exceeds the block (2026-09-26)
+## Measured: on-chain VSS verification exceeds the block (2026-09-26, historical)
+
+Spec 44 (ADR 0055) removed VSS from commitments; this section is kept as the
+measurement that motivated ADR 0047.
 
 **Resolved in spec 40 (ADR 0047):** the runtime no longer runs these
 verifications. What `submit_commitment` still does with the proofs, decoding
@@ -120,15 +123,7 @@ There is intentionally **no** large-scale GPU-testnet data — the convergence
 study uses a small surrogate objective, and any table whose data CSV is absent
 renders as a visible "pending" placeholder rather than shipping stale numbers.
 
-### 1. Generate parameters (for the measured proof benchmarks)
-
-```bash
-# Real 2048-bit parameters (CPU-intensive, minutes). Requires the flchain_privacy wheel:
-#   maturin build --release -m privacy/python/Cargo.toml && pip install the wheel
-python scripts/gen_params.py --rsa-bits 2048 --num-shards 4 --threshold 2 --out params.json
-```
-
-### 2. Produce the data CSVs
+### 1. Produce the data CSVs
 
 ```bash
 mkdir -p docs/whitepaper/data
@@ -137,16 +132,12 @@ python simulation/sim_consensus.py       --csv docs/whitepaper/data/sim_consensu
 python simulation/sim_convergence.py     --csv docs/whitepaper/data/sim_convergence.csv
 python simulation/sim_privacy_budget.py  --csv docs/whitepaper/data/sim_privacy_budget.csv
 python simulation/sim_secagg_overhead.py --csv docs/whitepaper/data/sim_secagg_overhead.csv
-# Measured proof benchmarks (require real params for production-representative numbers):
-python scripts/benchmark.py --mode all       --params-file params.json --csv docs/whitepaper/data/benchmark.csv
-python scripts/benchmark.py --mode breakdown --params-file params.json --csv docs/whitepaper/data/benchmark_breakdown.csv
 ```
 
-Running `benchmark.py` **without** `--params-file` uses the insecure demo group;
-every result is then labelled `params=demo` and must not be used for headline
-figures.
+The VSS proof benchmark tables (`benchmark.csv`, `benchmark_breakdown.csv`)
+left with VSS in FL protocol 9 (ADR 0055).
 
-### 3. Regenerate the tables
+### 2. Regenerate the tables
 
 ```bash
 python scripts/make_whitepaper_tables.py
@@ -154,7 +145,6 @@ python scripts/make_whitepaper_tables.py
 cd docs/whitepaper && pdflatex main.tex   # (or tectonic main.tex)
 ```
 
-> **Release note.** Any change to the VSS crypto (e.g. proof-size or timing
-> changes) invalidates the measured proof tables — regenerate `benchmark.csv`
-> and re-run `make_whitepaper_tables.py` before cutting a release. This is on the
-> `docs/RELEASE.md` checklist.
+> **Release note.** Any change to the simulations or analytic models
+> invalidates the generated tables — regenerate the CSVs and re-run
+> `make_whitepaper_tables.py` before cutting a release.

@@ -141,9 +141,6 @@ def collect_status(substrate: Any, aggregator_target: str | None) -> dict[str, A
     epoch_start_block = _as_int(_query_value(substrate, "Dpos", "EpochStartBlock"))
     election_round = _as_int(_query_value(substrate, "Dpos", "ElectionRound"))
     difficulty_k = _as_int(_query_value(substrate, "FlPow", "CurrentDifficultyK"))
-    allow_demo = bool(
-        _value_of(_query_value(substrate, "FlPow", "AllowDemoParams")) or False
-    )
 
     delegates = []
     for delegate_id in (
@@ -171,15 +168,14 @@ def collect_status(substrate: Any, aggregator_target: str | None) -> dict[str, A
                 "status": _task_status(task),
                 "epoch": _as_int(entry.get("epoch")),
                 "min_train_steps": _as_int(entry.get("min_train_steps")),
-                # every task CRT prime is a shard prime (the secret-space
-                # modulus lives separately as PublicParams.lift_prime)
+                # the legacy CRT-prime field holds one entry per shard
                 "num_shards": len(crt_primes),
             }
         )
     tasks.sort(key=lambda item: item["id"])
 
     # Verified commitments, flattened across tasks. Each entry carries the
-    # fields the charts need: epoch, quantized norm, steps, samples, worker.
+    # fields the charts need: epoch, steps, samples, worker.
     commitments: list[dict[str, Any]] = []
     for task_id, values in _query_map(substrate, "FlPow", "VerifiedCommitments"):
         for commitment in _value_of(values) or []:
@@ -190,9 +186,6 @@ def collect_status(substrate: Any, aggregator_target: str | None) -> dict[str, A
                     "worker": str(_value_of(entry.get("worker", ""))),
                     "epoch": _as_int(entry.get("epoch")),
                     "shard_index": _as_int(entry.get("shard_index")),
-                    "gradient_norm_quantized": _as_int(
-                        entry.get("gradient_norm_quantized")
-                    ),
                     "num_samples": _as_int(entry.get("num_samples")),
                     "num_steps": _as_int(entry.get("num_steps")),
                     "submitted_at": _as_int(entry.get("submitted_at")),
@@ -309,7 +302,6 @@ def collect_status(substrate: Any, aggregator_target: str | None) -> dict[str, A
         "epoch_start_block": epoch_start_block,
         "election_round": election_round,
         "difficulty_k": difficulty_k,
-        "allow_insecure_demo_params": allow_demo,
         "delegates": delegates,
         "tasks": tasks,
         "workers": workers,

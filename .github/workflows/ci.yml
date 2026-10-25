@@ -210,11 +210,12 @@ jobs:
           python -m experiments.audit_campaign.summarize reports/audit_campaign_v1/e0-20260910
           python -m experiments.audit_campaign.summarize reports/audit_campaign_v1/e2-20260910
 
-  # ─── Privacy PyO3 wheel: production VSS path ─────────────────────────────────
-  # The production deployment gate requires USE_RUST_VSS=1, i.e. the Rust-backed
-  # flchain_privacy wheel. The `python` job above runs without the wheel, so the
-  # rust-backend tests importorskip and are silently skipped. This job builds the
-  # wheel and exercises the production crypto path so it cannot regress unnoticed.
+  # ─── Privacy PyO3 wheel: production masking / VRF / threshold path ──────────
+  # Vector secure aggregation, sr25519 VRF and threshold unmasking need the
+  # Rust-backed flchain_privacy wheel. The `python` job above runs without the
+  # wheel, so the rust-backend tests importorskip and are silently skipped. This
+  # job builds the wheel and exercises that path so it cannot regress unnoticed.
+  # (The VSS bindings left in FL protocol 9, ADR 0055.)
   privacy-wheel:
     name: Privacy PyO3 wheel
     runs-on: [self-hosted, patrick-wsl]
@@ -239,7 +240,7 @@ jobs:
       - name: Install FL package
         run: pip install -e "fl[dev]"
 
-      - name: pytest (PyO3 bindings + Rust-backed VSS path)
+      - name: pytest (PyO3 bindings + Rust-backed privacy path)
         run: |
           python -m pytest privacy/python/tests/ fl/tests/ -v \
             --ignore=fl/tests/test_e2e.py \
@@ -374,7 +375,6 @@ jobs:
           FLCHAIN_AGGREGATOR_TLS_CERT_HOST_PATH: ${{ github.workspace }}/README.md
           FLCHAIN_AGGREGATOR_TLS_KEY_HOST_PATH: ${{ github.workspace }}/README.md
           FLCHAIN_AGGREGATOR_CA_CERT_HOST_PATH: ${{ github.workspace }}/README.md
-          FLCHAIN_PARAMS_HOST_PATH: ${{ github.workspace }}/README.md
           FLCHAIN_THRESHOLD_UNMASK_STATE_DIR: /var/lib/flchain/threshold-unmask
           FLCHAIN_RECEIPT_DIR: /var/lib/flchain/receipts
           FLCHAIN_UNMASK_RELAY_STATE_FILE: /var/lib/flchain/unmask-relay/relay-state.json

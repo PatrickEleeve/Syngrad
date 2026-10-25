@@ -52,7 +52,7 @@ policy-bound form; the legacy `None` form is accepted only when the budget is
 disabled for dev/local compatibility. Python encodes the sampling rate as
 `ceil(q × 1000)`, never rounding the declared rate below the locally accounted
 rate. Byte-level
-preimage (SHA-256; Python `flchain_fl.vss_prover._dp_noise_commitment`):
+preimage (SHA-256; Python `flchain_fl.dp._dp_noise_commitment`):
 
 ```text
 legacy  (dp_policy = None):
@@ -251,9 +251,9 @@ compact integrity-checked settled-round tombstone after retiring the large
 records, preventing the same contribution from being re-admitted or folded
 again after restart.
 
-**V1 limitation**: the current VSS layer proves that the submitted scalar norm is
-committed, bounded, and CRT-consistent. It does not prove that the masked vector
-payload equals a genuine trained gradient. Semi-honest aggregation is therefore a
+**V1 limitation**: V1 commitments bind no vector at all (the norm-scalar VSS
+that V1 once carried was removed in spec 44, ADR 0055). Nothing proves that the
+masked vector payload equals a genuine trained gradient. Semi-honest aggregation is therefore a
 privacy assumption for the aggregator, not a complete malicious-worker defense.
 The V2 design in `docs/V2_DESIGN.md` adds vector payload roots and delayed random
 sketch openings to bind aggregated payloads to committed updates.
@@ -264,62 +264,28 @@ follows from the aggregate. A malicious threshold of holders remains outside
 this guarantee; real multi-host availability and holder independence require
 deployment evidence.
 
-### Layer 3: Verifiable Secret Sharing (VSS)
+### Layer 3: Verifiable Secret Sharing (VSS) — removed in spec 44
 
-Implemented in `privacy/` (Rust), with Python bindings in `privacy/python/` (PyO3/maturin).
+Until runtime spec 44 the worker also committed to a quantized norm scalar
+`S` with an integer commitment in an RSA group (`C_S = g^S · h^r mod N`) and
+two Σ-protocol NIZKs: a Boudot range proof (`0 ≤ S < P_min`) and a
+shifted-base modular-consistency proof. The construction followed a 2025 NYU
+Shanghai capstone report on proof systems over rings.
 
-Based on *"A Proof System for Rings"* (Chen, Guo, Liu — NYU Shanghai, Fall 2025).
+It protected nothing in production. `S` was worker-selected telemetry with no
+proof that training produced it, so spec 39 excluded it from every admission,
+audit, reward and slashing decision (ADR 0041). At the production 2048-bit
+width the proofs cost ~1.25 s of wasm32 execution per commitment, so spec 40
+stopped verifying them on chain (ADR 0047). Spec 44 removed the commitment, the
+proofs, the RSA public parameters, `set_public_params` and the setup ceremony
+([ADR 0055](adr/0055-vss-in-the-production-profile.md)).
 
-The worker commits to the quantized integer representation of the gradient L2 norm
-and generates two NIZK proofs:
-
-| Proof | Relation | What it proves |
-|---|---|---|
-| `R_range` | Boudot square decomposition | `0 ≤ S < P_min` (norm is bounded) |
-| `R_mod` | Shifted-base Σ-protocol | `S ≡ sᵢ (mod pᵢ)` (shard is consistent) |
-
-Both proofs use the Fiat-Shamir transform to produce non-interactive transcripts that
-are verified on-chain by the `fl-pow` pallet.
-
-**The scalar `S` is public, worker-selected telemetry — these are commitment
-correctness proofs, not training-correctness or norm-hiding proofs.** An honest
-worker reports the DP-noised, fixed-point arithmetic mean of its
-per-optimizer-step post-clipping gradient L2 norms in
-`gradient_norm_quantized`. The deployed protocol has no proof that training
-produced that mean. Since runtime spec 39 it is excluded from
-training/statistical admission, audit-selection, reward, reputation and
-slashing decisions; its own encoding and proofs must still be valid. `R_range`
-and `R_mod` prove only that the chosen scalar is *bounded* and
-*commitment/shard-consistent*.
-
-Consequently the intentionally unblinded square-root commitment
-`A = g^w` in the Boudot sub-proof (`privacy/src/nizk/range_proof.rs`) and the
-collapse of the CRT lift for small parameter sets are **not** confidentiality
-defects: recovering `S` from the proof reveals only what is already published on
-chain. Confidentiality of the individual gradient *vector* is provided by Layer 2
-(secure aggregation / pairwise masking) and Layer 1 (DP), never by hiding `S`.
-Do not "fix" the range proof to blind `A` without first changing the design so
-that `S` is no longer published — doing so would break the cross-language golden
-vectors and the on-chain verifier for no confidentiality gain.
-
-The Fiat-Shamir transcript is bound to `(task_id, epoch, shard_index, worker identity
-bytes, model_hash)`.  Off-chain gRPC commitments carry `proof_worker` so the
-aggregator verifies the same transcript as the chain. This prevents replaying a
-valid proof across epochs, workers, shards, tasks, or model versions.
-
-**Integer Commitment**: `C_S = g^S · h^r mod N` in the RSA group `QR_N` (quadratic
-residues mod safe-prime RSA modulus).  The Strong RSA assumption makes it computationally
-binding; statistical hiding follows from the size of the randomness space.
-
-**Key architectural property**: VSS establishes validity of the committed
-scalar representation, not provenance of that scalar or validity of the full
-gradient vector. V2 separately binds the submitted update through Merkle roots
-and random sketch openings before rewards are finalized.
-
-**Threat boundary**: a worker cannot make an out-of-range or shard-inconsistent
-*scalar commitment* verify without forging a NIZK proof. It can choose any
-in-range scalar independently of its training or update vector; downstream
-security logic must therefore ignore that telemetry. See ADR 0041.
+The properties that do matter are provided elsewhere: confidentiality of the
+update vector by Layer 2 (secure aggregation) and Layer 1 (DP); binding of the
+submitted vector by the V2 `update_root`/`payload_root` Merkle commitments and
+delayed-randomness sketch openings (`docs/V2_DESIGN.md`); and worker identity
+binding by `proof_worker`, which the aggregator still checks against the
+registered account.
 
 ### Layer 4: Probabilistic Audit
 
@@ -366,9 +332,9 @@ committee + loss reporting (spec 14), not as a cryptographic fact.
 
 | Party | Sees | Trust assumption |
 |---|---|---|
-| Worker | Own data, own gradient | Untrusted; scalar VSS/policy checks + probabilistic/economic audit |
+| Worker | Own data, own gradient | Untrusted; structural/policy checks, vector openings + probabilistic/economic audit |
 | Aggregator | Sum of masked gradients; encrypted share envelopes and authorized reveal material | May be malicious for relay/unmask scheduling; confidentiality relies on AEAD, immutable finalized plans, one-secret-class enforcement and fewer than threshold colluding holders. V2 openings/committee attest aggregate consistency |
-| Blockchain | Commitments + NIZK transcripts | Trustless for what it checks; the Σ-protocol NIZKs are carried but verified only off chain since spec 40 (ADR 0047) |
+| Blockchain | Commitments, vector roots and openings | Trustless for what it checks |
 | Other workers | Their encrypted dealer-to-holder shares; plan-authorized plaintext only at reveal | Fewer than the reconstruction threshold may collude with the aggregator; holder state must be private and durable |
 
 ---
@@ -377,14 +343,8 @@ committee + loss reporting (spec 14), not as a cryptographic fact.
 
 ### What Is Implemented and Verified
 
-- Integer commitments in `QR_N`: `C_S = g^S · h^r mod N`
-- Boudot square decomposition for `R_range` (four-square theorem, auxiliary commitments
-  `E_1..E_8`, linked Σ-protocol sub-proofs for square knowledge)
-- Shifted-base Σ-protocol for `R_mod` (quotient knowledge proof, Fiat-Shamir),
-  covering both the public `p_0` opening and each shard prime `p_i`
-- CRT share derivation and reconstruction with uniqueness check (`S < P_min`)
-- Full VSS protocol state machine (`Share → Verify → Reconst`)
-- PyO3 bindings exposing context-bound proving/verification and `PublicParams` to Python
+- PyO3 bindings for vector masking, sr25519 VRF, threshold key shares and the
+  RDP accountant
 - Pairwise DH secure aggregation with strict registration/key-share/submission gates
 - Protocol-6 dual-secret threshold unmasking, gated by the configured
   threshold (normally `ceil(2n/3)`): dealer/holder signatures bind the full
@@ -399,50 +359,18 @@ committee + loss reporting (spec 14), not as a cryptographic fact.
 - RDP accountant and DP noise commitment admission checks
 - M7 (spec 16): policy-bound DP attestation preimage, immutable-key VRF over
   a delayed finalized beacon, selected-only audit reveal, conservative on-chain
-  DP budget per (worker, task), persistent local accountant/key state, and
-  ceremony-transcript binding for production
-  public parameters (`params_id = blake2b-256("FLCHAIN-PARAMS-V1" ‖
-  transcript_hash ‖ …)`, see docs/CRYPTO_SETUP.md)
-- On-chain NIZK verification in the `fl-pow` pallet (range + modular consistency)
+  DP budget per (worker, task), and persistent local accountant/key state
 - On-chain task epoch, shard assignment, VRF, DP attestation, and pending-audit checks
 - End-to-end test: worker commits → on-chain verification → aggregation round
 
 ### Known Limitations and Future Work
 
-1. **RSA Trusted Setup**
-   The RSA modulus `N = P'Q'` requires honest generation of two large safe primes.
-   The implementation now separates demo and production admission paths:
-   `PublicParams::validate_structure()` accepts structurally valid demo parameters
-   for tests, while `PublicParams::validate()` and the FL-PoW pallet production
-   policy reject RSA moduli below 2048 bits. The current dev runtime explicitly
-   enables demo parameters so local smoke tests remain fast.
-   - *Near-term*: Boneh-Franklin distributed RSA key generation (MPC, no single trusted party)
-   - *Long-term*: Migrate to Class Groups of imaginary quadratic fields (transparent setup, no
-     trusted party at all; see Couteau et al., ePrint 2021/540)
+1. **No zero-knowledge proof over the update vector**
+   V2 binds the masked aggregation payload to the committed update with
+   `update_root`, `masked_payload_hash` and delayed-randomness sketch
+   openings; it checks the vector probabilistically, not with a ZK proof.
 
-   Production deployments must use externally ceremony-generated distributed
-   RSA parameters, set `AllowInsecureDemoParams = false` in the runtime, publish
-   the setup transcript/hash before accepting training tasks, and pass
-   `scripts/verify_rsa_ceremony.py`. The repository still does not implement
-   Boneh-Franklin DKG or class-group commitments; those remain future work.
-
-2. **Scalar Commitment Only**
-   We commit to the gradient *norm* (scalar `S`), not the full gradient vector. This
-   prevents norm inflation but does not bind the masked aggregation payload to the
-   committed update. V2 addresses this with `update_root`, `masked_payload_hash`,
-   and delayed-randomness sketch openings; full vector commitments remain a
-   longer-term strengthening.
-
-3. **Proof Size**
-   Σ-protocol proofs are ~2–4 KB vs. 128 bytes for a Groth16 proof.  This is acceptable
-   for one commitment per worker per epoch but would need addressing for high-frequency
-   submissions.
-
-4. **Dynamic Range**
-   If the model architecture changes mid-training, the CRT parameters (`crt_primes`,
-   `P_min`) must be recomputed.  This is handled by storing them per-task on-chain.
-
-5. **Threshold-unmask residual assumptions**
+2. **Threshold-unmask residual assumptions**
    Protocol 6 closes the coordinator-trusted value-reveal gap, but does not
    make a malicious threshold of holders safe or guarantee WAN availability.
    A cohort is limited to 255 workers by the non-zero GF(2^8) Shamir
@@ -451,7 +379,7 @@ committee + loss reporting (spec 14), not as a cryptographic fact.
    independence, restart behavior, partitions and long-running availability
    still need real multi-machine acceptance evidence.
 
-6. **Malicious Worker Inputs**
+3. **Malicious Worker Inputs**
    Threshold unmasking protects confidentiality and recovery authorization; it
    does not by itself stop malicious workers from sending bounded but
    directionally wrong updates. V2 combines random sketch consistency,
@@ -557,9 +485,5 @@ above.
 
 ## References
 
-1. Z. Chen, K. Guo, P. Liu. *A Proof System for Rings.* NYU Shanghai CS Capstone, Fall 2025.
-2. F. Boudot. *Efficient proofs that a committed number lies in an interval.* EUROCRYPT 2000.
-3. K. Bonawitz et al. *Practical Secure Aggregation for Privacy-Preserving Machine Learning.* CCS 2017.
-4. G. Couteau, M. Klooß, H. Lin, M. Reichle. *Efficient range proofs with transparent setup from bounded integer commitments.* ePrint 2021/540.
-5. I. Damgård. *On Σ-protocols.* Aarhus University Lecture Notes, 2002.
-6. M. Abadi et al. *Deep Learning with Differential Privacy.* CCS 2016 (Opacus implementation).
+1. K. Bonawitz et al. *Practical Secure Aggregation for Privacy-Preserving Machine Learning.* CCS 2017.
+2. M. Abadi et al. *Deep Learning with Differential Privacy.* CCS 2016 (Opacus implementation).

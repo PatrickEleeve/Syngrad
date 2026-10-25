@@ -37,11 +37,6 @@ except ImportError:  # pragma: no cover - direct script execution
     )
 
 try:
-    from scripts.verify_rsa_ceremony import validate_transcript
-except ImportError:  # pragma: no cover - direct script execution
-    from verify_rsa_ceremony import validate_transcript
-
-try:
     from scripts.calibrate_audit_epsilon import (
         CURRENT_AUDITED_STEPS_PER_ROUND,
         MANIFEST_ARTIFACT,
@@ -83,6 +78,22 @@ DEV_NODE_FLAGS = {
     "--ferdie",
     "--unsafe-force-node-key-generation",
 }
+#: Settings that configured the VSS proof path removed in FL protocol 9 /
+#: runtime spec 44 (ADR 0055). A production env file that still sets one was
+#: written for an older release, so the gate names it instead of ignoring it.
+RETIRED_VSS_VARS = frozenset(
+    {
+        "USE_RUST_VSS",
+        "FLCHAIN_ALLOW_LEGACY_VSS",
+        "FLCHAIN_ALLOW_PYTHON_VSS_FALLBACK",
+        "FLCHAIN_PARAMS_FILE",
+        "FLCHAIN_PARAMS_HOST_PATH",
+        "RSA_SETUP_TRANSCRIPT_PATH",
+        "FLCHAIN_RSA_SETUP_TRANSCRIPT_PATH",
+        "RSA_PARAMS_ID",
+    }
+)
+
 PUBLIC_BIND_VARS = {
     "FLCHAIN_RPC_BIND_HOST",
     "FLCHAIN_P2P_BIND_HOST",
@@ -908,12 +919,10 @@ def main() -> int:
             findings.append("production mode rejects plaintext gRPC opt-in")
         if env.get("FLCHAIN_ALLOW_INSECURE_UNMASK") == "1":
             findings.append("production mode rejects insecure DH unmask shares")
-        if env.get("FLCHAIN_ALLOW_LEGACY_VSS") == "1":
-            findings.append("production mode rejects legacy VSS proof admission")
-        if env.get("FLCHAIN_ALLOW_PYTHON_VSS_FALLBACK") == "1":
-            findings.append("production mode rejects the pure Python VSS fallback")
-        if "worker" in enabled_roles and env.get("USE_RUST_VSS") != "1":
-            findings.append("production mode requires USE_RUST_VSS=1")
+        for key in sorted(RETIRED_VSS_VARS & env.keys()):
+            findings.append(
+                f"{key} was retired with VSS in FL protocol 9 (ADR 0055); remove it"
+            )
         worker_state_keys = []
         if "worker" in enabled_roles:
             worker_state_keys.extend(("FLCHAIN_DP_STATE_FILE", "FLCHAIN_VRF_SEED_FILE"))
@@ -1047,7 +1056,6 @@ def main() -> int:
             for key in (
                 "FLCHAIN_AGGREGATOR_TLS_CERT_HOST_PATH",
                 "FLCHAIN_AGGREGATOR_TLS_KEY_HOST_PATH",
-                "FLCHAIN_PARAMS_HOST_PATH",
             ):
                 require_absolute_host_file(key)
         findings.extend(calibrated_profile_findings(env, base_dir=args.env_file.parent))
@@ -1061,27 +1069,6 @@ def main() -> int:
             findings.append(
                 "do not store FLCHAIN_GRAFANA_ADMIN_PASSWORD in a tracked production env file"
             )
-        transcript_path = env.get("RSA_SETUP_TRANSCRIPT_PATH") or env.get(
-            "FLCHAIN_RSA_SETUP_TRANSCRIPT_PATH"
-        )
-        if enabled_roles & {"aggregator", "worker"} and not transcript_path:
-            findings.append("production mode requires RSA_SETUP_TRANSCRIPT_PATH")
-        elif transcript_path:
-            try:
-                transcript_file = Path(transcript_path)
-                if not transcript_file.is_absolute():
-                    transcript_file = args.env_file.parent / transcript_file
-                ceremony = validate_transcript(transcript_file)
-                expected_params_id = (
-                    env.get("RSA_PARAMS_ID", "").lower().removeprefix("0x")
-                )
-                if expected_params_id and expected_params_id != ceremony.params_id:
-                    findings.append("RSA_PARAMS_ID does not match the setup transcript")
-            except (ValueError, OSError) as exc:
-                # A missing/unreadable transcript file raises OSError
-                # (FileNotFoundError), not ValueError — turn it into a clean
-                # finding rather than crashing the deployment gate.
-                findings.append(f"RSA setup transcript could not be validated: {exc}")
 
     if findings:
         print("Deployment env validation failed:", file=sys.stderr)

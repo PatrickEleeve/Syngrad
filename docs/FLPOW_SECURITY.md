@@ -43,9 +43,9 @@ What that does and does not buy, precisely:
   `j/k` of its steps evades all `m` probes with probability `((k−j)/k)^m`.
   With `m = 3` that is not a proof of computation, it is a spot check whose
   evasion probability is bounded and priced.
-* **The public norm is telemetry, not evidence.** Its VSS proof binds and
-  bounds a worker-selected scalar but does not show that training produced it.
-  Spec 39 removes it from admission, audit selection, rewards and slashing.
+* **There is no public norm any more.** Its VSS proof bound a worker-selected
+  scalar without showing that training produced it; spec 39 removed it from
+  every decision and spec 44 removed it from the commitment (ADR 0055).
   Proving an exact all-step aggregate requires a future protocol design.
 * **The pricing rests on two soft inputs.** The S8 bond inequality is
   enforced, but against a creator-*declared* `C_round` and a conventional
@@ -115,8 +115,7 @@ the task profile, because it changes what the network promises data owners.
 
 | Claim | Verified on-chain? | Reality |
 |---|---|---|
-| The committed scalar is in `[0, P_min)` | **No since spec 40** — `R_range` NIZK is carried and claim-checked but verified only off chain (ADR 0047: ~1.25 s in wasm32, over the block budget) | Format/binding property only: bounds a number the worker picked; spec 39 excludes it from security decisions |
-| The scalar's shard residue matches the commitment | **No since spec 40** — `R_mod` NIZK, as above | Would prevent commitment/proof inconsistency, says nothing about training or the submitted vector |
+| ~~The committed scalar is in `[0, P_min)`~~ | **Removed in spec 44** (ADR 0055); verified off chain only since spec 40 (ADR 0047) | The scalar was a number the worker picked; no security decision used it |
 | The opened coordinates match the committed update vector | **Yes** — spec 12 Merkle openings at chain-derived indices | Real and valuable: binds the *submitted vector* |
 | Each accepted masked upload chunk belongs to the committed payload | **Yes in protocol 4** — context-bound payload Merkle path plus exact finalized commitment lookup | Binds transport bytes/root/index/count to the chain commitment; it does not reveal or prove the private update by itself |
 | The aggregate equals the sum of committed updates | **Yes** — on-chain sketch recomputation | Real; catches a lying leader |

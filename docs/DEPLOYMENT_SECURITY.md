@@ -34,9 +34,10 @@ or public bind defaults are present.
 
 Production validation also requires:
 
-- `USE_RUST_VSS=1`; the pure Python VSS prover is local-development only.
-- `RSA_SETUP_TRANSCRIPT_PATH` pointing to a transcript accepted by
-  `scripts/verify_rsa_ceremony.py`.
+- No retired VSS settings (`USE_RUST_VSS`, `RSA_SETUP_TRANSCRIPT_PATH`,
+  `RSA_PARAMS_ID`, `FLCHAIN_PARAMS_FILE`, `FLCHAIN_PARAMS_HOST_PATH`, the
+  legacy-VSS opt-ins). FL protocol 9 removed VSS (ADR 0055); the gate names
+  any that remain so a stale env file is not mistaken for a current one.
 - A non-zero `flPow.dpBudgetLimitMilli`; the checked-in production genesis
   patch uses `100000` and is gated in CI/release.
 - Durable, private `FLCHAIN_DP_STATE_FILE` and `FLCHAIN_VRF_SEED_FILE` storage.
@@ -187,13 +188,9 @@ Production validation also requires:
 ## Remaining Production Work
 
 - Multi-machine validator topology has not been fully validated in this repo.
-- Distributed RSA generation is consumed as an external ceremony transcript; the
-  repository still does not implement the MPC ceremony itself.
-- Independent third-party review of the custom commitment/range/mod proof and
-  secure-aggregation implementations remains an external Phase 7/8 dependency;
+- Independent third-party review of the secure-aggregation, threshold-recovery
+  and commitment/opening implementations remains an external Phase 7/8 dependency;
   passing repository tests is not a substitute for that audit.
-- Transparent class-group parameters remain future work and are rejected by the
-  current RSA ceremony verifier.
 - Production overlays mount aggregator TLS material, but Compose still does not
   provide a secret manager, certificate/key rotation, S3 bucket/IAM/KMS policy,
   retention/versioning or multi-host audit-reveal acceptance evidence. Supply

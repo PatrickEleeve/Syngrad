@@ -13,17 +13,13 @@ from flchain_fl.chain_client import (
     AuditRevealContextError,
     InMemoryChainClient,
     SubstrateRPCClient,
-    _blob,
     _bounded_vec,
     _encode_vrf_output,
-    _params_id_from_public_params,
-    _runtime_mod_proof,
-    _runtime_range_proof,
     _validate_signer_uri,
+    default_task_params_id,
     _verification_profile_value,
 )
 from flchain_fl.pott import derive_audit_steps
-from flchain_fl.vss_prover import PublicParams, VSSConfig, VSSProver
 
 
 def test_spec33_resolve_audit_never_falls_back_to_plaintext_vote():
@@ -1135,44 +1131,8 @@ def test_reward_solvency_queries_use_global_liabilities_and_sovereign_account():
     )
 
 
-def _make_rust_bundle():
-    pytest.importorskip("flchain_privacy")
-    params = PublicParams.demo((59, 61, 67, 71), threshold=2)
-    prover = VSSProver(
-        params=params,
-        config=VSSConfig(
-            quantization_bits=16,
-            crt_primes=params.crt_primes,
-            use_rust_backend=True,
-        ),
-    )
-    bundle = prover.commit_and_prove(
-        gradient_norm=0.05,
-        shard_index=0,
-        dp_noise_seed=hashlib.sha256(b"chain-client-test").digest(),
-        dp_sigma=0.8,
-    )
-    return params, bundle
-
-
 def test_bounded_vec_helpers_wrap_inner_sequence():
     assert _bounded_vec([1, 2, 3]) == [[1, 2, 3]]
-    assert _blob(b"\x01\x02\x03") == [[1, 2, 3]]
-
-
-def test_runtime_vss_payload_uses_blob_wrappers_but_keeps_fixed_arrays():
-    _, bundle = _make_rust_bundle()
-
-    runtime_range = _runtime_range_proof(bundle.range_proof, bundle.quantized_norm)
-    runtime_mod = _runtime_mod_proof(bundle.mod_proof, bundle.quantized_norm)
-
-    assert len(runtime_range["lower"]) == 4
-    assert len(runtime_range["upper"]) == 4
-    assert runtime_range["lower"][0]["value"][0]
-    assert isinstance(runtime_range["lower"][0]["value"][0][0], int)
-    assert len(runtime_mod["commitment_t"]) == 1
-    assert len(runtime_mod["response_zk"]) == 1
-    assert len(runtime_mod["response_zr"]) == 1
 
 
 def test_encode_vrf_output_uses_real_vrf_pre_output_shape():
@@ -1188,13 +1148,14 @@ def test_encode_vrf_output_uses_real_vrf_pre_output_shape():
     assert encoded["proof"] == [0x22] * 64
 
 
-def test_v2_params_id_is_deterministic_for_public_params():
-    params = PublicParams.demo((59, 61, 67, 71), threshold=2)
+def test_default_task_params_id_is_deterministic_and_task_scoped():
+    model_hash = "11" * 32
 
-    assert _params_id_from_public_params(params) == _params_id_from_public_params(
-        params
-    )
-    assert len(_params_id_from_public_params(params)) == 32
+    first = default_task_params_id(7, model_hash)
+    assert first == default_task_params_id(7, model_hash)
+    assert len(first) == 32 and any(first)
+    assert first != default_task_params_id(8, model_hash)
+    assert first != default_task_params_id(7, "22" * 32)
 
 
 def test_in_memory_task_preserves_authoritative_ceremony_params_id():
@@ -1210,15 +1171,16 @@ def test_in_memory_task_preserves_authoritative_ceremony_params_id():
     assert client.get_task_params_id(7) == ceremony_bound_id
 
 
-def test_rpc_task_params_id_reads_authoritative_fl_pow_storage():
+def test_rpc_task_params_id_reads_the_task_sketch_config():
+    # Spec 44 (ADR 0055): there is no TaskPublicParams storage any more; the
+    # params id is the task's SketchConfig tag, already validated there.
     client = object.__new__(SubstrateRPCClient)
-    client._query_value = lambda module, storage, keys=None: {"params_id": [0x33] * 32}
+    client.get_task_sketch_config = lambda task_id: {"params_id": bytes([0x33]) * 32}
 
     assert client.get_task_params_id(9) == bytes([0x33]) * 32
 
-    client._query_value = lambda module, storage, keys=None: {"params_id": [1, 2]}
-    with pytest.raises(ValueError, match="exactly 32 bytes"):
-        client.get_task_params_id(9)
+    client.get_task_sketch_config = lambda task_id: None
+    assert client.get_task_params_id(9) is None
 
 
 def test_rpc_dp_noise_beacon_uses_registration_delayed_finalized_block():
@@ -1713,18 +1675,19 @@ def test_rpc_audit_reveal_digest_read_is_finalized_and_commit_shape_is_strict():
         client.commit_audit_reveal_digest(7, "5Worker", 9, 2, b"short")
 
 
-def test_protocol_v8_chain_client_requires_runtime_spec_43():
-    # Spec 42 (ADR 0050) added the fingerprint calls; spec 43 carries protocol 8.
-    assert SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION == 43
-    assert SubstrateRPCClient.MAX_SUPPORTED_SPEC_VERSION == 43
+def test_protocol_v9_chain_client_requires_runtime_spec_44():
+    # Spec 44 carries protocol 9 (ADR 0055): the VSS fields left the
+    # submission layout, so spec 43 cannot decode this client's commitments.
+    assert SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION == 44
+    assert SubstrateRPCClient.MAX_SUPPORTED_SPEC_VERSION == 44
 
 
 @pytest.mark.parametrize(
     ("spec_version", "error"),
     [
-        (42, "older than"),
-        (43, None),
-        (44, "newer than"),
+        (43, "older than"),
+        (44, None),
+        (45, "newer than"),
     ],
 )
 def test_runtime_capability_enforces_exact_supported_window(
