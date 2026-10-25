@@ -7,8 +7,8 @@ architecture, component interactions, and design decisions.
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
 | Capability | Value |
 |---|---:|
-| Runtime `spec_version` | `42` |
-| FL protocol version | `7` |
+| Runtime `spec_version` | `43` |
+| FL protocol version | `8` |
 | Consensus | `aura, grandpa` |
 | Validator source | `dpos-session` |
 | Audit probability (bps) | `2500` |
@@ -52,7 +52,7 @@ architecture, component interactions, and design decisions.
 | Protobuf package | `flchain.v1` |
 | Protobuf `protocol_version` fields | `18` |
 | Protobuf `protocol_version` read defaults | `0` |
-| Python min supported runtime spec | `42` |
+| Python min supported runtime spec | `43` |
 | PoTT required in production | `True` |
 | Payload root required in production | `True` |
 | Default audit policy configured in production | `True` |

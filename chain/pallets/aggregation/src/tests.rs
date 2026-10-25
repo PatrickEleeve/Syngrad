@@ -3505,6 +3505,12 @@ fn protocol_7_keeps_protocol_6_completion_semantics() {
     assert_completion_omission_semantics(7);
 }
 
+#[test]
+fn protocol_8_keeps_protocol_6_completion_semantics() {
+    // Protocol 8 (PoTT v4, ADR 0052) also changes only the audit reveal.
+    assert_completion_omission_semantics(8);
+}
+
 fn assert_completion_omission_semantics(version: u32) {
     new_test_ext().execute_with(|| {
         FlProtocolVersionForTest::set(version);
@@ -3759,7 +3765,7 @@ fn assert_completion_omission_semantics(version: u32) {
 #[test]
 fn future_protocol_cannot_inherit_protocol_6_completion_semantics() {
     new_test_ext().execute_with(|| {
-        FlProtocolVersionForTest::set(8);
+        FlProtocolVersionForTest::set(9);
         let task = setup_v2_task();
         let epoch = TaskRegistry::tasks(task).unwrap().epoch;
         let payload_root = [0x22u8; 32];
@@ -3787,7 +3793,7 @@ fn future_protocol_cannot_inherit_protocol_6_completion_semantics() {
             BoundedVec::<u64, ConstU32<8>>::try_from(vec![1u64]).unwrap(),
         );
         let digest = Aggregation::receipt_digest_v3(
-            8,
+            9,
             &2u64,
             task,
             0,
@@ -3804,7 +3810,7 @@ fn future_protocol_cannot_inherit_protocol_6_completion_semantics() {
                 task,
                 crate::RoundChallengeEvidence::SelectiveOmissionV3 {
                     worker: 2,
-                    protocol_version: 8,
+                    protocol_version: 9,
                     payload_root,
                     chunk_index: crate::RECEIPT_V6_COMPLETION_INDEX,
                     chunk_hash: masked_payload_hash,

@@ -39,7 +39,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
+import struct
+import sys
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Sequence
 
@@ -55,8 +58,10 @@ __all__ = [
     "derive_audit_steps",
     "derive_batch_indices",
     "derive_round_seed",
+    "frozen_root_digest",
     "hyper_hash",
     "merkle_path",
+    "optimizer_state_hash",
     "merkle_root",
     "quantize_norm",
     "verify_merkle_path",
@@ -69,6 +74,11 @@ __all__ = [
     "AUDIT_REVEAL_VERSION",
     "POTT_VERSION_CURRENT",
     "POTT_VERSIONS_SUPPORTED",
+    "OPTIMIZER_TAG_BF16",
+    "OPTIMIZER_TAG_F16",
+    "OPTIMIZER_TAG_F32",
+    "OPTIMIZER_TAG_F64",
+    "OPTIMIZER_TAG_U64",
     "STATE_CHUNK",
     "UPDATE_BINDING_COORDS",
     "derive_update_coordinates",
@@ -88,10 +98,15 @@ POTT_VERSION = 1
 #: empty optimizer state, and each audited step's reveal carries the preimage
 #: of the next leaf's `optimizer_before`, which the auditor compares with the
 #: re-executed optimizer state.
-POTT_VERSION_CURRENT = 3
-#: Every format an auditor still accepts. v1 and v2 remain auditable, with
-#: their own (weaker) rules, wherever no chain-bound profile pins v3.
-POTT_VERSIONS_SUPPORTED = (1, 2, 3)
+#: Version 4 (ADR 0052) changes what the leaves hash. The parameter state
+#: covers only trainable (`requires_grad=True`) parameters, the frozen ones
+#: are bound once through `frozen_root` in the hyper preimage, and the
+#: optimizer state is hashed losslessly (typed IEEE-754 bit patterns) instead
+#: of on the fixed-point grid.
+POTT_VERSION_CURRENT = 4
+#: Every format an auditor still accepts. v1-v3 remain auditable, with
+#: their own (weaker) rules, wherever no chain-bound profile pins v4.
+POTT_VERSIONS_SUPPORTED = (1, 2, 3, 4)
 #: Coordinates per leaf of a v2 state commitment. Opening one coordinate
 #: discloses its STATE_CHUNK-coordinate chunk to the audit committee.
 STATE_CHUNK = 16
@@ -121,6 +136,26 @@ _AUDIT_STEP_DOMAIN = b"flchain-pott-audit-step-v1"
 _STATE_V2_DOMAIN = b"flchain-pott-state-v2"
 _STATE_CHUNK_DOMAIN = b"flchain-pott-state-chunk-v2"
 _UPDATE_COORD_DOMAIN = b"flchain-pott-update-coord-v1"
+_OPTIMIZER_V4_DOMAIN = b"flchain-pott-optimizer-v4"
+_FROZEN_V4_DOMAIN = b"flchain-pott-frozen-v4"
+
+#: Entry tags of the PoTT v4 optimizer layout (ADR 0052). A tensor entry
+#: keeps the dtype it is stored in; nothing is up-cast before hashing.
+OPTIMIZER_TAG_F32 = 1
+OPTIMIZER_TAG_BF16 = 2
+OPTIMIZER_TAG_F16 = 3
+OPTIMIZER_TAG_F64 = 4
+#: Integer counters (AdamW's `step`), hashed as an exact u64.
+OPTIMIZER_TAG_U64 = 5
+_OPTIMIZER_TAGS = frozenset(
+    {
+        OPTIMIZER_TAG_F32,
+        OPTIMIZER_TAG_BF16,
+        OPTIMIZER_TAG_F16,
+        OPTIMIZER_TAG_F64,
+        OPTIMIZER_TAG_U64,
+    }
+)
 
 
 def _h(*parts: bytes) -> bytes:
@@ -311,13 +346,180 @@ def state_hash(
     Merkle tree of `STATE_CHUNK`-coordinate chunks, bound to the vector
     length, so one coordinate can be opened against the same digest. v3
     (ADR 0049) changes only what a reveal must open, so it hashes like v2.
+    v4 (ADR 0052) hashes a PARAMETER state like v2 too; what changed is
+    which parameters the vector holds. Optimizer states go through
+    `optimizer_state_hash` instead.
     """
     quantized = quantize_vector(list(values), scale=1 << int(scale_log2))
     if int(version) == 1:
         return _h(_STATE_DOMAIN, encode_int_vector(quantized))
-    if int(version) not in (2, 3):
+    if int(version) not in (2, 3, 4):
         raise ValueError(f"unsupported PoTT version {version}")
     return _state_v2_digest(len(quantized), merkle_root(_state_chunk_leaves(quantized)))
+
+
+def optimizer_state_hash(
+    values: Sequence[float],
+    *,
+    scale_log2: int = DEFAULT_SCALE_LOG2,
+    version: int = POTT_VERSION,
+) -> bytes:
+    """Hash of a flattened optimizer state as the leaf's `optimizer_before`.
+
+    Up to v3 this is `state_hash`: the buffers ride the parameters' fixed-point
+    grid. v4 (ADR 0052) hashes the typed layout `LocalTrainer` emits with
+    `typed=True` losslessly: every value as the exact bit pattern of the dtype
+    it is stored in, so no worker can pick a different state inside one grid
+    cell and an auditor restores it bit for bit.
+    """
+    if int(version) < 4:
+        return state_hash(values, scale_log2=scale_log2, version=version)
+    if int(version) != 4:
+        raise ValueError(f"unsupported PoTT version {version}")
+    digest = hashlib.sha256()
+    digest.update(len(_OPTIMIZER_V4_DOMAIN).to_bytes(4, "big"))
+    digest.update(_OPTIMIZER_V4_DOMAIN)
+    for chunk in _optimizer_v4_chunks(values):
+        digest.update(chunk)
+    return digest.digest()
+
+
+def _exact_uint(value: float, *, bits: int, what: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{what} must be a number")
+    number = float(value)
+    if not math.isfinite(number) or number != math.floor(number):
+        raise ValueError(f"{what} must be a finite integer")
+    integer = int(number)
+    if not 0 <= integer < (1 << bits):
+        raise ValueError(f"{what} is outside the u{bits} range")
+    return integer
+
+
+def _pack_exact(tag: int, values: Sequence[float]) -> bytes:
+    """Little-endian bit patterns of `values` in the dtype `tag` names.
+
+    Raises ValueError for a value that is not finite or not exactly
+    representable in that dtype: the encoding must be injective on what a
+    worker could have stored, never a rounding of it.
+    """
+    floats = []
+    for value in values:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("optimizer state values must be numbers")
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError("optimizer state is not finite")
+        floats.append(number)
+    count = len(floats)
+    if tag == OPTIMIZER_TAG_U64:
+        return b"".join(
+            _exact_uint(v, bits=64, what="u64 entry").to_bytes(8, "little")
+            for v in floats
+        )
+    if tag == OPTIMIZER_TAG_F64:
+        return struct.pack(f"<{count}d", *floats)
+    if tag == OPTIMIZER_TAG_F16:
+        try:
+            packed = struct.pack(f"<{count}e", *floats)
+        except OverflowError as exc:
+            raise ValueError("optimizer state is outside the float16 range") from exc
+        if list(struct.unpack(f"<{count}e", packed)) != floats:
+            raise ValueError("optimizer state is not exactly representable in float16")
+        return packed
+    try:
+        packed = struct.pack(f"<{count}f", *floats)
+    except OverflowError as exc:
+        raise ValueError("optimizer state is outside the float32 range") from exc
+    if list(struct.unpack(f"<{count}f", packed)) != floats:
+        raise ValueError("optimizer state is not exactly representable in float32")
+    if tag == OPTIMIZER_TAG_F32:
+        return packed
+    # bfloat16 is the upper half of a float32 whose lower 16 bits are zero.
+    words = memoryview(packed)
+    out = bytearray()
+    for start in range(0, len(packed), 4):
+        if words[start] or words[start + 1]:
+            raise ValueError(
+                "optimizer state is not exactly representable in bfloat16"
+            )
+        out += words[start + 2 : start + 4]
+    return bytes(out)
+
+
+def _optimizer_v4_chunks(values: Sequence[float]) -> Iterable[bytes]:
+    """Parse the typed optimizer layout and yield its canonical bytes.
+
+    Layout, as `LocalTrainer.flatten_optimizer_state(..., typed=True)` emits
+    it: for every parameter that carries state, `position, entry_count`, then
+    per entry (keys sorted) `tag, length, value_1 .. value_length`. Bytes:
+    `u64 groups ‖ (u32 position ‖ u32 entry_count ‖ (u8 tag ‖ u64 length ‖
+    payload)*)*`. Malformed layouts raise ValueError.
+    """
+    flat = list(values)
+    groups: list[bytes] = []
+    cursor = 0
+    previous_position = 0
+    while cursor < len(flat):
+        if cursor + 2 > len(flat):
+            raise ValueError("optimizer layout ends inside a group header")
+        position = _exact_uint(flat[cursor], bits=32, what="parameter position")
+        entries = _exact_uint(flat[cursor + 1], bits=32, what="entry count")
+        cursor += 2
+        if position <= previous_position:
+            raise ValueError("optimizer layout positions must strictly increase")
+        if entries == 0:
+            raise ValueError("an optimizer layout group must carry an entry")
+        previous_position = position
+        parts = [position.to_bytes(4, "big"), entries.to_bytes(4, "big")]
+        for _ in range(entries):
+            if cursor + 2 > len(flat):
+                raise ValueError("optimizer layout ends inside an entry header")
+            tag = _exact_uint(flat[cursor], bits=8, what="entry tag")
+            length = _exact_uint(flat[cursor + 1], bits=64, what="entry length")
+            cursor += 2
+            if tag not in _OPTIMIZER_TAGS:
+                raise ValueError(f"unknown optimizer entry tag {tag}")
+            if cursor + length > len(flat):
+                raise ValueError("optimizer layout is shorter than an entry length")
+            parts.append(tag.to_bytes(1, "big"))
+            parts.append(length.to_bytes(8, "big"))
+            parts.append(_pack_exact(tag, flat[cursor : cursor + length]))
+            cursor += length
+        groups.append(b"".join(parts))
+    yield len(groups).to_bytes(8, "big")
+    yield from groups
+
+
+def frozen_root_digest(entries: Iterable[tuple[str, str, Sequence[int], bytes]]) -> bytes:
+    """`frozen_root` over `(name, dtype, shape, raw bytes)` of frozen params.
+
+    The caller supplies the entries sorted by name with each tensor's raw
+    little-endian storage bytes (ADR 0052). Hashed once per round, so a
+    1B-parameter base costs one pass, not one per step.
+    """
+    if sys.byteorder != "little":  # pragma: no cover - no big-endian fleet
+        raise RuntimeError("frozen_root is defined over little-endian storage")
+    digest = hashlib.sha256()
+    digest.update(len(_FROZEN_V4_DOMAIN).to_bytes(4, "big"))
+    digest.update(_FROZEN_V4_DOMAIN)
+    previous: str | None = None
+    rows: list[tuple[str, str, Sequence[int], bytes]] = list(entries)
+    digest.update(len(rows).to_bytes(8, "big"))
+    for name, dtype, shape, raw in rows:
+        if previous is not None and name <= previous:
+            raise ValueError("frozen parameters must be sorted by unique name")
+        previous = name
+        for text in (name.encode("utf-8"), str(dtype).encode("utf-8")):
+            digest.update(len(text).to_bytes(4, "big"))
+            digest.update(text)
+        dims = [int(d) for d in shape]
+        digest.update(len(dims).to_bytes(4, "big"))
+        for dim in dims:
+            digest.update(dim.to_bytes(8, "big"))
+        digest.update(len(raw).to_bytes(8, "big"))
+        digest.update(raw)
+    return digest.digest()
 
 
 def _state_chunk_leaf(chunk_index: int, chunk: Sequence[int]) -> bytes:
@@ -475,26 +677,39 @@ def hyper_hash(
     dtype: str,
     scale_log2: int = DEFAULT_SCALE_LOG2,
     pott_version: int = POTT_VERSION,
+    frozen_root: str | None = None,
 ) -> bytes:
     """Binds every knob that changes the trajectory, including `scale_log2`
     (the state-hash grid) so it cannot be silently loosened, and the PoTT
-    format version (absent from v1 preimages, so their bytes are unchanged)."""
-    return _h(
-        _HYPER_DOMAIN,
-        _canonical(
-            {
-                "batch_size": int(batch_size),
-                "clip_norm": float(clip_norm),
-                "dp_sigma": float(dp_sigma),
-                "dtype": str(dtype),
-                "learning_rate": float(learning_rate),
-                "num_steps": int(num_steps),
-                "optimizer": str(optimizer),
-                "scale_log2": int(scale_log2),
-                "version": int(pott_version),
-            }
-        ),
-    )
+    format version (absent from v1 preimages, so their bytes are unchanged).
+
+    v4 adds `frozen_root` (hex SHA-256 of the frozen parameters, ADR 0052):
+    the leaves no longer carry frozen parameters, so this is the only place
+    the base model is bound. It is mandatory from v4 and absent before, so
+    v1-v3 preimages keep their bytes."""
+    fields: dict[str, Any] = {
+        "batch_size": int(batch_size),
+        "clip_norm": float(clip_norm),
+        "dp_sigma": float(dp_sigma),
+        "dtype": str(dtype),
+        "learning_rate": float(learning_rate),
+        "num_steps": int(num_steps),
+        "optimizer": str(optimizer),
+        "scale_log2": int(scale_log2),
+        "version": int(pott_version),
+    }
+    if int(pott_version) >= 4:
+        if (
+            not isinstance(frozen_root, str)
+            or len(frozen_root) != 64
+            or frozen_root != frozen_root.lower()
+            or len(bytes.fromhex(frozen_root)) != 32
+        ):
+            raise ValueError("PoTT v4 needs frozen_root as 64 lowercase hex digits")
+        fields["frozen_root"] = frozen_root
+    elif frozen_root is not None:
+        raise ValueError("frozen_root is defined only from PoTT v4")
+    return _h(_HYPER_DOMAIN, _canonical(fields))
 
 
 def training_commitment(
@@ -772,6 +987,11 @@ class TranscriptRecorder:
         return self._state_sink is not None
 
     @property
+    def pott_version(self) -> int:
+        """The committed format; tells the trainer which states to flatten."""
+        return self._pott_version
+
+    @property
     def transcript(self) -> TrainingTranscript:
         return self._transcript
 
@@ -804,7 +1024,9 @@ class TranscriptRecorder:
                 f"transcript chain broken at step {index}: "
                 "state_before does not match the previous state_after"
             )
-        opt_before = state_hash(optimizer_before, scale_log2=scale, version=version)
+        opt_before = optimizer_state_hash(
+            optimizer_before, scale_log2=scale, version=version
+        )
         after = state_hash(state_after, scale_log2=scale, version=version)
         leaf = transcript_leaf(index, before, opt_before, after, grad_norm_quantized)
         self._transcript.leaves.append(leaf)

@@ -446,6 +446,11 @@ optimizer state, which the skeleton's step 0 must show. Each audited step
 auditor requires `max(‖θ' − θ_i‖_∞, lr · ‖o' − o_i‖_∞) ≤ ε` for one
 re-executed candidate. This is decided for SGD only; AdamW stays
 INCONCLUSIVE.
+PoTT v4 (ADR 0052) keeps those rules and changes what the leaves hash:
+parameter states hold only trainable parameters, the frozen ones are bound
+once by `frozen_root` in the hyper preimage (a verifier whose own frozen
+parameters differ abstains), and optimizer states are hashed as exact
+IEEE-754 bit patterns, so no buffer can hide inside a fixed-point cell.
 
 **Verdict.** `TranscriptAuditor` runs checks 0–4 and returns a three-state
 `AuditVerdict`: `PASS` only when every selected step was re-executed within

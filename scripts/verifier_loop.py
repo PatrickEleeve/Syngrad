@@ -360,6 +360,17 @@ def build_audit_voter(chain):
         trainer = build_verifier_trainer()
         return trainer.model, trainer.optimizer, trainer.loss_fn
 
+    if POTT_VERSION_CURRENT >= 4:
+        # The fingerprint check below ties this verifier's model to the chain
+        # policy, so its frozen base is the policy's: a worker committing any
+        # other `frozen_root` FAILs on the execution profile instead of
+        # forcing an abstention on every audited step (ADR 0052).
+        from flchain_fl.trainer import LocalTrainer
+
+        expected_static_hyper["frozen_root"] = LocalTrainer.frozen_parameters_root(
+            profile_trainer.model
+        ).hex()
+
     epsilon_raw = os.getenv("VERIFIER_POTT_EPSILON", "").strip()
     dev_epsilon_override = os.getenv(
         "FLCHAIN_DEV_ALLOW_LOCAL_EPSILON", ""

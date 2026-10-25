@@ -165,7 +165,7 @@ def test_payload_commitment_fields_round_trip_exactly():
         receipt_attempt=2,
         receipt_shard_index=3,
         completion_receipt=True,
-        receipt_protocol_version=7,
+        receipt_protocol_version=8,
         payload_root=root,
         masked_payload_hash=b"\x53" * 32,
     )
@@ -173,7 +173,7 @@ def test_payload_commitment_fields_round_trip_exactly():
         completion.SerializeToString()
     )
     assert decoded_completion.completion_receipt is True
-    assert decoded_completion.receipt_protocol_version == 7
+    assert decoded_completion.receipt_protocol_version == 8
     assert decoded_completion.payload_root == root
     assert decoded_completion.masked_payload_hash == b"\x53" * 32
 

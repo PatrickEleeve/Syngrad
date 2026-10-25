@@ -1777,11 +1777,13 @@ class SubstrateRPCClient:
     #: production block cannot sustain.
     #: Spec 42 (ADR 0050) adds the runtime-fingerprint declaration calls that
     #: workers and verifiers must make before the chain schedules them.
-    MIN_SUPPORTED_SPEC_VERSION = 42
+    #: Spec 43 carries FL protocol 8 (PoTT v4, ADR 0052); spec 42 binds
+    #: protocol 7 into every round context and receipt.
+    MIN_SUPPORTED_SPEC_VERSION = 43
     #: Newer runtimes may change DP-policy bounds or commitment semantics.
     #: Refuse unknown versions until this client has been reviewed against
     #: their capability manifest.
-    MAX_SUPPORTED_SPEC_VERSION = 42
+    MAX_SUPPORTED_SPEC_VERSION = 43
 
     def _check_runtime_capability(self) -> None:
         mode = normalize_deployment_mode(os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local"))
@@ -2816,8 +2818,8 @@ class SubstrateRPCClient:
                 raise TypeError("SelectiveOmissionV3 protocol_version must be an int")
             if protocol_version not in COMPLETION_RECEIPT_PROTOCOL_VERSIONS:
                 raise ValueError(
-                    "SelectiveOmissionV3 protocol_version must be a protocol-6 "
-                    "or protocol-7 completion-receipt version"
+                    "SelectiveOmissionV3 protocol_version must be a protocol-6, "
+                    "-7 or -8 completion-receipt version"
                 )
             chunk_index = payload["chunk_index"]
             if isinstance(chunk_index, bool) or not isinstance(chunk_index, int):

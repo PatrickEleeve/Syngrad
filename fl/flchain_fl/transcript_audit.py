@@ -74,6 +74,7 @@ from .pott import (
     derive_round_seed,
     hyper_hash,
     merkle_root,
+    optimizer_state_hash,
     state_hash,
     training_commitment,
     transcript_leaf,
@@ -475,6 +476,9 @@ class TranscriptAuditor:
         v2 = pott_version >= 2
         #: v3 adds the optimizer-state openings (ADR 0049).
         v3 = pott_version >= 3
+        #: v4 hashes trainable parameters only and binds the frozen ones by
+        #: `frozen_root`; optimizer states are lossless (ADR 0052).
+        v4 = pott_version >= 4
         if (
             scale_log2 != chain_scale_log2
             or scale_log2 != hyper_scale_log2
@@ -552,7 +556,7 @@ class TranscriptAuditor:
             transcript_root=transcript_root,
             required=v2,
             empty_optimizer=(
-                state_hash([], scale_log2=scale_log2, version=pott_version)
+                optimizer_state_hash([], scale_log2=scale_log2, version=pott_version)
                 if v3
                 else None
             ),
@@ -563,6 +567,20 @@ class TranscriptAuditor:
         skeleton = (
             payload["trajectory"] if v3 and not trajectory_findings else None
         )
+
+        # A v4 step is re-executed on THIS verifier's frozen parameters (the
+        # reveal carries only trainable ones), so they must be the base the
+        # worker bound in `frozen_root`. The worker's value is already bound
+        # by `training_commitment`; a verifier holding another base cannot
+        # tell a cheat from its own misconfiguration, so it abstains (ADR
+        # 0052). The update binding below maps coordinates through the same
+        # layout, so it abstains too. A chain policy that pins `frozen_root` turns a worker-side
+        # mismatch into an execution-profile FAIL instead.
+        reexecution_blocked: str | None = None
+        if v4 and self._reexecutor is not None:
+            reexecution_blocked = _frozen_root_mismatch(
+                self._reexecutor, hyper_params.get("frozen_root")
+            )
 
         # --- update binding: the submitted update IS this trajectory's ----
         if v2:
@@ -582,6 +600,8 @@ class TranscriptAuditor:
                     start_state_hash=model_root,
                     final_state_hash=final_state_hash,
                     scale_log2=scale_log2,
+                    trainable_only=v4,
+                    layout_blocked=reexecution_blocked,
                 )
             )
 
@@ -663,6 +683,7 @@ class TranscriptAuditor:
                 min_reexecuted_steps=min_reexecuted_steps,
             )
 
+        # --- v4: the frozen parameters are the committed ones ----------
         if len(expected_steps) < min_reexecuted_steps:
             findings.append(
                 AuditFinding(
@@ -700,7 +721,7 @@ class TranscriptAuditor:
                 leaf = transcript_leaf(
                     step,
                     state_before_hash,
-                    state_hash(
+                    optimizer_state_hash(
                         entry["optimizer_before"],
                         scale_log2=scale_log2,
                         version=pott_version,
@@ -778,6 +799,13 @@ class TranscriptAuditor:
 
             # --- check 4: re-execute one step, compare with tolerance -----
             if self._reexecutor is None:
+                continue
+            if reexecution_blocked is not None:
+                findings.append(
+                    AuditFinding(
+                        FINDING_NOT_REEXECUTABLE, step=step, detail=reexecution_blocked
+                    )
+                )
                 continue
             #: Converts optimizer-state deviation into parameter units: a
             #: buffer error `d` moves the next SGD step by at most `lr · d`,
@@ -981,6 +1009,8 @@ class TranscriptAuditor:
         start_state_hash: bytes,
         final_state_hash: bytes | None,
         scale_log2: int,
+        trainable_only: bool = False,
+        layout_blocked: str | None = None,
     ) -> list[AuditFinding]:
         """ADR 0045: the committed update equals `clip · (θ_k − θ_0)`.
 
@@ -1013,6 +1043,10 @@ class TranscriptAuditor:
             # The trajectory is already a hard finding; there is no committed
             # final state to bind against.
             return []
+        if layout_blocked is not None:
+            # v4: this verifier's frozen set is not the worker's, so its
+            # trainable offsets cannot locate the worker's coordinates.
+            return unavailable(layout_blocked)
         layouts_reader = getattr(self._reexecutor, "parameter_layouts", None)
         if not callable(layouts_reader):
             return unavailable("verifier cannot derive the model layout")
@@ -1087,10 +1121,16 @@ class TranscriptAuditor:
                 vector_len=vector_len,
                 num_shards=num_shards,
                 shard_index=shard_index,
+                # PoTT v4 states hold trainable parameters only (ADR 0052).
+                trainable_only=trainable_only,
             )
-            if target.kind == "padding":
+            if target.kind in ("padding", "frozen"):
+                # Padding and (v4) frozen parameters never move, so their
+                # committed update is exactly zero.
                 if value != 0:
-                    return mismatch(f"padding coordinate {index} is non-zero", index)
+                    return mismatch(
+                        f"{target.kind} coordinate {index} is non-zero", index
+                    )
                 checked += 1
                 continue
             if target.kind != "state":
@@ -1104,7 +1144,7 @@ class TranscriptAuditor:
             if start is None or final is None:
                 return mismatch(f"coordinate {index} state openings are invalid", index)
             if global_state is not None:
-                if not 0 <= target.full_index < len(global_state):
+                if not 0 <= target.global_index < len(global_state):
                     global_findings = [
                         AuditFinding(
                             FINDING_GLOBAL_MODEL_UNAVAILABLE,
@@ -1114,7 +1154,7 @@ class TranscriptAuditor:
                     global_state = None
                 else:
                     expected_start = int(
-                        round(global_state[target.full_index] * 2 ** int(scale_log2))
+                        round(global_state[target.global_index] * 2 ** int(scale_log2))
                     )
                     # One unit of slack for fleet float32 rounding; a round
                     # started from another model differs by far more.
@@ -1548,7 +1588,7 @@ def _successor_optimizer_state(
         ):
             raise TypeError("optimizer_after must be a list of numbers")
         values = [float(value) for value in raw]
-        digest = state_hash(values, scale_log2=scale_log2, version=version)
+        digest = optimizer_state_hash(values, scale_log2=scale_log2, version=version)
         expected = bytes.fromhex(committed)
     except (TypeError, ValueError, OverflowError) as exc:
         return None, AuditFinding(
@@ -1561,6 +1601,20 @@ def _successor_optimizer_state(
             detail="optimizer_after does not open the next leaf's optimizer state",
         )
     return values, None
+
+
+def _frozen_root_mismatch(reexecutor: Any, committed: Any) -> str | None:
+    """Why this verifier cannot re-execute a v4 step on its own base, if so."""
+    reader = getattr(reexecutor, "frozen_root", None)
+    if not callable(reader):
+        return "re-executor cannot report its frozen_root (PoTT v4)"
+    try:
+        own = bytes(reader())
+    except Exception as exc:  # noqa: BLE001 - a verifier gap, not worker guilt
+        return f"frozen_root unavailable: {str(exc)[:100]}"
+    if not isinstance(committed, str) or committed != own.hex():
+        return "verifier frozen parameters differ from the committed frozen_root"
+    return None
 
 
 def _optimizer_weight(
@@ -1697,6 +1751,7 @@ def _execution_profile_mismatch(
         "batch_size",
         "clip_norm",
         "dtype",
+        "frozen_root",
         "learning_rate",
         "num_steps",
         "optimizer",

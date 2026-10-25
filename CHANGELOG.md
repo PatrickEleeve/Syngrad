@@ -35,6 +35,19 @@ Version tags use the `vX.Y.Z` format.
 
 ### Security
 
+- **Breaking: PoTT v4 (ADR 0052), `FL_PROTOCOL_VERSION` 8, runtime spec 43.**
+  Transcript states now hold only trainable (`requires_grad=True`)
+  parameters; frozen parameters are bound once per round by a `frozen_root`
+  in the hyper preimage. Before this a 1B-base LoRA round needed ~1 TB of
+  retained state, so it claimed no transcript and a `RequireTranscript`
+  chain rejected every commitment. Optimizer states are hashed losslessly
+  (typed IEEE-754 bit patterns, `step` as u64), which closes the fixed-point
+  free cell and lets the auditor restore them exactly. A verifier whose own
+  frozen parameters differ from the committed `frozen_root` abstains, and
+  the production verifier pins its own `frozen_root` in the chain-bound
+  profile so a worker's made-up base FAILs.
+  AdamW is still not auditable (ADR 0051). Changes fingerprinted sources:
+  recalibrate; calibration bundles move to schema 4.
 - The runtime profile supports a deterministic CUDA execution device
   (ADR 0050 CUDA section, first target NVIDIA L4). `FLCHAIN_EXECUTION_DEVICE`
   (`cpu` default, or `cuda`) chooses the device; it is never auto-detected and

@@ -38,6 +38,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "fl"))
 
 from flchain_fl.pott import (  # noqa: E402
     DEFAULT_SCALE_LOG2,
+    POTT_VERSION_CURRENT,
     derive_audit_steps,
     derive_round_seed,
 )
@@ -66,7 +67,11 @@ POLICY_ARTIFACT = "flchain-pott-audit-policy-candidate"
 #: Schema 3 adds each audited step's successor optimizer state
 #: (`optimizer_after`), so the measured deviation is the one the PoTT v3
 #: auditor compares: `max(‖θ' − θ‖_∞, lr · ‖o' − o‖_∞)` (ADR 0049).
-BUNDLE_SCHEMA_VERSION = 3
+#: Schema 4 records rounds as PoTT v4 transcripts (ADR 0052): states hold
+#: trainable parameters only, optimizer states use the typed lossless
+#: layout, and each step's `hyper_params` carry `pott_version` and
+#: `frozen_root`, so replay restores exactly what the production auditor does.
+BUNDLE_SCHEMA_VERSION = 4
 REPORT_SCHEMA_VERSION = 1
 CANDIDATE_SCHEMA_VERSION = 1
 MANIFEST_SCHEMA_VERSION = 1
@@ -605,6 +610,10 @@ def emit(
             "dp_sigma": 0.0,
             "dtype": str(next(trainer.model.parameters()).dtype),
             "scale_log2": scale_log2,
+            # The production worker's format (ADR 0052), so the measured
+            # deviation is the one a v4 auditor computes.
+            "pott_version": POTT_VERSION_CURRENT,
+            "frozen_root": LocalTrainer.frozen_parameters_root(trainer.model).hex(),
         }
         captured: list[dict[str, Any]] = []
 
@@ -642,7 +651,9 @@ def emit(
             seed=seed,
             data_root=dataset_root(records, salt=b"\x00" * 32),
             model_root=state_hash(
-                LocalTrainer.flatten_parameters(trainer.model), scale_log2=scale_log2
+                LocalTrainer.flatten_parameters(trainer.model, trainable_only=True),
+                scale_log2=scale_log2,
+                version=POTT_VERSION_CURRENT,
             ),
             hyper=hyper_hash(**hyper_params),
             scale_log2=scale_log2,
@@ -1000,6 +1011,10 @@ def validate_bundle(bundle: dict[str, Any]) -> None:
             or entry["hyper_params"].get("scale_log2") != bundle["scale_log2"]
         ):
             raise ArtifactError("step hyper_params disagree with bundle metadata")
+        if entry["hyper_params"].get("pott_version") != POTT_VERSION_CURRENT:
+            raise ArtifactError(
+                f"step hyper_params must record PoTT v{POTT_VERSION_CURRENT}"
+            )
     if observed != expected:
         raise ArtifactError("bundle is missing one or more round/step identities")
 
@@ -1081,6 +1096,8 @@ def _audit_with_context(
             build(model_name, batch_size, max_grad_norm)
         )
     )
+    #: PoTT v4 replays on this host's own frozen parameters (ADR 0052).
+    own_frozen_root = reexecutor.frozen_root().hex()
     observations: list[dict[str, Any]] = []
     for entry in bundle["steps"]:
         observation: dict[str, Any] = {
@@ -1089,6 +1106,12 @@ def _audit_with_context(
             "status": "inconclusive",
             "deviation": None,
         }
+        if entry["hyper_params"].get("frozen_root") != own_frozen_root:
+            observation["reason"] = (
+                "verifier frozen parameters differ from the committed frozen_root"
+            )
+            observations.append(observation)
+            continue
         try:
             batch = [_decode_record(record) for record in entry["batch"]]
             step_inputs = {

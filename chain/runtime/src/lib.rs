@@ -103,7 +103,10 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // draw verifiers that declared the snapshotted policy's fingerprint.
     // Existing storage layouts are unchanged (no migration); undeclared
     // workers and verifiers are ineligible until their daemons declare.
-    spec_version: 42,
+    // 43: FL_PROTOCOL_VERSION 8 (PoTT v4 audit reveals, ADR 0052). Storage,
+    // SCALE layouts and extrinsics are unchanged; the chain stores transcript
+    // roots only, so the v4 state definition needs no on-chain twin.
+    spec_version: 43,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 1,
@@ -144,7 +147,13 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
 /// A v6 auditor would reject such a reveal as malformed and FAIL an honest
 /// worker, so mixed v6/v7 peers must refuse each other. Aggregation evidence
 /// keeps its protocol-6 meaning.
-pub const FL_PROTOCOL_VERSION: u32 = 7;
+///
+/// v8: PoTT v4 audit reveals hold trainable parameters only, bind frozen
+/// parameters through `frozen_root`, and carry the optimizer state in a typed
+/// lossless layout (ADR 0052). A v7 auditor would hash such a reveal under
+/// the v3 rules and FAIL an honest worker, so v7 and v8 peers must refuse
+/// each other. Aggregation evidence keeps its protocol-6 meaning.
+pub const FL_PROTOCOL_VERSION: u32 = 8;
 
 /// A one-block post-settlement boundary keeps reward settlement and maturity
 /// independently observable. Audit/challenge finality is enforced before
