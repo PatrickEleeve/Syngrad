@@ -332,6 +332,7 @@ services:
       # selective-omission challenge it exists for.
       CHAIN_RPC_URL: ${CHAIN_RPC_URL:-ws://node:9944}
       AGGREGATOR_SHARDS: ${AGGREGATOR_SHARDS:-0}
+      AGGREGATOR_NUM_SHARDS: ${AGGREGATOR_NUM_SHARDS:-4}
       AGGREGATOR_RECEIPT_CONTEXT: ${AGGREGATOR_RECEIPT_CONTEXT:-1}
       # S6b enforced exclusion. OFF by default for development (production
       # forces it on and fail-closed; see docker-compose.aggregator-production.yml
