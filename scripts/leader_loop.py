@@ -36,6 +36,7 @@ import time
 import traceback
 
 from flchain_fl.chain_client import SubstrateRPCClient
+from flchain_fl.config import normalize_deployment_mode
 from flchain_fl.leader import RoundLeader
 
 RPC_URL = os.getenv("CHAIN_RPC_URL", "ws://node:9944")
@@ -54,7 +55,7 @@ CHECKPOINT_MODEL = (
     or "demo-v2"
 )
 AGGREGATOR_URL = os.getenv("AGGREGATOR_URL", "aggregator:8080")
-DEPLOYMENT_MODE = os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
+DEPLOYMENT_MODE = normalize_deployment_mode(os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local"))
 
 #: Deterministic chain rejections that are expected in normal operation
 #: (races with our own previous pass, another leader's slot, settled rounds).

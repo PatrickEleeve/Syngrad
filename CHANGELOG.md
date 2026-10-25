@@ -43,6 +43,14 @@ Version tags use the `vX.Y.Z` format.
   warning; CI, smoke and the pre-B4 release gate pass it until a calibrated
   policy replaces the seeds. `validate_deployment_env.py --mode production`
   uses the strict default.
+- The aggregator reads `FLCHAIN_DEPLOYMENT_MODE` in one place
+  (`_deployment_mode` / `_is_production`), validated by
+  `normalize_deployment_mode`. A typo such as `prod` used to read as "not
+  production" and skip every production gate; the aggregator now refuses to
+  start instead. `leader_loop.py`, `auditor_settle_loop.py` and
+  `deploy_task.py` validate the mode the same way. Exception handlers that
+  turn an infrastructure fault into a gRPC status, a retry or a silent
+  fallback now log the original exception type and message.
 - The runtime profile supports a deterministic CUDA execution device
   (ADR 0050 CUDA section, first target NVIDIA L4). `FLCHAIN_EXECUTION_DEVICE`
   (`cpu` default, or `cuda`) chooses the device; it is never auto-detected and

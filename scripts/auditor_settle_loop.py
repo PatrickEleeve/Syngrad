@@ -56,6 +56,7 @@ from flchain_fl.audit_object_store import (
 )
 from flchain_fl.audit_transport import AuditRevealStore, AuditRevealStoreError
 from flchain_fl.chain_client import SubstrateRPCClient, _validate_signer_uri
+from flchain_fl.config import normalize_deployment_mode
 from flchain_fl.settlement import PASS_SCORE_BPS, AuditorDaemon, SettlementDriver
 
 RPC_URL = os.getenv("CHAIN_RPC_URL", "ws://node:9944")
@@ -67,7 +68,7 @@ OPERATOR_SHARDS = [
     int(raw) for raw in os.getenv("OPERATOR_SHARDS", "0").split(",") if raw.strip()
 ]
 SETTLE_LAG = 1  # settle epochs strictly older than (current - SETTLE_LAG)
-DEPLOYMENT_MODE = os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
+DEPLOYMENT_MODE = normalize_deployment_mode(os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local"))
 REVEAL_BACKEND = os.getenv("FLCHAIN_AUDIT_REVEAL_STORE", "").strip().lower()
 REVEAL_DIRECTORY = os.getenv("FLCHAIN_DP_AUDIT_REVEAL_DIR")
 MIN_DP_SIGMA_QUANTIZED = int(os.getenv("MIN_DP_SIGMA_QUANTIZED", "0"))
