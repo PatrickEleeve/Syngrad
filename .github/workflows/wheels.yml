@@ -31,48 +31,74 @@ concurrency:
 jobs:
   build:
     name: ${{ matrix.platform }} / py${{ matrix.python }}
-    runs-on: ${{ matrix.runner }}
+    # Self-hosted runners (GitHub-hosted minutes ran out):
+    #   patrick-wsl  — WSL2 Linux x86_64
+    #   patrick-win  — the same Windows laptop, native (SYSTEM service;
+    #                  Git Bash ahead of WSL's bash.exe on its PATH)
+    #   patrick-mini — Apple-silicon Mac mini; builds macos-x86_64 by
+    #                  cross-compiling and smoke-tests it under Rosetta
+    # No self-hosted linux-aarch64 host exists, so that row still uses a
+    # hosted arm runner and is only in the matrix when release.yml calls this
+    # workflow (it passes artifact_prefix; PR/dispatch runs do not). The
+    # release manifest still requires it. The platform list is computed rather
+    # than excluded, because `include` runs after `exclude` and would re-add
+    # an excluded platform as a standalone python-less job.
+    runs-on: >-
+      ${{ fromJSON(
+        matrix.platform == 'linux-aarch64' && '"ubuntu-24.04-arm"' ||
+        matrix.platform == 'linux-x86_64' && '["self-hosted", "patrick-wsl"]' ||
+        matrix.platform == 'windows-x86_64' && '["self-hosted", "patrick-win"]' ||
+        '["self-hosted", "patrick-mini"]'
+      ) }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         python: ["3.11", "3.12", "3.13"]
-        platform:
-          - linux-x86_64
-          - linux-aarch64
-          - macos-x86_64
-          - macos-aarch64
-          - windows-x86_64
-        include:
-          - platform: linux-x86_64
-            runner: ubuntu-latest
-          - platform: linux-aarch64
-            runner: ubuntu-24.04-arm
-          - platform: macos-x86_64
-            runner: macos-15-intel
-          - platform: macos-aarch64
-            runner: macos-15
-          - platform: windows-x86_64
-            runner: windows-latest
+        platform: >-
+          ${{ fromJSON(inputs.artifact_prefix
+            && '["linux-x86_64", "linux-aarch64", "macos-x86_64", "macos-aarch64", "windows-x86_64"]'
+            || '["linux-x86_64", "macos-x86_64", "macos-aarch64", "windows-x86_64"]') }}
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        if: runner.os != 'macOS'
         with:
           python-version: ${{ matrix.python }}
+
+      # setup-python installs macOS CPython with `sudo installer -pkg`, and the
+      # Mac mini's runner user has no passwordless sudo. uv's standalone builds
+      # need no installer; the x86_64 one runs under Rosetta.
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        if: runner.os == 'macOS'
+
+      - name: Set up Python (uv, macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          request="${{ matrix.python }}"
+          if [[ "${{ matrix.platform }}" == macos-x86_64 ]]; then
+            request="cpython-${request}-macos-x86_64-none"
+          fi
+          uv venv --seed --python "$request" "$RUNNER_TEMP/py"
+          echo "$RUNNER_TEMP/py/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/py/bin/python" -c 'import platform, sys; print(sys.version, platform.machine())'
 
       - name: Build wheel
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           command: build
+          target: ${{ matrix.platform == 'macos-x86_64' && 'x86_64-apple-darwin' || '' }}
           args: --locked --release -m privacy/python/Cargo.toml -o dist -i python
 
       - name: Smoke-test installed wheel
         shell: bash
         run: |
           set -euo pipefail
-          python -m pip install dist/flchain_privacy*.whl
+          python -m pip install --force-reinstall --no-deps dist/flchain_privacy*.whl
           python -c "import flchain_privacy; print('flchain_privacy import ok')"
 
       - name: Validate setup.ps1 parses
