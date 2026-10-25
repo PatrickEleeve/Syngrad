@@ -200,11 +200,16 @@ permission (or via the GitHub UI). Do not attempt to bypass the denial.
 - `v0.3.0` — 2026-07-05: current historical GitHub Release. It predates runtime
   spec 38 / FL protocol 6 and must not be used as a fallback by current setup
   scripts.
-- `v0.4.0` — **not published** (as of 2026-10-07: no tag, GitHub Release or
-  GHCR image). Prepared for runtime spec 38 / FL protocol 6; `main` has since
-  moved to spec 40, so the version to cut next is undecided. The checkout's
-  defaults still name `v0.4.0`, so prebuilt setup fails fast and the
-  documented deployment path is the source build (`docs/DEPLOYMENT.md`,
-  "Building from source"). Known blockers to any release: the repository is
+- `v0.4.0` — **never published.** It was prepared for runtime spec 38 / FL
+  protocol 6, and `main` moved on before a tag was cut. Its `CHANGELOG.md`
+  section is kept as history. No tag will be created for it.
+- `v0.5.0` — **prepared, not published** (as of 2026-10-25). It is the
+  release for the runtime spec 43 / FL protocol 8 freeze line (PoTT v4,
+  ADR 0052). The checkout's defaults name `v0.5.0`. Until the tag exists,
+  prebuilt setup fails fast and the documented deployment path is the source
+  build (`docs/DEPLOYMENT.md`, "Building from source"). The `flchain-fl`
+  package version is part of the runtime fingerprint
+  (`RUNTIME_PACKAGE_DISTRIBUTIONS`), so the version bump must land before B4
+  calibration, never after it. Known blockers to any release: the repository is
   private (the workflow requires public), the release testnet variables are
   unset, and the GHCR packages are not anonymously pullable.

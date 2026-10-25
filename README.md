@@ -67,15 +67,17 @@ do not prove every claimed training step or the provenance of every update.
 
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:END -->
 
-The source tree above is the unreleased runtime spec 40 line.
+The table above is generated from `protocol/current-capabilities.json` and
+describes this unreleased source tree. The release being prepared is `v0.5.0`,
+cut from the runtime spec 43 / FL protocol 8 freeze line (PoTT v4, ADR 0052).
 
-> **Release status (2026-10-07): `v0.4.0` is not published.** The setup
-> scripts and Compose files in this checkout default to `v0.4.0`, but no
-> `v0.4.0` tag, GitHub Release or GHCR image exists yet; the latest GitHub
-> Release is `v0.3.0`, which predates spec 38 and is not a supported fallback.
-> Until a release is cut, the prebuilt paths below stop immediately with
-> "release v0.4.0 is not published", and `docker compose pull` cannot fetch
-> the images. **The source / local-image build is the currently supported
+> **Release status (2026-10-25): `v0.5.0` is not published yet.** The setup
+> scripts and Compose files in this checkout default to `v0.5.0`, but its tag,
+> GitHub Release and GHCR images do not exist yet. `v0.5.0` was never
+> published. The latest GitHub Release is `v0.3.0`, which predates spec 38 and
+> is not a supported fallback. Until `v0.5.0` is cut, the prebuilt paths below
+> stop immediately with "release v0.5.0 is not published", and
+> `docker compose pull` cannot fetch the images. **The source / local-image build is the currently supported
 > deployment path:** see
 > [Developer Source Build](#developer-source-build-explicit-opt-in) and
 > [docs/DEPLOYMENT.md, "Building from source"](docs/DEPLOYMENT.md#building-from-source-current-deployment-path).
@@ -85,7 +87,7 @@ The source tree above is the unreleased runtime spec 40 line.
 Python FL services are runnable end-to-end: the worker executes a real local
 training loop, the aggregator exposes a gRPC server, and the Rust VSS backend
 submits commitments over gRPC. The PyO3 bindings are designed to ship as a
-manifest-verified wheel built by release CI (not yet published for `v0.4.0`;
+manifest-verified wheel built by release CI (not yet published for `v0.5.0`;
 see the release status above); until then `maturin` builds them from source. The
 Substrate client is validated end-to-end against a live dev node: worker
 registration, sudo task/bootstrap calls, task deployment, multi-round worker
@@ -94,7 +96,7 @@ chain. The dev chain now seeds DPoS delegates at genesis and auto-produces
 blocks from delegate slots, while the Python client waits for inclusion on new
 heads instead of forcing `engine_createBlock` in the default script path. A
 first deployable single-node stack is available through the local deployment
-scripts. By default those scripts download and verify the fixed v0.4.0 node
+scripts. By default those scripts download and verify the fixed v0.5.0 node
 release instead of creating a local Cargo build; that release is not published
 yet, so they currently exit with a clear error and the source build is the
 working path. The single-node Docker Compose path is designed to pull
@@ -298,11 +300,11 @@ scripts/                       Helper scripts (smoke tests)
 
 ## Quick Start
 
-> `v0.4.0` is **not published yet** (see the release status above). The
+> `v0.5.0` is **not published yet** (see the release status above). The
 > prebuilt commands in this section fail fast until it is; use
 > [Developer Source Build](#developer-source-build-explicit-opt-in) instead.
 
-The ordinary-user path consumes the fixed **v0.4.0** release. It verifies the
+The ordinary-user path consumes the fixed **v0.5.0** release. It verifies the
 release manifest, runtime/protocol compatibility, and SHA-256 before using any
 node or Python artifact. It never invokes Cargo or `maturin`, never installs an
 editable package from the checkout, never uses a mutable latest-release
@@ -328,7 +330,7 @@ those systems. macOS and native Windows paths are unaffected.
 
 ```bash
 # Pin the release used by both setup and the local node helper.
-export FLCHAIN_VERSION=v0.4.0
+export FLCHAIN_VERSION=v0.5.0
 
 # Lightweight default: download and verify only the node binary.
 bash scripts/setup.sh
@@ -345,7 +347,7 @@ without an existing `.venv`. Its environment is a strict superset and can run
 the local aggregator too, so do not install the aggregator role first:
 
 ```bash
-export FLCHAIN_VERSION=v0.4.0
+export FLCHAIN_VERSION=v0.5.0
 FLCHAIN_NATIVE_PYTHON_CONVENIENCE=1 bash scripts/setup.sh --role worker
 bash scripts/local_testnet.sh smoke
 
@@ -386,12 +388,12 @@ path; the WSL-filesystem recommendation applies only to developer source builds.
 ### Native Windows (Docker Desktop)
 
 Native Windows uses an existing Docker installation for the node. The default
-PowerShell setup validates the same v0.4.0 manifest and pulls only the node
+PowerShell setup validates the same v0.5.0 manifest and pulls only the node
 image by its immutable SHA-256 digest; it does not create a virtualenv or pull
 the much larger worker image:
 
 ```powershell
-$env:FLCHAIN_VERSION = "v0.4.0"
+$env:FLCHAIN_VERSION = "v0.5.0"
 .\scripts\setup.ps1
 docker compose --env-file docker/compose.env.example -f docker/docker-compose.yml up -d --no-build node
 
@@ -440,12 +442,12 @@ for ports, Compose project names (`-p`) and memory notes.
 ## Deployment
 
 For a local macOS, Linux, or WSL2 deployment, the host helper uses the verified
-v0.4.0 release by default:
+v0.5.0 release by default:
 
 ```bash
 # Full single-host test: install the worker superset once, then reuse it for
 # the aggregator and worker processes (no role switching in the same .venv).
-export FLCHAIN_VERSION=v0.4.0
+export FLCHAIN_VERSION=v0.5.0
 FLCHAIN_NATIVE_PYTHON_CONVENIENCE=1 bash scripts/setup.sh --role worker
 scripts/local_testnet.sh up
 
@@ -473,12 +475,12 @@ does not fall back to a compiler.
 blocks; export `CHAIN_AUTO_SEAL=1` only if you want to force legacy
 `engine_createBlock` behavior.
 
-The single-node Docker Compose path pulls the release images. Until `v0.4.0`
+The single-node Docker Compose path pulls the release images. Until `v0.5.0`
 is published, add `-f docker/docker-compose.build.yml` and `--build` instead
 of `pull` (see [Developer Source Build](#developer-source-build-explicit-opt-in)):
 
 ```bash
-# Pull and start the hardened single-node stack from v0.4.0 images.
+# Pull and start the hardened single-node stack from v0.5.0 images.
 docker compose --env-file docker/compose.env.example -f docker/docker-compose.yml pull node aggregator worker
 docker compose --env-file docker/compose.env.example -f docker/docker-compose.yml up -d --no-build
 
@@ -567,7 +569,7 @@ With the monitoring profile enabled, the default local endpoints are:
 
 The standalone node binary is in the tens-of-megabytes class. Its container also
 includes a minimal operating-system layer, but a node-only operator can pull
-only `flchain-node:v0.4.0` and avoid the worker image entirely. The worker image
+only `flchain-node:v0.5.0` and avoid the worker image entirely. The worker image
 is substantially larger because it carries PyTorch and the machine-learning
 runtime; its final runtime layer still contains no Rust toolchain, Cargo cache,
 or `target/` build tree. This remains a hardened single-node dev deployment,

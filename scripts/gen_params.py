@@ -119,7 +119,7 @@ def main() -> int:
             )
         except ImportError as exc:
             raise SystemExit(
-                f"{exc}\nInstall the verified v0.4.0 privacy wheel first with "
+                f"{exc}\nInstall the verified release privacy wheel first with "
                 "'bash scripts/setup.sh' (or '.\\scripts\\setup.ps1' on Windows). "
                 "Only developers building from source should set "
                 "FLCHAIN_BUILD_FROM_SOURCE=1 before running setup."

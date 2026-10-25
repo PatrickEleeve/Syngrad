@@ -48,7 +48,7 @@ $RootDir = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $VenvDir = Join-Path $RootDir ".venv"
 $VenvPython = Join-Path $VenvDir "Scripts\python.exe"
 $InstallReceipt = Join-Path $VenvDir ".flchain-install-receipt.json"
-$Version = if ($env:FLCHAIN_VERSION) { $env:FLCHAIN_VERSION } else { "v0.4.0" }
+$Version = if ($env:FLCHAIN_VERSION) { $env:FLCHAIN_VERSION } else { "v0.5.0" }
 $BuildFromSource = if ($env:FLCHAIN_BUILD_FROM_SOURCE) { $env:FLCHAIN_BUILD_FROM_SOURCE } else { "0" }
 $NativePythonConvenience = if ($env:FLCHAIN_NATIVE_PYTHON_CONVENIENCE) { $env:FLCHAIN_NATIVE_PYTHON_CONVENIENCE } else { "0" }
 $NativeTorchVersion = "2.10.0"
@@ -61,7 +61,7 @@ $ReleaseBaseUrl = if ($env:FLCHAIN_RELEASE_BASE_URL) {
 $script:Failures = 0
 
 if ($Version -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') {
-    throw "FLCHAIN_VERSION must be an explicit stable tag such as v0.4.0 (got: $Version)"
+    throw "FLCHAIN_VERSION must be an explicit stable tag such as v0.5.0 (got: $Version)"
 }
 if ($BuildFromSource -notin @("0", "1")) {
     throw "FLCHAIN_BUILD_FROM_SOURCE must be 0 or 1"

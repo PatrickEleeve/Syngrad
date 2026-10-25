@@ -4,7 +4,7 @@
 # dependency. Python roles additionally use Python >= 3.11 (standard library
 # only) for the richer compatibility manifest.
 
-FLCHAIN_DEFAULT_VERSION="v0.4.0"
+FLCHAIN_DEFAULT_VERSION="v0.5.0"
 FLCHAIN_DEFAULT_RELEASE_BASE_URL="https://github.com/PatrickEleeve/FLChain/releases/download"
 # Native Linux node binaries are built on these exact GNU libc baselines.
 # Keep the asset-name contract, release matrix, manifest validator, and docs in
@@ -28,7 +28,7 @@ flchain_report_missing_release() {
 flchain_release_version() {
   local version="${FLCHAIN_VERSION:-$FLCHAIN_DEFAULT_VERSION}"
   if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    echo "FLCHAIN_VERSION must be an explicit stable tag such as v0.4.0 (got: $version)" >&2
+    echo "FLCHAIN_VERSION must be an explicit stable tag such as v0.5.0 (got: $version)" >&2
     return 1
   fi
   printf '%s\n' "$version"

@@ -52,7 +52,7 @@ docker compose --env-file docker/compose.env.example \
   up -d --no-build monitor prometheus grafana
 ```
 
-These commands consume the fixed v0.4.0 runtime images. Building image contents
+These commands consume the fixed v0.5.0 runtime images. Building image contents
 locally is a developer-only workflow through
 `docker/docker-compose.build.yml`.
 

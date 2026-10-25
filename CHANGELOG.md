@@ -19,6 +19,17 @@ Version tags use the `vX.Y.Z` format.
   in production when that fails. The Python client supports exactly spec 42.
   Changes fingerprinted runtime sources: recalibrate.
 
+### Release
+
+- Release defaults move from the never-published `v0.4.0` to `v0.5.0`, the
+  release prepared for the runtime spec 43 / FL protocol 8 freeze line:
+  `scripts/lib/release-assets.sh`, `scripts/setup.ps1`, every Compose image
+  default, `docker/compose.env.example` and `flchain-fl` 0.5.0. The package
+  version is part of the runtime fingerprint, so this lands before B4
+  calibration. README, CLAUDE.md, `docs/RELEASE.md`, `docs/DEPLOYMENT.md` and
+  `docs/ARCHITECTURE.md` drop the stale "spec 40 line" / "fixed v0.4.0
+  release" wording.
+
 ### Research
 
 - Add a source-pinned, local CPU audit campaign with complete-round costs,

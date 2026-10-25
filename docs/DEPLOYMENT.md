@@ -13,11 +13,13 @@ provisioning (`author_rotateKeys`/`session.setKeys`), TLS on the aggregator, and
 non-dev worker accounts — all covered in **"Public Testnet Node Operators (M8)"**
 at the end of this document.
 
-> **Release status (2026-10-07): `v0.4.0` is not published.** The compose
-> files and setup scripts default to `v0.4.0`, but no `v0.4.0` tag, GitHub
-> Release or GHCR image exists (the latest Release is `v0.3.0`, which is not a
-> supported fallback). Every `docker compose ... pull` below therefore fails or
-> hangs, and `scripts/setup.sh` exits with "release v0.4.0 is not published".
+> **Release status (2026-10-25): `v0.5.0` is not published yet.** The compose
+> files and setup scripts default to `v0.5.0`, the release prepared for the
+> runtime spec 43 / FL protocol 8 freeze line. Until its tag, GitHub Release and
+> GHCR images exist (the latest Release is `v0.3.0`, which is not a supported
+> fallback; `v0.4.0` was never published), every `docker compose ... pull`
+> below fails or hangs, and `scripts/setup.sh` exits with "release v0.5.0 is
+> not published".
 > Until a release is cut, build the images on each host as described in
 > [Building from source](#building-from-source-current-deployment-path) and
 > drop `pull` from the commands below.
