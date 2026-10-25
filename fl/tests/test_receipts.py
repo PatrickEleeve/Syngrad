@@ -225,7 +225,7 @@ def test_receipt_v3_is_field_sensitive_and_v2_stays_verifiable():
     )
 
 
-def test_completion_receipt_v7_golden_and_reserved_layout():
+def test_completion_receipt_v8_golden_and_reserved_layout():
     worker = bytes(range(32))
     payload_root = bytes(range(32, 64))
     masked_payload_hash = b"\xa6" * 32
@@ -240,12 +240,12 @@ def test_completion_receipt_v7_golden_and_reserved_layout():
     )
     assert (
         digest.hex()
-        == "0b9fb5d9a7836798ca860b1189c38ea4734db6aa33bd8be8fbb0fc7250eb13ff"
+        == "1bcf39662ab1ee934edb30a9e211635d501e0273b38b5be0e125ffb1fa762eac"
     )
-    assert COMPLETION_RECEIPT_PROTOCOL_VERSION == 7
+    assert COMPLETION_RECEIPT_PROTOCOL_VERSION == 8
     assert COMPLETION_RECEIPT_INDEX == (1 << 32) - 1
     assert digest == receipt_digest_v3(
-        7,
+        8,
         worker,
         0x0102030405060708,
         0x090A,
@@ -480,10 +480,10 @@ def test_completion_prune_retires_settled_protocol_6_receipts_after_upgrade(
 
 def test_completion_prune_retains_future_protocol_receipts(tmp_path):
     store = ReceiptStore(str(tmp_path), max_records=1)
-    store.append(_completion_receipt(protocol_version=8))
+    store.append(_completion_receipt(protocol_version=9))
 
     assert store.prune_settled_completion_receipts(lambda _task, _epoch: True) == 0
-    assert [receipt.protocol_version for receipt in store.load()] == [8]
+    assert [receipt.protocol_version for receipt in store.load()] == [9]
 
 
 @pytest.mark.parametrize("result", [False, None, "yes", 1])

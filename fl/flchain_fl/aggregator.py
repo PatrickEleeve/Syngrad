@@ -179,7 +179,7 @@ DEFAULT_MAX_UPLOAD_SESSIONS = int(os.getenv("AGGREGATOR_MAX_UPLOAD_SESSIONS", "4
 # FL protocol v6 threshold-unmask control plane. Shamir holder identifiers are
 # non-zero u8 values in the Rust backend, so a frozen masking cohort is capped
 # at 255 even though the legacy epoch registration table permits more workers.
-THRESHOLD_UNMASK_PROTOCOL_VERSION = 7
+THRESHOLD_UNMASK_PROTOCOL_VERSION = 8
 MAX_THRESHOLD_COHORT_WORKERS = 255
 _THRESHOLD_KEY_BINDING_DOMAIN = b"FLCHAIN-THRESHOLD-KEY-BINDING-V1\x00"
 _THRESHOLD_COHORT_DOMAIN = b"FLCHAIN-THRESHOLD-UNMASK-COHORT-V1\x00"

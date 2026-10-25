@@ -10,9 +10,16 @@ Production calibration is a two-phase campaign:
    confidence bound, not an in-sample rate.
 
 The current harness intentionally supports a narrow execution profile:
-CPU-only ``demo``, ``demo-v2`` and ``mnist-cnn`` with the repository's deterministic
-synthetic fixture. Reveal bundles contain raw calibration records and full
-model/optimizer states. They are written atomically with mode 0600, may be
+``demo``, ``demo-v2``, ``mnist-cnn`` and ``lora`` with the repository's
+deterministic synthetic fixture. ``lora`` trains a PEFT adapter
+over an explicitly named base model (``--lora-base``): a local snapshot
+directory, or a hub name pinned to a 40-hex commit (``--lora-revision``).
+Calibration hosts have no Hugging Face egress, so the base is baked into the
+image or staged from object storage; ``--lora-base-sha256`` makes the run
+refuse any copy whose weights do not hash to the expected digest.
+
+Reveal bundles contain raw calibration records and full model/optimizer
+states. They are written atomically with mode 0600, may be
 gzip-compressed, must never contain private silo data, and must never be
 committed or uploaded as public CI artifacts.
 """
@@ -20,6 +27,7 @@ committed or uploaded as public CI artifacts.
 from __future__ import annotations
 
 import argparse
+import copy
 import gzip
 import hashlib
 import io
@@ -27,9 +35,11 @@ import json
 import math
 import os
 import platform
+import re
 import sys
 import tempfile
 from collections import defaultdict
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_CEILING
 from pathlib import Path
 from typing import Any, Sequence
@@ -38,6 +48,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "fl"))
 
 from flchain_fl.pott import (  # noqa: E402
     DEFAULT_SCALE_LOG2,
+    POTT_VERSION_CURRENT,
     derive_audit_steps,
     derive_round_seed,
 )
@@ -66,7 +77,11 @@ POLICY_ARTIFACT = "flchain-pott-audit-policy-candidate"
 #: Schema 3 adds each audited step's successor optimizer state
 #: (`optimizer_after`), so the measured deviation is the one the PoTT v3
 #: auditor compares: `max(‖θ' − θ‖_∞, lr · ‖o' − o‖_∞)` (ADR 0049).
-BUNDLE_SCHEMA_VERSION = 3
+#: Schema 4 records rounds as PoTT v4 transcripts (ADR 0052): states hold
+#: trainable parameters only, optimizer states use the typed lossless
+#: layout, and each step's `hyper_params` carry `pott_version` and
+#: `frozen_root`, so replay restores exactly what the production auditor does.
+BUNDLE_SCHEMA_VERSION = 4
 REPORT_SCHEMA_VERSION = 1
 CANDIDATE_SCHEMA_VERSION = 1
 MANIFEST_SCHEMA_VERSION = 1
@@ -346,23 +361,94 @@ def write_finalization_artifacts(
         )
 
 
+CALIBRATION_MODELS = ("demo", "demo-v2", "mnist-cnn", "lora")
+_COMMIT_HASH_RE = re.compile(r"[0-9a-f]{40}")
+
+
 def _normalise_model_name(model_name: str) -> str:
     name = (model_name or "").strip().lower()
     if name == "mnist":
         name = "mnist-cnn"
-    if name not in {"demo", "demo-v2", "mnist-cnn"}:
+    if name not in CALIBRATION_MODELS:
         raise ValueError(
-            f"calibration supports CPU-only demo|demo-v2|mnist-cnn, got {model_name!r}; "
-            "LoRA/GPU need a separately validated replay profile"
+            f"calibration supports {'|'.join(CALIBRATION_MODELS)}, "
+            f"got {model_name!r}"
         )
     return name
 
 
-def build(model_name: str, batch_size: int, max_grad_norm: float):
+@dataclass(frozen=True)
+class LoraBase:
+    """Where this host loads the LoRA base from, and what it must hash to.
+
+    ``source`` is host-local (a staged directory) or a hub name; it never
+    enters an artifact. Only the weight/config digests do, through the
+    runtime profile, so hosts with different staging paths still match.
+    """
+
+    source: str
+    revision: str | None = None
+    expected_weights_sha256: str | None = None
+
+    def validate(self) -> None:
+        if not self.source or not self.source.strip():
+            raise ValueError("--lora-base must name a local directory or hub model")
+        if not Path(self.source).is_dir():
+            # A hub name with a branch or tag can move under the campaign;
+            # only a commit hash names fixed weights.
+            if self.revision is None or not _COMMIT_HASH_RE.fullmatch(self.revision):
+                raise ValueError(
+                    "a hub --lora-base needs --lora-revision set to a 40-hex "
+                    "commit hash; stage a local copy otherwise"
+                )
+        expected = self.expected_weights_sha256
+        if expected is not None and not re.fullmatch(r"[0-9a-f]{64}", expected):
+            raise ValueError("--lora-base-sha256 must be 64 lowercase hex digits")
+
+
+#: One loaded base per spec: loading and hashing a 1B base takes seconds,
+#: and the auditor builds a model for every replayed step. Each build gets
+#: its own deep copy of the weights, so no build sees another's training.
+_LORA_BASES: dict[LoraBase, Any] = {}
+
+
+def _build_lora(lora_base: LoraBase, batch_size: int, max_grad_norm: float):
+    from dataclasses import replace
+
+    from flchain_fl.model_zoo import build_lora_trainer, load_lora_base
+
+    loaded = _LORA_BASES.get(lora_base)
+    if loaded is None:
+        lora_base.validate()
+        loaded = load_lora_base(lora_base.source, revision=lora_base.revision)
+        expected = lora_base.expected_weights_sha256
+        if expected is not None and loaded.weights_sha256 != expected:
+            raise ValueError(
+                f"LoRA base weights hash {loaded.weights_sha256} does not match "
+                f"--lora-base-sha256 {expected}; the staged copy is not the "
+                "calibrated base"
+            )
+        _LORA_BASES[lora_base] = loaded
+    return build_lora_trainer(
+        batch_size=batch_size,
+        max_grad_norm=max_grad_norm,
+        base=replace(loaded, model=copy.deepcopy(loaded.model)),
+    )
+
+
+def build(
+    model_name: str,
+    batch_size: int,
+    max_grad_norm: float,
+    *,
+    lora_base: LoraBase | None = None,
+):
     """Build the fixed synthetic calibration profile.
 
     ``MNIST_DATA_DIR`` is deliberately ignored. A reveal bundle is a raw-data
     export; silently following that variable could exfiltrate a local corpus.
+    For the same reason ``lora`` ignores ``FLCHAIN_LORA_*``: the base must be
+    named on the command line.
 
     Every model takes the same numeric profile and execution device as the
     workers and verifiers it calibrates (`model_zoo.build_trainer`): a
@@ -372,7 +458,16 @@ def build(model_name: str, batch_size: int, max_grad_norm: float):
     from flchain_fl.model_zoo import build_mnist_trainer, finish_trainer
 
     name = _normalise_model_name(model_name)
+    if name != "lora" and lora_base is not None:
+        raise ValueError(f"--lora-base does not apply to --model {name}")
     apply_numeric_profile()
+    if name == "lora":
+        if lora_base is None:
+            raise ValueError("--model lora requires --lora-base")
+        trainer = _build_lora(lora_base, batch_size, max_grad_norm)
+        return finish_trainer(
+            trainer, key=("calibration", name, batch_size, max_grad_norm, lora_base)
+        )
     if name == "mnist-cnn":
         trainer = build_mnist_trainer(
             batch_size=batch_size,
@@ -535,6 +630,7 @@ def emit(
     shard_count: int = 1,
     data_classification: str = "synthetic",
     audited_steps: int | None = None,
+    lora_base: LoraBase | None = None,
 ) -> dict[str, Any]:
     """Run honest rounds and return a hashed, self-contained reveal bundle."""
     from flchain_fl.data_loader import PrfIndexLoader
@@ -571,7 +667,7 @@ def emit(
     audit_steps_by_round: dict[str, list[int]] = {}
     profile: dict[str, Any] | None = None
     for round_index in round_indices:
-        trainer = build(model_name, batch_size, max_grad_norm)
+        trainer = build(model_name, batch_size, max_grad_norm, lora_base=lora_base)
         if profile is None:
             profile = _runtime_profile(
                 trainer,
@@ -605,6 +701,10 @@ def emit(
             "dp_sigma": 0.0,
             "dtype": str(next(trainer.model.parameters()).dtype),
             "scale_log2": scale_log2,
+            # The production worker's format (ADR 0052), so the measured
+            # deviation is the one a v4 auditor computes.
+            "pott_version": POTT_VERSION_CURRENT,
+            "frozen_root": LocalTrainer.frozen_parameters_root(trainer.model).hex(),
         }
         captured: list[dict[str, Any]] = []
 
@@ -642,7 +742,9 @@ def emit(
             seed=seed,
             data_root=dataset_root(records, salt=b"\x00" * 32),
             model_root=state_hash(
-                LocalTrainer.flatten_parameters(trainer.model), scale_log2=scale_log2
+                LocalTrainer.flatten_parameters(trainer.model, trainable_only=True),
+                scale_log2=scale_log2,
+                version=POTT_VERSION_CURRENT,
             ),
             hyper=hyper_hash(**hyper_params),
             scale_log2=scale_log2,
@@ -1000,6 +1102,10 @@ def validate_bundle(bundle: dict[str, Any]) -> None:
             or entry["hyper_params"].get("scale_log2") != bundle["scale_log2"]
         ):
             raise ArtifactError("step hyper_params disagree with bundle metadata")
+        if entry["hyper_params"].get("pott_version") != POTT_VERSION_CURRENT:
+            raise ArtifactError(
+                f"step hyper_params must record PoTT v{POTT_VERSION_CURRENT}"
+            )
     if observed != expected:
         raise ArtifactError("bundle is missing one or more round/step identities")
 
@@ -1051,7 +1157,10 @@ def _validate_nested_tensor_values(value: Any, *, depth: int) -> None:
 
 
 def _audit_with_context(
-    bundle: dict[str, Any], *, audit_host_id: str | None
+    bundle: dict[str, Any],
+    *,
+    audit_host_id: str | None,
+    lora_base: LoraBase | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any], str]:
     """Validate and re-execute each step, preserving inconclusive outcomes."""
     from flchain_fl.step_reexec import TieOverflowError, TorchStepReexecutor
@@ -1065,7 +1174,7 @@ def _audit_with_context(
     model_name = str(bundle["model"])
     batch_size = int(bundle["batch_size"])
     max_grad_norm = float(bundle["max_grad_norm"])
-    probe = build(model_name, batch_size, max_grad_norm)
+    probe = build(model_name, batch_size, max_grad_norm, lora_base=lora_base)
     local_profile = _runtime_profile(
         probe,
         model_name=model_name,
@@ -1078,9 +1187,11 @@ def _audit_with_context(
 
     reexecutor = TorchStepReexecutor(
         lambda: (lambda trainer: (trainer.model, trainer.optimizer, trainer.loss_fn))(
-            build(model_name, batch_size, max_grad_norm)
+            build(model_name, batch_size, max_grad_norm, lora_base=lora_base)
         )
     )
+    #: PoTT v4 replays on this host's own frozen parameters (ADR 0052).
+    own_frozen_root = reexecutor.frozen_root().hex()
     observations: list[dict[str, Any]] = []
     for entry in bundle["steps"]:
         observation: dict[str, Any] = {
@@ -1089,6 +1200,12 @@ def _audit_with_context(
             "status": "inconclusive",
             "deviation": None,
         }
+        if entry["hyper_params"].get("frozen_root") != own_frozen_root:
+            observation["reason"] = (
+                "verifier frozen parameters differ from the committed frozen_root"
+            )
+            observations.append(observation)
+            continue
         try:
             batch = [_decode_record(record) for record in entry["batch"]]
             step_inputs = {
@@ -1168,10 +1285,12 @@ def _linf(actual: Sequence[float], claimed: Sequence[float]) -> float:
     )
 
 
-def audit(bundle: dict[str, Any]) -> list[float]:
+def audit(
+    bundle: dict[str, Any], *, lora_base: LoraBase | None = None
+) -> list[float]:
     """Compatibility API: return step deviations; inconclusive is ``inf``."""
     observations, _profile, _host, _fingerprint = _audit_with_context(
-        bundle, audit_host_id=None
+        bundle, audit_host_id=None, lora_base=lora_base
     )
     return [
         float(observation["deviation"])
@@ -1183,7 +1302,7 @@ def audit(bundle: dict[str, Any]) -> list[float]:
 
 def measure(**kwargs: Any) -> list[float]:
     """Single-machine development path; never production fleet evidence."""
-    return audit(emit(**kwargs))
+    return audit(emit(**kwargs), lora_base=kwargs.get("lora_base"))
 
 
 def summarise(
@@ -1761,9 +1880,10 @@ def build_audit_report(
     confidence: float,
     max_fp: float,
     candidate: dict[str, Any] | None = None,
+    lora_base: LoraBase | None = None,
 ) -> dict[str, Any]:
     observations, local_profile, audit_host, local_fingerprint = _audit_with_context(
-        bundle, audit_host_id=audit_host_id
+        bundle, audit_host_id=audit_host_id, lora_base=lora_base
     )
     phase = str(bundle["phase"])
     candidate_sha256: str | None = None
@@ -2673,7 +2793,26 @@ def main() -> int:
         nargs="+",
         help="combine calibration and held-out validation reports",
     )
-    parser.add_argument("--model", default="demo-v2", help="demo | demo-v2 | mnist-cnn")
+    parser.add_argument(
+        "--model", default="demo-v2", help=" | ".join(CALIBRATION_MODELS)
+    )
+    parser.add_argument(
+        "--lora-base",
+        metavar="DIR_OR_HUB_NAME",
+        help="lora only: staged base-model directory, or a hub name with "
+        "--lora-revision",
+    )
+    parser.add_argument(
+        "--lora-revision",
+        metavar="COMMIT",
+        help="lora only: 40-hex hub commit hash of the base model",
+    )
+    parser.add_argument(
+        "--lora-base-sha256",
+        metavar="HEX",
+        help="lora only: refuse a base whose weights do not hash to this "
+        "(model_identity.base_weights_sha256)",
+    )
     parser.add_argument("--rounds", type=int, default=10)
     parser.add_argument(
         "--steps",
@@ -2777,6 +2916,15 @@ def main() -> int:
         help="replace an existing non-symlink output artifact",
     )
     args = parser.parse_args()
+    lora_base = (
+        LoraBase(
+            source=args.lora_base,
+            revision=args.lora_revision,
+            expected_weights_sha256=args.lora_base_sha256,
+        )
+        if args.lora_base
+        else None
+    )
 
     try:
         if not DEFAULT_CONFIDENCE <= args.confidence < 1:
@@ -2802,6 +2950,7 @@ def main() -> int:
                 shard_count=args.shard_count,
                 data_classification=args.data_classification,
                 audited_steps=args.audited_steps,
+                lora_base=lora_base,
             )
             write_json_artifact(
                 args.emit_reveals,
@@ -2835,6 +2984,7 @@ def main() -> int:
                 evaluation_epsilon=args.epsilon,
                 confidence=args.confidence,
                 max_fp=args.max_fp,
+                lora_base=lora_base,
                 candidate=candidate,
             )
             if args.report_out:
@@ -2930,6 +3080,7 @@ def main() -> int:
             phase="calibration",
             host_id=args.host_id,
             audited_steps=args.audited_steps,
+            lora_base=lora_base,
         )
         report = summarise(deviations, scale_log2=args.scale_log2, margin=args.margin)
         report.update(

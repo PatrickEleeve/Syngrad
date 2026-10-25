@@ -138,14 +138,19 @@ def test_splice_is_really_discontinuous_and_has_valid_merkle_paths(
         assert before[1]["optimizer_before"] != reveal["steps"][1]["optimizer_before"]
     else:
         assert reveal["steps"][0]["state_after"] != reveal["steps"][1]["state_before"]
-    from flchain_fl.pott import state_hash, transcript_leaf, verify_merkle_path
+    from flchain_fl.pott import (
+        optimizer_state_hash,
+        state_hash,
+        transcript_leaf,
+        verify_merkle_path,
+    )
 
     version = reveal["hyper_params"]["pott_version"]
     for entry in reveal["steps"]:
         leaf = transcript_leaf(
             entry["index"],
             state_hash(entry["state_before"], version=version),
-            state_hash(entry["optimizer_before"], version=version),
+            optimizer_state_hash(entry["optimizer_before"], version=version),
             state_hash(entry["state_after"], version=version),
             entry["grad_norm_quantized"],
         )

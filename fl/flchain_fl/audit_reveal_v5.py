@@ -23,7 +23,7 @@ from .audit_transport import (
 )
 from .settlement import AuditReveal
 
-FL_PROTOCOL_VERSION = 7
+FL_PROTOCOL_VERSION = 8
 AUDIT_REVEAL_V5_SCHEMA = "flchain-dp-audit-reveal-v3"
 AUDIT_REVEAL_V5_SIGNATURE_DOMAIN = b"FLCHAIN-AUDIT-REVEAL-ENVELOPE-V2\x00"
 

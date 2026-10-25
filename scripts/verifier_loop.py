@@ -171,8 +171,15 @@ def _derive_local_runtime_fingerprint(
     batch_size: int,
     max_grad_norm: float,
     scale_log2: int,
+    lora_base: str | None = None,
+    lora_revision: str | None = None,
 ) -> bytes:
-    """Fingerprint the verifier code and numerical runtime actually in use."""
+    """Fingerprint the verifier code and numerical runtime actually in use.
+
+    The LoRA base is part of the cache key: its weights are bound into the
+    fingerprint (``model_identity``), so a verifier restaged onto another
+    base must not keep returning the old digest.
+    """
     from flchain_fl.model_zoo import build_trainer
     from flchain_fl.runtime_profile import (
         build_runtime_profile,
@@ -184,6 +191,8 @@ def _derive_local_runtime_fingerprint(
             model_name,
             batch_size=batch_size,
             max_grad_norm=max_grad_norm,
+            lora_base=lora_base,
+            lora_revision=lora_revision,
         ),
         model_name=model_name,
         batch_size=batch_size,
@@ -360,6 +369,17 @@ def build_audit_voter(chain):
         trainer = build_verifier_trainer()
         return trainer.model, trainer.optimizer, trainer.loss_fn
 
+    if POTT_VERSION_CURRENT >= 4:
+        # The fingerprint check below ties this verifier's model to the chain
+        # policy, so its frozen base is the policy's: a worker committing any
+        # other `frozen_root` FAILs on the execution profile instead of
+        # forcing an abstention on every audited step (ADR 0052).
+        from flchain_fl.trainer import LocalTrainer
+
+        expected_static_hyper["frozen_root"] = LocalTrainer.frozen_parameters_root(
+            profile_trainer.model
+        ).hex()
+
     epsilon_raw = os.getenv("VERIFIER_POTT_EPSILON", "").strip()
     dev_epsilon_override = os.getenv(
         "FLCHAIN_DEV_ALLOW_LOCAL_EPSILON", ""
@@ -416,6 +436,8 @@ def build_audit_voter(chain):
                 verifier_batch_size,
                 verifier_max_grad_norm,
                 scale_log2,
+                os.getenv("FLCHAIN_LORA_BASE", "").strip() or None,
+                os.getenv("FLCHAIN_LORA_REVISION", "").strip() or None,
             )
         except Exception as exc:  # noqa: BLE001 - abstain, never worker FAIL
             raise AuditPolicyIncompatible(

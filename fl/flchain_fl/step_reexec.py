@@ -183,8 +183,9 @@ class TorchStepReexecutor:
     ) -> Any:
         import torch
 
-        _load_flat(model, state_before)
-        _prime_optimizer_state(model, optimizer, optimizer_before)
+        v4 = _pott_v4(hyper_params)
+        _load_flat(model, state_before, trainable_only=v4)
+        _prime_optimizer_state(model, optimizer, optimizer_before, typed=v4)
 
         collated = _collate(batch)
         parameter = next(model.parameters(), None)
@@ -202,12 +203,12 @@ class TorchStepReexecutor:
 
         from .trainer import LocalTrainer
 
-        parameters = LocalTrainer.flatten_parameters(model)
+        parameters = LocalTrainer.flatten_parameters(model, trainable_only=v4)
         if with_optimizer:
             return (
                 parameters,
-                LocalTrainer.flatten_optimizer_state(optimizer),
-                _optimizer_markers(optimizer),
+                LocalTrainer.flatten_optimizer_state(optimizer, typed=v4),
+                _optimizer_markers(optimizer, typed=v4),
             )
         return parameters
 
@@ -297,7 +298,10 @@ class TorchStepReexecutor:
                 f"{MAX_TIE_BRANCHES} branches",
                 primary=primary[0],
                 routed=self._routed_mask(
-                    state_before, batch, sorted({layer for layer, *_ in ties})
+                    state_before,
+                    batch,
+                    sorted({layer for layer, *_ in ties}),
+                    trainable_only=_pott_v4(hyper_params),
                 ),
                 candidates=searched,
             )
@@ -480,13 +484,18 @@ class TorchStepReexecutor:
         return result
 
     def _routed_mask(
-        self, state_before: Sequence[float], batch: Sequence[Any], layers: list[int]
+        self,
+        state_before: Sequence[float],
+        batch: Sequence[Any],
+        layers: list[int],
+        *,
+        trainable_only: bool = False,
     ) -> list[bool]:
         """Flat mask of the parameters that feed any of the given tie layers."""
         import torch
 
         model, _optimizer, _loss_fn = self._factory()
-        _load_flat(model, state_before)
+        _load_flat(model, state_before, trainable_only=trainable_only)
         pools = [
             module
             for module in model.modules()
@@ -518,7 +527,11 @@ class TorchStepReexecutor:
         finally:
             for handle in handles:
                 handle.remove()
-        params = [param for _name, param in model.named_parameters()]
+        params = [
+            param
+            for _name, param in model.named_parameters()
+            if param.requires_grad or not trainable_only
+        ]
         feeds = [False] * len(params)
         for pool_input in captured:
             grads = torch.autograd.grad(
@@ -542,6 +555,22 @@ class TorchStepReexecutor:
 
         model, _optimizer, _loss_fn = self._factory()
         return model_layouts(model)
+
+    def frozen_root(self) -> bytes:
+        """`frozen_root` of this verifier's own model (PoTT v4, ADR 0052).
+
+        A v4 step is re-executed on the verifier's frozen parameters, never
+        on revealed ones, so the auditor first checks they are the ones the
+        worker committed. Computed once: the base can be large.
+        """
+        cached = getattr(self, "_frozen_root", None)
+        if cached is None:
+            from .trainer import LocalTrainer
+
+            model, _optimizer, _loss_fn = self._factory()
+            cached = LocalTrainer.frozen_parameters_root(model)
+            self._frozen_root = cached
+        return cached
 
 
 def _tileable(pool: Any) -> bool:
@@ -783,12 +812,24 @@ def _move_to_device(value: Any, device: Any) -> Any:
     return value
 
 
-def _load_flat(model: Any, flat: Sequence[float]) -> None:
+def _pott_v4(hyper_params: dict[str, Any]) -> bool:
+    """Whether the committed transcript uses the PoTT v4 state (ADR 0052)."""
+    try:
+        return int(hyper_params.get("pott_version", 1)) >= 4
+    except (TypeError, ValueError):
+        return False
+
+
+def _load_flat(
+    model: Any, flat: Sequence[float], *, trainable_only: bool = False
+) -> None:
     """Write `flat` into the model in `named_parameters()` order.
 
     Same walk as `LocalTrainer.flatten_parameters`. A length mismatch raises
     rather than silently truncating: loading a partial state would produce a
     confident wrong answer, which in an audit means slashing an honest worker.
+    With `trainable_only` (PoTT v4) frozen parameters keep the values the
+    verifier's own model was built with; `frozen_root` binds those.
     """
     import torch
 
@@ -796,6 +837,8 @@ def _load_flat(model: Any, flat: Sequence[float]) -> None:
     cursor = 0
     with torch.no_grad():
         for _name, param in model.named_parameters():
+            if trainable_only and not param.requires_grad:
+                continue
             count = param.numel()
             if cursor + count > len(values):
                 raise ValueError(
@@ -813,13 +856,17 @@ def _load_flat(model: Any, flat: Sequence[float]) -> None:
         )
 
 
-def _prime_optimizer_state(model: Any, optimizer: Any, flat: Sequence[float]) -> None:
+def _prime_optimizer_state(
+    model: Any, optimizer: Any, flat: Sequence[float], *, typed: bool = False
+) -> None:
     """Restore the optimizer's per-parameter buffers from the reveal.
 
     Layout mirrors `LocalTrainer.flatten_optimizer_state`: for each parameter
     that carried state, a 1-based position marker followed by that
     parameter's entries with their keys sorted, tensors flattened, scalars as
-    single values.
+    single values. The `typed` (PoTT v4) layout adds an entry count after the
+    marker and a `tag, length` header before each entry; both must equal what
+    this verifier's own optimizer holds.
 
     An EMPTY vector is the legitimate step-0 case — the optimizer had no
     buffers yet — and must leave the optimizer untouched rather than raise.
@@ -850,9 +897,32 @@ def _prime_optimizer_state(model: Any, optimizer: Any, flat: Sequence[float]) ->
                 f"parameter {position} carries state in the reveal but this "
                 "optimizer created none for it"
             )
+        keys = [
+            key
+            for key in sorted(state, key=str)
+            if isinstance(state[key], (torch.Tensor, int, float))
+        ]
+        if typed:
+            if cursor >= len(values) or values[cursor] != float(len(keys)):
+                raise ValueError(
+                    f"parameter {position} entry count differs from this optimizer"
+                )
+            cursor += 1
         with torch.no_grad():
-            for key in sorted(state, key=str):
+            for key in keys:
                 entry = state[key]
+                if typed:
+                    from .trainer import _typed_optimizer_entry
+
+                    tag, own = _typed_optimizer_entry(str(key), entry)
+                    if cursor + 2 > len(values) or (
+                        values[cursor] != float(tag)
+                        or values[cursor + 1] != float(len(own))
+                    ):
+                        raise ValueError(
+                            f"optimizer entry {key!r} header differs from this optimizer"
+                        )
+                    cursor += 2
                 if isinstance(entry, torch.Tensor):
                     count = entry.numel()
                     if cursor + count > len(values):
@@ -870,10 +940,12 @@ def _prime_optimizer_state(model: Any, optimizer: Any, flat: Sequence[float]) ->
                     cursor += 1
 
 
-def _optimizer_markers(optimizer: Any) -> tuple[int, ...]:
-    """Indices of the position markers in `flatten_optimizer_state`'s output.
+def _optimizer_markers(optimizer: Any, *, typed: bool = False) -> tuple[int, ...]:
+    """Indices of the layout fields in `flatten_optimizer_state`'s output.
 
-    Same walk as `LocalTrainer.flatten_optimizer_state`.
+    Same walk as `LocalTrainer.flatten_optimizer_state`. Untyped: the
+    position markers. Typed (PoTT v4): also each entry count and every
+    `tag, length` header, so the whole layout is compared exactly.
     """
     import torch
 
@@ -886,11 +958,22 @@ def _optimizer_markers(optimizer: Any) -> tuple[int, ...]:
                 continue
             markers.append(cursor)
             cursor += 1
-            for key in sorted(state, key=str):
+            keys = [
+                key
+                for key in sorted(state, key=str)
+                if isinstance(state[key], (torch.Tensor, int, float))
+            ]
+            if typed:
+                markers.append(cursor)
+                cursor += 1
+            for key in keys:
                 value = state[key]
+                if typed:
+                    markers.extend((cursor, cursor + 1))
+                    cursor += 2
                 if isinstance(value, torch.Tensor):
                     cursor += value.numel()
-                elif isinstance(value, (int, float)):
+                else:
                     cursor += 1
     return tuple(markers)
 
@@ -907,7 +990,8 @@ def _materialise_state(model: Any, optimizer: Any) -> None:
 
     snapshot = [param.detach().clone() for param in model.parameters()]
     for param in model.parameters():
-        param.grad = torch.zeros_like(param)
+        if param.requires_grad:
+            param.grad = torch.zeros_like(param)
     optimizer.step()
     with torch.no_grad():
         for param, saved in zip(model.parameters(), snapshot):

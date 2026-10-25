@@ -213,6 +213,8 @@ digest are not protocol-5-compatible: the pinned digest changes from
 Runtime spec 41 binds `protocol_version=7` (PoTT v3, ADR 0049) with the same
 schema and domain, so the pinned digest rolls again to
 `cf3fec0e8913dc755755c56d81c1ce078d48e6f1df03942c05e8170a64ac87e0`.
+Runtime spec 43 binds `protocol_version=8` (PoTT v4, ADR 0052), rolling it to
+`c39f95e54f3103bbbb2325b20350911e38df4a81679a000645698bc696916f27`.
 
 The Python chain clients expose:
 

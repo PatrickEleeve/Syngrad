@@ -336,6 +336,7 @@ def test_reveal_opens_the_committed_leaf_and_records(tmp_path):
     from flchain_fl.pott import (
         dataset_leaf,
         derive_batch_indices,
+        optimizer_state_hash,
         state_hash,
         transcript_leaf,
         verify_merkle_path,
@@ -364,7 +365,7 @@ def test_reveal_opens_the_committed_leaf_and_records(tmp_path):
             state_hash(
                 entry["state_before"], scale_log2=reveal["scale_log2"], version=version
             ),
-            state_hash(
+            optimizer_state_hash(
                 entry["optimizer_before"],
                 scale_log2=reveal["scale_log2"],
                 version=version,

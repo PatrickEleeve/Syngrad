@@ -20,8 +20,11 @@ per-shard aggregation — not a bigger entry in this zoo.
 from __future__ import annotations
 
 import gzip
+import hashlib
+import json
 import os
 import struct
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -242,11 +245,129 @@ def synthetic_lm_batches(
     return batches
 
 
+#: Config keys that are bookkeeping, not numerics: a local snapshot path or
+#: the transformers release that wrote the file must not change the identity.
+_LORA_CONFIG_IGNORED_KEYS = frozenset(
+    {"_name_or_path", "name_or_path", "transformers_version", "_commit_hash"}
+)
+
+
+def _is_dropout_key(key: str) -> bool:
+    lowered = key.lower()
+    return "dropout" in lowered or "pdrop" in lowered
+
+
+def _zero_config_dropout(config: Any) -> None:
+    """Set every numeric dropout probability in a HF config to 0.
+
+    PoTT replays a step and compares parameters, so the forward pass must be
+    a pure function of (state, batch). GPT-2-family configs default
+    ``attn_pdrop``/``resid_pdrop``/``embd_pdrop`` to 0.1, and the auditor's
+    dropout masks would never match the worker's.
+    """
+    for key, value in list(config.to_dict().items()):
+        if (
+            _is_dropout_key(key)
+            and isinstance(value, (int, float))
+            and not isinstance(value, bool)
+        ):
+            setattr(config, key, 0.0)
+
+
+def assert_no_active_dropout(model: Any) -> None:
+    """Refuse a model whose forward pass can draw a random dropout mask."""
+    for name, module in model.named_modules():
+        if isinstance(module, nn.Dropout) and float(module.p) != 0.0:
+            raise ValueError(
+                f"LoRA model has active dropout at {name or '<root>'} "
+                f"(p={module.p}); an auditor cannot replay a random mask"
+            )
+    config = getattr(model, "config", None)
+    if config is not None:
+        for key, value in config.to_dict().items():
+            if (
+                _is_dropout_key(key)
+                and isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and float(value) != 0.0
+            ):
+                raise ValueError(
+                    f"LoRA base config sets {key}={value}; dropout must be 0"
+                )
+
+
+def lora_base_weights_sha256(model: Any) -> str:
+    """SHA-256 over the base model's parameters, independent of file layout.
+
+    Parameters are hashed by sorted name with dtype, shape and raw bytes, so
+    the same weights loaded from a hub snapshot, a baked image or a GCS copy
+    hash the same, and any changed weight changes the digest.
+    """
+    _require_torch()
+    digest = hashlib.sha256(b"flchain.lora.base-weights.v1")
+    for name, param in sorted(model.named_parameters(), key=lambda item: item[0]):
+        tensor = param.detach().cpu().contiguous()
+        header = json.dumps(
+            [name, str(tensor.dtype), list(tensor.shape)], separators=(",", ":")
+        ).encode("utf-8")
+        digest.update(len(header).to_bytes(4, "big"))
+        digest.update(header)
+        payload = tensor.reshape(-1).view(torch.uint8).numpy().tobytes()
+        digest.update(len(payload).to_bytes(8, "big"))
+        digest.update(payload)
+    return digest.hexdigest()
+
+
+def lora_base_config_sha256(config: Any) -> str:
+    """SHA-256 of the numerics-relevant base config (rope, eps, vocab, ...)."""
+    values = {
+        key: value
+        for key, value in config.to_dict().items()
+        if key not in _LORA_CONFIG_IGNORED_KEYS
+    }
+    return hashlib.sha256(
+        json.dumps(values, sort_keys=True, separators=(",", ":"), default=str).encode(
+            "utf-8"
+        )
+    ).hexdigest()
+
+
+@dataclass(frozen=True)
+class LoraBaseModel:
+    """A loaded, dropout-free LoRA base and the digests that identify it.
+
+    Hashing a 1B base reads gigabytes, so callers that build many trainers
+    over one base (the calibration auditor builds one per replayed step)
+    load it once and pass each build its own ``copy.deepcopy`` of ``model``.
+    """
+
+    model: Any
+    weights_sha256: str
+    config_sha256: str
+
+
+def load_lora_base(name: str, *, revision: str | None = None) -> LoraBaseModel:
+    """Load a causal-LM base with every dropout probability set to 0."""
+    transformers, _peft = _require_lora_deps()
+    config = transformers.AutoConfig.from_pretrained(name, revision=revision)
+    _zero_config_dropout(config)
+    model = transformers.AutoModelForCausalLM.from_pretrained(
+        name, revision=revision, config=config
+    )
+    return LoraBaseModel(
+        model=model,
+        weights_sha256=lora_base_weights_sha256(model),
+        config_sha256=lora_base_config_sha256(model.config),
+    )
+
+
 def build_lora_trainer(
     *,
     batch_size: int,
     max_grad_norm: float,
     base_model: str | None = None,
+    revision: str | None = None,
+    base: LoraBaseModel | None = None,
     lora_r: int | None = None,
     lora_alpha: int | None = None,
     learning_rate: float = 3e-2,
@@ -254,40 +375,53 @@ def build_lora_trainer(
 ) -> LocalTrainer:
     """A LocalTrainer over a PEFT LoRA-wrapped causal LM (M6 adapter path).
 
-    * Base model: ``FLCHAIN_LORA_BASE`` (default :data:`DEFAULT_LORA_BASE`,
-      a tiny GPT-2 for CI). 7B-scale bases are a deployment choice — the
-      pipeline is identical, only the download/VRAM budget changes.
+    * Base model: ``base`` (already loaded; the trainer takes ownership of
+      ``base.model``), else ``base_model`` or ``FLCHAIN_LORA_BASE`` (default
+      :data:`DEFAULT_LORA_BASE`, a tiny GPT-2 for CI); a hub name or a local
+      snapshot directory. ``revision`` or ``FLCHAIN_LORA_REVISION`` pins the
+      hub snapshot. 1B-scale bases are a deployment choice — the pipeline is
+      identical, only the download/VRAM budget changes.
     * ONLY the LoRA adapter weights are trainable; the base model is
       frozen by PEFT. The worker's committed update vector is the flatten
       of the TRAINABLE (adapter) parameters — deterministic ordering
       contract in ``flchain_fl.model_vector.flatten_trainable_state`` —
       a few MB instead of GBs.
+    * Every dropout probability is forced to 0 and checked after wrapping:
+      a replayed step must not depend on a random mask.
     * The returned trainer carries ``adapter_only=True``; set
       ``FLCHAIN_LORA_DENSE=1`` to keep the dense full-state delta
       (benchmarks only).
+    * ``trainer.model_identity`` binds the base weights, base config and
+      adapter shape; the runtime profile folds it into the fingerprint, so a
+      different base snapshot can never reuse another base's ε policy.
     * The optimizer is SGD with momentum so PoTT v3 can audit its state
       continuity; AdamW is not auditable (ADR 0049).
     """
-    transformers, peft = _require_lora_deps()
-    torch.manual_seed(seed)
-    name = base_model or os.getenv("FLCHAIN_LORA_BASE", DEFAULT_LORA_BASE)
-    # Pin the hub snapshot (FLCHAIN_LORA_REVISION: tag / branch / commit
-    # hash). A floating "main" base can silently change between workers,
-    # breaking the deterministic-adapter contract; local-path bases ignore
-    # the revision. Unset keeps the hub default.
-    revision = os.getenv("FLCHAIN_LORA_REVISION", "").strip() or None
-    model = transformers.AutoModelForCausalLM.from_pretrained(name, revision=revision)
+    _transformers, peft = _require_lora_deps()
+    if base is None:
+        name = base_model or os.getenv("FLCHAIN_LORA_BASE", DEFAULT_LORA_BASE)
+        # Pin the hub snapshot (tag / branch / commit hash). A floating
+        # "main" base can silently change between workers, breaking the
+        # deterministic-adapter contract; local-path bases ignore the
+        # revision. Unset keeps the hub default.
+        if revision is None:
+            revision = os.getenv("FLCHAIN_LORA_REVISION", "").strip() or None
+        base = load_lora_base(name, revision=revision)
+    r = int(lora_r if lora_r is not None else os.getenv("FLCHAIN_LORA_R", "4"))
+    alpha = int(
+        lora_alpha if lora_alpha is not None else os.getenv("FLCHAIN_LORA_ALPHA", "8")
+    )
     lora_config = peft.LoraConfig(
         task_type=peft.TaskType.CAUSAL_LM,
-        r=int(lora_r if lora_r is not None else os.getenv("FLCHAIN_LORA_R", "4")),
-        lora_alpha=int(
-            lora_alpha
-            if lora_alpha is not None
-            else os.getenv("FLCHAIN_LORA_ALPHA", "8")
-        ),
+        r=r,
+        lora_alpha=alpha,
         lora_dropout=0.0,
     )
-    model = peft.get_peft_model(model, lora_config)
+    # Seed right before the adapter draws its init, so the adapter does not
+    # depend on whether (or how) the base was loaded first.
+    torch.manual_seed(seed)
+    model = peft.get_peft_model(base.model, lora_config)
+    assert_no_active_dropout(model)
 
     vocab_size = int(model.config.vocab_size)
     samples = synthetic_lm_batches(vocab_size, seed=seed)
@@ -306,6 +440,22 @@ def build_lora_trainer(
     # Signal to the worker's V2 pipeline that the committed update vector is
     # the trainable-adapter flatten, not the full state delta.
     trainer.adapter_only = os.getenv("FLCHAIN_LORA_DENSE", "0") != "1"
+    # PEFT resolves the default target modules per architecture; record the
+    # resolved set, not the request.
+    target_modules = sorted(
+        str(module) for module in (model.peft_config["default"].target_modules or ())
+    )
+    trainer.model_identity = {
+        "family": "lora",
+        "base_weights_sha256": base.weights_sha256,
+        "base_config_sha256": base.config_sha256,
+        "base_dtype": str(next(model.get_base_model().parameters()).dtype),
+        "lora_r": r,
+        "lora_alpha": alpha,
+        "lora_dropout": 0.0,
+        "target_modules": target_modules,
+        "adapter_only": bool(trainer.adapter_only),
+    }
     return trainer
 
 
@@ -314,19 +464,35 @@ def build_trainer(
     *,
     batch_size: int,
     max_grad_norm: float,
+    lora_base: str | None = None,
+    lora_revision: str | None = None,
 ) -> LocalTrainer:
-    """Build the worker's trainer by registry name (``WORKER_MODEL``)."""
+    """Build the worker's trainer by registry name (``WORKER_MODEL``).
+
+    ``lora_base``/``lora_revision`` override ``FLCHAIN_LORA_BASE`` /
+    ``FLCHAIN_LORA_REVISION`` for the ``lora`` family only.
+    """
     from .runtime_profile import apply_numeric_profile
 
     # Workers, verifiers and the calibration harness all build models here,
     # so they all take the same kernel path.
     apply_numeric_profile()
     trainer = _build_named_trainer(
-        model_name, batch_size=batch_size, max_grad_norm=max_grad_norm
+        model_name,
+        batch_size=batch_size,
+        max_grad_norm=max_grad_norm,
+        lora_base=lora_base,
+        lora_revision=lora_revision,
     )
     return finish_trainer(
         trainer,
-        key=((model_name or "demo-v2").strip().lower(), batch_size, max_grad_norm),
+        key=(
+            (model_name or "demo-v2").strip().lower(),
+            batch_size,
+            max_grad_norm,
+            lora_base,
+            lora_revision,
+        ),
     )
 
 
@@ -364,6 +530,8 @@ def _build_named_trainer(
     *,
     batch_size: int,
     max_grad_norm: float,
+    lora_base: str | None = None,
+    lora_revision: str | None = None,
 ) -> LocalTrainer:
     # The protocol's V2 sketch floor is 64 coordinates. Keep the 9-parameter
     # model available for legacy unit/smoke callers, but make the 256-parameter
@@ -390,7 +558,12 @@ def _build_named_trainer(
             data_dir=os.getenv("MNIST_DATA_DIR"),
         )
     if name == "lora":
-        return build_lora_trainer(batch_size=batch_size, max_grad_norm=max_grad_norm)
+        return build_lora_trainer(
+            batch_size=batch_size,
+            max_grad_norm=max_grad_norm,
+            base_model=lora_base,
+            revision=lora_revision,
+        )
     raise ValueError(
         f"unknown WORKER_MODEL: {model_name!r} "
         "(choices: demo, demo-v2, mnist-cnn, lora)"
