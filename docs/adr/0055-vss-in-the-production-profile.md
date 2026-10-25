@@ -2,12 +2,13 @@
 
 ## Status
 
-**Proposed.** This ADR changes no code. The decision below changes the
-`submit_commitment` SCALE layout, the protobuf schema and fingerprinted worker
-sources, so it needs an `FL_PROTOCOL_VERSION` bump. **It must be scheduled
-together with the next protocol change that already invalidates calibration,
-never on its own.** It must not land between the spec-43 freeze and the B4
-calibration.
+**Accepted (2026-10-25): remove.** The project owner decided to drop the VSS
+integer-commitment layer because nothing uses it. Implementation is a separate
+change: it alters the `submit_commitment` SCALE layout, the protobuf schema and
+fingerprinted worker sources, so it needs an `FL_PROTOCOL_VERSION` bump. It
+must land either **before B4 calibration**, which moves the freeze line to that
+protocol version, or together with a later protocol change that already forces
+recalibration. It must never land alone after B4.
 
 ## Problem
 
@@ -46,7 +47,7 @@ removed" is the worst option.
   with no concrete design yet. ADR 0047 already notes that any such design
   must come with a measured weight.
 
-## Decision (proposed)
+## Decision
 
 Adopt **(a)**. Revisit **(c)** only through a new ADR that names the property
 it secures and the consumer that reads it.
@@ -64,10 +65,13 @@ Scope of the change, in one protocol bump:
    `vss_in_commitment: false`, and `check_protocol_manifest.py` fails if the
    commitment layout carries VSS fields again.
 3. **Python.** `worker.py` stops calling `VSSProver`, and the aggregator
-   removes its legacy bundle verification. Both are fingerprinted sources, so
-   this lands with a protocol bump that already requires recalibration.
-   `vss_prover.py` and `gradient_quantizer.py` drop out of
-   `RUNTIME_SOURCE_FILES` once nothing in the production path imports them.
+   removes its legacy bundle verification. Two pieces of the old modules are
+   still in use and must move instead of being deleted. The DP policy and the
+   DP noise commitment (`DpPolicy`, `quantize_dp_sigma`,
+   `verify_dp_noise_commitment` in `vss_prover.py`) are used by `dp_audit.py`
+   and `settlement.py`; they move to their own DP module. PoTT's state hashing
+   needs `gradient_quantizer.quantize_vector`, so that function stays.
+   `vss_prover.py` then leaves `RUNTIME_SOURCE_FILES`.
 4. **What stays.** The `flchain_privacy` PyO3 extension is still required,
    because the sr25519 VRF, the masking backend (`mask_vector`) and the
    threshold-unmask identity backend all live in it. Removing VSS does
