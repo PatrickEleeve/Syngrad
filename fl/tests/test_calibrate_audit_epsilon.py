@@ -543,7 +543,7 @@ def test_candidate_epsilon_keeps_18_decimal_identity_in_validation_report(
     monkeypatch.setattr(
         cal,
         "_audit_with_context",
-        lambda _bundle, audit_host_id: (
+        lambda _bundle, audit_host_id, lora_base=None: (
             observations,
             calibration["runtime_profile"],
             calibration["audit_host"],
