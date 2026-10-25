@@ -64,9 +64,28 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        if: runner.os != 'macOS'
         with:
           python-version: ${{ matrix.python }}
-          architecture: ${{ matrix.platform == 'macos-x86_64' && 'x64' || '' }}
+
+      # setup-python installs macOS CPython with `sudo installer -pkg`, and the
+      # Mac mini's runner user has no passwordless sudo. uv's standalone builds
+      # need no installer; the x86_64 one runs under Rosetta.
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        if: runner.os == 'macOS'
+
+      - name: Set up Python (uv, macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          request="${{ matrix.python }}"
+          if [[ "${{ matrix.platform }}" == macos-x86_64 ]]; then
+            request="cpython-${request}-macos-x86_64-none"
+          fi
+          uv venv --seed --python "$request" "$RUNNER_TEMP/py"
+          echo "$RUNNER_TEMP/py/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/py/bin/python" -c 'import platform, sys; print(sys.version, platform.machine())'
 
       - name: Build wheel
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
