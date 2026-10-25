@@ -81,7 +81,10 @@ jobs:
           FLCHAIN_TESTNET_VALIDATOR_SEEDS="0x$(printf '22%.0s' {1..32}),0x$(printf '33%.0s' {1..32}),0x$(printf '44%.0s' {1..32})" \
             "$CARGO_TARGET_DIR/debug/flchain-node" build-spec --chain testnet --raw \
             > /tmp/flchain-public-testnet-raw.json
-          python3 scripts/check_prod_spec.py /tmp/flchain-public-testnet-raw.json
+          # The seed audit policy is allowed only until B4 calibration writes a
+          # real one into the spec; drop --allow-seed-audit-policy then.
+          python3 scripts/check_prod_spec.py --allow-seed-audit-policy \
+            /tmp/flchain-public-testnet-raw.json
 
   # ─── Python: lint, unit tests, operations tests ──────────────────────────────
   python:
@@ -115,7 +118,9 @@ jobs:
           ruff check --select F --exclude flchain_fl/proto . ../scripts ../simulation
 
       - name: Validate checked-in production genesis policy
-        run: python ../scripts/check_prod_spec.py ../chain/specs/production-genesis-patch.json
+        # The seed audit policy is allowed only until B4 calibration writes a
+        # real one into the patch; drop --allow-seed-audit-policy then.
+        run: python ../scripts/check_prod_spec.py --allow-seed-audit-policy ../chain/specs/production-genesis-patch.json
 
       - name: Validate protocol manifest (FL-001)
         run: python3 ../scripts/check_protocol_manifest.py --check

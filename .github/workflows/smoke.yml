@@ -134,7 +134,8 @@ jobs:
           FLCHAIN_TESTNET_SUDO_SEED="$SUDO" \
           FLCHAIN_TESTNET_VALIDATOR_SEEDS="$V0,$V1,$V2" \
           ./target/release/flchain-node build-spec --chain testnet --raw > /tmp/testnet-raw.json
-          python3 scripts/check_prod_spec.py /tmp/testnet-raw.json
+          # Seed audit policy allowed until B4 calibration lands.
+          python3 scripts/check_prod_spec.py --allow-seed-audit-policy /tmp/testnet-raw.json
 
       - uses: actions/setup-python@v5
         with:

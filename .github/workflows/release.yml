@@ -80,7 +80,10 @@ jobs:
           set -euo pipefail
           python3 scripts/check_protocol_manifest.py --check
           python3 scripts/update_docs_from_manifest.py --check
-          python3 scripts/check_prod_spec.py chain/specs/production-genesis-patch.json
+          # Pre-B4 releases ship the seed audit policy; a release made with it
+          # cannot draw audit committees. Drop the flag once B4 lands.
+          python3 scripts/check_prod_spec.py --allow-seed-audit-policy \
+            chain/specs/production-genesis-patch.json
           python3 scripts/check_distribution.py check-composes --root . \
             --expected-release "$GITHUB_REF_NAME"
           python3 scripts/check_distribution.py self-test
@@ -322,7 +325,7 @@ jobs:
           PY
           spec="dist/flchain-public-testnet-raw-${GITHUB_REF_NAME}.json"
           "dist/flchain-node-${{ matrix.platform }}" build-spec --chain testnet --raw > "$spec"
-          python3 scripts/check_prod_spec.py "$spec"
+          python3 scripts/check_prod_spec.py --allow-seed-audit-policy "$spec"
 
       - name: Upload node assets
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

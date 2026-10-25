@@ -35,6 +35,14 @@ Version tags use the `vX.Y.Z` format.
 
 ### Security
 
+- `scripts/check_prod_spec.py` now rejects the public-testnet seed audit
+  policy (`[1;32]` runtime fingerprint, `[2;32]` manifest hash) instead of
+  warning about it. Since spec 42 no verifier declares the seed fingerprint,
+  so a chain launched with it can never draw an audit committee and withholds
+  every audited round's reward. `--allow-seed-audit-policy` downgrades it to a
+  warning; CI, smoke and the pre-B4 release gate pass it until a calibrated
+  policy replaces the seeds. `validate_deployment_env.py --mode production`
+  uses the strict default.
 - The runtime profile supports a deterministic CUDA execution device
   (ADR 0050 CUDA section, first target NVIDIA L4). `FLCHAIN_EXECUTION_DEVICE`
   (`cpu` default, or `cuda`) chooses the device; it is never auto-detected and

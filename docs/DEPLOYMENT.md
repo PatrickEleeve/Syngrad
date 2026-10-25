@@ -488,7 +488,8 @@ python scripts/check_prod_spec.py testnet-raw.json
 #   flPow.allowInsecureDemoParams  == false (or absent → strict default)
 #   aggregation.allowUnattestedFinalize == false (MUST be present + false)
 #   flPow.dpBudgetLimitMilli       present and > 0
-#   flPow.defaultAuditPolicy       present with non-degenerate fields
+#   flPow.defaultAuditPolicy       present with non-degenerate fields,
+#                                  and NOT the public-testnet seed policy
 ```
 
 A raw spec stores these as SCALE values at the `FlPow/AllowDemoParams`,
@@ -497,9 +498,14 @@ checker validates both the patch and raw layouts.
 
 The default checker invocation validates structure, not provenance: it cannot
 prove that PoTT epsilon or the two fingerprints came from representative fleet
-calibration. The checked-in patch and an unconfigured `--chain testnet`
-builder contain an explicit public-testnet seed policy and produce a warning.
-They are not production evidence.
+calibration. It does reject one known-bad policy. The checked-in patch and an
+unconfigured `--chain testnet` builder contain an explicit public-testnet seed
+policy (`[1;32]` runtime fingerprint, `[2;32]` manifest hash). Since spec 42
+(ADR 0050) no verifier declares that fingerprint, so a chain launched with it
+can never draw an audit committee and withholds every audited round's reward.
+The checker therefore fails on the seed policy. `--allow-seed-audit-policy`
+downgrades it to a warning for CI structure checks and rehearsal builds before
+B4 calibration; never pass it for a network that must pay rewards.
 
 After the campaign in `docs/FLEET_CALIBRATION.md` produces an eligible policy,
 inject it **before** generating the raw spec. This removes the previous wiring

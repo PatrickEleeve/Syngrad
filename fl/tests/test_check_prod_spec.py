@@ -551,11 +551,11 @@ def test_patch_spec_u64_security_values_require_positive_json_integers(
     )
 
 
-def test_patch_spec_seed_provenance_is_warning_not_default_violation():
+def _seed_policy_patch_spec():
     policy = _valid_audit_policy()
     policy["modelRuntimeFingerprint"] = [1] * 32
     policy["calibrationManifestHash"] = [2] * 32
-    spec = _patch_spec(
+    return _patch_spec(
         {
             "dpBudgetLimitMilli": 100_000,
             "requireTranscript": True,
@@ -564,12 +564,70 @@ def test_patch_spec_seed_provenance_is_warning_not_default_violation():
         {"allowUnattestedFinalize": False},
     )
 
-    violations, warnings = check_spec(spec)
+
+def test_patch_spec_seed_provenance_is_a_default_violation():
+    # Spec 42 (ADR 0050): no verifier declares the seed fingerprint, so a
+    # chain launched with it cannot draw a single audit committee.
+    violations, warnings = check_spec(_seed_policy_patch_spec())
+
+    assert len(violations) == 1
+    assert "public-testnet seed" in violations[0]
+    assert "modelRuntimeFingerprint=[1;32]" in violations[0]
+    assert "calibrationManifestHash=[2;32]" in violations[0]
+    assert "--require-calibration-provenance" in violations[0]
+    assert warnings == []
+
+
+def test_patch_spec_seed_provenance_can_be_explicitly_allowed():
+    violations, warnings = check_spec(
+        _seed_policy_patch_spec(), allow_seed_audit_policy=True
+    )
 
     assert violations == []
     assert len(warnings) == 1
     assert "public-testnet seed" in warnings[0]
-    assert "--require-calibration-provenance" in warnings[0]
+    assert "--allow-seed-audit-policy" in warnings[0]
+
+
+def test_one_seed_field_alone_is_a_violation():
+    spec = _seed_policy_patch_spec()
+    spec_policy = spec["genesis"]["runtimeGenesis"]["patch"]["flPow"][
+        "defaultAuditPolicy"
+    ]
+    spec_policy["calibrationManifestHash"] = [7] * 32
+
+    violations, _ = check_spec(spec)
+
+    assert len(violations) == 1
+    assert "modelRuntimeFingerprint=[1;32]" in violations[0]
+    assert "calibrationManifestHash" not in violations[0]
+
+
+def _run_cli(*args: str):
+    import subprocess
+
+    script = ROOT / "scripts" / "check_prod_spec.py"
+    return subprocess.run(
+        [sys.executable, str(script), *args], capture_output=True, text=True
+    )
+
+
+def test_cli_rejects_seed_policy_unless_allowed(tmp_path):
+    path = tmp_path / "spec.json"
+    path.write_text(json.dumps(_seed_policy_patch_spec()), encoding="utf-8")
+
+    strict = _run_cli(str(path))
+    allowed = _run_cli(str(path), "--allow-seed-audit-policy")
+    contradictory = _run_cli(
+        str(path), "--allow-seed-audit-policy", "--require-calibration-provenance"
+    )
+
+    assert strict.returncode == 1
+    assert "VIOLATION: audit policy uses public-testnet seed" in strict.stderr
+    assert allowed.returncode == 0, allowed.stderr
+    assert "WARNING: audit policy uses public-testnet seed" in allowed.stderr
+    assert contradictory.returncode == 2
+    assert "contradicts" in contradictory.stderr
 
 
 def test_patch_spec_dev_flags_flagged():

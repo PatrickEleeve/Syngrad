@@ -39,7 +39,12 @@ Production specs must explicitly enable the fl-pow DP budget. A missing or
 zero ``dpBudgetLimitMilli`` / ``DpBudgetLimit`` is a violation because it
 would also re-enable legacy policy-less DP commitments.
 
-By default this remains a structural compatibility check. For a production
+By default this is a structural check, plus one provenance check: the
+checked-in public-testnet seed audit policy (``[1;32]`` runtime fingerprint,
+``[2;32]`` manifest hash) is a violation, because no verifier declares the
+seed fingerprint (ADR 0050) and such a chain can never draw an audit
+committee. ``--allow-seed-audit-policy`` downgrades it to a warning for CI
+structure checks and rehearsal builds before B4 calibration. For a production
 launch, pass ``--require-calibration-provenance`` together with
 ``--calibration-manifest``, ``--epsilon-candidate``, and
 ``--audit-policy-candidate``. That strict gate also requires
@@ -430,13 +435,21 @@ def _check_raw_audit_policy_storage_shape(
         )
 
 
-def _warn_seed_audit_policy(
-    policy: dict[str, Any] | None, warnings: list[str]
+def _check_seed_audit_policy(
+    policy: dict[str, Any] | None,
+    violations: list[str],
+    warnings: list[str],
+    *,
+    allow_seed: bool,
 ) -> None:
-    """Flag the checked-in public-testnet provenance placeholders.
+    """Reject the checked-in public-testnet provenance placeholders.
 
-    They remain structurally valid so the default release check stays
-    backwards compatible, but they are not evidence of a fleet campaign.
+    Since spec 42 (ADR 0050) no verifier ever declares the seed fingerprint,
+    so `draw_audit_committee` cannot staff a committee under a seed policy:
+    every selected commitment stays PENDING/INCONCLUSIVE and its reward is
+    withheld. A spec carrying the seeds therefore cannot settle a quarter of
+    its rounds, and is a violation unless the caller explicitly opts in with
+    `allow_seed` (CI structure checks and pre-calibration rehearsal builds).
     """
     if not isinstance(policy, dict):
         return
@@ -445,17 +458,30 @@ def _warn_seed_audit_policy(
         seeds.append("modelRuntimeFingerprint=[1;32]")
     if policy.get("calibrationManifestHash") == SEED_CALIBRATION_MANIFEST_HASH:
         seeds.append("calibrationManifestHash=[2;32]")
-    if seeds:
-        warnings.append(
-            "audit policy uses public-testnet seed provenance placeholder(s): "
-            + ", ".join(seeds)
-            + "; provide calibration artifacts and use "
-            "--require-calibration-provenance before production launch"
-        )
+    if not seeds:
+        return
+    message = (
+        "audit policy uses public-testnet seed provenance placeholder(s): "
+        + ", ".join(seeds)
+        + "; no verifier declares the seed fingerprint, so no audit committee "
+        "can be drawn and every audited round's reward is withheld. Write the "
+        "B4-calibrated policy into the spec and check it with "
+        "--require-calibration-provenance"
+    )
+    if allow_seed:
+        warnings.append(message + " (allowed by --allow-seed-audit-policy)")
+    else:
+        violations.append(message)
 
 
-def check_spec(spec: dict[str, Any]) -> tuple[list[str], list[str]]:
-    """Returns ``(violations, warnings)`` for a parsed chain spec."""
+def check_spec(
+    spec: dict[str, Any], *, allow_seed_audit_policy: bool = False
+) -> tuple[list[str], list[str]]:
+    """Returns ``(violations, warnings)`` for a parsed chain spec.
+
+    The public-testnet seed audit policy is a violation unless
+    ``allow_seed_audit_policy`` downgrades it to a warning.
+    """
     violations: list[str] = []
     warnings: list[str] = []
 
@@ -610,7 +636,12 @@ def check_spec(spec: dict[str, Any]) -> tuple[list[str], list[str]]:
                     "runtime, and both hashes must be non-zero"
                 )
             else:
-                _warn_seed_audit_policy(decoded_policy, warnings)
+                _check_seed_audit_policy(
+                    decoded_policy,
+                    violations,
+                    warnings,
+                    allow_seed=allow_seed_audit_policy,
+                )
 
         # S8: an unpriced task is one whose bond cannot be SHOWN to deter
         # cheating, so the economic safety condition is unverifiable for it.
@@ -701,7 +732,12 @@ def check_spec(spec: dict[str, Any]) -> tuple[list[str], list[str]]:
             "the runtime, and both fingerprints must be non-zero)"
         )
     else:
-        _warn_seed_audit_policy(audit_policy, warnings)
+        _check_seed_audit_policy(
+            audit_policy,
+            violations,
+            warnings,
+            allow_seed=allow_seed_audit_policy,
+        )
 
     # S8 (docs/FLPOW_SECURITY.md): an unpriced task is one whose bond cannot
     # be shown to deter cheating. The runtime default is now STRICT (false,
@@ -1883,6 +1919,15 @@ def main() -> int:
         help="all archived calibration and validation report artifacts",
     )
     parser.add_argument(
+        "--allow-seed-audit-policy",
+        action="store_true",
+        help="downgrade the public-testnet seed audit policy ([1;32] runtime "
+        "fingerprint / [2;32] manifest hash) from a violation to a warning. "
+        "Only for CI structure checks and rehearsal builds before B4 "
+        "calibration: a chain launched with the seeds cannot draw audit "
+        "committees and withholds every audited round's reward",
+    )
+    parser.add_argument(
         "--require-calibration-provenance",
         action="store_true",
         help="fail unless all provenance artifacts are supplied and exactly "
@@ -1907,6 +1952,10 @@ def main() -> int:
             "--audit-policy-candidate and --calibration-reports must be "
             "provided together"
         )
+    if args.require_calibration_provenance and args.allow_seed_audit_policy:
+        parser.error(
+            "--allow-seed-audit-policy contradicts --require-calibration-provenance"
+        )
     if args.require_calibration_provenance and not artifacts_supplied:
         parser.error(
             "--require-calibration-provenance requires --calibration-manifest, "
@@ -1916,7 +1965,9 @@ def main() -> int:
 
     try:
         spec = json.loads(args.spec.read_text(encoding="utf-8"))
-        violations, warnings = check_spec(spec)
+        violations, warnings = check_spec(
+            spec, allow_seed_audit_policy=args.allow_seed_audit_policy
+        )
         if artifacts_supplied:
             manifest = read_calibration_artifact(args.calibration_manifest)
             epsilon_candidate = read_calibration_artifact(

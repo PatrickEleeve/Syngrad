@@ -104,7 +104,10 @@ cargo clippy --workspace -- -D warnings   # SKIP_WASM_BUILD=1 if appropriate
 cargo test --workspace
 python scripts/check_protocol_manifest.py --check
 python scripts/update_docs_from_manifest.py --check
-python scripts/check_prod_spec.py chain/specs/production-genesis-patch.json
+# --allow-seed-audit-policy: the checked-in patch carries the seed audit
+# policy until B4 calibration replaces it.
+python scripts/check_prod_spec.py --allow-seed-audit-policy \
+  chain/specs/production-genesis-patch.json
 cd fl && python -m pytest tests/ \
   --ignore=tests/test_e2e.py --ignore=tests/test_ipfs_client.py
 ```

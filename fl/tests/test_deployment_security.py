@@ -946,15 +946,41 @@ def _run_deployment_gate(
     )
 
 
+def _calibrated_production_patch() -> str:
+    """The checked-in production patch with its seed audit policy replaced.
+
+    The checked-in patch still carries the public-testnet seed provenance,
+    which the production gate rejects until B4 calibration lands.
+    """
+    spec = json.loads(
+        (ROOT / "chain" / "specs" / "production-genesis-patch.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    policy = spec["flPow"]["defaultAuditPolicy"]
+    policy["modelRuntimeFingerprint"] = [0x5A] * 32
+    policy["calibrationManifestHash"] = [0xA5] * 32
+    return json.dumps(spec)
+
+
 def test_production_gate_accepts_explicit_node_only_role_scope(tmp_path):
+    env = _node_only_production_env(tmp_path, _calibrated_production_patch())
+    result = _run_deployment_gate(tmp_path, env)
+    assert result.returncode == 0, result.stderr
+
+
+def test_production_gate_rejects_seed_audit_policy(tmp_path):
     env = _node_only_production_env(
         tmp_path,
         (ROOT / "chain" / "specs" / "production-genesis-patch.json").read_text(
             encoding="utf-8"
         ),
     )
+
     result = _run_deployment_gate(tmp_path, env)
-    assert result.returncode == 0, result.stderr
+
+    assert result.returncode == 1
+    assert "public-testnet seed provenance" in result.stderr
 
 
 def test_production_gate_rejects_structurally_empty_host_spec(tmp_path):
