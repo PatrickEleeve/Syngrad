@@ -2068,7 +2068,8 @@ class SubstrateRPCClient:
         if not isinstance(task, dict):
             raise ConnectionError(f"task {task_id} not found on chain")
         try:
-            num_shards = int(task["num_shards"])
+            # TrainingTaskData keeps the count on its nested ModelSpecData.
+            num_shards = int(task["model"]["num_shards"])
         except (KeyError, TypeError, ValueError) as exc:
             raise ConnectionError(f"task {task_id} has an invalid num_shards") from exc
         if not 0 < num_shards < 1 << 16:

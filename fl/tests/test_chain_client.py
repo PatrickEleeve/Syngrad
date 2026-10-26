@@ -1190,15 +1190,16 @@ def test_rpc_task_num_shards_reads_the_finalized_task():
 
     def query(module, storage, keys=None, block_hash=None):
         seen["at"] = (module, storage, keys, block_hash)
-        return {"num_shards": 6}
+        return {"model_hash": "0x11", "model": {"num_shards": 6}}
 
     client._query_value = query
     assert client.get_task_num_shards(3) == 6
     assert seen["at"] == ("TaskRegistry", "Tasks", [3], "0xfin")
 
-    client._query_value = lambda *a, **k: {"num_shards": 0}
-    with pytest.raises(ConnectionError):
-        client.get_task_num_shards(3)
+    for bad in ({"num_shards": 6}, {"model": {"num_shards": 0}}):
+        client._query_value = lambda *a, _bad=bad, **k: _bad
+        with pytest.raises(ConnectionError):
+            client.get_task_num_shards(3)
 
 
 def test_rpc_dp_noise_beacon_uses_registration_delayed_finalized_block():
