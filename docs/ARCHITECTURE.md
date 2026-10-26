@@ -148,7 +148,7 @@ The `fl-pow` pallet links against `privacy` at compile time to decode and
 claim-check the NIZK payload; since spec 40 it no longer verifies the NIZKs on
 chain (ADR 0047). The Python worker loads `privacy/python` at runtime through the
 `flchain_privacy` wheel. Release CI builds that wheel with `maturin`; ordinary
-v0.4.0 installations select and verify the prebuilt wheel from
+v0.5.0 installations select and verify the prebuilt wheel from
 `release-manifest.json` and do not carry a Rust toolchain.
 
 ### FL Engine (`fl/`)
@@ -335,7 +335,7 @@ Scalar commitment stored on-chain (telemetry; ADR 0047)
 ### Single-node Dev Stack (current default)
 
 ```bash
-export FLCHAIN_VERSION=v0.4.0
+export FLCHAIN_VERSION=v0.5.0
 scripts/local_testnet.sh up      # verified prebuilt node + aggregator
 scripts/local_testnet.sh worker  # one worker
 python scripts/deploy_task.py    # submit training task

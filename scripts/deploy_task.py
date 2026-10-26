@@ -19,6 +19,7 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT_DIR))
 
 from flchain_fl import PublicParams, SubstrateRPCClient
+from flchain_fl.config import normalize_deployment_mode
 from flchain_fl.vss_prover import load_public_params_with_ceremony
 from scripts.verify_rsa_ceremony import validate_transcript
 
@@ -131,7 +132,7 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    deployment_mode = os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
+    deployment_mode = normalize_deployment_mode(os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local"))
     if args.params_file and args.insecure_demo:
         raise SystemExit("--params-file and --insecure-demo are mutually exclusive")
     ceremony = None

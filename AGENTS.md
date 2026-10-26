@@ -104,7 +104,10 @@ cargo clippy --workspace -- -D warnings   # SKIP_WASM_BUILD=1 if appropriate
 cargo test --workspace
 python scripts/check_protocol_manifest.py --check
 python scripts/update_docs_from_manifest.py --check
-python scripts/check_prod_spec.py chain/specs/production-genesis-patch.json
+# --allow-seed-audit-policy: the checked-in patch carries the seed audit
+# policy until B4 calibration replaces it.
+python scripts/check_prod_spec.py --allow-seed-audit-policy \
+  chain/specs/production-genesis-patch.json
 cd fl && python -m pytest tests/ \
   --ignore=tests/test_e2e.py --ignore=tests/test_ipfs_client.py
 ```
@@ -126,3 +129,24 @@ DPoS-elected validator set, with Session-driven key rotation. The protocol
 capability manifest is authoritative for audit probability, production flags,
 and supported profiles. For detailed design and residual risks, read
 `docs/CONSENSUS.md`, `docs/FLPOW_SECURITY.md`, and `docs/THREAT_MODEL.md`.
+
+## Cloud agent environment notes
+
+- Rust is pinned by `rust-toolchain.toml` with `wasm32-unknown-unknown` and
+  `wasm32v1-none`. `protobuf-compiler` and `libssl-dev` are required for
+  source builds.
+- Pallet tests on a small VM should set `CARGO_PROFILE_DEV_DEBUG=0`,
+  `CARGO_INCREMENTAL=0`, and `SKIP_WASM_BUILD=1`. A live node or raw chain
+  spec still needs a real runtime WASM build, so do not set
+  `SKIP_WASM_BUILD` for `cargo build -p flchain-node` or
+  `cargo build -p flchain-runtime`.
+- Install CPU-only torch from the PyTorch CPU index when no GPU is present;
+  without torch about 165 Python tests skip instead of running.
+- The runtime spec this tree implements is in
+  `protocol/current-capabilities.json`. No published release binary is newer
+  than `v0.3.0`, and `fl/flchain_fl/chain_client.py` refuses any spec outside
+  `MIN_SUPPORTED_SPEC_VERSION..=MAX_SUPPORTED_SPEC_VERSION`, so test against a
+  node built from this checkout.
+- A local aggregator does not need a chain process:
+  `FLCHAIN_DEPLOYMENT_MODE=local flchain-aggregator` listens on
+  `127.0.0.1:8080`.

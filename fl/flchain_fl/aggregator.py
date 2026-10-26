@@ -21,6 +21,7 @@ except ImportError:  # pragma: no cover - normal Python job skips wheel-only pat
 from ._encoding import (
     bytes_to_int as _bytes_to_int,
 )
+from .config import normalize_deployment_mode
 from .aggregator_round_state import (
     AggregatorRoundStateError,
     AggregatorRoundStateStore,
@@ -80,6 +81,42 @@ else:  # pragma: no cover - import guard for environments without grpcio
     flchain_pb2 = None
     worker_pb2 = None
     worker_pb2_grpc = None
+
+
+def _deployment_mode(environ: "dict[str, str] | None" = None) -> str:
+    """The one place the aggregator reads `FLCHAIN_DEPLOYMENT_MODE`.
+
+    A typo such as ``prod`` or ``prodution`` used to read as "not
+    production" and silently drop every production gate below; it now
+    raises instead (`normalize_deployment_mode`).
+    """
+    source = os.environ if environ is None else environ
+    return normalize_deployment_mode(source.get("FLCHAIN_DEPLOYMENT_MODE", "local"))
+
+
+def _is_production(environ: "dict[str, str] | None" = None) -> bool:
+    return _deployment_mode(environ) == "production"
+
+
+def _log_exception(event: str, exc: BaseException, **fields: Any) -> None:
+    """One structured line for an exception the aggregator handles.
+
+    Many handlers deliberately turn infrastructure faults into a retry, an
+    abstention or a gRPC status for the caller. The operator still needs the
+    original exception, or a real bug hides behind "lookup failed".
+    """
+    print(
+        json.dumps(
+            {
+                "event": event,
+                "error_type": type(exc).__name__,
+                "error": str(exc)[:200],
+                **fields,
+            },
+            default=str,
+        ),
+        flush=True,
+    )
 
 
 class _AbortError(Exception):
@@ -713,10 +750,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         #: (`RoundExcluded` absent: cohort below `MinRobustCohort`). Folded
         #: like an empty verdict, but counted, so the coverage gap is visible.
         self._round_exclusion_unscored: set[tuple[int, int]] = set()
-        production = (
-            os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
-            == "production"
-        )
+        production = _is_production()
         # S6b enforcement is OPT-IN outside production: without a chain-backed
         # refresher feeding `set_round_exclusion`, every round would look like
         # "verdict missing" and stall for `_exclusion_wait_seconds` before
@@ -1717,6 +1751,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 int(shard_index),
             )
         except Exception as exc:  # noqa: BLE001 - infrastructure => retry/abstain
+            _log_exception("aggregator_chain_commitment_lookup_error", exc)
             context.abort(
                 grpc.StatusCode.UNAVAILABLE,
                 f"authoritative chain commitment lookup failed: {str(exc)[:160]}",
@@ -1729,7 +1764,8 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         if not isinstance(record, dict):
             try:
                 record = dict(record)
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                _log_exception("aggregator_chain_commitment_malformed", exc)
                 context.abort(
                     grpc.StatusCode.UNAVAILABLE,
                     "chain commitment resolver returned malformed storage data",
@@ -1997,6 +2033,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             if len(signature) != 64 or len(signer_pub) != 32:
                 raise ValueError("receipt signer returned malformed key material")
         except Exception as exc:  # noqa: BLE001 - signer/HSM is infrastructure
+            _log_exception("aggregator_receipt_signing_error", exc)
             if (
                 self._require_payload_commitment or completion_receipt
             ) and context is not None:
@@ -3006,6 +3043,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                     shard_index=int(binding["shard_index"]),
                 )
             except Exception as exc:  # noqa: BLE001 - chain read is inconclusive
+                _log_exception("aggregator_completion_authority_lookup_error", exc)
                 context.abort(
                     grpc.StatusCode.UNAVAILABLE,
                     f"archived completion authority lookup failed: {str(exc)[:160]}",
@@ -5281,6 +5319,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                             _account_key(account) for account in resolved
                         }
                 except Exception as exc:  # noqa: BLE001 - infrastructure failure
+                    _log_exception("aggregator_shard_assignment_lookup_error", exc)
                     context.abort(
                         grpc.StatusCode.UNAVAILABLE,
                         f"authoritative shard assignment lookup failed: {str(exc)[:160]}",
@@ -5573,7 +5612,13 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             try:
                 if resolver(task_id, epoch) is True:
                     settled.add((task_id, epoch))
-            except Exception:  # noqa: BLE001 - unknown is retain, never delete
+            except Exception as exc:  # noqa: BLE001 - unknown is retain, never delete
+                _log_exception(
+                    "aggregator_settlement_resolver_error",
+                    exc,
+                    task_id=task_id,
+                    epoch=epoch,
+                )
                 continue
         if not settled:
             return 0
@@ -5866,6 +5911,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                             _account_key(account) for account in resolved
                         }
                 except Exception as exc:  # noqa: BLE001 - infrastructure failure
+                    _log_exception("aggregator_shard_assignment_lookup_error", exc)
                     context.abort(
                         grpc.StatusCode.UNAVAILABLE,
                         "authoritative shard assignment lookup failed: "
@@ -5876,6 +5922,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 try:
                     expected_genesis = bytes(genesis_reader())
                 except Exception as exc:  # noqa: BLE001
+                    _log_exception("aggregator_genesis_hash_lookup_error", exc)
                     context.abort(
                         grpc.StatusCode.UNAVAILABLE,
                         f"genesis hash lookup failed: {str(exc)[:160]}",
@@ -6728,6 +6775,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                         attempt=int(release_attempt),
                     )
                 except Exception as exc:  # noqa: BLE001 - chain unavailable is inconclusive
+                    _log_exception("aggregator_threshold_plan_lookup_error", exc)
                     context.abort(
                         grpc.StatusCode.UNAVAILABLE,
                         f"finalized threshold plan lookup failed: {str(exc)[:160]}",
@@ -8115,10 +8163,7 @@ class AggregatorGrpcServer:
         # CHAIN_SIGNER_URI when substrate-interface is available (the same
         # key the aggregator uses for chain extrinsics).
         if receipt_signer is None:
-            signer_required = (
-                os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
-                == "production"
-            ) or bool(require_payload_commitment)
+            signer_required = _is_production() or bool(require_payload_commitment)
             receipt_signer = _receipt_signer_from_env(required=signer_required)
 
         effective_auth_token = auth_token or os.getenv("AGGREGATOR_AUTH_TOKEN")
@@ -8236,6 +8281,7 @@ def _receipt_signer_from_env(*, required: bool = False) -> Any | None:
 
         return Keypair.create_from_uri(signer_uri)
     except Exception as exc:  # pragma: no cover - optional dependency / bad URI
+        _log_exception("aggregator_receipt_signer_unavailable", exc)
         if required:
             raise RuntimeError("receipt signer could not be constructed") from exc
         return None
@@ -8497,7 +8543,7 @@ def evaluate_production_preflight(env: dict[str, str], *, host: str, has_tls: bo
 def _run_startup_preflight(*, host: str, has_tls: bool, env: dict[str, str] | None = None) -> None:
     """Fail fast at startup when running in production with insecure settings."""
     environ = env if env is not None else dict(os.environ)
-    if environ.get("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower() != "production":
+    if not _is_production(environ):
         return
     findings = evaluate_production_preflight(environ, host=host, has_tls=has_tls)
     if findings:
@@ -9445,10 +9491,7 @@ def _build_aggregator_chain_reader():
     """Create the shared finalized-chain reader for production admission."""
 
     rpc_url = os.getenv("CHAIN_RPC_URL", "").strip()
-    production = (
-        os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
-        == "production"
-    )
+    production = _is_production()
     if not rpc_url:
         if production:
             raise RuntimeError(
@@ -9479,7 +9522,7 @@ def _build_receipt_context_refresher(
     with a chain endpoint; ``None`` (receipts stay unbound) otherwise."""
     rpc_url = os.getenv("CHAIN_RPC_URL", "").strip()
     if os.getenv("AGGREGATOR_RECEIPT_CONTEXT", "1").strip() == "0":
-        if os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower() == "production":
+        if _is_production():
             # The refresher is the only writer of the S6b verdict cache;
             # without it fail-closed exclusion abandons every round.
             raise RuntimeError(
@@ -9506,7 +9549,7 @@ def _build_receipt_context_refresher(
             "will not bind the live round and cannot back an on-chain "
             "selective-omission challenge"
         )
-        if os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower() == "production":
+        if _is_production():
             raise RuntimeError(message) from exc
         print(message, flush=True)
         return None
@@ -9538,7 +9581,7 @@ def main() -> int:
     # and scripts/deploy_task.py --params-file). Without a file we fall back to
     # the insecure demo group, which production mode rejects.
     params_file = os.getenv("FLCHAIN_PARAMS_FILE")
-    deployment_mode = os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
+    deployment_mode = _deployment_mode()
     public_params = None
     if params_file:
         from .vss_prover import load_public_params
@@ -9573,7 +9616,7 @@ def main() -> int:
 
         object_store = build_object_store()
     except Exception as exc:  # noqa: BLE001 - misconfigured DA must be loud but non-fatal in dev
-        if os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower() == "production":
+        if _is_production():
             raise
         print(f"object store disabled: {exc}", flush=True)
 

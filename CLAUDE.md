@@ -1250,13 +1250,15 @@ malformed verifier input into worker guilt.
 
 ### Prerequisites
 
-The ordinary setup path uses the fixed v0.4.0 release. Node-only setup verifies
+The ordinary setup path uses the v0.5.0 release (prepared for the spec 43 /
+protocol 8 freeze line; not published until its tag is cut — see
+`docs/RELEASE.md`). Node-only setup verifies
 the exact Release `SHA256SUMS` entry without requiring Python; Python roles also
 validate `release-manifest.json` and runtime/protocol compatibility. It does not
 invoke Cargo or `maturin` and does not create `target/`:
 
 ```bash
-export FLCHAIN_VERSION=v0.4.0
+export FLCHAIN_VERSION=v0.5.0
 bash scripts/setup.sh          # or: bash scripts/setup.sh doctor
 
 # Docker is optional for the containerised path.
@@ -1271,7 +1273,7 @@ no Rust compiler, Cargo registry, or build cache.
 
 ```bash
 # 1. Node-only operators download just the verified binary.
-export FLCHAIN_VERSION=v0.4.0
+export FLCHAIN_VERSION=v0.5.0
 bash scripts/setup.sh
 bash scripts/local_testnet.sh node
 

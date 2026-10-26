@@ -30,7 +30,7 @@ services:
     stop_grace_period: ${FLCHAIN_NODE_STOP_GRACE_PERIOD:-60s}
     mem_limit: ${FLCHAIN_NODE_MEM_LIMIT:-2g}
     cpus: ${FLCHAIN_NODE_CPUS:-1.0}
-    image: "${FLCHAIN_NODE_IMAGE:-ghcr.io/patrickeleeve/flchain-node:${FLCHAIN_VERSION:-v0.4.0}}"
+    image: "${FLCHAIN_NODE_IMAGE:-ghcr.io/patrickeleeve/flchain-node:${FLCHAIN_VERSION:-v0.5.0}}"
     read_only: true
     tmpfs:
       - "/tmp:size=${FLCHAIN_NODE_TMPFS_SIZE:-64m},noexec,nosuid,nodev"
@@ -91,7 +91,7 @@ services:
     stop_grace_period: ${FLCHAIN_SERVICE_STOP_GRACE_PERIOD:-30s}
     mem_limit: ${FLCHAIN_AGGREGATOR_MEM_LIMIT:-768m}
     cpus: ${FLCHAIN_AGGREGATOR_CPUS:-0.75}
-    image: "${FLCHAIN_AGGREGATOR_IMAGE:-ghcr.io/patrickeleeve/flchain-aggregator:${FLCHAIN_VERSION:-v0.4.0}}"
+    image: "${FLCHAIN_AGGREGATOR_IMAGE:-ghcr.io/patrickeleeve/flchain-aggregator:${FLCHAIN_VERSION:-v0.5.0}}"
     read_only: true
     environment:
       AGGREGATOR_HOST: ${FLCHAIN_AGGREGATOR_HOST:-0.0.0.0}
@@ -152,7 +152,7 @@ services:
     stop_grace_period: ${FLCHAIN_SERVICE_STOP_GRACE_PERIOD:-30s}
     mem_limit: ${FLCHAIN_WORKER_MEM_LIMIT:-1g}
     cpus: ${FLCHAIN_WORKER_CPUS:-1.0}
-    image: "${FLCHAIN_WORKER_IMAGE:-ghcr.io/patrickeleeve/flchain-worker:${FLCHAIN_VERSION:-v0.4.0}}"
+    image: "${FLCHAIN_WORKER_IMAGE:-ghcr.io/patrickeleeve/flchain-worker:${FLCHAIN_VERSION:-v0.5.0}}"
     read_only: true
     environment:
       FLCHAIN_DEPLOYMENT_MODE: ${FLCHAIN_DEPLOYMENT_MODE:-devnet}
@@ -223,7 +223,7 @@ services:
     stop_grace_period: ${FLCHAIN_SERVICE_STOP_GRACE_PERIOD:-30s}
     mem_limit: ${FLCHAIN_VERIFIER_MEM_LIMIT:-512m}
     cpus: ${FLCHAIN_VERIFIER_CPUS:-0.5}
-    image: "${FLCHAIN_WORKER_IMAGE:-ghcr.io/patrickeleeve/flchain-worker:${FLCHAIN_VERSION:-v0.4.0}}"
+    image: "${FLCHAIN_WORKER_IMAGE:-ghcr.io/patrickeleeve/flchain-worker:${FLCHAIN_VERSION:-v0.5.0}}"
     read_only: true
     environment:
       FLCHAIN_DEPLOYMENT_MODE: ${FLCHAIN_DEPLOYMENT_MODE:-devnet}

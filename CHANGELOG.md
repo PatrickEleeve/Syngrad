@@ -19,6 +19,17 @@ Version tags use the `vX.Y.Z` format.
   in production when that fails. The Python client supports exactly spec 42.
   Changes fingerprinted runtime sources: recalibrate.
 
+### Release
+
+- Release defaults move from the never-published `v0.4.0` to `v0.5.0`, the
+  release prepared for the runtime spec 43 / FL protocol 8 freeze line:
+  `scripts/lib/release-assets.sh`, `scripts/setup.ps1`, every Compose image
+  default, `docker/compose.env.example` and `flchain-fl` 0.5.0. The package
+  version is part of the runtime fingerprint, so this lands before B4
+  calibration. README, CLAUDE.md, `docs/RELEASE.md`, `docs/DEPLOYMENT.md` and
+  `docs/ARCHITECTURE.md` drop the stale "spec 40 line" / "fixed v0.4.0
+  release" wording.
+
 ### Research
 
 - Add a source-pinned, local CPU audit campaign with complete-round costs,
@@ -35,6 +46,22 @@ Version tags use the `vX.Y.Z` format.
 
 ### Security
 
+- `scripts/check_prod_spec.py` now rejects the public-testnet seed audit
+  policy (`[1;32]` runtime fingerprint, `[2;32]` manifest hash) instead of
+  warning about it. Since spec 42 no verifier declares the seed fingerprint,
+  so a chain launched with it can never draw an audit committee and withholds
+  every audited round's reward. `--allow-seed-audit-policy` downgrades it to a
+  warning; CI, smoke and the pre-B4 release gate pass it until a calibrated
+  policy replaces the seeds. `validate_deployment_env.py --mode production`
+  uses the strict default.
+- The aggregator reads `FLCHAIN_DEPLOYMENT_MODE` in one place
+  (`_deployment_mode` / `_is_production`), validated by
+  `normalize_deployment_mode`. A typo such as `prod` used to read as "not
+  production" and skip every production gate; the aggregator now refuses to
+  start instead. `leader_loop.py`, `auditor_settle_loop.py` and
+  `deploy_task.py` validate the mode the same way. Exception handlers that
+  turn an infrastructure fault into a gRPC status, a retry or a silent
+  fallback now log the original exception type and message.
 - **Breaking: PoTT v4 (ADR 0052), `FL_PROTOCOL_VERSION` 8, runtime spec 43.**
   Transcript states now hold only trainable (`requires_grad=True`)
   parameters; frozen parameters are bound once per round by a `frozen_root`

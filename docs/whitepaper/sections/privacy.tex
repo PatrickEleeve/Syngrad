@@ -5,7 +5,7 @@
 
 \subsection{Layer 1: Differential Privacy}
 
-The shipped default path clips and noises a scalar norm, binds its declared policy on chain, and maintains an RDP accountant; this is a policy attestation rather than enforced per-sample DP-SGD. An optional Opacus DP-SGD profile can provide the following when explicitly enabled, but the chain does not prove that execution:
+The shipped default path clips and noises a scalar norm, binds its declared policy on chain, and maintains an RDP accountant; this is a policy attestation rather than enforced per-sample DP-SGD. An optional Opacus DP-SGD profile~\cite{abadi2016dpsgd} can provide the following when explicitly enabled, but the chain does not prove that execution:
 
 \begin{itemize}
     \item \textbf{Per-sample gradient clipping}: Each per-sample gradient $g_i^{(j)}$ is clipped to a maximum $\ell_2$ norm $C$:
@@ -19,7 +19,7 @@ The shipped default path clips and noises a scalar norm, binds its declared poli
     \end{equation}
     where $B$ is the mini-batch size and $\sigma$ is the noise multiplier.
 
-    \item \textbf{R\'enyi Differential Privacy (RDP) accounting}: We use the RDP accountant for tight composition, tracking the cumulative privacy budget $(\varepsilon, \delta)$ across all training epochs. The accountant converts between RDP of order $\alpha$ and standard $(\varepsilon, \delta)$-DP via:
+    \item \textbf{R\'enyi Differential Privacy (RDP) accounting}: We use the RDP accountant~\cite{mironov2017renyi} for tight composition, tracking the cumulative privacy budget $(\varepsilon, \delta)$ across all training epochs. The accountant converts between RDP of order $\alpha$ and standard $(\varepsilon, \delta)$-DP via:
     \begin{equation}
         \varepsilon(\delta) = \min_{\alpha > 1} \left( \varepsilon_{\text{RDP}}(\alpha) + \frac{\log(1/\delta)}{\alpha - 1} \right)
     \end{equation}
@@ -173,6 +173,8 @@ These theorems follow from Theorems 2--4 in~\cite{chen2025rings}.
 \subsection{Layer 4: Probabilistic Audit}
 
 The final privacy-adjacent layer provides probabilistic computation-integrity checks. The current runtime selects 25\% of submissions and pins delayed audit entropy. Before seven eligible bonded verifiers remain after excluding the audited worker, active DPoS delegates are the bootstrap audit fallback; a one-way latch then closes and exact seven-member eligible non-worker committees are sampled from the bonded pool. This is conditional role separation, not proof of operator independence. Committee members authenticate the worker-signed, resource-bounded reveal and commit--reveal votes after re-executing every selected PoTT step under the audit's chain-snapshotted epsilon policy. Unsupported execution, missing data availability, invalid reveal authentication, parser-limit excess, or a runtime-fingerprint mismatch is \texttt{INCONCLUSIVE} and causes abstention rather than worker failure. Explicit failed audits are recorded on-chain and trigger the rewards pallet's escalating \texttt{AuditFailure} penalty, currently 10\% base slashing plus 2.5 percentage points per repeat offence, capped at 80\%.
+
+\paragraph{Relation to Proof-of-Learning.} PoTT is closest to Proof-of-Learning (PoL)~\cite{jia2021pol}, in which a prover logs training checkpoints and a verifier re-executes a few segments within a tolerance. PoTT keeps that core idea and changes who controls what the verifier sees. (1) Every step's state, optimizer state and gradient norm is committed as a Merkle transcript root on chain before any audit is decided, and the final update is bound to the transcript's last state. A PoL proof is checked off chain, after the fact. (2) The audited steps come from a delayed on-chain beacon pinned after submission. In PoL the verifier picks the segments with the largest updates. (3) The dataset is pre-committed per task, and each step's batch indices are derived from the round seed, so the worker cannot choose which records a step used. (4) Optimizer state is carried across steps and re-checked, and tolerance $\varepsilon$ is calibrated per hardware class and pinned on chain. (5) Verdicts come from a bonded committee whose votes can be challenged, and failures are slashed. These changes narrow, but do not close, the spoofing attacks shown against PoL~\cite{zhang2022adversarialpol}. A worker that fabricates a trajectory consistent at the sampled steps still evades detection with probability $((k-j)/k)^m$, and the beacon itself is only as unbiasable as its entropy source (ADR~0053).
 
 \subsection{Trust Model Summary}
 
