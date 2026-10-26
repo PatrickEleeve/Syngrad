@@ -14,9 +14,10 @@ use flchain_task_registry::{
 
 use crate::{
     AuditRequestData, AuditSelectionData, EpochSubmissionRange, GradientCommitment,
-    GradientCommitmentData, PendingAudits, VectorCommitmentMetaData, VerificationContext, VerificationError,
-    VrfOutputData, WorkerRecord, adjust_difficulty, audit_submission_context_hash,
-    construct_vrf_input, derive_vrf_output, encode_vrf_proof, verify_commitment,
+    GradientCommitmentData, PendingAudits, VectorCommitmentMetaData, VerificationContext,
+    VerificationError, VrfOutputData, WorkerRecord, adjust_difficulty,
+    audit_submission_context_hash, construct_vrf_input, derive_vrf_output, encode_vrf_proof,
+    verify_commitment,
 };
 use sp_core::{
     Pair,
@@ -373,8 +374,7 @@ fn commitment_verifies_for_valid_submission() {
         ..VerificationContext::default()
     };
 
-    let outcome =
-        verify_commitment(&commitment, &task, &context).unwrap();
+    let outcome = verify_commitment(&commitment, &task, &context).unwrap();
     assert!(outcome.audit_score.deconstruct() <= Perbill::one().deconstruct());
 }
 
@@ -509,13 +509,7 @@ fn excessive_steps_are_rejected() {
         ..VerificationContext::default()
     };
 
-    let absurd = encode_commitment(
-        &task,
-        worker.clone(),
-        1,
-        u32::MAX,
-        vrf_data.clone(),
-    );
+    let absurd = encode_commitment(&task, worker.clone(), 1, u32::MAX, vrf_data.clone());
     assert_eq!(
         verify_commitment(&absurd, &task, &context).unwrap_err(),
         VerificationError::ExcessiveSteps
@@ -544,8 +538,7 @@ fn insufficient_steps_are_rejected() {
         ..VerificationContext::default()
     };
 
-    let error = verify_commitment(&commitment, &task, &context)
-        .unwrap_err();
+    let error = verify_commitment(&commitment, &task, &context).unwrap_err();
     assert_eq!(error, VerificationError::InsufficientSteps);
 }
 
@@ -605,8 +598,7 @@ fn dp_sigma_below_minimum_is_rejected() {
         ..VerificationContext::default()
     };
 
-    let error = verify_commitment(&commitment, &task, &context)
-        .unwrap_err();
+    let error = verify_commitment(&commitment, &task, &context).unwrap_err();
     assert_eq!(error, VerificationError::DpSigmaTooLow);
 }
 
@@ -629,9 +621,7 @@ fn dp_sigma_at_minimum_is_accepted() {
         ..VerificationContext::default()
     };
 
-    assert!(
-        verify_commitment(&commitment, &task, &context).is_ok()
-    );
+    assert!(verify_commitment(&commitment, &task, &context).is_ok());
 }
 
 #[test]
@@ -659,16 +649,13 @@ fn dp_sigma_above_maximum_is_rejected() {
     };
 
     assert_eq!(
-        verify_commitment(&commitment, &task, &context)
-            .unwrap_err(),
+        verify_commitment(&commitment, &task, &context).unwrap_err(),
         VerificationError::DpSigmaTooHigh,
     );
 
     // At the bound it still passes.
     commitment.dp_sigma_quantized = 5_000_000;
-    assert!(
-        verify_commitment(&commitment, &task, &context).is_ok()
-    );
+    assert!(verify_commitment(&commitment, &task, &context).is_ok());
 }
 
 #[test]
@@ -691,12 +678,7 @@ fn direct_verification_ignores_legacy_worker_norm_records() {
         task_id: task.id,
         ..VerificationContext::default()
     };
-    let outcome = verify_commitment(
-        &commitment,
-        &task,
-        &sentinel_record,
-    )
-    .unwrap();
+    let outcome = verify_commitment(&commitment, &task, &sentinel_record).unwrap();
     assert!(!outcome.should_audit, "legacy sentinel must be inert");
 
     // Populated historical values are equally inert.
@@ -709,12 +691,7 @@ fn direct_verification_ignores_legacy_worker_norm_records() {
         task_id: task.id,
         ..VerificationContext::default()
     };
-    let outcome = verify_commitment(
-        &commitment,
-        &task,
-        &ordinary_record,
-    )
-    .unwrap();
+    let outcome = verify_commitment(&commitment, &task, &ordinary_record).unwrap();
     assert!(
         !outcome.should_audit,
         "ordinary legacy norm telemetry must not trigger an immediate audit"
@@ -1554,7 +1531,12 @@ fn v21_vector_meta_historical_scale_layout_is_unchanged() {
 
 /// A V2 task + fully valid commitment pair for pure `verify_commitment`
 /// tests of the V2.1 metadata surface.
-fn v2_verify_fixture() -> (TestShards, TrainingTask, GradientCommitment, VerificationContext) {
+fn v2_verify_fixture() -> (
+    TestShards,
+    TrainingTask,
+    GradientCommitment,
+    VerificationContext,
+) {
     let params = TestShards::demo(4, 3);
     let mut task = task(&params);
     task.verification_profile = VerificationProfile::V2Sketch;
@@ -1683,8 +1665,7 @@ fn v21_vector_meta_rejected_on_v1_commitments() {
         ..VerificationContext::default()
     };
     assert_eq!(
-        verify_commitment(&commitment, &task, &context)
-            .unwrap_err(),
+        verify_commitment(&commitment, &task, &context).unwrap_err(),
         VerificationError::VectorMetaInvalid,
     );
 }
