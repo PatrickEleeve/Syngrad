@@ -2299,11 +2299,9 @@ name = "flchain-fl-pow"
 version = "0.1.0"
 dependencies = [
  "flchain-dpos",
- "flchain-privacy",
  "flchain-task-registry",
  "frame-support",
  "frame-system",
- "num-bigint",
  "pallet-balances",
  "parity-scale-codec",
  "scale-info",
@@ -2359,10 +2357,7 @@ version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "hkdf",
- "num-bigint",
- "num-traits",
  "rand 0.9.2",
- "serde",
  "sha2 0.10.9",
  "thiserror 2.0.18",
  "x25519-dalek",
@@ -2373,8 +2368,6 @@ name = "flchain-privacy-python"
 version = "0.1.0"
 dependencies = [
  "flchain-privacy",
- "num-bigint",
- "num-traits",
  "parity-scale-codec",
  "pyo3",
  "pyo3-build-config",
@@ -2406,14 +2399,12 @@ dependencies = [
  "flchain-aggregation",
  "flchain-dpos",
  "flchain-fl-pow",
- "flchain-privacy",
  "flchain-rewards",
  "flchain-task-registry",
  "frame-executive",
  "frame-support",
  "frame-system",
  "frame-system-rpc-runtime-api",
- "num-bigint",
  "pallet-aura",
  "pallet-authorship",
  "pallet-balances",
@@ -5152,7 +5143,6 @@ checksum = "a5e44f723f1133c9deac646763579fdb3ac745e418f2a7af9cd0c431da1f20b9"
 dependencies = [
  "num-integer",
  "num-traits",
- "serde",
 ]
 
 [[package]]

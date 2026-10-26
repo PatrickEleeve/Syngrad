@@ -1,5 +1,10 @@
 # FLChain V2 Design
 
+> **Spec 44 / FL protocol 9 (ADR 0055):** VSS was removed from the production
+> profile. References below to VSS commitments, NIZKs, CRT-prime shard binding,
+> RSA setup or `rsa_params_id` describe spec 43 and earlier. `params_id` is now
+> an opaque task tag, and CRT primes only fix the shard count.
+
 FLChain V2 turns the current norm-only prototype into a production-oriented
 protocol with three explicit guarantees:
 

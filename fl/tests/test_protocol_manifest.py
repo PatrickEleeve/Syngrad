@@ -62,8 +62,9 @@ def test_manifest_declares_the_live_runtime_capabilities():
     assert manifest["audit_commit_phase_blocks"] == 100
     assert manifest["audit_vote_total_blocks"] == 200
     assert manifest["audit_outcomes"] == ["PASS", "FAIL", "INCONCLUSIVE"]
-    assert manifest["gradient_norm_semantics"] == "untrusted-worker-telemetry"
-    assert manifest["gradient_norm_security_decisions"] is False
+    # ADR 0055: commitments carry no VSS payload and no norm scalar.
+    assert manifest["vss_in_commitment"] is False
+    assert manifest["gradient_norm_on_chain"] is False
     assert manifest["inconclusive_reward_policy"] == "withhold-task-no-slash"
     retry_index = manifest["retry_audit_committee_call_index"]
     assert retry_index == 18
@@ -136,22 +137,24 @@ def test_manifest_declares_the_live_runtime_capabilities():
     } <= set(manifest["receipt_domain_separators"])
 
 
-def test_spec43_runtime_and_python_floor_keep_protocol_v8():
+def test_spec44_runtime_and_python_floor_keep_protocol_v9():
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     assert (
         manifest["runtime_spec_version"],
         manifest["fl_protocol_version"],
         manifest["python_min_supported_runtime_spec"],
         manifest["python_max_supported_runtime_spec"],
-    ) == (43, 8, 43, 43)
+    ) == (44, 9, 44, 44)
     assert manifest["min_workers_per_shard"] == 3
     # ADR 0050: hardware-class-scoped assignment and committees.
     assert manifest["runtime_fingerprint_limit"] == 8
     assert manifest["set_worker_runtime_fingerprints_call_index"] == 19
     assert manifest["set_verifier_runtime_fingerprints_call_index"] == 20
     assert manifest["undeclared_accounts_policy"] == "ineligible"
-    # ADR 0047: the VSS NIZKs are no longer verified on chain.
-    assert manifest["vss_nizk_onchain_verification"] is False
+    # ADR 0055: no VSS state in the call set either (call 0 stays retired).
+    fl_pow = (ROOT / "chain/pallets/fl-pow/src/lib.rs").read_text(encoding="utf-8")
+    assert "pub fn set_public_params(" not in fl_pow
+    assert "#[pallet::call_index(0)]" not in fl_pow
 
 
 def _descriptor_protocol_version_fields() -> list[dict[str, object]]:

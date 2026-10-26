@@ -28,7 +28,7 @@
 //! ```
 
 /// Fixed-point scale of `dp_sigma_quantized`
-/// (`fl/flchain_fl/vss_prover.py::DP_SIGMA_QUANT_SCALE`).
+/// (`fl/flchain_fl/dp.py::DP_SIGMA_QUANT_SCALE`).
 pub const DP_SIGMA_QUANT_SCALE: u128 = 1_000_000;
 
 /// `ceil(1000 * ln(1e5))` — the milli-scaled `ln(1/delta)` for the fixed

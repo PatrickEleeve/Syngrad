@@ -21,7 +21,6 @@ pub mod weights;
 pub use weights::WeightInfo;
 
 use codec::Encode;
-use frame_support::BoundedVec;
 // The pallet module has its own `use sp_std::vec::Vec`, but the free
 // functions below sit OUTSIDE it and compile under `no_std` in the wasm
 // runtime, where `Vec` is not in the prelude.
@@ -32,29 +31,19 @@ pub use dp_budget::{DP_SIGMA_QUANT_SCALE, LN_INV_DELTA_MILLI, round_epsilon_mill
 pub use pallet::*;
 pub use types::{
     AuditExecutionPolicyData, AuditRequest, AuditRequestData, AuditResult, AuditResultData,
-    AuditSelection, AuditSelectionData, AuxiliaryCommitmentPayloadData, DP_ACCOUNTANT_ID_RDP,
-    DpPolicyData, GradientCommitment, GradientCommitmentData, IntegerCommitmentPayload,
-    IntegerCommitmentPayloadData, MAX_WORKER_STD_QUANTIZED, ModProofPayload, ModProofPayloadData,
-    NO_BASELINE_STD_SENTINEL, PublicParamsPayload, PublicParamsPayloadData, RangeProofPayload,
-    RangeProofPayloadData, SquareProofPayloadData, TrainingTranscriptMetaData,
-    V21_QUANTIZATION_VERSION, VectorCommitmentMetaData, VerificationContext, VerificationOutcome,
-    VrfOutput, VrfOutputData, WorkerRecord,
+    AuditSelection, AuditSelectionData, DP_ACCOUNTANT_ID_RDP, DpPolicyData, GradientCommitment,
+    GradientCommitmentData, MAX_WORKER_STD_QUANTIZED, NO_BASELINE_STD_SENTINEL,
+    TrainingTranscriptMetaData, V21_QUANTIZATION_VERSION, VectorCommitmentMetaData,
+    VerificationContext, VerificationOutcome, VrfOutput, VrfOutputData, WorkerRecord,
 };
-pub(crate) use verification::validate_public_params_payload;
-pub use verification::{
-    PARAMS_BINDING_DOMAIN, VerificationError, ceremony_params_id, verify_commitment,
-};
+pub use verification::{VerificationError, verify_commitment};
 pub use vrf::{
     construct_vrf_input, derive_vrf_output, encode_vrf_proof, evaluate, verify_vrf_proof,
 };
 
-/// Machine-readable protocol contract for the legacy V1 norm scalar.
-///
-/// The scalar and its proofs remain mandatory for wire compatibility, but the
-/// value is worker-selected telemetry and cannot influence a security or
-/// economic decision in runtime spec 39.
-pub const GRADIENT_NORM_SEMANTICS: &str = "untrusted-worker-telemetry";
-pub const GRADIENT_NORM_SECURITY_DECISIONS: bool = false;
+/// Machine-readable protocol contract: since spec 44 (ADR 0055) a commitment
+/// carries no VSS integer commitment, range/mod proof or norm scalar.
+pub const VSS_IN_COMMITMENT: bool = false;
 
 /// Callback for downstream pallets (rewards) whenever FL-PoW produces an
 /// on-chain verified fact. This replaces the old flow where an off-chain
@@ -133,10 +122,7 @@ pub trait AuditCommitteeProvider<AccountId> {
     fn members() -> Vec<AccountId>;
 }
 
-pub type BlobOf<T> = BoundedVec<u8, <T as pallet::Config>::MaxProofBytes>;
-pub type GradientCommitmentOf<T> =
-    GradientCommitmentData<<T as frame_system::Config>::AccountId, BlobOf<T>>;
-pub type PublicParamsOf<T> = PublicParamsPayloadData<BlobOf<T>>;
+pub type GradientCommitmentOf<T> = GradientCommitmentData<<T as frame_system::Config>::AccountId>;
 pub type AuditRequestOf<T> = AuditRequestData<<T as frame_system::Config>::AccountId>;
 pub type AuditSelectionOf<T> = AuditSelectionData<<T as frame_system::Config>::AccountId>;
 pub type AuditResultOf<T> = AuditResultData<<T as frame_system::Config>::AccountId>;
@@ -300,9 +286,8 @@ pub mod pallet {
     use super::{
         AuditCommitteeProvider, AuditExecutionPolicyData, AuditRequestOf, AuditResultOf,
         AuditSelectionOf, FlPowObserver, GradientCommitmentOf, MAX_WORKER_STD_QUANTIZED,
-        NO_BASELINE_STD_SENTINEL, PublicParamsOf, VerificationContext, VerificationError,
-        WorkerRecord, audit_submission_context_hash, derive_delayed_audit_output, evaluate,
-        validate_public_params_payload, verify_commitment,
+        NO_BASELINE_STD_SENTINEL, VerificationContext, VerificationError, WorkerRecord,
+        audit_submission_context_hash, derive_delayed_audit_output, evaluate, verify_commitment,
     };
     use crate::weights::WeightInfo;
 
@@ -310,9 +295,6 @@ pub mod pallet {
     pub trait Config:
         frame_system::Config<RuntimeEvent: From<Event<Self>>> + flchain_task_registry::Config
     {
-        #[pallet::constant]
-        type MaxProofBytes: Get<u32>;
-
         #[pallet::constant]
         type MaxVerifiedCommitmentsPerTask: Get<u32>;
 
@@ -374,13 +356,6 @@ pub mod pallet {
         /// config at verification time.
         #[pallet::constant]
         type MaxVectorLen: Get<u32>;
-
-        /// Permit the hardcoded small RSA demo modulus.
-        ///
-        /// This must be `false` in production runtimes. Local dev and tests can
-        /// set it to `true` so demo commitments remain fast and deterministic.
-        #[pallet::constant]
-        type AllowInsecureDemoParams: Get<bool>;
 
         /// Weight information for this pallet's extrinsics and hooks.
         type WeightInfo: crate::weights::WeightInfo;
@@ -526,11 +501,6 @@ pub mod pallet {
 
     #[pallet::pallet]
     pub struct Pallet<T>(_);
-
-    #[pallet::storage]
-    #[pallet::getter(fn task_public_params)]
-    pub type TaskPublicParams<T: Config> =
-        StorageMap<_, Blake2_128Concat, flchain_task_registry::TaskId, PublicParamsOf<T>>;
 
     #[pallet::storage]
     #[pallet::getter(fn worker_records)]
@@ -948,24 +918,10 @@ pub mod pallet {
         ValueQuery,
     >;
 
-    #[pallet::type_value]
-    pub fn DefaultAllowInsecureDemoParams<T: Config>() -> bool {
-        T::AllowInsecureDemoParams::get()
-    }
-
-    /// Whether this chain accepts the insecure small RSA demo group in
-    /// `set_public_params`. Configured at genesis (dev/local set `true`;
-    /// production leaves it at the strict `Config::AllowInsecureDemoParams`
-    /// default of `false`). Making it a genesis value lets one runtime binary
-    /// serve a permissive dev chain and a strict production chain.
-    #[pallet::storage]
-    #[pallet::getter(fn allow_insecure_demo_params)]
-    pub type AllowDemoParams<T: Config> =
-        StorageValue<_, bool, ValueQuery, DefaultAllowInsecureDemoParams<T>>;
-
     /// Whether commitments MUST carry the PoTT binding (`transcript_meta`)
     /// to be accepted (P2a of docs/FLPOW_SECURITY.md S1). Genesis-configured,
-    /// same one-binary/two-policies pattern as [`AllowDemoParams`].
+    /// so one runtime binary serves a permissive dev chain and a strict
+    /// production chain.
     ///
     /// Defaults to `false` so the existing devnet keeps running while the
     /// worker side rolls out. A chain that leaves it `false` has NO
@@ -1034,9 +990,6 @@ pub mod pallet {
     #[pallet::event]
     #[pallet::generate_deposit(pub(super) fn deposit_event)]
     pub enum Event<T: Config> {
-        PublicParamsStored {
-            task_id: flchain_task_registry::TaskId,
-        },
         WorkerRecordUpdated {
             worker: T::AccountId,
         },
@@ -1218,20 +1171,22 @@ pub mod pallet {
     #[pallet::error]
     pub enum Error<T> {
         TaskNotFound,
+        /// Unused since spec 44 (ADR 0055): tasks no longer carry RSA public
+        /// parameters. Kept so later error indices stay stable.
         PublicParamsMissing,
         WorkerMismatch,
         TooManyVerifiedCommitments,
+        /// Unused since spec 44 (ADR 0055); kept for stable error indices.
         InvalidPublicParams,
+        /// Unused since spec 44 (ADR 0055); kept for stable error indices.
         InvalidBigUintEncoding,
         ModelMismatch,
         VerificationProfileMismatch,
         SketchMetadataMissing,
         SketchMetadataInvalid,
         ParamsIdMismatch,
-        /// Production chains require `params_id` to be derived from the
-        /// supplied ceremony `transcript_hash`
-        /// (`params_id == ceremony_params_id(transcript_hash, ...)`); the
-        /// binding is missing or does not match.
+        /// Unused since spec 44 (ADR 0055): there is no RSA setup ceremony to
+        /// bind. Kept for stable error indices.
         CeremonyBindingInvalid,
         /// The committed DP policy is degenerate (zero sample rate, sample
         /// rate above 1000 milli, zero clip norm, or an unsupported
@@ -1256,6 +1211,8 @@ pub mod pallet {
         WorkerNotAssigned,
         InsufficientSteps,
         UnknownShard,
+        // The next five are unused since spec 44 removed the VSS proofs
+        // (ADR 0055). They stay so later error indices are stable.
         RangeProofMismatch,
         RangeProofInvalid,
         ModProofMismatch,
@@ -1382,10 +1339,6 @@ pub mod pallet {
 
     #[pallet::genesis_config]
     pub struct GenesisConfig<T: Config> {
-        /// Whether the chain accepts the insecure demo RSA group. Dev/local
-        /// chain specs set this `true`; production omits it so it defaults to
-        /// the strict `Config::AllowInsecureDemoParams` (`false`).
-        pub allow_insecure_demo_params: bool,
         /// Active DP budget ceiling in milli-epsilon (`0` disables). Dev and
         /// local chain specs set `0`; production omits it so it defaults to
         /// the strict `Config::MaxDpBudgetMilli`.
@@ -1409,7 +1362,6 @@ pub mod pallet {
     impl<T: Config> Default for GenesisConfig<T> {
         fn default() -> Self {
             Self {
-                allow_insecure_demo_params: T::AllowInsecureDemoParams::get(),
                 dp_budget_limit_milli: T::MaxDpBudgetMilli::get(),
                 require_transcript: false,
                 require_payload_root: false,
@@ -1422,7 +1374,6 @@ pub mod pallet {
     #[pallet::genesis_build]
     impl<T: Config> BuildGenesisConfig for GenesisConfig<T> {
         fn build(&self) {
-            AllowDemoParams::<T>::put(self.allow_insecure_demo_params);
             DpBudgetLimit::<T>::put(self.dp_budget_limit_milli);
             RequireTranscript::<T>::put(self.require_transcript);
             RequirePayloadRoot::<T>::put(self.require_payload_root);
@@ -1450,28 +1401,8 @@ pub mod pallet {
 
     #[pallet::call]
     impl<T: Config> Pallet<T> {
-        #[pallet::call_index(0)]
-        #[pallet::weight(<T as Config>::WeightInfo::set_public_params())]
-        pub fn set_public_params(
-            origin: OriginFor<T>,
-            task_id: flchain_task_registry::TaskId,
-            params: PublicParamsOf<T>,
-            transcript_hash: [u8; 32],
-        ) -> DispatchResult {
-            ensure_root(origin)?;
-            let task = flchain_task_registry::Pallet::<T>::tasks(task_id)
-                .ok_or(Error::<T>::TaskNotFound)?;
-            validate_public_params_payload(
-                &params,
-                &task,
-                AllowDemoParams::<T>::get(),
-                &transcript_hash,
-            )
-            .map_err(Self::map_verification_error)?;
-            TaskPublicParams::<T>::insert(task_id, params);
-            Self::deposit_event(Event::PublicParamsStored { task_id });
-            Ok(())
-        }
+        // Call index 0 was `set_public_params`, removed in spec 44 together
+        // with the VSS public parameters (ADR 0055). Do not reuse it.
 
         #[pallet::call_index(1)]
         #[pallet::weight(<T as Config>::WeightInfo::update_worker_record())]
@@ -1558,8 +1489,6 @@ pub mod pallet {
                 flchain_task_registry::WorkerCapabilities::<T>::contains_key(&who),
                 Error::<T>::WorkerNotRegistered
             );
-            let params = TaskPublicParams::<T>::get(commitment.task_id)
-                .ok_or(Error::<T>::PublicParamsMissing)?;
             // A production-style chain enables the on-chain DP budget.  Such
             // submissions must use the spec-16 policy-bound attestation; if
             // `None` remained accepted, a worker could omit sample rate, clip
@@ -1624,7 +1553,7 @@ pub mod pallet {
                 require_transcript: RequireTranscript::<T>::get(),
                 require_payload_root: RequirePayloadRoot::<T>::get(),
             };
-            let outcome = verify_commitment(&commitment, &task, &params, &context)
+            let outcome = verify_commitment(&commitment, &task, &context)
                 .map_err(Self::map_verification_error)?;
 
             // M7: conservative on-chain declared-policy budget per
@@ -3073,8 +3002,6 @@ pub mod pallet {
 
         fn map_verification_error(error: VerificationError) -> Error<T> {
             match error {
-                VerificationError::InvalidPublicParams => Error::<T>::InvalidPublicParams,
-                VerificationError::InvalidBigUintEncoding => Error::<T>::InvalidBigUintEncoding,
                 VerificationError::ModelMismatch => Error::<T>::ModelMismatch,
                 VerificationError::VerificationProfileMismatch => {
                     Error::<T>::VerificationProfileMismatch
@@ -3082,7 +3009,6 @@ pub mod pallet {
                 VerificationError::SketchMetadataMissing => Error::<T>::SketchMetadataMissing,
                 VerificationError::SketchMetadataInvalid => Error::<T>::SketchMetadataInvalid,
                 VerificationError::ParamsIdMismatch => Error::<T>::ParamsIdMismatch,
-                VerificationError::CeremonyBindingInvalid => Error::<T>::CeremonyBindingInvalid,
                 VerificationError::DpPolicyInvalid => Error::<T>::DpPolicyInvalid,
                 VerificationError::VectorMetaInvalid => Error::<T>::VectorMetaInvalid,
                 VerificationError::TranscriptMetaInvalid => Error::<T>::TranscriptMetaInvalid,
@@ -3091,11 +3017,6 @@ pub mod pallet {
                 VerificationError::InsufficientSteps => Error::<T>::InsufficientSteps,
                 VerificationError::ExcessiveSteps => Error::<T>::ExcessiveSteps,
                 VerificationError::UnknownShard => Error::<T>::UnknownShard,
-                VerificationError::RangeProofMismatch => Error::<T>::RangeProofMismatch,
-                VerificationError::RangeProofInvalid => Error::<T>::RangeProofInvalid,
-                VerificationError::ModProofMismatch => Error::<T>::ModProofMismatch,
-                VerificationError::ModProofInvalid => Error::<T>::ModProofInvalid,
-                VerificationError::PublicValueOutOfRange => Error::<T>::PublicValueOutOfRange,
                 VerificationError::DpAttestationInvalid => Error::<T>::DpAttestationInvalid,
                 VerificationError::DpSigmaTooLow => Error::<T>::DpSigmaTooLow,
                 VerificationError::DpSigmaTooHigh => Error::<T>::DpSigmaTooHigh,

@@ -3,8 +3,24 @@
 Baseline snapshot for the production-testnet program (M0). **Every PR that
 changes an interface listed here must update this file in the same commit.**
 
-The current interface boundary is runtime `spec_version` 43 and
-`FL_PROTOCOL_VERSION` 8. Spec 43 changes no storage, SCALE layout, call or
+The current interface boundary is runtime `spec_version` 44 and
+`FL_PROTOCOL_VERSION` 9. Spec 44 removes VSS from the production profile
+(ADR 0055). `GradientCommitmentData` loses `gradient_commitment`,
+`range_proof`, `public_mod_proof`, `mod_proof` and `gradient_norm_quantized`;
+FlPow call 0 `set_public_params`, storage `TaskPublicParams` and
+`AllowDemoParams`, the `allowInsecureDemoParams` genesis field and the
+`PublicParamsStored` event are removed. FlPow error indices are unchanged, but
+removing the first event variant shifts every later FlPow event index down by
+one, so index-based decoders must re-read metadata. Call index 0 stays unused
+and must never be reused. `transaction_version` becomes 2. `VerifiedCommitments`
+changes SCALE layout with **no migration**: a spec-43 chain cannot upgrade in
+place. Drain every open round, settle rewards, then start a fresh spec-44
+genesis. Protocol 8 and 9 peers refuse each other because a protocol-9
+`GradientCommitment` has no VSS fields (proto fields 5, 6, 7 and 14 are
+reserved). Task `params_id` is now an opaque, non-zero task tag
+(`SketchConfig.params_id`); CRT primes remain a legacy task field that only
+fixes the shard count.
+Spec 43 changes no storage, SCALE layout, call or
 event; it carries protocol 8, whose signed audit reveal holds PoTT v4
 transcripts (ADR 0052): trainable-parameter states, a `frozen_root` in the
 hyper preimage and a typed, lossless optimizer-state layout. v7 and v8 peers
@@ -1224,9 +1240,9 @@ reimplementations must match byte-for-byte.
 ### FlPow (index 6)
 | idx | call | origin |
 |---|---|---|
-| 0 | `set_public_params(task, params, transcript_hash)` | Root. **Spec 16 (M7)**: gained `transcript_hash: [u8;32]`; production chains (`AllowDemoParams=false`) require `params.params_id == blake2b-256("FLCHAIN-PARAMS-V1" ‖ transcript_hash ‖ length-prefixed canonical N/g/h ‖ ordered CRT prime set ‖ lift_prime ‖ threshold ‖ randomness_bound_l)` (`CeremonyBindingInvalid` otherwise); demo chains accept the all-zero hash (exact byte spec: docs/CRYPTO_SETUP.md) |
+| 0 | ~~`set_public_params(task, params, transcript_hash)`~~ | **Removed in spec 44** (ADR 0055) with `TaskPublicParams`, `AllowDemoParams` and `PublicParamsStored`. The index is retired and must never be reused. History: spec 16 added `transcript_hash` and the `FLCHAIN-PARAMS-V1` ceremony binding |
 | 1 | `update_worker_record(worker, avg, std)` | Root (statistical baseline bootstrap) |
-| 2 | `submit_commitment(commitment)` | signed worker (feeds Rewards via `FlPowObserver`). **Spec 12**: `GradientCommitment` gained a trailing OPTIONAL `vector_meta: Option<{vector_len: u32, chunk_count: u32, quantization_version: u16 (=1), payload_root: Option<[u8;32]>}>` (SCALE layout change — old encoders must append `0x00`). `Some` opts the commitment into on-chain opening verification (V2.1); `None` keeps legacy V2.0 semantics. V1Norm commitments must not carry it (`VectorMetaInvalid`). **Spec 16 (M7)**: a second trailing OPTIONAL `dp_policy: Option<{sample_rate_milli: u32, clip_norm_quantized: u64, accountant_id: u8}>` (pre-spec-16 encoders append another `0x00`); `Some` binds the full DP policy into the `dp_noise_commitment` preimage and is checked non-degenerate (`DpPolicyInvalid`; accountant id 1 = RDP). Production-style chains with `DpBudgetLimit > 0` require `Some`; the legacy `None` form remains available only when the budget is disabled. Submissions also charge the conservative on-chain DP budget per (worker, task): storage `DpBudgetSpentMilli`, limit `DpBudgetLimit` (genesis `dpBudgetLimitMilli`, 0 = disabled — dev/local set 0), rejection error `DpBudgetExhausted`, event `DpBudgetCharged` (formula: docs/PRIVACY.md) |
+| 2 | `submit_commitment(commitment)` | signed worker (feeds Rewards via `FlPowObserver`). **Spec 44**: the commitment no longer carries the integer commitment, range proof, both mod proofs or `gradient_norm_quantized` (SCALE layout change; reset required, see header). Admission is structural, policy and binding checks only. **Spec 12**: `GradientCommitment` gained a trailing OPTIONAL `vector_meta: Option<{vector_len: u32, chunk_count: u32, quantization_version: u16 (=1), payload_root: Option<[u8;32]>}>` (SCALE layout change — old encoders must append `0x00`). `Some` opts the commitment into on-chain opening verification (V2.1); `None` keeps legacy V2.0 semantics. V1Norm commitments must not carry it (`VectorMetaInvalid`). **Spec 16 (M7)**: a second trailing OPTIONAL `dp_policy: Option<{sample_rate_milli: u32, clip_norm_quantized: u64, accountant_id: u8}>` (pre-spec-16 encoders append another `0x00`); `Some` binds the full DP policy into the `dp_noise_commitment` preimage and is checked non-degenerate (`DpPolicyInvalid`; accountant id 1 = RDP). Production-style chains with `DpBudgetLimit > 0` require `Some`; the legacy `None` form remains available only when the budget is disabled. Submissions also charge the conservative on-chain DP budget per (worker, task): storage `DpBudgetSpentMilli`, limit `DpBudgetLimit` (genesis `dpBudgetLimitMilli`, 0 = disabled — dev/local set 0), rejection error `DpBudgetExhausted`, event `DpBudgetCharged` (formula: docs/PRIVACY.md) |
 | 3 | `register_vrf_key(key)` | signed. Spec 16 hardening: first registration records `VrfKeyRegisteredAt`; retrying the same key is idempotent, changing it is rejected (`VrfKeyAlreadyRegistered`) so a future delayed DP beacon cannot be key-ground |
 | 4 | `vote_audit(task, worker, epoch, shard, passed, score_bps)` | **retired in spec 33** — ABI/index retained but every call returns `LegacyAuditVoteRetired`; bootstrap delegates now use calls 8–10 over a snapshotted committee |
 | 5 | `prune_verified_commitments(task, before_epoch)` | Root, or any signed after `PruneRetentionEpochs` |
@@ -1356,6 +1372,29 @@ stubs return `None`). **All three are replaced by standard pallets in M1
 
 ## Python RPC client surface (fl/flchain_fl/chain_client.py)
 
+- **Spec 44 / protocol 9 (ADR 0055):** `flchain_fl.vss_prover` and
+  `flchain_fl.ceremony` are deleted, and so are `PublicParams`, `VSSConfig`,
+  `VSSProver` and `load_public_params*`. Workers build their round bundle with
+  `round_commitment.build_commitment_bundle` (`CommitmentBundle` is exported
+  from the package root). The DP helpers (`DpPolicy`, `quantize_dp_clip_norm`,
+  `DP_ACCOUNTANT_ID_RDP`, the `dp_noise_commitment` helpers) now live in
+  `flchain_fl.dp`. `set_public_params` and the commitment proof/blob encoders
+  are removed from the client. `chain_client.default_task_params_id(task_id,
+  model_hash)` returns `blake2b-256(b"FLCHAIN-TASK-PARAMS-V1" ‖ task_id u64 BE ‖
+  model_hash)`, the default `params_id` that `deploy_task.py --params-id` sends
+  to `create_task`; `FLWorker.set_params_id` rejects an all-zero id.
+  `VerificationConfig.rsa_params_id` is renamed `params_id`, and
+  `PrivacyConfig.use_rust_vss` is removed. The supported spec window is exactly
+  44. The production gate reports `USE_RUST_VSS`, `FLCHAIN_ALLOW_LEGACY_VSS`,
+  `FLCHAIN_ALLOW_PYTHON_VSS_FALLBACK`, `FLCHAIN_PARAMS_FILE`,
+  `FLCHAIN_PARAMS_HOST_PATH`, `RSA_SETUP_TRANSCRIPT_PATH`,
+  `FLCHAIN_RSA_SETUP_TRANSCRIPT_PATH` and `RSA_PARAMS_ID` as retired settings.
+  Proto: `GradientCommitment` reserves fields 5, 6, 7 and 14,
+  `WorkerRegisterResponse` reserves field 4 (`public_params`), and
+  `SketchConfig.rsa_params_id` (field 5) is renamed `params_id`.
+  `gradient_norm_quantized` (field 8) stays as off-chain telemetry. The
+  aggregator takes its shard count from `AGGREGATOR_NUM_SHARDS` (default 4).
+  Historical entries below that mention VSS describe spec 43 and earlier.
 - **Spec 42 (ADR 0050):** `SubstrateRPCClient.set_worker_runtime_fingerprints(fps)`,
   `set_verifier_runtime_fingerprints(fps)` and `is_pooled_verifier(account=None)`
   (in-memory twins record the declaration). `normalize_runtime_fingerprints`
@@ -1382,7 +1421,7 @@ an ambiguous submission response. The worker passes the signer-backed audit
 identity rather than its friendly deployment label to that lookup.
 `settle_epoch_rewards_batch`, `mature_rewards`, `claim_rewards`,
 `prune_verified_commitments`,
-`prune_audit_results`. Root/sudo: `set_public_params`, `update_worker_record`,
+`prune_audit_results`. Root/sudo: `update_worker_record`,
 and other explicitly governed calls. Rewards `fund_account` is a spec-34
 retired tombstone and must not be used as faucet or funding tooling. Removed
 in spec 9: `record_epoch_contribution`, `record_epoch_audit_failure`. Read

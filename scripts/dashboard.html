@@ -93,7 +93,6 @@
   <h1>FLChain</h1>
   <span class="chip"><span class="dot" id="chain-dot"></span><span id="chain-label">chain</span></span>
   <span class="chip"><span class="dot" id="agg-dot"></span><span id="agg-label">aggregator</span></span>
-  <span class="chip" id="demo-chip" style="display:none">⚠ insecure demo RSA params</span>
   <span class="sub" id="stamp"></span>
 </header>
 
@@ -110,8 +109,8 @@
     <div id="chart-commits"></div>
   </div>
   <div class="card">
-    <h2>Untrusted worker-reported norm telemetry (quantized)</h2>
-    <div id="chart-norm"></div>
+    <h2>Worker-declared training steps per epoch</h2>
+    <div id="chart-steps"></div>
   </div>
 </div>
 
@@ -262,7 +261,6 @@ function render(s) {
   $("chain-label").textContent = s.chain_connected ? `chain · block #${fmt(s.block_height)}` : "chain unreachable";
   statusDot($("agg-dot"), !!s.aggregator_reachable);
   $("agg-label").textContent = s.aggregator_reachable ? `aggregator · ${s.aggregator_target}` : "aggregator down";
-  $("demo-chip").style.display = s.allow_insecure_demo_params ? "" : "none";
 
   if (!s.chain_connected) {
     $("kpis").innerHTML = tile("status", "offline", s.error || "");
@@ -316,15 +314,12 @@ function render(s) {
            `<span class="k">commitments</span> ${list.length}<br>` +
            `<span class="k">workers</span> ${who}`;
   });
-  const means = byEpoch.map(([, list]) =>
-    Math.round(list.reduce((acc, c) => acc + c.gradient_norm_quantized, 0) / list.length));
-  lineChart($("chart-norm"), labels, means, (i) => {
+  const steps = byEpoch.map(([, list]) => list.reduce((acc, c) => acc + c.num_steps, 0));
+  lineChart($("chart-steps"), labels, steps, (i) => {
     const [epoch, list] = byEpoch[i];
-    const steps = list.reduce((acc, c) => acc + c.num_steps, 0);
     return `<span class="k">epoch</span> ${epoch}<br>` +
-           `<span class="k">untrusted mean norm telemetry</span> ${fmt(means[i])}<br>` +
-           `<span class="k">security/reward use</span> none<br>` +
-           `<span class="k">total steps</span> ${fmt(steps)} · <span class="k">samples</span> ` +
+           `<span class="k">declared steps</span> ${fmt(steps[i])}<br>` +
+           `<span class="k">samples</span> ` +
            fmt(list.reduce((acc, c) => acc + c.num_samples, 0));
   });
 

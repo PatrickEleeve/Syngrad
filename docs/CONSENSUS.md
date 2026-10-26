@@ -9,8 +9,8 @@ training step. This document specifies both tracks and their interaction.
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
 | Capability | Value |
 |---|---:|
-| Runtime `spec_version` | `43` |
-| FL protocol version | `8` |
+| Runtime `spec_version` | `44` |
+| FL protocol version | `9` |
 | Consensus | `aura, grandpa` |
 | Validator source | `dpos-session` |
 | Audit probability (bps) | `2500` |
@@ -54,13 +54,13 @@ training step. This document specifies both tracks and their interaction.
 | Protobuf package | `flchain.v1` |
 | Protobuf `protocol_version` fields | `18` |
 | Protobuf `protocol_version` read defaults | `0` |
-| Python min supported runtime spec | `43` |
+| Python min supported runtime spec | `44` |
 | PoTT required in production | `True` |
 | Payload root required in production | `True` |
 | Default audit policy configured in production | `True` |
 | Unattested finalize allowed in production | `False` |
 | Per-shard aggregation rounds | `True` |
-| Production insecure demo RSA params | `False` |
+| VSS in commitments | `False` |
 | Production unpriced tasks | `False` |
 
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:END -->
@@ -110,16 +110,14 @@ Session epoch N / task training epoch E
 │
 ├─ [FL-PoW] Commitment submission
 │     Workers call FlPow::submit_commitment() with:
-│       - Integer commitment C_S = g^S · h^r mod N
-│       - Range proof π_range (Boudot square decomposition)
-│       - Modular consistency proof π_mod (Σ-protocol)
-│       - Untrusted norm telemetry plus bounded num_samples/num_steps claims
+│       - V2 update_root / payload_root / vector metadata and params_id
+│       - PoTT transcript metadata (training commitment, transcript root)
+│       - Bounded num_samples/num_steps claims
 │       - DP noise attestation H(seed ‖ σ) and committed dp_sigma_quantized
 │       - VRF output (for audit selection)
 │
 ├─ [FL-PoW] On-chain commitment checks
-│     verify_commitment() runs the phases below; since spec 40 the NIZKs of
-│     Phases 2–3 are decoded and claim-checked but not verified (ADR 0047).
+│     verify_commitment() runs the phases below.
 │     Accepted commitments stored in VerifiedCommitments[task_id].
 │
 ├─ [FL-PoW] Probabilistic audit
@@ -196,74 +194,32 @@ Round):
 
 ## FL-PoW: Gradient Commitment Verification
 
-The five-phase verification pipeline in `chain/pallets/fl-pow/src/verification.rs`:
+The verification pipeline in `chain/pallets/fl-pow/src/verification.rs`:
 
-> **Spec 40 (ADR 0047):** Phases 2 and 3 describe the proof relations, which
-> the runtime no longer evaluates. At the production 2048-bit width they cost
-> ~1.25 s in wasm32, more than the 750 ms normal-class block budget, and they
-> bind only spec-39 telemetry. The runtime decodes the proofs and enforces the
-> claim checks (`PublicValueOutOfRange`, `RangeProofMismatch`,
-> `ModProofMismatch`); anyone can verify the equations off chain.
+> **Spec 44 (ADR 0055):** commitments no longer carry the VSS integer
+> commitment, Boudot range proof or modular-consistency proof. Spec 40
+> (ADR 0047) had already stopped verifying them on chain, and they bound only
+> a worker-chosen norm scalar. The former Phases 2 and 3 are gone.
 
 ### Phase 1 — Structural Checks (O(1), always)
 
 ```
 1. model_hash matches task.model_hash
-2. `num_steps >= MinTrainSteps` (default 50)
-3. commitment epoch matches the task epoch
-4. worker is registered (`WorkerRecords` contains an entry)
-5. worker was assigned to the submitted shard by `task-registry`
-6. `dp_noise_commitment` is present and non-zero
-7. `dp_sigma_quantized >= MinDpSigmaQuantized` (the DP noise floor)
+2. `shard_index < task.model.num_shards`; for V2 tasks `params_id` equals the
+   task's `SketchConfig::params_id`
+3. `num_steps >= MinTrainSteps` (default 50)
+4. commitment epoch matches the task epoch
+5. worker is registered (`WorkerRecords` contains an entry)
+6. worker was assigned to the submitted shard by `task-registry`
+7. `dp_noise_commitment` is present and non-zero
+8. `dp_sigma_quantized >= MinDpSigmaQuantized` (the DP noise floor)
 ```
 
-Errors: `ModelMismatch`, `EpochMismatch`, `WorkerNotAssigned`,
-`InsufficientSteps`, `WorkerNotRegistered`, `DpAttestationInvalid`, `DpSigmaTooLow`
+Errors: `ModelMismatch`, `UnknownShard`, `ParamsIdMismatch`, `EpochMismatch`,
+`WorkerNotAssigned`, `InsufficientSteps`, `WorkerNotRegistered`,
+`DpAttestationInvalid`, `DpSigmaTooLow`
 
-### Phase 2 — Range Proof Verification (O(1), always, ~50 ms)
-
-Verifies `π_range`: `0 ≤ S < P_min` via Boudot square decomposition.
-
-```
-Lower bound (S ≥ 0):
-  Σ_{j=1}^{4} E_j ≡ C_S (mod N)
-  Each E_j passes SquareProof sub-verification:
-    g^(z_w) ≡ T_a · A^e  (mod N)
-    A^(z_w) · h^(z_r) ≡ T_c · E^e  (mod N)
-
-Upper bound (S < P_min):
-  Σ_{j=5}^{8} E_j ≡ g^(P_min-1) · C_S^(-1) (mod N)
-  Each E_j passes SquareProof sub-verification (same equations)
-```
-
-Challenge: `e = H(domain ‖ proof_context ‖ N ‖ g ‖ h ‖ E ‖ A ‖ T_a ‖ T_c)`
-(Fiat-Shamir, SHA-256), where `proof_context = (task_id, epoch, shard_index,
-worker identity bytes, model_hash)`.
-
-Error: `RangeProofInvalid` (never returned since spec 40: the runtime no
-longer evaluates these equations, ADR 0047; only the claim-consistency check
-`RangeProofMismatch` remains on chain)
-
-### Phase 3 — Modular Consistency Proof (O(1), always, ~30 ms)
-
-Verifies `π_mod`: `S ≡ s_i (mod p_i)` for this worker's shard.
-
-```
-Define:
-  C' = C_S · g^(-s_i) mod N         (shifted commitment)
-  g̃  = g^(p_i) mod N                (shifted generator)
-
-Reconstruct challenge:
-  e = H(domain ‖ proof_context ‖ N ‖ g ‖ h ‖ C_S ‖ T ‖ p_i ‖ s_i)
-      (Fiat-Shamir)
-
-Verification equation:
-  g̃^(z_k) · h^(z_r) ≡ T · (C')^e  (mod N)
-```
-
-Error: `ModProofInvalid`
-
-### Phase 4 — VRF Audit Selection (sampled, 25% with PoTT re-execution)
+### Phase 2 — VRF Audit Selection (sampled, 25% with PoTT re-execution)
 
 ```
 submission_context = H(parent_hash, submission_block)
@@ -338,13 +294,11 @@ raises the cost of grinding rather than eliminating it.
 
 Error (on audit failure): `AuditFailure` → escalating slash and reputation penalty.
 
-### Phase 5 — Worker identity and legacy norm-record compatibility (spec 39)
+### Phase 3 — Worker identity and legacy norm records
 
-`gradient_norm_quantized` is worker-selected telemetry. Its NIZKs prove only
-range and commitment consistency; no deployed proof binds it to the training
-run. Its numeric value is therefore excluded from training/statistical
-rejection, cohort comparison, audit selection, rewards and slashing. Its own
-encoding and range/mod proofs remain mandatory.
+Spec 44 (ADR 0055) removed `gradient_norm_quantized` from the on-chain
+commitment. Since spec 39 its value had no security or reward role, because no
+deployed proof bound it to the training run.
 
 `NO_BASELINE_STD_SENTINEL` and every other legacy norm-record value are inert
 compatibility telemetry. They are not verified onboarding state and do not
@@ -501,11 +455,10 @@ pub const AUDIT_SAMPLE_SIZE:      usize= 64;        // (superseded, unused)
 // worker's committed transcript steps and compares the recomputed parameter
 // state under an L-inf tolerance epsilon. See docs/FLPOW_SECURITY.md S1.
 pub const COSINE_SIM_THRESHOLD:   f64  = 0.95;      // (superseded, unused)
-pub const SLASH_FRACTION_RANGE:   Perbill = 20%;    // Invalid range/mod proof
 pub const MAX_GRADIENT_NORM:      f64  = 10.0;      // Worker telemetry clip bound
-pub const RSA_MODULUS_BITS:       u32  = 2048;      // VSS security parameter
 pub const QUANTIZATION_BITS:      u32  = 32;        // float → fixed-point
-pub const SECURITY_SLACK_BITS:    u32  = 128;       // Σ-protocol hiding slack
+// RSA_MODULUS_BITS / SECURITY_SLACK_BITS / SLASH_FRACTION_RANGE belonged to
+// the VSS layer removed in spec 44 (ADR 0055).
 ```
 
 ---
@@ -514,25 +467,25 @@ pub const SECURITY_SLACK_BITS:    u32  = 128;       // Σ-protocol hiding slack
 
 ### FL-PoW Soundness
 
-**V1 Claim**: a worker cannot have a scalar norm commitment accepted unless the
-norm proof is valid, context-bound, and consistent with the task assignment.
+**Claim**: a worker cannot have a commitment admitted unless it is structurally
+bound to its task, shard, epoch, account and VRF key, and a worker that skipped
+training is caught with the stated sampling probability.
 
 **Argument**:
-1. `C_S` is computationally binding under Strong RSA: the worker cannot open it to a
-   different value without breaking RSA.
-2. `π_range` proves the worker-selected `S` is in `[0, P_min)`; it does not
-   prove that `S` is the submitted vector's norm or came from training.
-3. `π_mod` proves scalar residue consistency for the configured shard/lift prime.
-4. The 25% probabilistic audit plus PoTT re-execution catches non-training:
+1. Structural checks bind the commitment to the task model hash, the assigned
+   shard, the task epoch, the task `params_id` and the worker's registered VRF
+   key; a commitment for another context is rejected.
+2. V2 tasks bind the exact quantized update vector (`update_root`) and the
+   masked payload chunks (`payload_root`); delayed-randomness sketch openings
+   and the aggregate-sum check catch a payload that differs from the committed
+   vector (`docs/V2_DESIGN.md`).
+3. The 25% probabilistic audit plus PoTT re-execution catches non-training:
    a worker that skipped a fraction `j/k` of steps evades all `m` probes with
    probability `((k−j)/k)^m`, and across `n` audited opportunities the chance
    that no audit ever runs is `0.75^n`. For `n = 20` that background evasion
    probability is already below 1%.
 
-The scalar commitment is telemetry, not training evidence. Production V2 tasks
-bind the masked aggregation payload through delayed-randomness sketch openings
-and aggregate sketch checks, specified in `docs/V2_DESIGN.md`, before
-finalizing rewards; PoTT provides probabilistic sampled training evidence.
+None of this proves that every claimed step ran: PoTT is a sampled spot check.
 
 ### DPoS Liveness
 
@@ -554,12 +507,12 @@ head before treating a block as settled.
 
 ### Privacy
 
-See `docs/PRIVACY.md` for the formal privacy argument. The VSS + optional
-DP-SGD + secure aggregation stack provides distinct, conditional properties:
+See `docs/PRIVACY.md` for the formal privacy argument. The optional DP-SGD +
+secure aggregation stack provides distinct, conditional properties:
 
 - `(ε, δ)` example-level DP only when the worker explicitly executes the
   supported Opacus DP-SGD profile; the chain binds declarations but does not
   prove that execution
 - Semantic security for individual gradient vectors (secure aggregation)
-- Soundness only for the stated scalar commitment relations (VSS NIZKs), and
-  since spec 40 only for a party that verifies them off chain (ADR 0047)
+- Binding of the committed update vector through salted Merkle roots, checked
+  by sampled openings rather than a zero-knowledge proof

@@ -5,20 +5,16 @@
 
 We have presented \flchain{}, a decentralized compute network for Federated Learning training. Aura slot authoring and GRANDPA finality run over DPoS-elected session authorities; a separate FL-PoW protocol checks commitments and sampled contribution evidence at the slower training cadence. FL-PoW does not participate in fork choice or block finality and does not prove every claimed step.
 
-The VSS-based commitment layer is built on Integer Commitments over $\QRN{}$. Its $\Sigma$-protocol NIZKs---$\Rrange{}$ and $\Rmod{}$---prove range and consistency of a worker-selected public scalar without per-circuit trusted setup. They do not prove gradient validity, vector provenance, or full training execution; runtime spec 39 therefore confines the scalar to telemetry. Vector Merkle/sketch checks and sampled PoTT re-execution provide separate, narrower evidence. The secure aggregation protocol deliberately uses a lower-overhead semi-honest design whose assumptions are not discharged by the scalar proof.
+Commitments are admitted after structural, policy and binding checks. Vector Merkle/sketch checks and sampled PoTT re-execution provide separate, narrower evidence; they do not prove gradient validity, vector provenance, or full training execution. An earlier scalar VSS commitment layer proved only the range of a worker-selected norm and was removed in protocol 9. The secure aggregation protocol deliberately uses a lower-overhead semi-honest design.
 
-The underlying VSS proof relations have formal completeness and soundness for their stated scalar relations under the Strong RSA assumption. End-to-end privacy remains conditional: the scalar is public, the deployed default does not enforce per-sample DP-SGD, secure aggregation is semi-honest, and selected T1 audits disclose bounded raw records to their committee. Current per-commitment payouts use a worker-local audit/reliability/alignment quality factor plus progressive slashing. They seek deterrence under declared audit-cost and bond assumptions; they are neither model-update Shapley values nor an unconditional proof that honest computation is dominant.
+End-to-end privacy remains conditional: the deployed default does not enforce per-sample DP-SGD, secure aggregation is semi-honest, and selected T1 audits disclose bounded raw records to their committee. Current per-commitment payouts use a worker-local audit/reliability/alignment quality factor plus progressive slashing. They seek deterrence under declared audit-cost and bond assumptions; they are neither model-update Shapley values nor an unconditional proof that honest computation is dominant.
 
 \subsection{Limitations}
 
 Several limitations of the current design warrant discussion:
 
 \begin{enumerate}
-    \item \textbf{RSA trusted setup}: The generation of the RSA modulus $N = P'Q'$ requires honest generation of safe primes. While the modulus is a one-time public parameter (not per-circuit as in Groth16), a compromised modulus would undermine the binding property of all commitments. We currently rely on a distributed key generation ceremony, but this still requires a semi-trusted setup phase.
-
-    \item \textbf{Worker-selected scalar commitment only}: The VSS layer commits a public scalar, not the full gradient vector, and does not prove that the scalar equals the update's norm or came from training. Runtime spec 39 treats it as telemetry. Vector integrity and privacy rely on separate Merkle/sketch, audit, filtering, and secure-aggregation mechanisms.
-
-    \item \textbf{Proof size}: The $\Sigma$-protocol proofs are approximately 2--4 KB, compared to 128 bytes for Groth16. While acceptable for our use case (one proof per worker per epoch), this may become a concern for higher-frequency proof submission or storage-constrained environments.
+    \item \textbf{No cryptographic proof of training}: Commitments bind the submitted update, not the computation that produced it. Evidence that training ran comes only from sampled PoTT re-execution, which is a spot check with a residual evasion probability.
 
     \item \textbf{Communication complexity}: The pairwise key exchange in secure aggregation is $O(n^2)$ in the number of workers, which may limit scalability beyond several hundred workers per shard group. Hierarchical aggregation structures could mitigate this.
 \end{enumerate}
@@ -27,11 +23,8 @@ Several limitations of the current design warrant discussion:
 
 We identify several directions for extending \flchain{}:
 
-\paragraph{Class Groups for Transparent Setup.} The most pressing improvement is eliminating the RSA trusted setup entirely. Class Groups of imaginary quadratic fields~\cite{couteau2021range} provide groups of unknown order where the group structure is determined by a publicly chosen discriminant---no secret primes to generate. Migrating the integer commitment scheme from $\QRN{}$ to a Class Group would yield a fully transparent setup with no trusted party, at the cost of approximately 2--3$\times$ slower group operations. The $\Sigma$-protocol structure and NIZK relations ($\Rrange{}$, $\Rmod{}$) transfer directly, as they depend only on the group-of-unknown-order abstraction.
-
-\paragraph{Vector Commitments.} Extending the commitment scheme from scalar gradient norms to full gradient vectors would strengthen the verification guarantees. Possible approaches include:
+\paragraph{Verifiable Update Validity.} Payload roots bind the full update but do not prove properties of it. Proving such properties (for example an $\ell_2$ norm bound) without revealing the vector is future work. Possible approaches include:
 \begin{itemize}
-    \item Coordinate-wise integer commitments with batched $\Sigma$-protocols, trading proof size for completeness.
     \item Polynomial commitment schemes (e.g., KZG or IPA) adapted for integer vectors, enabling efficient verification of inner products and linear combinations.
     \item Lattice-based vector commitments that natively support $\ell_2$ norm proofs over high-dimensional integer vectors.
 \end{itemize}
@@ -51,6 +44,6 @@ We identify several directions for extending \flchain{}:
     \item Inference serving as a separate compute task class with its own reward structure.
 \end{itemize}
 
-\paragraph{Formal Verification.} The NIZK verification logic that runs on-chain in the \texttt{fl-pow} pallet is security-critical. Formal verification of the Rust implementation against the mathematical specification (Appendix~A of the project documentation) using tools such as Kani or Creusot would provide stronger assurance of correctness.
+\paragraph{Formal Verification.} The admission, audit-selection and settlement logic in the \texttt{fl-pow}, aggregation and rewards pallets is security-critical. Formal verification of the Rust implementation against its specification using tools such as Kani or Creusot would provide stronger assurance of correctness.
 
 \paragraph{Adaptive Privacy Budgets.} The current system uses a fixed DP budget per task. An adaptive mechanism that adjusts noise levels based on real-time convergence metrics---adding less noise when the model is far from convergence and more noise as it approaches a sensitive region---could improve the privacy-utility trade-off.

@@ -172,11 +172,9 @@ pub enum PrivacyTier {
 /// Deterministic Miller-Rabin primality test for `u64` CRT primes.
 ///
 /// `create_task` runs this instead of the former "composite merely weakens
-/// reconstruction" admission rule: a composite CRT prime produced a task that
-/// could never receive public parameters, because `set_public_params`
-/// (`privacy::PublicParams::validate_structure`) rejects non-prime CRT
-/// primes. Rejecting the task at creation is the only state where the
-/// mistake is cheap to reverse.
+/// reconstruction" admission rule. Until spec 44 a composite CRT prime
+/// stranded the task because the VSS public parameters rejected it; since
+/// spec 44 (ADR 0055) the field is legacy, and the check keeps it well formed.
 pub fn is_prime_u64(n: u64) -> bool {
     if n < 2 {
         return false;

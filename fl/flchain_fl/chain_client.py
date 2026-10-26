@@ -17,7 +17,7 @@ from .receipts import (
     COMPLETION_RECEIPT_INDEX,
     COMPLETION_RECEIPT_PROTOCOL_VERSIONS,
 )
-from .vss_prover import CommitmentBundle, PublicParams
+from .round_commitment import CommitmentBundle
 
 PUBLIC_DEV_KEY_URIS = frozenset(
     {"//Alice", "//Bob", "//Charlie", "//Dave", "//Eve", "//Ferdie"}
@@ -324,9 +324,8 @@ class InMemoryChainClient:
         # PendingSelectionsByEpochWorker. Tests may populate this explicitly;
         # zero is the normal in-memory default once selection has resolved.
         self.pending_selection_counts: dict[tuple[int, str], int] = {}
-        # Authoritative task-facing params id.  In spec 16 this may be the
-        # ceremony-bound id rather than ``PublicParams.params_id()`` (the
-        # legacy hash of the group fields alone).
+        # Task parameter-set tag that V2 commitments must carry (the
+        # in-memory twin of ``SketchConfig::params_id``).
         self.task_params_ids: dict[int, bytes] = {}
         self.aggregator_bonded = False
         # Aggregation pallet mirror, keyed PER SHARD (per-shard rounds
@@ -397,17 +396,18 @@ class InMemoryChainClient:
         model_hash: str,
         *,
         task_profile: str = "HorizontalAdapterFL",
-        public_params: PublicParams | None = None,
         params_id: bytes | str | None = None,
         **_: Any,
     ) -> None:
         self.tasks.setdefault(
             task_id, TaskRecord(task_id=task_id, model_hash=model_hash)
         )
-        if params_id is not None or public_params is not None:
-            self.task_params_ids[int(task_id)] = _params_id_bytes(
-                params_id, public_params
-            )
+        self.task_params_ids.setdefault(
+            int(task_id),
+            _hash32_bytes(params_id)
+            if params_id is not None
+            else default_task_params_id(task_id, model_hash),
+        )
         # Spec 15 mirror: record the data-plane profile per task.
         self.task_profiles = getattr(self, "task_profiles", {})
         self.task_profiles[int(task_id)] = _task_profile_value(task_profile)
@@ -732,32 +732,6 @@ class InMemoryChainClient:
     def submit_commitment(self, task_id: int, payload: dict[str, Any]) -> int:
         if task_id not in self.tasks:
             raise KeyError(f"task {task_id} is not registered")
-        bundle = payload.get("bundle")
-        if isinstance(bundle, CommitmentBundle):
-            if bundle.proof_context is None:
-                raise TypeError(
-                    "in-memory chain submissions require a context-bound VSS proof"
-                )
-            if bundle.proof_context.task_id != task_id:
-                raise ValueError(
-                    "proof context task_id does not match submission task_id"
-                )
-            if bundle.proof_context.epoch != int(payload["epoch"]):
-                raise ValueError("proof context epoch does not match submission epoch")
-            if bundle.proof_context.shard_index != int(payload["shard_index"]):
-                raise ValueError(
-                    "proof context shard_index does not match submission shard_index"
-                )
-            if bundle.proof_context.worker != self.proof_worker_bytes(
-                payload.get("worker_id")
-            ):
-                raise ValueError("proof context worker does not match worker_id")
-            if bundle.proof_context.model_hash != bytes(
-                _normalize_hash32(payload["model_hash"])
-            ):
-                raise ValueError(
-                    "proof context model_hash does not match submission model_hash"
-                )
         # Mirror the pallet's SubmittedCommitments uniqueness key
         # (who, task, epoch, shard): fl-pow rejects a second commitment with
         # DuplicateCommitment (0x22), and in-memory runs must surface the
@@ -1693,7 +1667,7 @@ class SubstrateRPCClient:
             # Dev-mode fallback ONLY: the dev phrase is public, so a devnet may
             # reuse the signer key as Root. Never in production — the worker key
             # would silently become the Sudo/Root authority for
-            # set_public_params / update_worker_record.
+            # update_worker_record.
             effective_sudo_uri = signer_uri
             print(
                 "WARNING: CHAIN_SUDO_URI not configured; dev mode "
@@ -1771,19 +1745,20 @@ class SubstrateRPCClient:
     #: unproven public norm from admission and audit selection; accepting an
     #: older runtime would reintroduce a security decision based on
     #: worker-selected telemetry.
-    #: Spec 40 stops verifying the VSS NIZKs on chain (ADR 0047). The
-    #: submission layout is unchanged, but an older runtime spends ~1.25 s of
-    #: block execution per commitment while charging 120 ms, which a
-    #: production block cannot sustain.
+    #: Spec 40 stopped verifying the VSS NIZKs on chain (ADR 0047); an older
+    #: runtime spent ~1.25 s of block execution per commitment.
     #: Spec 42 (ADR 0050) adds the runtime-fingerprint declaration calls that
     #: workers and verifiers must make before the chain schedules them.
     #: Spec 43 carries FL protocol 8 (PoTT v4, ADR 0052); spec 42 binds
     #: protocol 7 into every round context and receipt.
-    MIN_SUPPORTED_SPEC_VERSION = 43
+    #: Spec 44 carries FL protocol 9 (ADR 0055): the VSS fields and
+    #: ``set_public_params`` are gone, so the submission layout differs from
+    #: spec 43 and an older runtime cannot decode this client's commitments.
+    MIN_SUPPORTED_SPEC_VERSION = 44
     #: Newer runtimes may change DP-policy bounds or commitment semantics.
     #: Refuse unknown versions until this client has been reviewed against
     #: their capability manifest.
-    MAX_SUPPORTED_SPEC_VERSION = 43
+    MAX_SUPPORTED_SPEC_VERSION = 44
 
     def _check_runtime_capability(self) -> None:
         mode = normalize_deployment_mode(os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local"))
@@ -1914,7 +1889,6 @@ class SubstrateRPCClient:
         epoch: int = 1,
         parameter_count: int | None = None,
         verification_profile: str = "V2Sketch",
-        public_params: PublicParams | None = None,
         params_id: bytes | str | None = None,
         quantization_bits: int = 24,
         max_l2_norm: float = 10.0,
@@ -1947,7 +1921,11 @@ class SubstrateRPCClient:
         profile = _verification_profile_value(verification_profile)
         sketch_config = None
         if profile == "V2Sketch":
-            params_id_bytes = _params_id_bytes(params_id, public_params)
+            params_id_bytes = (
+                _hash32_bytes(params_id)
+                if params_id is not None
+                else default_task_params_id(task_id, model_hash)
+            )
             max_l2_norm_quantized = int(
                 float(max_l2_norm) * (1 << int(quantization_bits))
             )
@@ -2064,96 +2042,39 @@ class SubstrateRPCClient:
                 "TaskRegistry.TaskCompletionRequests returned malformed data"
             ) from exc
 
-    def set_public_params(
-        self,
-        task_id: int,
-        params: PublicParams,
-        *,
-        randomness_bound_l: int | None = None,
-        params_id: bytes | str | None = None,
-        transcript_hash: bytes | str | None = None,
-    ) -> str:
-        """Store task public parameters on-chain (spec 16 signature).
-
-        ``transcript_hash`` is the 32-byte blake2b-256 hash of the canonical
-        ceremony transcript (``flchain_fl.ceremony``). Production chains
-        (``AllowDemoParams = false``) require ``params_id`` to equal
-        ``ceremony_params_id(transcript_hash, ...)``; demo chains accept the
-        default all-zero hash.
-        """
-        randomness_bound_l = (
-            int(randomness_bound_l)
-            if randomness_bound_l is not None
-            else int(getattr(params, "randomness_bound_l", 1))
-        )
-        transcript_bytes = (
-            _hash32_bytes(transcript_hash)
-            if transcript_hash is not None
-            else b"\x00" * 32
-        )
-        call = self._substrate.compose_call(
-            call_module="FlPow",
-            call_function="set_public_params",
-            call_params={
-                "task_id": task_id,
-                "params": {
-                    "rsa_modulus": _blob(params.rsa_modulus),
-                    "generator_g": _blob(params.generator_g),
-                    "generator_h": _blob(params.generator_h),
-                    "lift_prime": int(params.lift_prime),
-                    "threshold": params.threshold,
-                    "randomness_bound_l": randomness_bound_l,
-                    "params_id": list(_params_id_bytes(params_id, params)),
-                },
-                "transcript_hash": list(transcript_bytes),
-            },
-        )
-        return self._submit_call(call, keypair=self._require_sudo(), sudo=True)
-
-    def get_public_params(self, task_id: int) -> PublicParams | None:
-        """Reconstruct the on-chain VSS public parameters for ``task_id``.
-
-        Reads ``FlPow.TaskPublicParams`` (the RSA group + lift/threshold) and the
-        task's ``crt_primes`` from ``TaskRegistry.Tasks``, recomputing ``p_min``
-        the same way :meth:`PublicParams.demo`/generation does (product of the
-        ``threshold`` smallest primes). Returns ``None`` if params are not set yet.
-        """
-        stored = self._query_value("FlPow", "TaskPublicParams", [task_id])
-        if stored is None:
-            return None
-        task = self._query_value("TaskRegistry", "Tasks", [task_id])
-        if task is None:
-            return None
-        crt_primes = tuple(int(p) for p in _mapping_get(task, "crt_primes"))
-        threshold = int(_mapping_get(stored, "threshold"))
-        p_min = 1
-        for prime in sorted(crt_primes)[: max(1, threshold)]:
-            p_min *= prime
-        return PublicParams(
-            rsa_modulus=_decode_blob_int(_mapping_get(stored, "rsa_modulus")),
-            generator_g=_decode_blob_int(_mapping_get(stored, "generator_g")),
-            generator_h=_decode_blob_int(_mapping_get(stored, "generator_h")),
-            lift_prime=int(_mapping_get(stored, "lift_prime")),
-            crt_primes=crt_primes,
-            p_min=p_min,
-            threshold=threshold,
-            randomness_bound_l=int(_mapping_get(stored, "randomness_bound_l")),
-        )
-
     def get_task_params_id(self, task_id: int) -> bytes | None:
-        """Return the authoritative on-chain params id for commitments.
+        """Return the params id V2 commitments must carry for ``task_id``.
 
-        Since spec 16 this is normally ceremony-bound and therefore differs
-        from ``PublicParams.params_id()``, which intentionally remains the
-        legacy group-only identity used to compare parameter payloads.
+        Since spec 44 (ADR 0055) this is the task's
+        ``SketchConfig::params_id``, an opaque tag. ``None`` for a V1 task.
         """
-        stored = self._query_value("FlPow", "TaskPublicParams", [task_id])
-        if stored is None:
+        sketch = self.get_task_sketch_config(task_id)
+        if sketch is None:
             return None
-        params_id = _mapping_get(stored, "params_id")
-        if params_id is None:
-            return None
-        return _strict_hash32_bytes(params_id, field="on-chain params_id")
+        return bytes(sketch["params_id"])
+
+    def get_task_num_shards(self, task_id: int) -> int:
+        """Return the finalized task's ``num_shards``.
+
+        The worker's local config only carries a default; assignment
+        validation and shard slicing must use the task's own count.
+        """
+        task = self._query_value(
+            "TaskRegistry",
+            "Tasks",
+            [task_id],
+            block_hash=self._get_finalized_head_hash(),
+        )
+        if not isinstance(task, dict):
+            raise ConnectionError(f"task {task_id} not found on chain")
+        try:
+            # TrainingTaskData keeps the count on its nested ModelSpecData.
+            num_shards = int(task["model"]["num_shards"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ConnectionError(f"task {task_id} has an invalid num_shards") from exc
+        if not 0 < num_shards < 1 << 16:
+            raise ConnectionError(f"task {task_id} has an invalid num_shards")
+        return num_shards
 
     def update_worker_record(
         self,
@@ -2179,27 +2100,20 @@ class SubstrateRPCClient:
         task_id: int,
         model_hash: str,
         crt_primes: tuple[int, ...] | list[int],
-        threshold: int,
         min_train_steps: int = 50,
         worker_id: str | None = None,
         vrf_public_key: bytes | None = None,
+        **_: Any,
     ) -> None:
         self.register_worker(worker_id or self.account_id)
 
-        params = PublicParams.demo(tuple(crt_primes), threshold=threshold)
         self.create_task(
             task_id,
             model_hash,
             crt_primes=tuple(crt_primes),
-            threshold=threshold,
             min_train_steps=min_train_steps,
-            public_params=params,
         )
         self.assign_task(task_id)
-
-        task_public_params = self._query_value("FlPow", "TaskPublicParams", [task_id])
-        if task_public_params is None:
-            self.set_public_params(task_id, params)
 
         worker_record = self._query_value("FlPow", "WorkerRecords", [self.account_id])
         if worker_record is None:
@@ -4879,48 +4793,12 @@ class SubstrateRPCClient:
             raise TypeError(
                 "Substrate submission requires payload['bundle'] to be a CommitmentBundle"
             )
-        if bundle.vss_bundle is None:
-            raise TypeError(
-                "Substrate submission requires the Rust VSS backend because the on-chain pallet "
-                "expects the Boudot-style range proof payload"
-            )
-        if bundle.proof_context is None:
-            raise TypeError("Substrate submission requires a context-bound VSS proof")
-        if bundle.proof_context.task_id != task_id:
-            raise ValueError("proof context task_id does not match submission task_id")
-        if bundle.proof_context.epoch != int(payload["epoch"]):
-            raise ValueError("proof context epoch does not match submission epoch")
-        if bundle.proof_context.shard_index != int(payload["shard_index"]):
-            raise ValueError(
-                "proof context shard_index does not match submission shard_index"
-            )
-        if bundle.proof_context.worker != self.proof_worker_bytes(
-            payload.get("worker_id")
-        ):
-            raise ValueError("proof context worker does not match signer account")
-        if bundle.proof_context.model_hash != bytes(
-            _normalize_hash32(payload["model_hash"])
-        ):
-            raise ValueError(
-                "proof context model_hash does not match submission model_hash"
-            )
 
         return {
             "worker": self.account_id,
             "task_id": task_id,
             "shard_index": int(payload["shard_index"]),
             "epoch": int(payload["epoch"]),
-            "gradient_commitment": {
-                "value": _blob(bundle.commitment),
-            },
-            "range_proof": _runtime_range_proof(
-                bundle.range_proof, bundle.quantized_norm
-            ),
-            "public_mod_proof": _runtime_mod_proof(
-                bundle.public_mod_proof, bundle.quantized_norm
-            ),
-            "mod_proof": _runtime_mod_proof(bundle.mod_proof, bundle.quantized_norm),
-            "gradient_norm_quantized": int(bundle.quantized_norm),
             "num_samples": int(payload["num_samples"]),
             "num_steps": int(payload["num_steps"]),
             "dp_sigma_quantized": int(
@@ -4950,7 +4828,7 @@ class SubstrateRPCClient:
     def _require_sudo(self) -> Any:
         """Return the Root/sudo signing keypair, raising if none was configured.
 
-        Root-wrapped calls (``set_public_params``, ``update_worker_record``,
+        Root-wrapped calls (``update_worker_record``,
         …) must never silently fall back to the worker signer key in
         production — that would make the worker key the chain's Root
         authority. The requirement is enforced HERE, lazily, so clients that
@@ -5474,37 +5352,12 @@ def _u8_list(value: Any) -> list[int]:
     return list(raw)
 
 
-def _int_value(value: Any) -> int:
-    if isinstance(value, int):
-        return value
-    return int.from_bytes(bytes(value), "big")
-
-
-def _decode_blob_int(value: Any) -> int:
-    """Decode a big-endian ``BoundedVec<u8>`` read back from chain storage.
-
-    substrate-interface may return it as a ``0x`` hex string, a list of ints,
-    or raw bytes; a plain int is passed through.
-    """
-    if isinstance(value, int):
-        return value
-    if isinstance(value, str):
-        if value.startswith("0x"):
-            return int.from_bytes(bytes.fromhex(value[2:]), "big")
-        return int.from_bytes(value.encode(), "big")
-    return int.from_bytes(bytes(value), "big")
-
-
 def _bounded_vec(value: Any) -> list[Any]:
     if isinstance(value, list):
         inner = value
     else:
         inner = list(value)
     return [inner]
-
-
-def _blob(value: Any) -> list[list[int]]:
-    return _bounded_vec(_u8_list(value))
 
 
 def _hash32_bytes(value: str | bytes | bytearray | memoryview) -> bytes:
@@ -5770,21 +5623,23 @@ def _build_audit_reveal_context(
     )
 
 
-def _params_id_from_public_params(params: PublicParams) -> bytes:
-    # Delegate to the canonical implementation on PublicParams so the on-chain
-    # params_id and any serialized/off-chain id are computed identically.
-    return params.params_id()
+#: Domain tag for the default V2 task parameter-set id (spec 44).
+TASK_PARAMS_ID_DOMAIN = b"FLCHAIN-TASK-PARAMS-V1"
 
 
-def _params_id_bytes(
-    params_id: bytes | str | None,
-    public_params: PublicParams | None,
-) -> bytes:
-    if params_id is not None:
-        return _hash32_bytes(params_id)
-    if public_params is None:
-        raise ValueError("V2 task creation requires params_id or public_params")
-    return _params_id_from_public_params(public_params)
+def default_task_params_id(task_id: int, model_hash: Any) -> bytes:
+    """Default ``SketchConfig::params_id`` when the creator supplies none.
+
+    Since spec 44 (ADR 0055) the id is an opaque, non-zero task parameter-set
+    tag bound into commitments and ``RoundContext``. It is no longer derived
+    from RSA public parameters.
+    """
+    return hashlib.blake2b(
+        TASK_PARAMS_ID_DOMAIN
+        + int(task_id).to_bytes(8, "big")
+        + bytes(_normalize_hash32(model_hash)),
+        digest_size=32,
+    ).digest()
 
 
 def _round_phase_value(value: Any) -> str:
@@ -6182,7 +6037,7 @@ def _encode_vector_meta(meta: dict[str, Any] | None) -> dict[str, Any] | None:
 def _encode_dp_policy(policy: Any) -> dict[str, Any] | None:
     """Encode the optional M7 committed DP policy (spec 16).
 
-    Accepts a ``flchain_fl.vss_prover.DpPolicy`` or a plain dict; ``None``
+    Accepts a ``flchain_fl.dp.DpPolicy`` or a plain dict; ``None``
     keeps the legacy attestation semantics."""
     if policy is None:
         return None
@@ -6222,71 +6077,6 @@ def _encode_transcript_meta(
         "transcript_root": list(_hash32_bytes(meta["transcript_root"])),
         "num_leaves": num_leaves,
         "scale_log2": int(meta["scale_log2"]),
-    }
-
-
-def _runtime_square_proof(square_proof: Any) -> dict[str, Any]:
-    return {
-        "root_commitment": _blob(_mapping_get(square_proof, "root_commitment")),
-        "t_root": _blob(_mapping_get(square_proof, "t_root")),
-        "t_consistency": _blob(_mapping_get(square_proof, "t_consistency")),
-        "z_w": _blob(_mapping_get(square_proof, "z_w")),
-        "z_r": _blob(_mapping_get(square_proof, "z_r")),
-    }
-
-
-def _runtime_auxiliary_commitment(auxiliary_commitment: Any) -> dict[str, Any]:
-    return {
-        "value": _blob(_mapping_get(auxiliary_commitment, "value")),
-        "invert_blinding": bool(_mapping_get(auxiliary_commitment, "invert_blinding")),
-        "square_proof": _runtime_square_proof(
-            _mapping_get(auxiliary_commitment, "square_proof")
-        ),
-    }
-
-
-def _runtime_range_proof(range_proof: Any, quantized_norm: int) -> dict[str, Any]:
-    if hasattr(range_proof, "commitment_t"):
-        raise TypeError(
-            "The pure-Python VSS prover is not compatible with the on-chain FL-PoW pallet"
-        )
-
-    claimed_value = _int_value(_mapping_get(range_proof, "claimed_value"))
-    if claimed_value != quantized_norm:
-        raise ValueError("range proof claimed_value does not match quantized norm")
-
-    lower = [
-        _runtime_auxiliary_commitment(entry)
-        for entry in _mapping_get(range_proof, "lower")
-    ]
-    upper = [
-        _runtime_auxiliary_commitment(entry)
-        for entry in _mapping_get(range_proof, "upper")
-    ]
-    if len(lower) != 4 or len(upper) != 4:
-        raise ValueError(
-            "on-chain range proof requires exactly 4 lower and 4 upper commitments"
-        )
-
-    return {
-        "claimed_value": claimed_value,
-        "lower": lower,
-        "upper": upper,
-    }
-
-
-def _runtime_mod_proof(mod_proof: Any, quantized_norm: int) -> dict[str, Any]:
-    claimed_value = _int_value(_mapping_get(mod_proof, "claimed_value"))
-    if claimed_value != quantized_norm:
-        raise ValueError("mod proof claimed_value does not match quantized norm")
-
-    return {
-        "claimed_value": claimed_value,
-        "shard_prime": int(_mapping_get(mod_proof, "shard_prime")),
-        "shard_residue": int(_mapping_get(mod_proof, "shard_residue")),
-        "commitment_t": _blob(_mapping_get(mod_proof, "commitment_t")),
-        "response_zk": _blob(_mapping_get(mod_proof, "response_zk")),
-        "response_zr": _blob(_mapping_get(mod_proof, "response_zr")),
     }
 
 

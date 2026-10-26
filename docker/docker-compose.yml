@@ -75,7 +75,6 @@ x-worker-env: &worker-env
   CHAIN_ALLOW_DEV_KEYS: ${CHAIN_ALLOW_DEV_KEYS:-0}
   FLCHAIN_ALLOW_INSECURE_GRPC: ${FLCHAIN_ALLOW_INSECURE_GRPC:-0}
   TASK_ID: ${TASK_ID:-0}
-  USE_RUST_VSS: ${USE_RUST_VSS:-1}
   AGGREGATOR_URL: ${AGGREGATOR_URL:-aggregator:8080}
   WORKER_ID: ${WORKER_ID:-worker-0}
   WORKER_MODEL: ${WORKER_MODEL:-demo-v2}
@@ -333,6 +332,7 @@ services:
       # selective-omission challenge it exists for.
       CHAIN_RPC_URL: ${CHAIN_RPC_URL:-ws://node:9944}
       AGGREGATOR_SHARDS: ${AGGREGATOR_SHARDS:-0}
+      AGGREGATOR_NUM_SHARDS: ${AGGREGATOR_NUM_SHARDS:-4}
       AGGREGATOR_RECEIPT_CONTEXT: ${AGGREGATOR_RECEIPT_CONTEXT:-1}
       # S6b enforced exclusion. OFF by default for development (production
       # forces it on and fail-closed; see docker-compose.aggregator-production.yml

@@ -172,7 +172,7 @@ chain reaches a quiescent state before a runtime swap. See
 The public-testnet Root key is a **single sudo key** today (bootstrap). Before
 mainnet it MUST migrate to a **multisig behind a timelock**:
 
-- Routine parameter changes (`set_round_interval`, `set_public_params`, task
+- Routine parameter changes (`set_round_interval`, `set_audit_execution_policy`, task
   admin) → multisig with a short (e.g. 24 h) timelock so the community can react.
 - **Emergency pause is the deliberate fast path**: `set_paused` should be
   reachable via a lower-threshold / zero-timelock emergency track (a dedicated
@@ -204,8 +204,10 @@ permission (or via the GitHub UI). Do not attempt to bypass the denial.
   protocol 6, and `main` moved on before a tag was cut. Its `CHANGELOG.md`
   section is kept as history. No tag will be created for it.
 - `v0.5.0` — **prepared, not published** (as of 2026-10-25). It is the
-  release for the runtime spec 43 / FL protocol 8 freeze line (PoTT v4,
-  ADR 0052). The checkout's defaults name `v0.5.0`. Until the tag exists,
+  release for the runtime spec 44 / FL protocol 9 freeze line (VSS removed,
+  ADR 0055; PoTT v4 from ADR 0052 unchanged). Spec 44 changes the commitment
+  layout with no migration, so a spec-43 chain must be reset
+  (`docs/COMPAT.md`). The checkout's defaults name `v0.5.0`. Until the tag exists,
   prebuilt setup fails fast and the documented deployment path is the source
   build (`docs/DEPLOYMENT.md`, "Building from source"). The `flchain-fl`
   package version is part of the runtime fingerprint

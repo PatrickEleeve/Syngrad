@@ -25,95 +25,12 @@ from scripts.check_audit_reveal_s3 import (
     cloudformation_template_findings,
     writer_cloudformation_template_findings,
 )
-from scripts.deploy_task import validate_production_ceremony
 from scripts.validate_deployment_env import (
     CALIBRATED_MODEL_FAMILIES,
     audit_reveal_store_findings,
     calibrated_profile_findings,
     threshold_unmask_state_findings,
 )
-from scripts.verify_rsa_ceremony import (
-    _canonical_transcript_hash,
-    _params_id,
-    validate_transcript,
-)
-
-
-def _ceremony_record() -> dict:
-    public_params = {
-        "rsa_modulus": hex((1 << 2048) - 159),
-        "generator_g": "0x05",
-        "generator_h": "0x07",
-        "lift_prime": 7919,
-        "crt_primes": [7927, 7933, 7937, 7949],
-        "threshold": 3,
-        "randomness_bound_l": 2,
-    }
-    record = {
-        "schema": "flchain-ceremony-transcript-v1",
-        "version": 1,
-        "generation_method": "boneh-franklin-mpc",
-        "participants": ["operator-a", "operator-b"],
-        "attestations": ["a" * 64, "b" * 64],
-        "modulus_bits": 2048,
-        "public_params": public_params,
-    }
-    transcript_hash = _canonical_transcript_hash(record)
-    record["transcript_hash"] = transcript_hash
-    record["params_id"] = _params_id(transcript_hash, public_params)
-    return record
-
-
-def test_rsa_ceremony_transcript_validates(tmp_path):
-    transcript = tmp_path / "ceremony.json"
-    transcript.write_text(json.dumps(_ceremony_record()), encoding="utf-8")
-
-    result = validate_transcript(transcript)
-
-    assert result.ceremony_type == "boneh-franklin-mpc"
-    assert result.participants == 2
-    assert len(result.params_id) == 64
-
-
-def test_rsa_ceremony_rejects_single_party(tmp_path):
-    record = _ceremony_record()
-    record["generation_method"] = "single-party-rust-osrng"
-    record["participants"] = ["operator-a"]
-    record["attestations"] = []
-    record["transcript_hash"] = _canonical_transcript_hash(record)
-    transcript = tmp_path / "ceremony.json"
-    transcript.write_text(json.dumps(record), encoding="utf-8")
-
-    try:
-        validate_transcript(transcript)
-    except ValueError as exc:
-        assert "single-party" in str(exc)
-    else:
-        raise AssertionError("single-party ceremony should be rejected")
-
-
-def test_production_deploy_requires_and_validates_referenced_m7_transcript(tmp_path):
-    record = _ceremony_record()
-    transcript = tmp_path / "ceremony.json"
-    transcript.write_text(json.dumps(record), encoding="utf-8")
-    params_file = tmp_path / "params.json"
-    params_file.write_text("{}", encoding="utf-8")
-    ceremony = {
-        "transcript_hash": record["transcript_hash"],
-        "params_id": record["params_id"],
-        "transcript_path": transcript.name,
-    }
-
-    validate_production_ceremony(str(params_file), ceremony)
-
-    bad = dict(ceremony)
-    bad["params_id"] = "00" * 32
-    try:
-        validate_production_ceremony(str(params_file), bad)
-    except ValueError as exc:
-        assert "params_id" in str(exc)
-    else:
-        raise AssertionError("mismatched ceremony id should be rejected")
 
 
 def test_compose_defaults_are_secure_by_default():
@@ -228,7 +145,7 @@ def test_production_data_plane_overlays_split_private_key_from_worker():
     )
     assert "TLS_CERT_PATH: /run/flchain-secrets/aggregator.crt" in aggregator
     assert "TLS_KEY_PATH: /run/flchain-secrets/aggregator.key" in aggregator
-    assert "FLCHAIN_PARAMS_FILE: /run/flchain-secrets/public-params.json" in aggregator
+    assert "FLCHAIN_PARAMS_FILE" not in aggregator
     assert "FLCHAIN_UNMASK_RELAY_STATE_FILE:?" in aggregator
     assert "FLCHAIN_AGGREGATOR_ROUND_STATE_FILE:?" in aggregator
     assert "AGGREGATOR_SIGNER_URI:?" in aggregator
@@ -505,7 +422,6 @@ def _write_matching_chain_spec(path: Path, env: dict[str, str]) -> None:
         json.dumps(
             {
                 "flPow": {
-                    "allowInsecureDemoParams": False,
                     "dpBudgetLimitMilli": 100_000,
                     "requireTranscript": True,
                     "requirePayloadRoot": True,
@@ -742,8 +658,6 @@ def test_deployment_cli_rejects_huge_runtime_number_without_traceback(tmp_path):
 
 
 def test_deployment_cli_enforces_calibrated_profile_in_production(tmp_path):
-    transcript = tmp_path / "ceremony.json"
-    transcript.write_text(json.dumps(_ceremony_record()), encoding="utf-8")
     aggregator_ca = tmp_path / "aggregator-ca.crt"
     aggregator_ca.write_text("test CA", encoding="utf-8")
     chain_spec = tmp_path / "chain-raw.json"
@@ -766,8 +680,6 @@ def test_deployment_cli_enforces_calibrated_profile_in_production(tmp_path):
         "AGGREGATOR_URL": "aggregator:8080",
         "VERIFIER_DA_URL": "https://replica.example/flchain-da",
         "FLCHAIN_AGGREGATOR_CA_CERT_HOST_PATH": str(aggregator_ca),
-        "USE_RUST_VSS": "1",
-        "RSA_SETUP_TRANSCRIPT_PATH": str(transcript),
         "FLCHAIN_DP_STATE_FILE": "/var/lib/flchain/dp-accountant.json",
         "FLCHAIN_VRF_SEED_FILE": "/var/lib/flchain/vrf-seed.bin",
         "FLCHAIN_THRESHOLD_UNMASK": "1",
@@ -864,8 +776,6 @@ def test_deployment_cli_enforces_calibrated_profile_in_production(tmp_path):
 
 
 def test_production_env_rejects_missing_cors_spec_and_dev_multiworker(tmp_path):
-    transcript = tmp_path / "ceremony.json"
-    transcript.write_text(json.dumps(_ceremony_record()), encoding="utf-8")
     env_file = tmp_path / "production.env"
     env_file.write_text(
         "\n".join(
@@ -877,8 +787,6 @@ def test_production_env_rejects_missing_cors_spec_and_dev_multiworker(tmp_path):
                 "OPERATOR_RESOLVE_AUDITS=1",
                 "CHAIN_ALLOW_DEV_KEYS=0",
                 "FLCHAIN_ALLOW_INSECURE_GRPC=0",
-                "USE_RUST_VSS=1",
-                f"RSA_SETUP_TRANSCRIPT_PATH={transcript}",
                 "FLCHAIN_DP_STATE_FILE=/var/lib/flchain/dp-accountant.json",
                 "FLCHAIN_VRF_SEED_FILE=/var/lib/flchain/vrf-seed.bin",
                 "FLCHAIN_DP_AUDIT_REVEAL_DIR=/var/lib/flchain-audit/reveals",
@@ -1041,7 +949,7 @@ def test_deployment_mode_typo_and_cli_override_cannot_bypass_env_mode(tmp_path):
     assert "must not contradict FLCHAIN_DEPLOYMENT_MODE" in local_override.stderr
 
 
-def test_production_gate_accepts_verifier_without_worker_or_ceremony(tmp_path):
+def test_production_gate_accepts_verifier_without_worker_role(tmp_path):
     chain_spec = tmp_path / "chain-raw.json"
     node_key = tmp_path / "node.key"
     node_key.write_text("node key", encoding="utf-8")
@@ -1104,7 +1012,6 @@ def test_validation_rejects_insecure_production_combo(tmp_path):
                 "CHAIN_SIGNER_URI=//Alice",
                 "VERIFIER_SIGNER_URI=//Bob",
                 "FLCHAIN_AGGREGATOR_BIND_HOST=0.0.0.0",
-                "USE_RUST_VSS=1",
             ]
         ),
         encoding="utf-8",
@@ -1164,44 +1071,7 @@ def test_aggregator_startup_preflight_blocks_insecure_production():
     )
 
 
-def test_missing_rsa_transcript_is_a_clean_finding_not_a_crash(tmp_path):
-    # A nonexistent RSA_SETUP_TRANSCRIPT_PATH must produce a normal validation
-    # failure (exit 1 + finding), not an uncaught FileNotFoundError traceback.
-    env_file = tmp_path / "prod.env"
-    env_file.write_text(
-        "\n".join(
-            [
-                "FLCHAIN_DEPLOYMENT_MODE=production",
-                "FLCHAIN_CHAIN_SPEC=prod",
-                "CHAIN_SIGNER_URI=private-signer",
-                "CHAIN_SUDO_URI=private-sudo",
-                "USE_RUST_VSS=1",
-                "RSA_SETUP_TRANSCRIPT_PATH=/does/not/exist.json",
-            ]
-        ),
-        encoding="utf-8",
-    )
-
-    result = subprocess.run(
-        [
-            sys.executable,
-            "scripts/validate_deployment_env.py",
-            "--mode",
-            "production",
-            str(env_file),
-        ],
-        cwd=str(ROOT),
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-
-    assert result.returncode == 1
-    assert "Traceback" not in result.stderr
-    assert "transcript could not be validated" in result.stderr
-
-
-def test_production_env_requires_rust_vss_and_ceremony(tmp_path):
+def test_production_env_names_retired_vss_settings(tmp_path):
     env_file = tmp_path / "prod.env"
     env_file.write_text(
         "\n".join(
@@ -1212,7 +1082,8 @@ def test_production_env_requires_rust_vss_and_ceremony(tmp_path):
                 "FLCHAIN_RPC_CORS=https://example.invalid",
                 "CHAIN_SIGNER_URI=private-signer",
                 "CHAIN_SUDO_URI=private-sudo",
-                "USE_RUST_VSS=0",
+                "USE_RUST_VSS=1",
+                "RSA_SETUP_TRANSCRIPT_PATH=/run/ceremony.json",
             ]
         ),
         encoding="utf-8",
@@ -1233,8 +1104,9 @@ def test_production_env_requires_rust_vss_and_ceremony(tmp_path):
     )
 
     assert result.returncode == 1
-    assert "USE_RUST_VSS=1" in result.stderr
-    assert "RSA_SETUP_TRANSCRIPT_PATH" in result.stderr
+    # Protocol 9 (ADR 0055) removed VSS: a stale env file is named, not obeyed.
+    assert "USE_RUST_VSS was retired" in result.stderr
+    assert "RSA_SETUP_TRANSCRIPT_PATH was retired" in result.stderr
     assert "FLCHAIN_DP_STATE_FILE" in result.stderr
     assert "FLCHAIN_VRF_SEED_FILE" in result.stderr
     assert "FLCHAIN_AUDIT_REVEAL_STORE=s3" in result.stderr

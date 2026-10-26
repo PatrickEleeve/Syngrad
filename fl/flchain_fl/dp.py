@@ -9,6 +9,8 @@ import tempfile
 from dataclasses import dataclass
 from numbers import Real
 
+from .config import DP_POLICY_QUANT_SCALE
+
 # Width of the genuine random DP noise seed committed on-chain.
 DP_SEED_BYTES = 32
 
@@ -36,6 +38,189 @@ def _nonnegative_integer(value: int, name: str) -> int:
     if value < 0:
         raise ValueError(f"{name} must be a non-negative integer")
     return value
+
+
+# --- DP policy attestation --------------------------------------------------
+#
+# These helpers lived in ``vss_prover.py`` until spec 44 removed VSS
+# (ADR 0055). They have nothing to do with VSS: the chain charges the
+# declared sigma against the on-chain DP budget, and the probabilistic audit
+# checks a revealed (seed, sigma, policy) against the committed attestation.
+
+
+# Fixed-point scale used to quantize the DP noise multiplier (sigma) into the
+# integer ``dp_sigma_quantized`` field that is committed on-chain. Must match
+# the on-chain minimum-sigma floor (pallet_fl_pow::Config::MinDpSigmaQuantized).
+DP_SIGMA_QUANT_SCALE = DP_POLICY_QUANT_SCALE
+
+# Fixed-point scale for the per-sample clipping bound committed in the M7
+# DP policy (``DpPolicyData::clip_norm_quantized`` on-chain).
+DP_CLIP_QUANT_SCALE = DP_POLICY_QUANT_SCALE
+
+#: Accountant identifier for the RDP moments accountant
+#: (``flchain_fl_pow::DP_ACCOUNTANT_ID_RDP`` on-chain).
+DP_ACCOUNTANT_ID_RDP = 1
+
+
+def quantize_dp_sigma(dp_sigma: float) -> int:
+    """Quantize the DP noise multiplier to the fixed-point integer scale used
+    on-chain."""
+    value = _positive_finite(dp_sigma, "dp_sigma")
+    scaled = value * DP_SIGMA_QUANT_SCALE
+    if not math.isfinite(scaled):
+        raise ValueError("dp_sigma is outside the on-chain u64 range")
+    # The chain's charge decreases as sigma increases. Rounding down ensures
+    # the billed public value is never larger (and therefore never cheaper)
+    # than the multiplier used locally.
+    quantized = math.floor(scaled)
+    if quantized <= 0 or quantized > (1 << 64) - 1:
+        raise ValueError("dp_sigma is outside the on-chain u64 range")
+    return quantized
+
+
+def quantize_dp_clip_norm(clip_norm: float) -> int:
+    """Quantize the per-sample clipping bound to the on-chain fixed-point
+    scale."""
+    value = _positive_finite(clip_norm, "clip_norm")
+    scaled = value * DP_CLIP_QUANT_SCALE
+    if not math.isfinite(scaled):
+        raise ValueError("clip_norm is outside the on-chain u64 range")
+    quantized = round(scaled)
+    if quantized <= 0 or quantized > (1 << 64) - 1:
+        raise ValueError("clip_norm is outside the on-chain u64 range")
+    return quantized
+
+
+@dataclass(slots=True, frozen=True)
+class DpPolicy:
+    """Full DP policy bound into the M7 noise attestation preimage.
+
+    Mirror of the on-chain ``flchain_fl_pow::DpPolicyData``. All fields are
+    committed, so an auditor can detect a reveal that differs from the on-chain
+    declaration. The commitment alone does **not** prove that local training
+    executed DP-SGD or actually used the declared policy.
+    """
+
+    #: Poisson subsampling rate q in milli-units (``ceil(q * 1000)``).
+    sample_rate_milli: int
+    #: Per-sample clipping bound C at :data:`DP_CLIP_QUANT_SCALE`.
+    clip_norm_quantized: int
+    #: Accountant type id (:data:`DP_ACCOUNTANT_ID_RDP`).
+    accountant_id: int = DP_ACCOUNTANT_ID_RDP
+
+    def __post_init__(self) -> None:
+        for name, value in (
+            ("sample_rate_milli", self.sample_rate_milli),
+            ("clip_norm_quantized", self.clip_norm_quantized),
+            ("accountant_id", self.accountant_id),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(f"{name} must be an integer")
+        if not 1 <= self.sample_rate_milli <= 1_000:
+            raise ValueError("sample_rate_milli must be in [1, 1000]")
+        if not 1 <= self.clip_norm_quantized <= (1 << 64) - 1:
+            raise ValueError("clip_norm_quantized must be a positive u64")
+        if self.accountant_id != DP_ACCOUNTANT_ID_RDP:
+            raise ValueError(f"accountant_id must be {DP_ACCOUNTANT_ID_RDP} (RDP)")
+
+    @classmethod
+    def from_floats(
+        cls,
+        *,
+        sample_rate: float,
+        clip_norm: float,
+        accountant_id: int = DP_ACCOUNTANT_ID_RDP,
+    ) -> "DpPolicy":
+        if isinstance(sample_rate, bool) or not isinstance(sample_rate, Real):
+            raise ValueError("sample_rate must be a finite value in (0, 1]")
+        rate = float(sample_rate)
+        if not math.isfinite(rate) or not 0.0 < rate <= 1.0:
+            raise ValueError("sample_rate must be a finite value in (0, 1]")
+        # A policy commitment must never advertise a LOWER sampling rate than
+        # the accountant charged. Ceiling is conservative at the wire's
+        # milli-unit precision; every valid positive q remains encodable.
+        sample_rate_milli = math.ceil(rate * 1_000)
+        return cls(
+            sample_rate_milli=sample_rate_milli,
+            clip_norm_quantized=quantize_dp_clip_norm(clip_norm),
+            accountant_id=accountant_id,
+        )
+
+    def as_dict(self) -> dict[str, int]:
+        return {
+            "sample_rate_milli": int(self.sample_rate_milli),
+            "clip_norm_quantized": int(self.clip_norm_quantized),
+            "accountant_id": int(self.accountant_id),
+        }
+
+
+def _dp_noise_commitment(
+    dp_noise_seed: bytes, dp_sigma: float, dp_policy: DpPolicy | None = None
+) -> str:
+    """Bind the (public) quantized sigma — and, with an M7 policy, the FULL
+    DP policy — into the DP noise attestation.
+
+    Byte-level preimage spec (SHA-256; documented in docs/PRIVACY.md):
+
+    Legacy (``dp_policy is None``)::
+
+        H( seed ‖ sigma_quantized(8B BE) ‖ ascii("%.6f" % sigma) )
+
+    Policy-bound (M7)::
+
+        H( seed ‖ sigma_quantized(8B BE) ‖ ascii("%.6f" % sigma)
+             ‖ sample_rate_milli(4B BE) ‖ clip_norm_quantized(8B BE)
+             ‖ accountant_id(1B) )
+
+    Including the fields in the preimage ties later disclosure to the on-chain
+    declaration. It does not authenticate how the worker actually trained;
+    that requires independent re-execution or a future training proof.
+    """
+    if len(dp_noise_seed) != DP_SEED_BYTES:
+        raise ValueError(f"dp_noise_seed must be exactly {DP_SEED_BYTES} bytes")
+    sigma_quantized = quantize_dp_sigma(dp_sigma)
+    hasher = hashlib.sha256()
+    hasher.update(dp_noise_seed)
+    hasher.update(sigma_quantized.to_bytes(8, "big"))
+    # Retain the legacy float-precision component for backwards continuity.
+    hasher.update(f"{dp_sigma:.6f}".encode())
+    if dp_policy is not None:
+        hasher.update(int(dp_policy.sample_rate_milli).to_bytes(4, "big"))
+        hasher.update(int(dp_policy.clip_norm_quantized).to_bytes(8, "big"))
+        hasher.update(int(dp_policy.accountant_id).to_bytes(1, "big"))
+    return hasher.hexdigest()
+
+
+def verify_dp_noise_commitment(
+    *,
+    dp_noise_seed: bytes,
+    dp_sigma: float,
+    dp_noise_commitment: str | bytes,
+    dp_policy: DpPolicy | None = None,
+) -> bool:
+    """Recompute the DP noise attestation from a revealed ``(seed, sigma[,
+    policy])`` and compare it to the on-chain commitment.
+
+    Used by the probabilistic audit path to verify disclosure consistency. A
+    worker that reveals a different sigma, seed, or policy fails this check;
+    the check does not prove which values were used during private training.
+    ``dp_policy=None`` verifies a legacy pre-M7 attestation.
+
+    ``flchain_fl.dp_audit.audit_dp_attestation`` also exposes an optional
+    scalar-consistency helper. That comparison is sound only if an independent
+    source supplies the same full-round statistic; current sampled PoTT does
+    not do so.
+    """
+    try:
+        expected = _dp_noise_commitment(dp_noise_seed, dp_sigma, dp_policy)
+    except (OverflowError, TypeError, ValueError):
+        return False
+    actual = (
+        dp_noise_commitment.hex()
+        if isinstance(dp_noise_commitment, (bytes, bytearray))
+        else str(dp_noise_commitment)
+    )
+    return expected == actual.lower()
 
 
 def derive_dp_noise_seed(
@@ -272,8 +457,8 @@ def attach_dp_to_model(
     """Wrap a PyTorch ``model``/``optimizer``/``data_loader`` with Opacus DP-SGD.
 
     This is the real per-sample-clipping DP-SGD training path (distinct from the
-    scalar-norm attestation in :class:`DifferentialPrivacy`, which is what the
-    VSS layer commits to). Opacus is imported lazily so this module stays free of
+    scalar-norm attestation in :class:`DifferentialPrivacy`, whose policy the
+    commitment attests). Opacus is imported lazily so this module stays free of
     a hard torch/opacus dependency for the lightweight code paths.
 
     Returns ``(model, optimizer, data_loader, privacy_engine)``. Use

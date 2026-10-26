@@ -4,7 +4,7 @@ import pytest
 
 from flchain_fl.dp import DP_SEED_BYTES, DifferentialPrivacy, reproduce_privatized_norm
 from flchain_fl.dp_audit import audit_dp_attestation
-from flchain_fl.vss_prover import _dp_noise_commitment, quantize_dp_sigma
+from flchain_fl.dp import _dp_noise_commitment, quantize_dp_sigma
 
 
 def _attest(sigma: float, gradient_norm: float, max_grad_norm: float):

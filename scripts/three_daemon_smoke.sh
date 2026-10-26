@@ -57,7 +57,7 @@ PRIVATE_STATE_DIR="$RUN_DIR/private-state"
 # still run on one CI host, which proves reachability rather than operator
 # independence.
 NUM_SHARDS="${SMOKE_NUM_SHARDS:-1}"
-VSS_THRESHOLD="${SMOKE_VSS_THRESHOLD:-1}"
+SHARD_THRESHOLD="${SMOKE_SHARD_THRESHOLD:-1}"
 WORKERS="${SMOKE_WORKERS:-3}"
 WORKER_SIGNERS=("//Charlie" "//Dave" "//Eve" "//Ferdie" "//One" "//Two")
 if (( WORKERS < 1 || WORKERS > ${#WORKER_SIGNERS[@]} )); then
@@ -114,17 +114,10 @@ if [[ "${1:-}" == "down" ]]; then
   exit 0
 fi
 
-# 1. ONE set of VSS public params shared by the chain task AND the
-#    aggregator — deploying with ad-hoc demo params while the aggregator
-#    serves its own defaults yields a params_id mismatch that the worker
-#    (correctly) refuses.
-PARAMS_FILE="$RUN_DIR/params-${NUM_SHARDS}-${VSS_THRESHOLD}.json"
-if [[ ! -f "$PARAMS_FILE" ]]; then
-  "$PYTHON_BIN" "$ROOT_DIR/scripts/gen_params.py" \
-    --insecure-demo --num-shards "$NUM_SHARDS" --threshold "$VSS_THRESHOLD" \
-    --out "$PARAMS_FILE"
-fi
-export FLCHAIN_PARAMS_FILE="$PARAMS_FILE"  # picked up by the aggregator
+# 1. The chain task and the aggregator must agree on the shard count. Since
+#    FL protocol 9 (ADR 0055) there are no VSS public params to share; the
+#    aggregator reads the count from AGGREGATOR_NUM_SHARDS.
+export AGGREGATOR_NUM_SHARDS="$NUM_SHARDS"
 
 # 2. Node + aggregator via the existing harness. Drop any global-model
 #    state file left by a previous run (AGGREGATOR_STATE_FILE default):
@@ -149,7 +142,7 @@ if [[ "${SMOKE_SHARD_RANGES:-0}" == "1" ]]; then
 fi
 # The aggregator signs M4 submission receipts with the bonded aggregator
 # key when CHAIN_SIGNER_URI is set (inherited through local_testnet.sh's
-# env passthrough — same mechanism as FLCHAIN_PARAMS_FILE). Always on in
+# env passthrough — same mechanism as AGGREGATOR_NUM_SHARDS). Always on in
 # the smoke: it mirrors the production compose posture, and every variant's
 # protocol-6 receipt verification depends on it.
 export CHAIN_SIGNER_URI=//Bob
@@ -182,7 +175,8 @@ bash "$ROOT_DIR/scripts/local_testnet.sh" up
 # policy then (correctly) refuses to train at all.
 env CHAIN_ALLOW_DEV_KEYS=1 CHAIN_SIGNER_URI=//Alice CHAIN_SUDO_URI=//Alice \
   "$PYTHON_BIN" "$ROOT_DIR/scripts/deploy_task.py" \
-  --rpc "$WS_URL" --task-id "$TASK_ID" --params-file "$PARAMS_FILE" \
+  --rpc "$WS_URL" --task-id "$TASK_ID" \
+  --num-shards "$NUM_SHARDS" --threshold "$SHARD_THRESHOLD" \
   --model "$SMOKE_MODEL" --min-steps 8
 
 # 4. Bond the aggregator (leader identity) + tight round cadence.
@@ -380,7 +374,7 @@ for ((i = 1; i <= WORKERS; i++)); do
     CHAIN_BACKEND=substrate CHAIN_RPC_URL="$WS_URL" \
     CHAIN_SIGNER_URI="${WORKER_SIGNERS[$((i - 1))]}" \
     CHAIN_SUDO_URI= CHAIN_ALLOW_DEV_KEYS=1 \
-    CHAIN_AUTO_SEAL=0 TASK_ID="$TASK_ID" USE_RUST_VSS=1 \
+    CHAIN_AUTO_SEAL=0 TASK_ID="$TASK_ID" \
     AGGREGATOR_URL="$AGGREGATOR_URL" WORKER_ID="smoke-worker-$i" \
     LOCAL_STEPS=8 DP_TARGET_EPSILON=1000 MAX_GRADIENT_NORM=0.0008 \
     FLCHAIN_SHARD_RANGES="${FLCHAIN_SHARD_RANGES:-0}" \

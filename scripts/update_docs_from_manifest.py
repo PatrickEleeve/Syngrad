@@ -46,8 +46,8 @@ def table(manifest: dict) -> str:
         f"`{bool(manifest['unattested_finalize_allowed_in_production'])}` |\n"
         "| Per-shard aggregation rounds | "
         f"`{bool(manifest['per_shard_rounds'])}` |\n"
-        "| Production insecure demo RSA params | "
-        f"`{bool(manifest['insecure_demo_params_allowed_in_production'])}` |\n"
+        "| VSS in commitments | "
+        f"`{bool(manifest['vss_in_commitment'])}` |\n"
         "| Production unpriced tasks | "
         f"`{bool(manifest['unpriced_tasks_allowed_in_production'])}` |\n"
     )

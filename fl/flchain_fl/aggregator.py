@@ -18,17 +18,11 @@ try:
 except ImportError:  # pragma: no cover - normal Python job skips wheel-only paths
     _rust_privacy = None
 
-from ._encoding import (
-    bytes_to_int as _bytes_to_int,
-)
 from .config import normalize_deployment_mode
 from .aggregator_round_state import (
     AggregatorRoundStateError,
     AggregatorRoundStateStore,
     DurableRound,
-)
-from ._encoding import (
-    int_to_bytes as _int_to_bytes,
 )
 from ._encoding import (
     model_hash_bytes as _model_hash_bytes,
@@ -62,13 +56,6 @@ from .threshold_unmask_relay_state import (
     ThresholdUnmaskRelayStateStore,
 )
 from .vector_agg import aggregate_masked_vectors
-from .vss_prover import (
-    CommitmentBundle,
-    ModProof,
-    ProofContext,
-    PublicParams,
-    RangeProof,
-)
 
 try:
     import grpc
@@ -152,6 +139,10 @@ MAX_TRAIN_STEPS = 1_000_000
 MAX_QUANTIZED_NORM = 2**128 - 1
 MAX_MODEL_HASH_LEN = 256
 MAX_MODEL_CID_LEN = 512
+#: Shard count served when none is configured (`AGGREGATOR_NUM_SHARDS`).
+DEFAULT_NUM_SHARDS = 4
+#: Upper bound matching the u16 on-chain shard index.
+MAX_NUM_SHARDS = 2**16 - 1
 MAX_VECTOR_LENGTH = int(os.getenv("AGGREGATOR_MAX_VECTOR_LENGTH", str(2**32 - 1)))
 DEFAULT_MAX_GRPC_MESSAGE_BYTES = int(
     os.getenv("AGGREGATOR_MAX_GRPC_MESSAGE_BYTES", str(4 * 1024 * 1024))
@@ -660,7 +651,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
 
     def __init__(
         self,
-        public_params: PublicParams | None = None,
+        num_shards: int = DEFAULT_NUM_SHARDS,
         min_steps: int = 50,
         *,
         secure_aggregator: SecureAggregator | None = None,
@@ -683,13 +674,9 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         chain_reader: Any | None = None,
         require_payload_commitment: bool | None = None,
     ) -> None:
-        self.public_params = public_params or PublicParams.demo((59, 61, 67, 71))
-        # Fail at construction for every call path, not only the CLI path
-        # that loaded a params JSON file: the proof verifier below mirrors the
-        # on-chain verifier and assumes structurally valid public parameters.
-        self.public_params.validate(
-            allow_insecure_demo=self.public_params.is_demo()
-        )
+        #: Shard count of the served task. Until spec 44 this came from the
+        #: CRT primes in the VSS parameter file (ADR 0055).
+        self.num_shards = _validate_uint_range(num_shards, "num_shards", 1, MAX_NUM_SHARDS)
         #: Path the accumulated V2 global model is persisted to after every
         #: fold (AGGREGATOR_STATE_FILE). Without it a restarted aggregator
         #: silently resets rounds_aggregated to 0 and loses the tracked
@@ -2148,10 +2135,10 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         declared_shard: int | None = None
         if request.HasField("chain_shard_index"):
             declared_shard = int(request.chain_shard_index)
-            if declared_shard >= max(1, len(self.public_params.crt_primes)):
+            if declared_shard >= self.num_shards:
                 context.abort(
                     grpc.StatusCode.INVALID_ARGUMENT,
-                    "chain_shard_index is out of range for the parameter group",
+                    "chain_shard_index is out of range for the task shard count",
                 )
 
         with self._lock:
@@ -2212,7 +2199,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 shard_index=shard.shard_index if shard is not None else (
                     declared_shard
                     if declared_shard is not None
-                    else assignment_index % max(1, len(self.public_params.crt_primes))
+                    else assignment_index % self.num_shards
                 ),
                 worker_id=request.worker_id,
                 start_layer=shard.start_layer if shard is not None else 0,
@@ -2221,16 +2208,6 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 min_steps=self.min_steps,
             ),
             peer_worker_ids=peer_ids,
-            public_params=flchain_pb2.PublicParams(
-                rsa_modulus=_int_to_bytes(self.public_params.rsa_modulus),
-                generator_g=_int_to_bytes(self.public_params.generator_g),
-                generator_h=_int_to_bytes(self.public_params.generator_h),
-                crt_primes=list(self.public_params.crt_primes),
-                threshold=self.public_params.threshold,
-                p_min=_int_to_bytes(self.public_params.p_min),
-                randomness_bound_l=self.public_params.randomness_bound_l,
-                lift_prime=self.public_params.lift_prime,
-            ),
         )
 
     def Heartbeat(self, request, context):  # noqa: N802
@@ -2433,7 +2410,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                         )
                     context.abort(grpc.StatusCode.ALREADY_EXISTS, "worker already submitted for this round")
 
-        verified, reason = _verify_proto_commitment(request.commitment, self.public_params)
+        verified, reason = _validate_proto_commitment(request.commitment)
         if not verified:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, reason)
 
@@ -3451,7 +3428,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             # until every configured shard has such a boundary also prevents
             # a temporarily idle sibling from being silently omitted from an
             # otherwise irreversible aggregate.
-            expected_shards = set(range(len(self.public_params.crt_primes)))
+            expected_shards = set(range(self.num_shards))
             if set(cohorts) != expected_shards:
                 return
         else:
@@ -4983,7 +4960,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         # cross-group mask pollution can no longer happen (groups never
         # masked against each other), and any residual inconsistency is
         # caught by the sketch audit above.
-        num_shards = max(1, len(self.public_params.crt_primes))
+        num_shards = self.num_shards
         if self._shard_partitioned():
             declared_full = int(os.getenv("AGGREGATOR_FULL_VECTOR_LENGTH", "0"))
             tracked_length = declared_full or vector_length * num_shards
@@ -7785,7 +7762,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
     def _shard_for_assignment(self, assignment_index: int) -> ModelShard | None:
         return shard_for_index(
             self._model_layers,
-            len(self.public_params.crt_primes),
+            self.num_shards,
             assignment_index,
             model_cid=self._model_cid,
         )
@@ -7794,7 +7771,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         shard = self._shard_for_assignment(assignment_index)
         if shard is not None:
             return int(shard.shard_index)
-        return assignment_index % max(1, len(self.public_params.crt_primes))
+        return assignment_index % self.num_shards
 
     def _expected_shard_for(self, worker_record) -> int:
         """The shard this worker's submissions must carry: its registration-
@@ -7813,7 +7790,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         with several shard windows aggregatable at all."""
         return (
             os.getenv("FLCHAIN_SHARD_RANGES", "0") == "1"
-            and len(self.public_params.crt_primes) > 1
+            and self.num_shards > 1
         )
 
     def _group_peers_locked(self, workers: dict, worker_id: str) -> list[str]:
@@ -7841,7 +7818,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         every submission; either way the chain's verify_commitment remains the
         binding check for shard membership.
         """
-        num_shards = max(1, len(self.public_params.crt_primes))
+        num_shards = self.num_shards
         if os.getenv("FLCHAIN_TRUST_WORKER_SHARD", "0") == "1":
             return 0 <= int(claimed) < num_shards
         return int(claimed) == self._expected_shard_for(worker_record)
@@ -8128,7 +8105,7 @@ class AggregatorGrpcServer:
         host: str = "127.0.0.1",
         port: int = 8080,
         *,
-        public_params: PublicParams | None = None,
+        num_shards: int = DEFAULT_NUM_SHARDS,
         min_steps: int = 50,
         max_workers: int = 8,
         tls_cert_path: str | None = None,
@@ -8174,7 +8151,7 @@ class AggregatorGrpcServer:
             )
 
         self._service = AggregatorWorkerService(
-            public_params=public_params,
+            num_shards=num_shards,
             min_steps=min_steps,
             secure_aggregator=SecureAggregator(
                 checkpoint_store=checkpoint_store,
@@ -8480,10 +8457,6 @@ def _validate_int_range(
     return parsed
 
 
-def _allow_legacy_vss() -> bool:
-    return os.getenv("FLCHAIN_ALLOW_LEGACY_VSS", "0") == "1"
-
-
 def _allow_insecure_unmask() -> bool:
     return os.getenv("FLCHAIN_ALLOW_INSECURE_UNMASK", "0") == "1"
 
@@ -8518,8 +8491,6 @@ _PRODUCTION_FORBIDDEN_OPT_INS = (
     "FLCHAIN_ALLOW_SIMPLE_AGG",
     "FLCHAIN_ALLOW_UNAUTHENTICATED_GRPC",
     "FLCHAIN_ALLOW_EXTERNAL_PROOF_WORKER",
-    "FLCHAIN_ALLOW_LEGACY_VSS",
-    "FLCHAIN_ALLOW_PYTHON_VSS_FALLBACK",
 )
 
 
@@ -8874,62 +8845,13 @@ def _dropout_recovery_mask(
     )
 
 
-def _biguint_bytes(value: int) -> bytes:
-    return _int_to_bytes(value)
+def _validate_proto_commitment(commitment) -> tuple[bool, str]:
+    """Structural checks on a worker's gRPC commitment.
 
-
-def _empty_proof_context_transcript_parts() -> tuple[bytes, ...]:
-    # Mirrors Rust ProofContext::empty().transcript_bytes(): the domain tag
-    # followed by zero-valued task_id (u64), epoch (u32), shard_index (u16),
-    # an empty worker id, and a 32-byte zero model hash.
-    return (
-        b"flchain-proof-context-v1",
-        (0).to_bytes(8, "big"),
-        (0).to_bytes(4, "big"),
-        (0).to_bytes(2, "big"),
-        b"",
-        bytes(32),
-    )
-
-
-def _hash_biguint_parts(
-    domain: bytes,
-    values: list[int],
-    extra: list[bytes] | None = None,
-    proof_context: ProofContext | None = None,
-) -> int:
-    # Must reproduce the Rust Fiat-Shamir transcript exactly
-    # (challenge_from_biguints_with_context + hash_to_biguint): every part is
-    # absorbed with an 8-byte big-endian length prefix, and the proof-context
-    # transcript is always included (an absent context uses the empty-context
-    # encoding, matching ProofContext::empty() on the Rust side).
-    hasher = hashlib.sha256()
-
-    def absorb(part: bytes) -> None:
-        hasher.update(len(part).to_bytes(8, "big"))
-        hasher.update(part)
-
-    absorb(domain)
-    context_parts = (
-        proof_context.transcript_parts()
-        if proof_context is not None
-        else _empty_proof_context_transcript_parts()
-    )
-    for raw in context_parts:
-        absorb(raw)
-    for value in values:
-        absorb(_biguint_bytes(value))
-    for raw in extra or []:
-        absorb(raw)
-    return int.from_bytes(hasher.digest(), "big")
-
-
-
-def _is_valid_group_element(value: int, modulus: int) -> bool:
-    """Mirror privacy/src/commitment/rsa_group.rs::is_valid_group_element."""
-    return 0 < value < modulus and math.gcd(value, modulus) == 1
-
-def _verify_proto_commitment(commitment, params: PublicParams) -> tuple[bool, str]:
+    Since spec 44 (ADR 0055) the commitment carries no VSS proofs, so there is
+    nothing cryptographic to verify here; the chain's ``verify_commitment``
+    stays the binding check.
+    """
     if int(commitment.verification_profile) == int(
         flchain_pb2.VERIFICATION_PROFILE_V2_SKETCH
     ):
@@ -8954,248 +8876,12 @@ def _verify_proto_commitment(commitment, params: PublicParams) -> tuple[bool, st
         ):
             return False, "V2 commitment vector metadata is incomplete"
     if not commitment.proof_worker:
-        return False, "proof_worker is required for context-bound VSS verification"
+        return False, "proof_worker is required"
     try:
-        proof_context = ProofContext(
-            task_id=int(commitment.task_id),
-            epoch=int(commitment.epoch),
-            shard_index=int(commitment.shard_index),
-            worker=bytes(commitment.proof_worker),
-            model_hash=_model_hash_bytes(commitment.model_hash),
-        )
+        _model_hash_bytes(commitment.model_hash)
     except ValueError as exc:
         return False, str(exc)
-
-    range_kind = commitment.range_proof.WhichOneof("proof")
-    if range_kind == "legacy":
-        if not _allow_legacy_vss():
-            return False, "legacy VSS proofs are disabled"
-        bundle = CommitmentBundle(
-            quantized_norm=int(commitment.gradient_norm_quantized),
-            commitment=_bytes_to_int(commitment.gradient_commitment.value),
-            randomness=0,
-            range_proof=RangeProof(
-                claimed_value=int(commitment.range_proof.legacy.claimed_value),
-                commitment_t=_bytes_to_int(commitment.range_proof.legacy.commitment_t),
-                response_z=_bytes_to_int(commitment.range_proof.legacy.response_z),
-            ),
-            public_mod_proof=ModProof(
-                claimed_value=int(commitment.public_mod_proof.claimed_value),
-                shard_prime=int(commitment.public_mod_proof.shard_prime),
-                shard_residue=int(commitment.public_mod_proof.shard_residue),
-                commitment_t=_bytes_to_int(commitment.public_mod_proof.commitment_t),
-                response_zk=_bytes_to_int(commitment.public_mod_proof.response_zk),
-                response_zr=_bytes_to_int(commitment.public_mod_proof.response_zr),
-            ),
-            mod_proof=ModProof(
-                claimed_value=int(commitment.mod_proof.claimed_value),
-                shard_prime=int(commitment.mod_proof.shard_prime),
-                shard_residue=int(commitment.mod_proof.shard_residue),
-                commitment_t=_bytes_to_int(commitment.mod_proof.commitment_t),
-                response_zk=_bytes_to_int(commitment.mod_proof.response_zk),
-                response_zr=_bytes_to_int(commitment.mod_proof.response_zr),
-            ),
-            dp_noise_commitment=bytes(commitment.dp_noise_commitment).hex(),
-            shard_index=int(commitment.shard_index),
-            proof_context=proof_context,
-        )
-        return bundle.verify(params), "legacy VSS proof verification failed"
-
-    if range_kind != "boudot":
-        return False, "range proof payload is missing"
-
-    claimed_value = int(commitment.gradient_norm_quantized)
-    if int(commitment.range_proof.boudot.claimed_value) != claimed_value:
-        return False, "range proof claimed_value mismatch"
-    if int(commitment.public_mod_proof.claimed_value) != claimed_value:
-        return False, "public mod proof claimed_value mismatch"
-    if int(commitment.mod_proof.claimed_value) != claimed_value:
-        return False, "mod proof claimed_value mismatch"
-
-    commitment_value = _bytes_to_int(commitment.gradient_commitment.value)
-    if not _verify_boudot_range_proof(
-        params,
-        commitment_value,
-        commitment.range_proof.boudot,
-        proof_context,
-    ):
-        return False, "Boudot range proof verification failed"
-    if (
-        int(commitment.public_mod_proof.shard_prime) != int(params.lift_prime)
-        or int(commitment.public_mod_proof.shard_residue) != claimed_value
-    ):
-        return False, "public mod proof metadata mismatch"
-    if not _verify_boudot_mod_proof(
-        params,
-        commitment_value,
-        commitment.public_mod_proof,
-        proof_context,
-    ):
-        return False, "public mod proof verification failed"
-    if not _verify_boudot_mod_proof(
-        params,
-        commitment_value,
-        commitment.mod_proof,
-        proof_context,
-    ):
-        return False, "Boudot mod proof verification failed"
     return True, ""
-
-
-def _verify_boudot_range_proof(
-    params: PublicParams,
-    commitment_value: int,
-    proof,
-    proof_context: ProofContext,
-) -> bool:
-    if len(proof.lower) != 4 or len(proof.upper) != 4:
-        return False
-    claimed_value = int(proof.claimed_value)
-    modulus = params.rsa_modulus
-    if claimed_value >= params.p_min:
-        return False
-    if not _is_valid_group_element(commitment_value, modulus):
-        return False
-    if not all(_verify_square_proof(params, aux, proof_context, claimed_value) for aux in proof.lower):
-        return False
-    if not all(_verify_square_proof(params, aux, proof_context, claimed_value) for aux in proof.upper):
-        return False
-
-    lower_product = 1
-    for aux in proof.lower:
-        if bool(aux.invert_blinding):
-            return False
-        lower_product = (lower_product * _bytes_to_int(aux.value)) % modulus
-    if lower_product != commitment_value % modulus:
-        return False
-
-    upper_product = 1
-    for aux in proof.upper:
-        if not bool(aux.invert_blinding):
-            return False
-        upper_product = (upper_product * _bytes_to_int(aux.value)) % modulus
-
-    try:
-        commitment_inverse = pow(commitment_value, -1, modulus)
-    except ValueError:
-        return False
-    upper_target = (
-        pow(params.generator_g, params.p_min - 1, modulus) * commitment_inverse
-    ) % modulus
-    return upper_product == upper_target
-
-
-def _verify_square_proof(
-    params: PublicParams,
-    auxiliary_commitment,
-    proof_context: ProofContext,
-    claimed_value: int,
-) -> bool:
-    square_proof = auxiliary_commitment.square_proof
-    commitment_value = _bytes_to_int(auxiliary_commitment.value)
-    root_commitment = _bytes_to_int(square_proof.root_commitment)
-    t_root = _bytes_to_int(square_proof.t_root)
-    t_consistency = _bytes_to_int(square_proof.t_consistency)
-    z_w = _bytes_to_int(square_proof.z_w)
-    z_r = _bytes_to_int(square_proof.z_r)
-    modulus = params.rsa_modulus
-    for value in (commitment_value, root_commitment, t_root, t_consistency):
-        if not _is_valid_group_element(value, modulus):
-            return False
-    h_base = (
-        pow(params.generator_h, -1, modulus)
-        if bool(auxiliary_commitment.invert_blinding)
-        else params.generator_h
-    )
-
-    challenge = _hash_biguint_parts(
-        b"flchain-square-v1",
-        [
-            params.rsa_modulus,
-            params.generator_g,
-            params.generator_h,
-            claimed_value,
-            commitment_value,
-            root_commitment,
-            t_root,
-            t_consistency,
-        ],
-        proof_context=proof_context,
-    )
-
-    lhs_root = pow(params.generator_g, z_w, modulus)
-    rhs_root = (t_root * pow(root_commitment, challenge, modulus)) % modulus
-    if lhs_root != rhs_root:
-        return False
-
-    lhs_consistency = (
-        pow(root_commitment, z_w, modulus) * pow(h_base, z_r, modulus)
-    ) % modulus
-    rhs_consistency = (t_consistency * pow(commitment_value, challenge, modulus)) % modulus
-    return lhs_consistency == rhs_consistency
-
-
-def _verify_boudot_mod_proof(
-    params: PublicParams,
-    commitment_value: int,
-    proof,
-    proof_context: ProofContext,
-) -> bool:
-    shard_prime = int(proof.shard_prime)
-    shard_residue = int(proof.shard_residue)
-    claimed_value = int(proof.claimed_value)
-    modulus = params.rsa_modulus
-
-    # Mirror the structural checks the on-chain Rust verifier performs before
-    # evaluating the proof equations. Without these, the aggregator can accept
-    # a commitment that FlPow rejects, and a malicious worker can sink an
-    # honest leader later.
-    if shard_prime != int(params.lift_prime) and shard_prime not in tuple(
-        int(prime) for prime in params.crt_primes
-    ):
-        return False
-    if shard_residue >= shard_prime:
-        return False
-    if claimed_value >= int(params.lift_prime):
-        return False
-    if not _is_valid_group_element(commitment_value, modulus):
-        return False
-    commitment_t = _bytes_to_int(proof.commitment_t)
-    if not _is_valid_group_element(commitment_t, modulus):
-        return False
-
-    try:
-        inverse = pow(pow(params.generator_g, shard_residue, modulus), -1, modulus)
-    except ValueError:
-        return False
-
-    adjusted_commitment = (commitment_value * inverse) % modulus
-    response_zk = _bytes_to_int(proof.response_zk)
-    response_zr = _bytes_to_int(proof.response_zr)
-    g_tilde = pow(params.generator_g, shard_prime, params.rsa_modulus)
-    challenge = _hash_biguint_parts(
-        b"flchain-mod-v1",
-        [
-            params.rsa_modulus,
-            params.generator_g,
-            params.generator_h,
-            commitment_value,
-            claimed_value,
-            commitment_t,
-        ],
-        extra=[
-            shard_prime.to_bytes(8, "big"),
-            shard_residue.to_bytes(8, "big"),
-        ],
-        proof_context=proof_context,
-    )
-
-    lhs = (
-        pow(g_tilde, response_zk, params.rsa_modulus)
-        * pow(params.generator_h, response_zr, params.rsa_modulus)
-    ) % params.rsa_modulus
-    rhs = (commitment_t * pow(adjusted_commitment, challenge, params.rsa_modulus)) % params.rsa_modulus
-    return lhs == rhs
 
 
 def _build_checkpoint_store() -> Any | None:
@@ -9576,23 +9262,7 @@ def main() -> int:
     # insecure local-dev opt-ins or a plaintext public bind.
     _run_startup_preflight(host=host, has_tls=bool(tls_cert and tls_key))
 
-    # Public parameters: load from FLCHAIN_PARAMS_FILE so the aggregator serves
-    # the SAME group the chain task was deployed with (see scripts/gen_params.py
-    # and scripts/deploy_task.py --params-file). Without a file we fall back to
-    # the insecure demo group, which production mode rejects.
-    params_file = os.getenv("FLCHAIN_PARAMS_FILE")
-    deployment_mode = _deployment_mode()
-    public_params = None
-    if params_file:
-        from .vss_prover import load_public_params
-
-        public_params = load_public_params(params_file)
-        public_params.validate(allow_insecure_demo=public_params.is_demo())
-    if deployment_mode == "production" and (public_params is None or public_params.is_demo()):
-        raise RuntimeError(
-            "production aggregator requires FLCHAIN_PARAMS_FILE with non-demo "
-            "(>= 2048-bit) parameters; refusing to serve demo params"
-        )
+    num_shards = int(os.getenv("AGGREGATOR_NUM_SHARDS", str(DEFAULT_NUM_SHARDS)))
 
     checkpoint_store = _build_checkpoint_store()
     chain_reader = _build_aggregator_chain_reader()
@@ -9634,7 +9304,7 @@ def main() -> int:
         secure_agg_protocol=secure_agg_protocol,
         auth_token=auth_token,
         max_message_bytes=max_message_bytes,
-        public_params=public_params,
+        num_shards=num_shards,
         v2_round_deadline_seconds=v2_round_deadline_seconds,
         object_store=object_store,
         state_file=state_file,

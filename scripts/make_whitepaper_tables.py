@@ -12,8 +12,6 @@ files, so every published number traces back to a command anyone can re-run:
     python simulation/sim_convergence.py     --csv docs/whitepaper/data/sim_convergence.csv
     python simulation/sim_privacy_budget.py  --csv docs/whitepaper/data/sim_privacy_budget.csv
     python simulation/sim_secagg_overhead.py --csv docs/whitepaper/data/sim_secagg_overhead.csv
-    python scripts/benchmark.py --mode all       --params-file params.json --csv docs/whitepaper/data/benchmark.csv
-    python scripts/benchmark.py --mode breakdown --params-file params.json --csv docs/whitepaper/data/benchmark_breakdown.csv
 
     # 2. regenerate the tables
     python scripts/make_whitepaper_tables.py
@@ -182,72 +180,6 @@ Honest updates accepted & {accepted} \\\\
     _write("convergence.tex", body)
 
 
-def gen_proof_perf() -> None:
-    rows = _read_csv("benchmark.csv")
-    if not rows:
-        _placeholder("proof_perf.tex", "benchmark.csv")
-        return
-    wanted = {
-        "VSS Prove (commit + range_proof + mod_proof)": "VSS prove",
-        "VSS Verify (range_proof + mod_proof)": "VSS verify",
-    }
-    params_label = rows[0].get("params", "?")
-    lines = []
-    for r in rows:
-        label = wanted.get(r["name"])
-        if label:
-            lines.append(
-                f"{label} & {float(r['mean_ms']):.2f} & {float(r['median_ms']):.2f} \\\\"
-            )
-    if not lines:
-        _placeholder("proof_perf.tex", "benchmark.csv (VSS rows)")
-        return
-    rows_tex = "\n".join(lines)
-    demo_note = (
-        " \\textbf{WARNING: demo params --- not production-representative.}"
-        if params_label == "demo"
-        else ""
-    )
-    body = f"""\\begin{{table}}[htbp]
-\\centering
-\\caption{{VSS proof performance (\\emph{{measured}}, \\texttt{{scripts/benchmark.py}}, params={params_label}).{demo_note}}}
-\\label{{tab:proof-perf}}
-\\begin{{tabular}}{{@{{}}lrr@{{}}}}
-\\toprule
-\\textbf{{Operation}} & \\textbf{{Mean (ms)}} & \\textbf{{Median (ms)}} \\\\
-\\midrule
-{rows_tex}
-\\bottomrule
-\\end{{tabular}}
-\\end{{table}}"""
-    _write("proof_perf.tex", body)
-
-
-def gen_proof_breakdown() -> None:
-    rows = _read_csv("benchmark_breakdown.csv")
-    if not rows:
-        _placeholder("proof_breakdown.tex", "benchmark_breakdown.csv")
-        return
-    params_label = rows[0].get("params", "?")
-    lines = [
-        f"{r['name'].strip('  ├─└ ')} & {float(r['mean_ms']):.2f} \\\\" for r in rows
-    ]
-    rows_tex = "\n".join(lines)
-    body = f"""\\begin{{table}}[htbp]
-\\centering
-\\caption{{VSS proof component breakdown (\\emph{{measured}}, \\texttt{{scripts/benchmark.py --mode breakdown}}, params={params_label}).}}
-\\label{{tab:proof-breakdown}}
-\\begin{{tabular}}{{@{{}}lr@{{}}}}
-\\toprule
-\\textbf{{Component}} & \\textbf{{Mean (ms)}} \\\\
-\\midrule
-{rows_tex}
-\\bottomrule
-\\end{{tabular}}
-\\end{{table}}"""
-    _write("proof_breakdown.tex", body)
-
-
 def main() -> int:
     print(f"Reading data from {DATA_DIR}")
     print(f"Writing tables to {OUT_DIR}")
@@ -255,8 +187,6 @@ def main() -> int:
     gen_privacy_budget()
     gen_secagg()
     gen_convergence()
-    gen_proof_perf()
-    gen_proof_breakdown()
     print("Done.")
     return 0
 

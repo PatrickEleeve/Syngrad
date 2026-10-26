@@ -246,24 +246,40 @@ def extract_runtime() -> dict[str, Any]:
     }
 
 
-def extract_gradient_norm_contract() -> dict[str, Any]:
-    """Extract and guard the spec-39 trust boundary for norm telemetry."""
+def extract_commitment_contract() -> dict[str, Any]:
+    """Guard the spec-44 commitment boundary (ADR 0055): no VSS, no norm."""
 
     pallet = FL_POW_PATH.read_text(encoding="utf-8")
+    types = (FL_POW_PATH.parent / "types.rs").read_text(encoding="utf-8")
     verification = FL_POW_VERIFICATION_PATH.read_text(encoding="utf-8")
-    semantics = _regex_one(
-        r'pub const GRADIENT_NORM_SEMANTICS:\s*&str\s*=\s*"([^"]+)";',
+    vss_flag = _regex_one(
+        r"pub const VSS_IN_COMMITMENT:\s*bool\s*=\s*(true|false);",
         pallet,
         FL_POW_PATH,
     )
-    decisions = _regex_one(
-        r"pub const GRADIENT_NORM_SECURITY_DECISIONS:\s*bool\s*=\s*(true|false);",
-        pallet,
-        FL_POW_PATH,
+    if vss_flag != "false":
+        raise ValueError("runtime spec 44 carries no VSS in commitments (ADR 0055)")
+
+    struct_body = _regex_one(
+        r"(?s)pub struct GradientCommitmentData<[^>]*>\s*\{(.*?)\n\}",
+        types,
+        FL_POW_PATH.parent / "types.rs",
     )
-    if semantics != "untrusted-worker-telemetry" or decisions != "false":
+    retired_fields = [
+        name
+        for name in (
+            "gradient_commitment",
+            "range_proof",
+            "mod_proof",
+            "public_mod_proof",
+            "gradient_norm_quantized",
+        )
+        if re.search(rf"\bpub {name}\s*:", struct_body)
+    ]
+    if retired_fields:
         raise ValueError(
-            "runtime spec 39 requires untrusted, non-security norm telemetry"
+            "GradientCommitmentData must not carry retired VSS/norm fields "
+            "(ADR 0055): " + ", ".join(retired_fields)
         )
 
     verify_body = _rust_function_body(
@@ -275,35 +291,19 @@ def extract_gradient_norm_contract() -> dict[str, Any]:
         "NO_BASELINE_STD_SENTINEL",
         "MAX_WORKER_STD_QUANTIZED",
         "CohortState",
+        "verify_range_proof",
+        "verify_mod_proof",
+        "PublicParams",
     )
     used = [token for token in forbidden if token in verify_body]
     if used:
         raise ValueError(
-            "norm compatibility state must not drive commitment verification: "
+            "verify_commitment must not use norm or VSS state (ADR 0055): "
             + ", ".join(used)
         )
-    # Spec 40 (ADR 0047): the VSS NIZKs cost ~1.25 s of wasm32 execution at
-    # 2048 bits, more than the block budget, so verify_commitment must not
-    # run them. Reintroducing them needs a new ADR and a benchmarked weight.
-    onchain_nizk = [
-        token
-        for token in (
-            "verify_range_proof_with_context",
-            "verify_mod_proof_with_context",
-            "verify_range_proof(",
-            "verify_mod_proof(",
-        )
-        if token in verify_body
-    ]
-    if onchain_nizk:
-        raise ValueError(
-            "runtime spec 40 does not verify VSS NIZKs on chain (ADR 0047): "
-            + ", ".join(onchain_nizk)
-        )
     return {
-        "gradient_norm_semantics": semantics,
-        "gradient_norm_security_decisions": False,
-        "vss_nizk_onchain_verification": False,
+        "vss_in_commitment": False,
+        "gradient_norm_on_chain": False,
     }
 
 
@@ -869,9 +869,6 @@ def extract_production_flags() -> dict[str, Any]:
         "unattested_finalize_allowed_in_production": bool(
             aggregation.get("allowUnattestedFinalize", False)
         ),
-        "insecure_demo_params_allowed_in_production": bool(
-            fl_pow.get("allowInsecureDemoParams", False)
-        ),
         "unpriced_tasks_allowed_in_production": bool(
             task_registry.get("allowUnpricedTasks", False)
         ),
@@ -1279,7 +1276,7 @@ def build_manifest() -> dict[str, Any]:
         ),
     }
     manifest.update(extract_runtime())
-    manifest.update(extract_gradient_norm_contract())
+    manifest.update(extract_commitment_contract())
     manifest.update(extract_audit_contract())
     manifest.update(extract_reward_contract())
     manifest.update(extract_task_completion_contract())

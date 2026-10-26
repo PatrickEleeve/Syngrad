@@ -5,19 +5,17 @@ from __future__ import annotations
 import pytest
 
 from flchain_fl.dp import (
+    DP_ACCOUNTANT_ID_RDP,
     DPConfig,
     DP_SEED_BYTES,
     DifferentialPrivacy,
-    derive_dp_noise_seed,
-)
-from flchain_fl.dp_audit import audit_dp_attestation
-from flchain_fl.vss_prover import (
-    DP_ACCOUNTANT_ID_RDP,
     DpPolicy,
     _dp_noise_commitment,
+    derive_dp_noise_seed,
     quantize_dp_clip_norm,
     verify_dp_noise_commitment,
 )
+from flchain_fl.dp_audit import audit_dp_attestation
 
 SEED = bytes(range(32))
 POLICY = DpPolicy(sample_rate_milli=250, clip_norm_quantized=1_000_000, accountant_id=1)

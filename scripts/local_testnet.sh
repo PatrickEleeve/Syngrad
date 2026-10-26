@@ -439,7 +439,6 @@ start_worker() {
       CHAIN_ALLOW_DEV_KEYS=1 \
       CHAIN_AUTO_SEAL="${CHAIN_AUTO_SEAL:-0}" \
       TASK_ID=0 \
-      USE_RUST_VSS=1 \
       AGGREGATOR_URL="$AGGREGATOR_URL" \
       WORKER_ID="$worker_id" \
       LOCAL_STEPS=50 \
@@ -491,7 +490,6 @@ smoke_test() {
       CHAIN_ALLOW_DEV_KEYS=1 \
       CHAIN_AUTO_SEAL="${CHAIN_AUTO_SEAL:-0}" \
       TASK_ID=0 \
-      USE_RUST_VSS=1 \
       AGGREGATOR_URL="$AGGREGATOR_URL" \
       WORKER_ID=smoke-worker \
       LOCAL_STEPS=50 \

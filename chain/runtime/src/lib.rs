@@ -106,10 +106,18 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // 43: FL_PROTOCOL_VERSION 8 (PoTT v4 audit reveals, ADR 0052). Storage,
     // SCALE layouts and extrinsics are unchanged; the chain stores transcript
     // roots only, so the v4 state definition needs no on-chain twin.
-    spec_version: 43,
+    // 44: FL_PROTOCOL_VERSION 9 (ADR 0055). VSS removed from the production
+    // profile: `GradientCommitmentData` loses the integer commitment, range
+    // proof, both mod proofs and `gradient_norm_quantized`; FlPow call 0
+    // (`set_public_params`), `TaskPublicParams`, `AllowDemoParams`, the
+    // `allow_insecure_demo_params` genesis field and the `PublicParamsStored`
+    // event are gone. Error indices are unchanged. `VerifiedCommitments`
+    // changes SCALE layout with no migration: drain and reset (docs/COMPAT.md).
+    // The call change bumps `transaction_version` to 2.
+    spec_version: 44,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
-    transaction_version: 1,
+    transaction_version: 2,
     system_version: 1,
 };
 
@@ -153,7 +161,12 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
 /// lossless layout (ADR 0052). A v7 auditor would hash such a reveal under
 /// the v3 rules and FAIL an honest worker, so v7 and v8 peers must refuse
 /// each other. Aggregation evidence keeps its protocol-6 meaning.
-pub const FL_PROTOCOL_VERSION: u32 = 8;
+///
+/// v9: commitments no longer carry the VSS integer commitment, range proof,
+/// mod proofs or norm scalar, and tasks no longer have RSA public parameters
+/// (ADR 0055). The `submit_commitment` SCALE layout and the protobuf
+/// `GradientCommitment` change, so v8 and v9 peers must refuse each other.
+pub const FL_PROTOCOL_VERSION: u32 = 9;
 
 /// A one-block post-settlement boundary keeps reward settlement and maturity
 /// independently observable. Audit/challenge finality is enforced before
@@ -689,7 +702,6 @@ impl pallet_fl_pow::AuditCommitteeProvider<AccountId> for DposAuditCommittee {
 }
 
 impl pallet_fl_pow::Config for Runtime {
-    type MaxProofBytes = ConstU32<512>;
     type MaxVerifiedCommitmentsPerTask = ConstU32<64>;
     type MinTrainSteps = ConstU32<50>;
     type MaxTrainSteps = ConstU32<500>;
@@ -698,7 +710,7 @@ impl pallet_fl_pow::Config for Runtime {
     type AuditProbability = AuditProbability;
     type MaxNormDeviationMultiplier = MaxNormDeviationMultiplier;
     // Minimum DP sigma floor: sigma >= 0.1 at the worker's 1e6 fixed-point
-    // quantization scale (see fl/flchain_fl/vss_prover.py::DP_SIGMA_QUANT_SCALE).
+    // quantization scale (see fl/flchain_fl/dp.py::DP_SIGMA_QUANT_SCALE).
     type MinDpSigmaQuantized = ConstU64<100_000>;
     // Maximum DP sigma cap (sigma 5.0): closes the HIGH-3 billing loophole
     // where a self-reported absurd sigma (e.g. 80.0) makes the on-chain
@@ -715,7 +727,6 @@ impl pallet_fl_pow::Config for Runtime {
     type MaxVectorLen = ConstU32<2_000_000_000>;
     // The canonical runtime rejects the hardcoded small RSA demo group.
     // Tests and pallet mocks opt into demo params explicitly.
-    type AllowInsecureDemoParams = ConstBool<false>;
     type WeightInfo = pallet_fl_pow::weights::SubstrateWeight<Runtime>;
     // Resolve audits 5 blocks after submission, folding several block hashes.
     type AuditEntropyDelayBlocks = ConstU32<5>;
@@ -1060,8 +1071,6 @@ mod tests {
         AccountId, Aggregation, Balances, Dpos, FlPow, Rewards, Runtime, RuntimeOrigin, System,
         TaskRegistry, new_test_ext,
     };
-    use flchain_fl_pow::PublicParamsPayloadData;
-    use flchain_privacy::PublicParams;
     use flchain_rewards::SlashReason;
     use flchain_task_registry::{CreateTaskParams, SketchConfig, VerificationProfile};
     use frame_support::BoundedVec;
@@ -1076,55 +1085,17 @@ mod tests {
     /// verified commitments (an empty round would let a leader mint an
     /// arbitrary `checkpoint_cid`), so wiring tests must seed one the way
     /// the aggregation pallet's own tests register a legacy commitment.
-    /// The proofs are empty blobs: `shard_commitments` only reads
-    /// `(worker, shard, update_root, vector_len)` from this storage, and
-    /// legacy (non-V2.1) commitments never have their proofs re-verified at
-    /// propose time.
+    /// `shard_commitments` only reads `(worker, shard, update_root,
+    /// vector_len)` from this storage.
     fn seed_legacy_commitment(worker: AccountId) {
-        use flchain_fl_pow::{
-            AuxiliaryCommitmentPayloadData, BlobOf, GradientCommitmentData, GradientCommitmentOf,
-            IntegerCommitmentPayloadData, ModProofPayloadData, RangeProofPayloadData,
-            SquareProofPayloadData,
-        };
+        use flchain_fl_pow::{GradientCommitmentData, GradientCommitmentOf};
         use frame_support::traits::ConstU32;
 
-        let empty: BlobOf<Runtime> = Default::default();
-        let aux = || AuxiliaryCommitmentPayloadData {
-            value: empty.clone(),
-            invert_blinding: false,
-            square_proof: SquareProofPayloadData {
-                root_commitment: empty.clone(),
-                t_root: empty.clone(),
-                t_consistency: empty.clone(),
-                z_w: empty.clone(),
-                z_r: empty.clone(),
-            },
-        };
-        let range_proof = RangeProofPayloadData {
-            claimed_value: 0,
-            lower: [aux(), aux(), aux(), aux()],
-            upper: [aux(), aux(), aux(), aux()],
-        };
-        let mod_proof = ModProofPayloadData {
-            claimed_value: 0,
-            shard_prime: 0,
-            shard_residue: 0,
-            commitment_t: empty.clone(),
-            response_zk: empty.clone(),
-            response_zr: empty.clone(),
-        };
         let commitment: GradientCommitmentOf<Runtime> = GradientCommitmentData {
             worker,
             task_id: 0,
             shard_index: 0,
             epoch: 1,
-            gradient_commitment: IntegerCommitmentPayloadData {
-                value: empty.clone(),
-            },
-            range_proof,
-            public_mod_proof: mod_proof.clone(),
-            mod_proof,
-            gradient_norm_quantized: 0,
             num_samples: 1,
             num_steps: 50,
             dp_sigma_quantized: 0,
@@ -1485,7 +1456,6 @@ mod tests {
     fn runtime_wires_fl_pow_pallet() {
         new_test_ext().execute_with(|| {
             let alice = account(1);
-            let params = PublicParams::demo(1, 1);
             register_threshold_cohort(&alice);
             assert_ok!(TaskRegistry::create_task(
                 RuntimeOrigin::signed(alice.clone()),
@@ -1506,47 +1476,30 @@ mod tests {
                 10_000,
             ));
             assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
-            assert_noop!(
-                FlPow::set_public_params(
-                    RuntimeOrigin::root(),
-                    0,
-                    PublicParamsPayloadData {
-                        rsa_modulus: BoundedVec::try_from(params.rsa_modulus.to_bytes_be())
-                            .expect("bounded modulus"),
-                        generator_g: BoundedVec::try_from(params.generator_g.to_bytes_be())
-                            .expect("bounded g"),
-                        generator_h: BoundedVec::try_from(params.generator_h.to_bytes_be())
-                            .expect("bounded h"),
-                        lift_prime: params.lift_prime,
-                        threshold: params.threshold as u16,
-                        randomness_bound_l: params.randomness_bound_l,
-                        params_id: [7u8; 32],
-                    },
-                    [0u8; 32],
-                ),
-                flchain_fl_pow::Error::<super::Runtime>::InvalidPublicParams
-            );
+            // The task needs no RSA public parameters since spec 44
+            // (ADR 0055); FlPow storage is reachable through the runtime.
+            assert!(FlPow::verified_commitments(0).is_empty());
+            assert!(!FlPow::require_transcript());
         });
     }
 
     /// M7 / M8 CI assertion: a production-flavored genesis policy
-    /// (`allow_insecure_demo_params = false`, `allow_unattested_finalize =
-    /// false`, DP budget enabled) rejects demo parameters, rejects
-    /// production-width parameters without a valid ceremony-transcript
-    /// binding, accepts a correctly bound payload, and refuses the
-    /// unattested finalization bridge.
+    /// (`allow_unattested_finalize = false`, payload root required, DP budget
+    /// enabled) accepts a priced V2 task with no RSA public parameters and
+    /// refuses the unattested finalization bridge. The demo-parameter and
+    /// ceremony-binding checks this test used to pin went away with VSS in
+    /// spec 44 (ADR 0055).
     #[test]
     fn production_genesis_policy_enforces_m7_invariants() {
         use sp_runtime::BuildStorage;
 
         let mut genesis = super::RuntimeGenesisConfig::default();
         // Explicit production policy. NOTE: the runtime now defaults ALL of
-        // these to the STRICT values (MED-4: fl-pow demo params, the
-        // aggregation unattested bridge, and task-registry unpriced tasks are
-        // off unless genesis opts in), so the fields below pin what a
-        // production spec gets — check_prod_spec.py additionally requires the
-        // aggregation flag to be PRESENT and false. This test pins all three.
-        genesis.fl_pow.allow_insecure_demo_params = false;
+        // these to the STRICT values (MED-4: the aggregation unattested
+        // bridge and task-registry unpriced tasks are off unless genesis opts
+        // in), so the fields below pin what a production spec gets —
+        // check_prod_spec.py additionally requires the aggregation flag to be
+        // PRESENT and false.
         genesis.fl_pow.dp_budget_limit_milli = 100_000;
         genesis.fl_pow.require_payload_root = true;
         genesis.aggregation.allow_unattested_finalize = false;
@@ -1555,7 +1508,6 @@ mod tests {
 
         ext.execute_with(|| {
             System::set_block_number(1);
-            assert!(!FlPow::allow_insecure_demo_params());
             assert!(FlPow::require_payload_root());
             assert!(!Aggregation::allow_unattested_finalize());
             assert_eq!(FlPow::dp_budget_limit_milli(), 100_000);
@@ -1573,22 +1525,7 @@ mod tests {
                 3,
             ));
 
-            // Production-width (structure-valid, test-only) parameters and
-            // their ceremony binding for the V2 task's sketch config.
-            let wide = PublicParams::insecure_wide_for_tests(1, 1);
-            let transcript_hash = [0x5Au8; 32];
-            let bound_params_id = flchain_fl_pow::ceremony_params_id(
-                &transcript_hash,
-                &wide.rsa_modulus.to_bytes_be(),
-                &wide.generator_g.to_bytes_be(),
-                &wide.generator_h.to_bytes_be(),
-                &wide.crt_primes,
-                wide.lift_prime,
-                wide.threshold as u16,
-                wide.randomness_bound_l,
-            );
-            let mut sketch = v2_sketch_config();
-            sketch.params_id = bound_params_id;
+            let sketch = v2_sketch_config();
             assert_ok!(TaskRegistry::create_task(
                 RuntimeOrigin::signed(alice),
                 CreateTaskParams {
@@ -1599,7 +1536,7 @@ mod tests {
                     num_shards: 1,
                     model_hash: [1u8; 32],
                     min_train_steps: 50,
-                    crt_primes: BoundedVec::try_from(vec![wide.crt_primes[0]]).expect("crt primes"),
+                    crt_primes: BoundedVec::try_from(vec![65_537]).expect("crt primes"),
                     verification_profile: VerificationProfile::V2Sketch,
                     sketch_config: Some(sketch),
                     // MED-4: unpriced tasks (cost 0) are REJECTED under the
@@ -1611,64 +1548,7 @@ mod tests {
                 10_000,
             ));
 
-            let payload_for =
-                |params: &PublicParams, params_id: [u8; 32]| PublicParamsPayloadData {
-                    rsa_modulus: BoundedVec::try_from(params.rsa_modulus.to_bytes_be())
-                        .expect("bounded modulus"),
-                    generator_g: BoundedVec::try_from(params.generator_g.to_bytes_be())
-                        .expect("bounded g"),
-                    generator_h: BoundedVec::try_from(params.generator_h.to_bytes_be())
-                        .expect("bounded h"),
-                    lift_prime: params.lift_prime,
-                    threshold: params.threshold as u16,
-                    randomness_bound_l: params.randomness_bound_l,
-                    params_id,
-                };
-
-            // 1. Demo parameters: rejected outright.
-            let demo = PublicParams::demo(1, 1);
-            assert_noop!(
-                FlPow::set_public_params(
-                    RuntimeOrigin::root(),
-                    0,
-                    payload_for(&demo, bound_params_id),
-                    transcript_hash,
-                ),
-                flchain_fl_pow::Error::<super::Runtime>::InvalidPublicParams
-            );
-
-            // 2. Production-width parameters WITHOUT a transcript binding
-            //    (zero transcript hash): rejected.
-            assert_noop!(
-                FlPow::set_public_params(
-                    RuntimeOrigin::root(),
-                    0,
-                    payload_for(&wide, bound_params_id),
-                    [0u8; 32],
-                ),
-                flchain_fl_pow::Error::<super::Runtime>::CeremonyBindingInvalid
-            );
-
-            // 3. Wrong transcript hash for the committed params_id: rejected.
-            assert_noop!(
-                FlPow::set_public_params(
-                    RuntimeOrigin::root(),
-                    0,
-                    payload_for(&wide, bound_params_id),
-                    [0x5Bu8; 32],
-                ),
-                flchain_fl_pow::Error::<super::Runtime>::CeremonyBindingInvalid
-            );
-
-            // 4. Correct ceremony binding: accepted.
-            assert_ok!(FlPow::set_public_params(
-                RuntimeOrigin::root(),
-                0,
-                payload_for(&wide, bound_params_id),
-                transcript_hash,
-            ));
-
-            // 5. The unattested finalization bridge is disabled.
+            // The unattested finalization bridge is disabled.
             assert_noop!(
                 Aggregation::finalize_unattested(RuntimeOrigin::signed(account(2)), 0),
                 flchain_aggregation::Error::<super::Runtime>::UnattestedFinalizeDisabled

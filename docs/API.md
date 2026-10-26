@@ -8,8 +8,8 @@ FLChain stack.
 Defined in [worker.proto](../proto/worker.proto).
 
 - `Register(WorkerRegisterRequest) -> WorkerRegisterResponse`
-  Registers a worker for an epoch and returns shard assignment, peer worker IDs,
-  and the task's public VSS parameters.
+  Registers a worker for an epoch and returns shard assignment and peer worker
+  IDs. (Field 4, `public_params`, is reserved since FL protocol 9, ADR 0055.)
 - `Heartbeat(WorkerHeartbeat) -> HeartbeatAck`
   Allows the aggregator to observe training progress and update the minimum step
   target for the current epoch.
@@ -215,6 +215,9 @@ schema and domain, so the pinned digest rolls again to
 `cf3fec0e8913dc755755c56d81c1ce078d48e6f1df03942c05e8170a64ac87e0`.
 Runtime spec 43 binds `protocol_version=8` (PoTT v4, ADR 0052), rolling it to
 `c39f95e54f3103bbbb2325b20350911e38df4a81679a000645698bc696916f27`.
+Runtime spec 44 binds `protocol_version=9` (VSS removed, ADR 0055); the
+pinned digest rolls with it (`protocol/current-capabilities.json` holds the
+current value).
 
 The Python chain clients expose:
 
@@ -303,7 +306,7 @@ Defined in [task.proto](../proto/task.proto).
 - `python scripts/monitor.py --serve-metrics`
   Exposes a Prometheus scrape endpoint.
 - `python scripts/benchmark.py`
-  Runs focused benchmark scenarios for VSS, aggregation, and e2e flow.
+  Runs focused benchmark scenarios for quantization, aggregation, and e2e flow.
 
 ## Runtime / Node Notes
 

@@ -77,9 +77,9 @@ class _NeverTrain:
         raise AssertionError("recovery guard must run before training")
 
 
-class _BrokenProver:
-    def commit_and_prove(self, **_kwargs):
-        raise RuntimeError("proof backend unavailable")
+class _BrokenQuantizer:
+    def quantize_norm(self, _value):
+        raise RuntimeError("commitment encoding unavailable")
 
 
 def _material_only(reveal):
@@ -454,15 +454,15 @@ def test_exhausted_budget_fails_before_prepared_round_guard(monkeypatch, tmp_pat
     assert worker.audit_reveals == {}
 
 
-def test_proof_failure_does_not_prepare_or_charge_round(monkeypatch, tmp_path):
+def test_commitment_build_failure_does_not_prepare_or_charge_round(monkeypatch, tmp_path):
     monkeypatch.setenv("FLCHAIN_DP_STATE_FILE", str(tmp_path / "dp" / "state.json"))
     chain = InMemoryChainClient()
     config = FLConfig()
     config.privacy.dp_target_epsilon = 1_000.0
     worker, _state = _worker_with_state(monkeypatch, tmp_path, chain, config)
-    worker.prover = _BrokenProver()
+    worker.quantizer = _BrokenQuantizer()
 
-    with pytest.raises(RuntimeError, match="proof backend unavailable"):
+    with pytest.raises(RuntimeError, match="commitment encoding unavailable"):
         worker.process_round(
             gradient_norm=1.2,
             shard_index=0,

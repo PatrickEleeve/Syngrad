@@ -1,5 +1,3 @@
-import dataclasses
-import json
 from types import SimpleNamespace
 
 import pytest
@@ -11,7 +9,6 @@ from flchain_fl import (
     PrivacyConfig,
     TrainerConfig,
 )
-from flchain_fl.vss_prover import PublicParams
 from flchain_fl.worker import (
     PendingCommitmentRecoveryError,
     _allow_insecure_grpc_target,
@@ -20,11 +17,9 @@ from flchain_fl.worker import (
     _build_chain_client,
     _build_worker_audit_reveal_store,
     _env_flag,
-    _int_to_bytes,
     _is_dh_cohort_stale_error,
     _is_dh_rekey_rejection,
     _load_or_create_vrf_keypair,
-    _public_params_from_proto,
     _resolve_min_local_steps,
     _resolve_round_epoch,
     _sign_vrf,
@@ -32,20 +27,6 @@ from flchain_fl.worker import (
     _trainer_update_vector_length,
     _validate_v2_model_shape,
 )
-
-
-def _fake_params_proto(params: PublicParams) -> SimpleNamespace:
-    return SimpleNamespace(
-        rsa_modulus=_int_to_bytes(params.rsa_modulus),
-        generator_g=_int_to_bytes(params.generator_g),
-        generator_h=_int_to_bytes(params.generator_h),
-        lift_prime=params.lift_prime,
-        crt_primes=list(params.crt_primes),
-        threshold=params.threshold,
-        # p_min travels as big-endian bytes on the wire (overflows uint64).
-        p_min=_int_to_bytes(params.p_min),
-        randomness_bound_l=params.randomness_bound_l,
-    )
 
 
 def test_implicit_shard_resolution_rejects_multiple_assignments():
@@ -119,7 +100,7 @@ def test_authoritative_task_sketch_drives_worker_encoding_config():
     assert config.verification.max_l2_norm == 3.0
     assert config.verification.sketch_dim == 64
     assert config.verification.opened_coords_per_round == 128
-    assert config.verification.rsa_params_id == params_id.hex()
+    assert config.verification.params_id == params_id.hex()
 
     with pytest.raises(RuntimeError, match="params_id differs"):
         _apply_authoritative_sketch_config(
@@ -140,43 +121,6 @@ def test_authoritative_task_sketch_drives_worker_encoding_config():
 def test_authoritative_task_sketch_rejects_invalid_active_params_id(active_params_id):
     with pytest.raises(ValueError, match="public-parameter id"):
         _apply_authoritative_sketch_config(FLConfig(), active_params_id, {})
-
-
-def test_public_params_from_proto_validates_aggregator_params(monkeypatch):
-    demo = PublicParams.demo((59, 61, 67, 71), threshold=2)
-    proto = _fake_params_proto(demo)
-
-    # Local/dev: the small demo group is accepted.
-    monkeypatch.delenv("FLCHAIN_DEPLOYMENT_MODE", raising=False)
-    adopted = _public_params_from_proto(proto)
-    assert adopted.rsa_modulus == demo.rsa_modulus
-
-    # Production: a semi-honest aggregator cannot foist the insecure demo group
-    # on the worker — validation rejects it before any training round.
-    monkeypatch.setenv("FLCHAIN_DEPLOYMENT_MODE", "production")
-    with pytest.raises(ValueError):
-        _public_params_from_proto(proto)
-
-
-def test_public_params_from_proto_decodes_bytes_p_min_beyond_uint64():
-    demo = PublicParams.demo((59, 61, 67, 71), threshold=2)
-    proto = _fake_params_proto(demo)
-    big_p_min = 2**80 + 12345  # would overflow the old uint64 wire field
-    proto.p_min = _int_to_bytes(big_p_min)
-
-    adopted = _public_params_from_proto(proto)
-
-    assert adopted.p_min == big_p_min
-
-
-def test_public_params_from_proto_tolerates_legacy_int_p_min():
-    demo = PublicParams.demo((59, 61, 67, 71), threshold=2)
-    proto = _fake_params_proto(demo)
-    proto.p_min = demo.p_min  # older peers/tests pass a plain int
-
-    adopted = _public_params_from_proto(proto)
-
-    assert adopted.p_min == demo.p_min
 
 
 class _EpochChain:
@@ -556,7 +500,7 @@ def test_worker_submits_commitment():
     )
 
     assert result.submission_index == 0
-    assert result.bundle.verify(worker.params)
+    assert result.bundle.shard_index == 0
     submissions = client.list_commitments(1)
     assert len(submissions) == 1
     assert submissions[0]["worker_id"] == "worker-1"
@@ -596,15 +540,17 @@ def test_worker_builds_v2_vector_metadata_for_commitment():
     assert len(submissions[0]["params_id"]) == 32
 
 
-def test_worker_uses_ceremony_bound_task_params_id_for_v2_commitment():
+def test_worker_uses_task_params_id_for_v2_commitment():
     client = InMemoryChainClient()
     config = FLConfig()
     config.verification.profile = "v2_sketch"
     config.verification.sketch_dim = 64
     worker = FLWorker(config, client)
     ceremony_bound_id = bytes.fromhex("a5" * 32)
-    assert ceremony_bound_id != worker.params.params_id()
-    worker.update_public_params(worker.params, params_id=ceremony_bound_id)
+    assert ceremony_bound_id != worker.params_id
+    worker.set_params_id(ceremony_bound_id)
+    with pytest.raises(ValueError, match="non-zero"):
+        worker.set_params_id(b"\x00" * 32)
     quantized_values = [11, -22, 33, *([0] * 61)]
     salts = [bytes([index + 1]) * 16 for index in range(64)]
 
@@ -619,6 +565,18 @@ def test_worker_uses_ceremony_bound_task_params_id_for_v2_commitment():
     )
 
     assert client.list_commitments(1)[0]["params_id"] == ceremony_bound_id
+
+
+def test_worker_takes_shard_count_from_the_chain_task():
+    class SixShardChain(InMemoryChainClient):
+        def get_task_num_shards(self, task_id):
+            return 6
+
+    worker = FLWorker(FLConfig(), SixShardChain())
+
+    # The config default carries four legacy primes; the task has six shards.
+    assert len(FLConfig().privacy.crt_primes) == 4
+    assert worker.num_shards == 6
 
 
 def test_worker_trains_then_submits_commitment():
@@ -663,7 +621,7 @@ def test_worker_trains_then_submits_commitment():
     assert result.num_steps == 3
     assert result.num_samples > 0
     assert result.loss >= 0.0
-    assert result.bundle.verify(worker.params)
+    assert result.bundle.shard_index == 0
 
     submissions = client.list_commitments(1)
     assert len(submissions) == 1
@@ -1106,93 +1064,6 @@ def test_direct_malformed_v2_update_fails_before_dp_spend():
     assert worker.dp_accountant.steps == 0
     assert worker.audit_reveals == {}
     assert client.list_commitments(1) == []
-
-
-# === DP/VSS range-coherence preflight ====================================
-
-
-def test_dp_vss_preflight_warns_on_incoherent_config(capsys):
-    # Clip 10.0 at 32-bit quantization -> ceiling ~4.3e10 >= the default demo
-    # group's p_min (17,120,443). Dev mode constructs fine but emits the
-    # preflight event with the exact safe clip so the operator can size C
-    # before burning DP budget on doomed epochs.
-    config = FLConfig()
-    config.privacy.quantization_bits = 32
-    worker = FLWorker(config, InMemoryChainClient())
-
-    events = [
-        json.loads(line)
-        for line in capsys.readouterr().out.splitlines()
-        if line.startswith("{")
-    ]
-    incoherent = [e for e in events if e.get("event") == "dp_vss_range_incoherent"]
-    assert incoherent, "expected a dp_vss_range_incoherent preflight event"
-    detail = incoherent[0]
-    assert detail["quantizer_ceiling"] >= detail["p_min"]
-    p_min = worker.params.p_min
-    assert detail["max_safe_clip"] == pytest.approx((p_min - 1) / 2**32)
-
-
-def test_dp_vss_preflight_silent_on_coherent_clip(capsys):
-    config = FLConfig()
-    config.privacy.max_gradient_norm = 0.04  # 2621 < p_min 3599
-    FLWorker(config, InMemoryChainClient())
-
-    events = [
-        json.loads(line)
-        for line in capsys.readouterr().out.splitlines()
-        if line.startswith("{")
-    ]
-    assert not [e for e in events if e.get("event") == "dp_vss_range_incoherent"]
-
-
-def test_dp_vss_smoke_clip_is_coherent_with_current_smallest_demo_group(capsys):
-    config = FLConfig()
-    config.privacy.max_gradient_norm = 0.0008
-    worker = FLWorker(config, InMemoryChainClient())
-    capsys.readouterr()
-
-    worker.update_public_params(PublicParams.demo((59,), threshold=1))
-
-    events = [
-        json.loads(line)
-        for line in capsys.readouterr().out.splitlines()
-        if line.startswith("{")
-    ]
-    assert round(config.privacy.max_gradient_norm * 2**16) < worker.params.p_min
-    assert not [e for e in events if e.get("event") == "dp_vss_range_incoherent"]
-
-
-def test_dp_vss_preflight_refuses_production_start(monkeypatch, tmp_path):
-    monkeypatch.setenv("FLCHAIN_DEPLOYMENT_MODE", "production")
-    monkeypatch.setenv("FLCHAIN_DP_STATE_FILE", str(tmp_path / "dp.json"))
-    monkeypatch.setenv("FLCHAIN_VRF_SEED_FILE", str(tmp_path / "vrf-seed.bin"))
-    config = FLConfig()
-    config.privacy.quantization_bits = 32
-
-    # The coherence gate fires before the prover build, so the (also
-    # production-only) Rust-backend requirement is never reached.
-    with pytest.raises(RuntimeError, match="DP/VSS range incoherent"):
-        FLWorker(config, InMemoryChainClient())
-
-
-def test_dp_vss_preflight_reruns_on_params_update(capsys):
-    config = FLConfig()
-    config.privacy.max_gradient_norm = 0.04
-    worker = FLWorker(config, InMemoryChainClient())
-    capsys.readouterr()
-
-    # Adopting a group whose p_min is below the quantizer ceiling must
-    # re-trigger the preflight (params can arrive from the aggregator).
-    small = dataclasses.replace(PublicParams.demo((59, 61, 67, 71)), p_min=100)
-    worker.update_public_params(small)
-
-    events = [
-        json.loads(line)
-        for line in capsys.readouterr().out.splitlines()
-        if line.startswith("{")
-    ]
-    assert [e for e in events if e.get("event") == "dp_vss_range_incoherent"]
 
 
 # === Round-resume cache ===================================================

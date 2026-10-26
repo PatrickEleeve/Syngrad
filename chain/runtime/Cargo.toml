@@ -43,8 +43,6 @@ sp-transaction-pool.workspace = true
 sp-version.workspace = true
 
 [dev-dependencies]
-flchain-privacy = { path = "../../privacy" }
-num-bigint.workspace = true
 sha2 = { workspace = true, features = ["std"] }
 
 [build-dependencies]

@@ -1,4 +1,6 @@
+import dataclasses
 import hashlib
+from types import SimpleNamespace
 
 import pytest
 
@@ -10,7 +12,8 @@ from flchain_fl.aggregator import AggregatorGrpcServer
 from flchain_fl.payload_manifest import PAYLOAD_PROTOCOL_VERSION, build_payload_manifest
 from flchain_fl.secure_agg import PairwiseMaskingProtocol
 from flchain_fl.proto import flchain_pb2, worker_pb2
-from flchain_fl.vss_prover import ProofContext, PublicParams, VSSConfig, VSSProver
+from flchain_fl.gradient_quantizer import GradientQuantizer
+from flchain_fl.round_commitment import build_commitment_bundle
 from flchain_fl.worker import AggregatorClient
 from flchain_fl.aggregator import SecureAggregator
 from flchain_fl.sketch import (
@@ -19,6 +22,32 @@ from flchain_fl.sketch import (
     derive_signed_coordinates,
     encode_int_vector,
 )
+
+
+
+class _BundleBuilder:
+    """Stand-in for the VSSProver removed in protocol 9 (ADR 0055)."""
+
+    def commit_and_prove(
+        self,
+        *,
+        gradient_norm,
+        shard_index,
+        dp_noise_seed,
+        dp_sigma,
+        proof_context=None,
+        dp_policy=None,
+    ):
+        return build_commitment_bundle(
+            quantized_norm=GradientQuantizer(quantization_bits=16).quantize_norm(
+                gradient_norm
+            ),
+            shard_index=shard_index,
+            dp_noise_seed=dp_noise_seed,
+            dp_sigma=dp_sigma,
+            dp_policy=dp_policy,
+            proof_worker=b"" if proof_context is None else bytes(proof_context.worker),
+        )
 
 
 def _dp_seed(label: str) -> bytes:
@@ -32,7 +61,6 @@ def _dp_seed(label: str) -> bytes:
 
 @pytest.fixture(autouse=True)
 def allow_local_insecure_modes(monkeypatch):
-    monkeypatch.setenv("FLCHAIN_ALLOW_LEGACY_VSS", "1")
     monkeypatch.setenv("FLCHAIN_ALLOW_SIMPLE_AGG", "1")
 
 
@@ -55,8 +83,8 @@ def _proof_context(
     epoch: int,
     shard_index: int,
     model_hash: str = "demo-model",
-) -> ProofContext:
-    return ProofContext(
+) -> SimpleNamespace:
+    return SimpleNamespace(
         task_id=task_id,
         epoch=epoch,
         shard_index=shard_index,
@@ -149,8 +177,7 @@ def test_aggregator_grpc_server_accepts_worker_flow():
         heartbeat = client.heartbeat("worker-a", 3, current_step=5)
         assert heartbeat.continue_training is True
 
-        params = PublicParams.demo((59, 61, 67, 71))
-        prover = VSSProver(params=params, config=VSSConfig())
+        prover = _BundleBuilder()
         bundle = prover.commit_and_prove(
             gradient_norm=1.75,
             shard_index=0,
@@ -319,57 +346,6 @@ def test_aggregator_grpc_server_assigns_real_layer_ranges():
         server.stop(0)
 
 
-def test_aggregator_grpc_server_accepts_rust_vss_commitment():
-    pytest.importorskip("flchain_privacy")
-
-    server = AggregatorGrpcServer(port=0, min_steps=1, secure_agg_protocol="simple")
-    bound_port = server.start()
-    client = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="simple")
-
-    try:
-        registration = client.register_worker("worker-rust", 4)
-        params = PublicParams.demo((59, 61, 67, 71))
-        prover = VSSProver(
-            params=params,
-            config=VSSConfig(
-                quantization_bits=8,
-                crt_primes=(59, 61, 67, 71),
-                use_rust_backend=True,
-            ),
-        )
-        bundle = prover.commit_and_prove(
-            gradient_norm=1.75,
-            shard_index=0,
-            dp_noise_seed=_dp_seed("grpc-rust-seed"),
-            dp_sigma=0.8,
-            proof_context=_proof_context("worker-rust", 10, 4, 0),
-        )
-
-        response = client.submit_masked_gradient(
-            worker_id="worker-rust",
-            task_id=10,
-            epoch=4,
-            peer_worker_ids=list(registration.peer_worker_ids),
-            shard_index=0,
-            bundle=bundle,
-            num_samples=32,
-            num_steps=8,
-            model_hash="demo-model",
-        )
-        assert response.accepted is True
-        assert response.total_received == 1
-
-        stored = server.service.submissions_for(10, 4)
-        assert len(stored) == 1
-        assert stored[0]["commitment"].range_proof.WhichOneof("proof") == "boudot"
-        assert len(stored[0]["commitment"].range_proof.boudot.lower) == 4
-        assert len(stored[0]["commitment"].range_proof.boudot.upper) == 4
-        assert stored[0]["commitment"].mod_proof.response_zk
-    finally:
-        client.close()
-        server.stop(0)
-
-
 def test_aggregator_grpc_server_accepts_negative_masked_norm():
     server = AggregatorGrpcServer(port=0, min_steps=1, secure_agg_protocol="simple")
     bound_port = server.start()
@@ -379,8 +355,7 @@ def test_aggregator_grpc_server_accepts_negative_masked_norm():
         registration = client.register_worker("worker-a", 5)
         registration = client.register_worker("worker-z", 5)
 
-        params = PublicParams.demo((59, 61, 67, 71))
-        prover = VSSProver(params=params, config=VSSConfig())
+        prover = _BundleBuilder()
         shard_index = int(registration.assignment.shard_index)
         bundle = prover.commit_and_prove(
             gradient_norm=0.0,
@@ -427,8 +402,7 @@ def test_aggregator_grpc_server_rejects_invalid_commitment():
 
     try:
         registration = client.register_worker("worker-bad", 6)
-        params = PublicParams.demo((59, 61, 67, 71))
-        prover = VSSProver(params=params, config=VSSConfig())
+        prover = _BundleBuilder()
         bundle = prover.commit_and_prove(
             gradient_norm=1.25,
             shard_index=0,
@@ -436,51 +410,15 @@ def test_aggregator_grpc_server_rejects_invalid_commitment():
             dp_sigma=0.8,
             proof_context=_proof_context("worker-bad", 12, 6, 0),
         )
-        bundle.range_proof.response_z += 1
+        # Protocol 9 carries no proofs; a commitment without its worker
+        # identity binding is the structural fault the aggregator rejects.
+        bundle = dataclasses.replace(bundle, proof_worker=b"")
 
         with pytest.raises(grpc.RpcError) as exc_info:
             client.submit_masked_gradient(
                 worker_id="worker-bad",
                 task_id=12,
                 epoch=6,
-                peer_worker_ids=list(registration.peer_worker_ids),
-                shard_index=0,
-                bundle=bundle,
-                num_samples=32,
-                num_steps=10,
-                model_hash="demo-model",
-            )
-
-        assert exc_info.value.code() == grpc.StatusCode.INVALID_ARGUMENT
-    finally:
-        client.close()
-        server.stop(0)
-
-
-def test_aggregator_grpc_server_rejects_context_replay():
-    server = AggregatorGrpcServer(port=0, min_steps=1, secure_agg_protocol="simple")
-    bound_port = server.start()
-    client = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="simple")
-
-    try:
-        registration = client.register_worker("worker-replay", 10)
-        params = PublicParams.demo((59, 61, 67, 71))
-        prover = VSSProver(params=params, config=VSSConfig())
-        bundle = prover.commit_and_prove(
-            gradient_norm=1.25,
-            shard_index=0,
-            dp_noise_seed=_dp_seed("grpc-replay-seed"),
-            dp_sigma=0.8,
-            proof_context=_proof_context("worker-replay", 15, 10, 0),
-        )
-
-        registration = client.register_worker("worker-replay", 11)
-
-        with pytest.raises(grpc.RpcError) as exc_info:
-            client.submit_masked_gradient(
-                worker_id="worker-replay",
-                task_id=15,
-                epoch=11,
                 peer_worker_ids=list(registration.peer_worker_ids),
                 shard_index=0,
                 bundle=bundle,
@@ -502,8 +440,7 @@ def test_aggregator_grpc_server_rejects_proof_worker_mismatch():
 
     try:
         registration = client.register_worker("worker-proof", 10)
-        params = PublicParams.demo((59, 61, 67, 71))
-        prover = VSSProver(params=params, config=VSSConfig())
+        prover = _BundleBuilder()
         bundle = prover.commit_and_prove(
             gradient_norm=1.25,
             shard_index=0,
@@ -539,8 +476,7 @@ def test_aggregator_grpc_server_rejects_unassigned_shard():
     try:
         registration = client.register_worker("worker-shard", 10)
         assert registration.assignment.shard_index == 0
-        params = PublicParams.demo((59, 61, 67, 71))
-        prover = VSSProver(params=params, config=VSSConfig())
+        prover = _BundleBuilder()
         bundle = prover.commit_and_prove(
             gradient_norm=1.25,
             shard_index=1,
@@ -577,8 +513,7 @@ def test_aggregator_grpc_server_rejects_missing_dh_peer_key():
     try:
         registration_a = client_a.register_worker("worker-a", 10)
         client_b.register_worker("worker-b", 10)
-        params = PublicParams.demo((59, 61, 67, 71))
-        prover = VSSProver(params=params, config=VSSConfig())
+        prover = _BundleBuilder()
         bundle = prover.commit_and_prove(
             gradient_norm=1.25,
             shard_index=0,
@@ -619,8 +554,7 @@ def test_aggregator_grpc_server_dh_masked_submissions_aggregate_correctly():
         registration_a = client_a.register_worker("worker-a", 7)
         registration_b = client_b.register_worker("worker-b", 7)
 
-        params = PublicParams.demo((59, 61, 67, 71))
-        prover = VSSProver(params=params, config=VSSConfig())
+        prover = _BundleBuilder()
         bundle_a = prover.commit_and_prove(
             gradient_norm=1.25,
             shard_index=0,
@@ -688,8 +622,7 @@ def test_aggregator_grpc_server_recovers_dh_dropout_with_unmask_shares():
         registration_b = client_b.register_worker("worker-b", 18)
         client_c.register_worker("worker-c", 18)
 
-        params = PublicParams.demo((59, 61, 67, 71))
-        prover = VSSProver(params=params, config=VSSConfig())
+        prover = _BundleBuilder()
         bundle_a = prover.commit_and_prove(
             gradient_norm=1.25,
             shard_index=0,
@@ -824,8 +757,7 @@ def test_retrying_submit_does_not_duplicate_submission():
 
     try:
         registration = client.register_worker("worker-once", 9)
-        params = PublicParams.demo((59, 61, 67, 71))
-        prover = VSSProver(params=params, config=VSSConfig())
+        prover = _BundleBuilder()
         bundle = prover.commit_and_prove(
             gradient_norm=1.75,
             shard_index=0,

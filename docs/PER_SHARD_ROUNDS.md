@@ -1,5 +1,10 @@
 # Per-Shard Rounds — Design (M6 follow-up)
 
+> **Spec 44 / FL protocol 9 (ADR 0055):** VSS was removed from the production
+> profile. References below to VSS commitments, NIZKs, CRT-prime shard binding,
+> RSA setup or `rsa_params_id` describe spec 43 and earlier. `params_id` is now
+> an opaque task tag, and CRT primes only fix the shard count.
+
 Status: **all five phases landed** (phase 4 = chain pallet keyed rounds +
 epoch barrier, spec 21; phase 5 = shard DA layout + windowed checkpoints +
 cross-shard rewards aggregation, spec 22 — live-verified by the

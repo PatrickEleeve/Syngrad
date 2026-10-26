@@ -49,115 +49,6 @@ impl Default for VrfOutputData {
     }
 }
 
-#[derive(
-    Clone,
-    Eq,
-    PartialEq,
-    Encode,
-    Decode,
-    DecodeWithMemTracking,
-    MaxEncodedLen,
-    TypeInfo,
-    RuntimeDebug,
-)]
-pub struct IntegerCommitmentPayloadData<Bytes> {
-    pub value: Bytes,
-}
-
-#[derive(
-    Clone,
-    Eq,
-    PartialEq,
-    Encode,
-    Decode,
-    DecodeWithMemTracking,
-    MaxEncodedLen,
-    TypeInfo,
-    RuntimeDebug,
-)]
-pub struct SquareProofPayloadData<Bytes> {
-    pub root_commitment: Bytes,
-    pub t_root: Bytes,
-    pub t_consistency: Bytes,
-    pub z_w: Bytes,
-    pub z_r: Bytes,
-}
-
-#[derive(
-    Clone,
-    Eq,
-    PartialEq,
-    Encode,
-    Decode,
-    DecodeWithMemTracking,
-    MaxEncodedLen,
-    TypeInfo,
-    RuntimeDebug,
-)]
-pub struct AuxiliaryCommitmentPayloadData<Bytes> {
-    pub value: Bytes,
-    pub invert_blinding: bool,
-    pub square_proof: SquareProofPayloadData<Bytes>,
-}
-
-#[derive(
-    Clone,
-    Eq,
-    PartialEq,
-    Encode,
-    Decode,
-    DecodeWithMemTracking,
-    MaxEncodedLen,
-    TypeInfo,
-    RuntimeDebug,
-)]
-pub struct RangeProofPayloadData<Bytes> {
-    pub claimed_value: u128,
-    pub lower: [AuxiliaryCommitmentPayloadData<Bytes>; 4],
-    pub upper: [AuxiliaryCommitmentPayloadData<Bytes>; 4],
-}
-
-#[derive(
-    Clone,
-    Eq,
-    PartialEq,
-    Encode,
-    Decode,
-    DecodeWithMemTracking,
-    MaxEncodedLen,
-    TypeInfo,
-    RuntimeDebug,
-)]
-pub struct ModProofPayloadData<Bytes> {
-    pub claimed_value: u128,
-    pub shard_prime: u64,
-    pub shard_residue: u64,
-    pub commitment_t: Bytes,
-    pub response_zk: Bytes,
-    pub response_zr: Bytes,
-}
-
-#[derive(
-    Clone,
-    Eq,
-    PartialEq,
-    Encode,
-    Decode,
-    DecodeWithMemTracking,
-    MaxEncodedLen,
-    TypeInfo,
-    RuntimeDebug,
-)]
-pub struct PublicParamsPayloadData<Bytes> {
-    pub rsa_modulus: Bytes,
-    pub generator_g: Bytes,
-    pub generator_h: Bytes,
-    pub lift_prime: u64,
-    pub threshold: u16,
-    pub randomness_bound_l: u64,
-    pub params_id: [u8; 32],
-}
-
 /// V2.1 quantization-scheme version implemented by this runtime: signed
 /// fixed-point coordinates in the two's-complement i128 domain, encoded as
 /// 16-byte big-endian integers inside the salted coordinate Merkle leaves
@@ -228,7 +119,7 @@ pub struct DpPolicyData {
     /// clamped to `[1, 1000]` by verification.
     pub sample_rate_milli: u32,
     /// Per-sample clipping bound `C` at the worker's 1e6 fixed-point scale
-    /// (`fl/flchain_fl/vss_prover.py::DP_CLIP_QUANT_SCALE`). Must be > 0.
+    /// (`fl/flchain_fl/dp.py::DP_CLIP_QUANT_SCALE`). Must be > 0.
     pub clip_norm_quantized: u64,
     /// Accountant type id. Spec 16 accepts [`DP_ACCOUNTANT_ID_RDP`].
     pub accountant_id: u8,
@@ -324,21 +215,15 @@ pub struct AuditExecutionPolicyData {
     TypeInfo,
     RuntimeDebug,
 )]
-pub struct GradientCommitmentData<AccountId, Bytes> {
+pub struct GradientCommitmentData<AccountId> {
     pub worker: AccountId,
     pub task_id: TaskId,
     pub shard_index: u16,
     pub epoch: u32,
-    pub gradient_commitment: IntegerCommitmentPayloadData<Bytes>,
-    pub range_proof: RangeProofPayloadData<Bytes>,
-    pub public_mod_proof: ModProofPayloadData<Bytes>,
-    pub mod_proof: ModProofPayloadData<Bytes>,
-    /// Worker-selected norm telemetry (an honest worker reports a DP-noised
-    /// value). Range/mod proofs bind and bound this scalar but do not prove it
-    /// was derived from training or that the declared noise was applied. It is
-    /// excluded from training/statistical admission, audit selection, rewards,
-    /// and slashing. Its encoding and range/mod proofs must still be valid.
-    pub gradient_norm_quantized: u128,
+    // Spec 44 (ADR 0055) removed the VSS integer commitment, its range and
+    // mod proofs and the `gradient_norm_quantized` telemetry scalar that sat
+    // here. Nothing on chain had read them since spec 39 (ADR 0041) and
+    // spec 40 (ADR 0047).
     pub num_samples: u32,
     pub num_steps: u32,
     /// Worker-declared DP noise multiplier (sigma), quantized to a fixed
@@ -359,6 +244,10 @@ pub struct GradientCommitmentData<AccountId, Bytes> {
     /// against; without it (legacy V2.0) it is only checked non-zero.
     pub update_root: [u8; 32],
     pub masked_payload_hash: [u8; 32],
+    /// Task parameter-set tag. For V2 tasks it must equal
+    /// `SketchConfig::params_id`, which `RoundContext` also binds. Since
+    /// spec 44 it is an opaque, creator-chosen non-zero identifier, no longer
+    /// derived from RSA public parameters.
     pub params_id: [u8; 32],
     /// V2.1 vector metadata (M3): `Some` opts this commitment into on-chain
     /// opening verification; `None` = legacy V2.0 commitment.
@@ -539,11 +428,7 @@ pub struct VerificationOutcome {
     pub audit_score: Perbill,
 }
 
-pub type IntegerCommitmentPayload = IntegerCommitmentPayloadData<Vec<u8>>;
-pub type RangeProofPayload = RangeProofPayloadData<Vec<u8>>;
-pub type ModProofPayload = ModProofPayloadData<Vec<u8>>;
-pub type PublicParamsPayload = PublicParamsPayloadData<Vec<u8>>;
-pub type GradientCommitment = GradientCommitmentData<Vec<u8>, Vec<u8>>;
+pub type GradientCommitment = GradientCommitmentData<Vec<u8>>;
 pub type AuditRequest = AuditRequestData<Vec<u8>>;
 pub type AuditSelection = AuditSelectionData<Vec<u8>>;
 pub type AuditResult = AuditResultData<Vec<u8>>;

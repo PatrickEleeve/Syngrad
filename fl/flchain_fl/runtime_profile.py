@@ -309,7 +309,6 @@ RUNTIME_SOURCE_FILES = (
     "fl/flchain_fl/audit_reveal_state.py",
     "fl/flchain_fl/audit_reveal_v5.py",
     "fl/flchain_fl/audit_transport.py",
-    "fl/flchain_fl/ceremony.py",
     "fl/flchain_fl/chain_client.py",
     "fl/flchain_fl/chain_openings.py",
     "fl/flchain_fl/compression.py",
@@ -331,6 +330,7 @@ RUNTIME_SOURCE_FILES = (
     "fl/flchain_fl/payload_manifest.py",
     "fl/flchain_fl/prepared_payload.py",
     "fl/flchain_fl/receipts.py",
+    "fl/flchain_fl/round_commitment.py",
     "fl/flchain_fl/round_context.py",
     "fl/flchain_fl/round_watchdog.py",
     "fl/flchain_fl/secure_agg.py",
@@ -345,7 +345,6 @@ RUNTIME_SOURCE_FILES = (
     "fl/flchain_fl/transcript_audit.py",
     "fl/flchain_fl/pott_session.py",
     "fl/flchain_fl/verifier.py",
-    "fl/flchain_fl/vss_prover.py",
     "scripts/verifier_loop.py",
 )
 

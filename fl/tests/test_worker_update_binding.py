@@ -127,7 +127,7 @@ def test_worker_commits_the_update_its_audit_reveal_binds(
     chain.update_binding_params = {
         TASK: {
             "quantization_bits": config.verification.v2_quantization_bits,
-            "num_shards": len(worker.params.crt_primes),
+            "num_shards": worker.num_shards,
         }
     }
     chain.audit_beacons[(TASK, worker_id, EPOCH, 0)] = (BEACON, meta["num_leaves"])
@@ -310,7 +310,7 @@ def test_a_round_must_start_from_the_verified_global_model(
     chain.update_binding_params = {
         TASK: {
             "quantization_bits": config.verification.v2_quantization_bits,
-            "num_shards": len(worker.params.crt_primes),
+            "num_shards": worker.num_shards,
         }
     }
     chain.audit_beacons[(TASK, worker_id, EPOCH, 0)] = (BEACON, meta["num_leaves"])

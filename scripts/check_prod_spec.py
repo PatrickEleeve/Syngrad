@@ -3,8 +3,9 @@
 
 Checks the genesis policies that MUST hold on any production FLChain network:
 
-1. ``FlPow.AllowDemoParams  == false`` — the insecure demo RSA group is
-   rejected and ``set_public_params`` requires a ceremony-transcript binding.
+1. ``FlPow.AllowDemoParams`` is absent — runtime spec 44 removed the VSS
+   public parameters and this flag with them (ADR 0055); a spec that still
+   carries it was built for an older runtime.
 2. ``Aggregation.AllowUnattested == false`` — the Phase-2
    ``finalize_unattested`` bridge is disabled (attestation quorum required).
 3. ``FlPow.DpBudgetLimit > 0`` — policy-bound DP commitments and cumulative
@@ -26,14 +27,14 @@ Checks the genesis policies that MUST hold on any production FLChain network:
 Supports both spec styles:
 
 * **Patch / human-readable** specs (``genesis.runtimeGenesis.patch`` or a
-  bare patch object): reads ``flPow.allowInsecureDemoParams`` and
-  ``aggregation.allowUnattestedFinalize``. Both runtime defaults are now
-  strict/false (MED-4), but production patches must still set the
+  bare patch object): reads ``aggregation.allowUnattestedFinalize`` and
+  rejects the retired ``flPow.allowInsecureDemoParams``. The runtime default
+  is strict/false (MED-4), but production patches must still set the
   aggregation flag explicitly so the posture is self-documenting and
   survives any future default flip.
 * **Raw** specs (``genesis.raw.top``): decodes the storage values at
-  ``twox128(pallet) ++ twox128(item)`` (SCALE bool). Both keys are always
-  written by genesis build, so absence FAILS.
+  ``twox128(pallet) ++ twox128(item)`` (SCALE bool). Keys that genesis
+  build always writes FAIL when absent.
 
 Production specs must explicitly enable the fl-pow DP budget. A missing or
 zero ``dpBudgetLimitMilli`` / ``DpBudgetLimit`` is a violation because it
@@ -504,14 +505,10 @@ def check_spec(
                 return None, True
             return encoded == b"\x01", True
 
-        demo, demo_present = raw_bool(*ALLOW_DEMO_KEY)
-        if not demo_present:
+        if "0x" + storage_key(*ALLOW_DEMO_KEY) in raw_top:
             violations.append(
-                "raw spec is missing FlPow.AllowDemoParams (genesis build always writes it)"
-            )
-        elif demo is True:
-            violations.append(
-                "FlPow.AllowDemoParams is true (insecure demo RSA group allowed)"
+                "raw spec carries FlPow.AllowDemoParams, which runtime spec 44 "
+                "removed (ADR 0055); rebuild the spec for the current runtime"
             )
 
         unattested, unattested_present = raw_bool(*ALLOW_UNATTESTED_KEY)
@@ -669,12 +666,10 @@ def check_spec(
     if not isinstance(aggregation, dict):
         violations.append("aggregation patch section must be an object")
         aggregation = {}
-    if "allowInsecureDemoParams" in fl_pow and fl_pow.get(
-        "allowInsecureDemoParams"
-    ) is not False:
+    if "allowInsecureDemoParams" in fl_pow:
         violations.append(
-            "flPow.allowInsecureDemoParams must be the JSON boolean false "
-            "(or absent)"
+            "flPow.allowInsecureDemoParams was removed in runtime spec 44 "
+            "(ADR 0055); delete it from the patch"
         )
     # The runtime default is strict/false since MED-4, but production
     # patches must still set this explicitly so the posture is

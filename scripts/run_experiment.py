@@ -130,12 +130,10 @@ def main() -> int:
 
     from flchain_fl.chain_client import SubstrateRPCClient
     from flchain_fl.config import FLConfig
-    from flchain_fl.vss_prover import PublicParams
     from flchain_fl.worker import FLWorker
 
     config = FLConfig()
     config.privacy.dp_sigma = args.dp_sigma
-    config.privacy.use_rust_vss = True
     config.worker.worker_id = "experiment-0"
     config.worker.local_steps = max(50, args.local_steps)
 
@@ -177,7 +175,6 @@ def main() -> int:
         auto_seal=os.getenv("CHAIN_AUTO_SEAL", "0") == "1",
     )
     client.wait_until_ready(timeout=60)
-    params = PublicParams.demo(config.privacy.crt_primes)
     num_shards = num_shards_planned
 
     # Assignment requires at least one registered (bonded) worker.
@@ -190,14 +187,11 @@ def main() -> int:
             task_id,
             config.chain.model_hash,
             crt_primes=config.privacy.crt_primes,
-            threshold=params.threshold,
+            threshold=len(config.privacy.crt_primes),
             min_train_steps=config.worker.local_steps,
             epoch=epoch,
-            public_params=params,
         )
         client.assign_task(task_id)
-        if client._query_value("FlPow", "TaskPublicParams", [task_id]) is None:
-            client.set_public_params(task_id, params)
         return task_id
 
     # Round 1's task must exist before FLWorker's bootstrap runs, so bootstrap

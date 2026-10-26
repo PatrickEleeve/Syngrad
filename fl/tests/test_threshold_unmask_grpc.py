@@ -36,7 +36,8 @@ import grpc
 from flchain_fl.aggregator import AggregatorGrpcServer
 from flchain_fl.proto import worker_pb2
 from flchain_fl.sketch import coordinate_merkle_root
-from flchain_fl.vss_prover import ProofContext, PublicParams, VSSConfig, VSSProver
+from flchain_fl.gradient_quantizer import GradientQuantizer
+from flchain_fl.round_commitment import build_commitment_bundle
 from flchain_fl.worker import AggregatorClient, build_sketch_opening
 
 EPOCH = 41
@@ -45,6 +46,32 @@ QUANTIZATION_BITS = 16
 SKETCH_DIM = 4
 VECTOR_LENGTH = 6
 WORKER_IDS = ("worker-0", "worker-1", "worker-2")
+
+
+
+class _BundleBuilder:
+    """Stand-in for the VSSProver removed in protocol 9 (ADR 0055)."""
+
+    def commit_and_prove(
+        self,
+        *,
+        gradient_norm,
+        shard_index,
+        dp_noise_seed,
+        dp_sigma,
+        proof_context=None,
+        dp_policy=None,
+    ):
+        return build_commitment_bundle(
+            quantized_norm=GradientQuantizer(quantization_bits=16).quantize_norm(
+                gradient_norm
+            ),
+            shard_index=shard_index,
+            dp_noise_seed=dp_noise_seed,
+            dp_sigma=dp_sigma,
+            dp_policy=dp_policy,
+            proof_worker=b"" if proof_context is None else bytes(proof_context.worker),
+        )
 
 
 class _ReceiptSigner:
@@ -108,7 +135,6 @@ def enable_threshold_unmask(monkeypatch, tmp_path):
     monkeypatch.setenv("FLCHAIN_THRESHOLD_UNMASK", "1")
     monkeypatch.setenv("FLCHAIN_DEPLOYMENT_MODE", "local")
     monkeypatch.setenv("FLCHAIN_SHARD_RANGES", "0")
-    monkeypatch.setenv("FLCHAIN_ALLOW_LEGACY_VSS", "1")
     monkeypatch.setenv(
         "FLCHAIN_UNMASK_RELAY_STATE_FILE",
         str(tmp_path / "relay-state" / "state.json"),
@@ -1168,8 +1194,7 @@ def test_live_grpc_threshold_unmask_recovers_scalar_dropout(tmp_path):
     try:
         threshold_states = _prepare_share_barrier(server, clients, task_id=task_id)
         context_id = int(threshold_states[0]["context_id"])
-        params = PublicParams.demo((59, 61, 67, 71))
-        prover = VSSProver(params=params, config=VSSConfig())
+        prover = _BundleBuilder()
         bundles = []
         samples = (10, 30, 20)
         for index in (0, 1, 2):
@@ -1182,7 +1207,7 @@ def test_live_grpc_threshold_unmask_recovers_scalar_dropout(tmp_path):
                         f"threshold-scalar:{worker_id}".encode()
                     ).digest(),
                     dp_sigma=0.8,
-                    proof_context=ProofContext(
+                    proof_context=SimpleNamespace(
                         task_id=task_id,
                         epoch=EPOCH,
                         shard_index=SHARD_INDEX,

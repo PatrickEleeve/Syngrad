@@ -229,7 +229,7 @@ def _register_dh_worker(service, worker_id: str, epoch: int, assignment_index: i
 
 def test_first_accepted_dh_submit_freezes_the_first_lock_cohort(monkeypatch):
     monkeypatch.setattr(
-        "flchain_fl.aggregator._verify_proto_commitment",
+        "flchain_fl.aggregator._validate_proto_commitment",
         lambda *_args, **_kwargs: (True, ""),
     )
     service = AggregatorWorkerService(min_steps=1, secure_agg_protocol="dh")
@@ -254,7 +254,7 @@ def test_dh_submit_aborts_when_live_group_grows_during_verify(monkeypatch):
         _register_dh_worker(service, "c", 1, 2)
         return True, ""
 
-    monkeypatch.setattr("flchain_fl.aggregator._verify_proto_commitment", _verify_and_join)
+    monkeypatch.setattr("flchain_fl.aggregator._validate_proto_commitment", _verify_and_join)
 
     with pytest.raises(_ShareKeyAbort, match="cohort changed"):
         service.SubmitMaskedGradient(_masked_request("a", ["b"]), _FakeContext())
@@ -880,11 +880,9 @@ def test_shard_range_seed_waits_for_every_prepared_cohort(monkeypatch):
     rejected as a dropped worker.
     """
 
-    from flchain_fl.vss_prover import PublicParams
-
     monkeypatch.setenv("FLCHAIN_SHARD_RANGES", "1")
     service = AggregatorWorkerService(
-        public_params=PublicParams.demo((59, 61)),
+        num_shards=2,
         v2_round_abort_seconds=0,
     )
     key = (7, 1)

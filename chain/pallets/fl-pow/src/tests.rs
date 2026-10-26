@@ -7,23 +7,17 @@ use frame_support::{
 use sp_runtime::{BuildStorage, Perbill, traits::SaturatedConversion};
 
 use codec::Encode;
-use flchain_privacy::{
-    ProofContext, PublicParams, VssBundle, biguint_bytes as encode_biguint,
-    prove_secret_with_context,
-};
 use flchain_task_registry::{
     CreateTaskParams, ModelSpec, SketchConfig, TaskStatus, TrainingTask, TrainingTaskData,
     VerificationProfile,
 };
-use num_bigint::BigUint;
 
 use crate::{
-    AuditRequestData, AuditSelectionData, AuxiliaryCommitmentPayloadData, EpochSubmissionRange,
-    GradientCommitment, GradientCommitmentData, IntegerCommitmentPayloadData, ModProofPayloadData,
-    PendingAudits, PublicParamsPayload, PublicParamsPayloadData, RangeProofPayloadData,
-    SquareProofPayloadData, VectorCommitmentMetaData, VerificationContext, VerificationError,
-    VrfOutputData, WorkerRecord, adjust_difficulty, audit_submission_context_hash,
-    construct_vrf_input, derive_vrf_output, encode_vrf_proof, verify_commitment,
+    AuditRequestData, AuditSelectionData, EpochSubmissionRange, GradientCommitment,
+    GradientCommitmentData, PendingAudits, VectorCommitmentMetaData, VerificationContext,
+    VerificationError, VrfOutputData, WorkerRecord, adjust_difficulty,
+    audit_submission_context_hash, construct_vrf_input, derive_vrf_output, encode_vrf_proof,
+    verify_commitment,
 };
 use sp_core::{
     Pair,
@@ -32,7 +26,6 @@ use sp_core::{
 };
 
 type Block = frame_system::mocking::MockBlock<Test>;
-type ProofBlob = BoundedVec<u8, ConstU32<512>>;
 
 std::thread_local! {
     static TEST_MIN_WORKERS_PER_SHARD: std::cell::Cell<u32> = const { std::cell::Cell::new(1) };
@@ -137,7 +130,6 @@ impl crate::Config for Test {
     type FailedChallengeSlashBps = ConstU32<1_000>;
     type WrongVerdictSlashBps = ConstU32<2_000>;
     type MissedRevealSlashBps = ConstU32<500>;
-    type MaxProofBytes = ConstU32<512>;
     type MaxVerifiedCommitmentsPerTask = ConstU32<64>;
     type MinTrainSteps = ConstU32<50>;
     type MaxTrainSteps = ConstU32<500>;
@@ -151,7 +143,6 @@ impl crate::Config for Test {
     type MaxDpSigmaQuantized = ConstU64<5_000_000>;
     type MaxSamplesPerRound = ConstU32<1_000_000>;
     type MaxVectorLen = ConstU32<2_000_000_000>;
-    type AllowInsecureDemoParams = ConstBool<true>;
     type WeightInfo = ();
     type AuditEntropyDelayBlocks = ConstU32<1>;
     type CommitmentObserver = ();
@@ -210,7 +201,23 @@ fn payload_root_policy_defaults_to_explicit_dev_false() {
     });
 }
 
-fn task(params: &PublicParams) -> TrainingTask {
+/// Shard layout for test tasks. Since spec 44 (ADR 0055) a task has no RSA
+/// public parameters; tests only need distinct prime CRT entries, because
+/// task-registry still validates the legacy `crt_primes` field.
+struct TestShards {
+    crt_primes: Vec<u64>,
+}
+
+impl TestShards {
+    fn demo(num_shards: usize, _threshold: usize) -> Self {
+        const SHARD_PRIMES: [u64; 12] = [59, 61, 67, 71, 73, 79, 83, 89, 97, 101, 103, 107];
+        Self {
+            crt_primes: SHARD_PRIMES[..num_shards].to_vec(),
+        }
+    }
+}
+
+fn task(params: &TestShards) -> TrainingTask {
     TrainingTask {
         task_profile: Default::default(),
         id: 1,
@@ -241,39 +248,6 @@ fn v2_sketch_config() -> SketchConfig {
         params_id: [7u8; 32],
         min_worker_stake: 1_000,
     }
-}
-
-fn proof_context<AccountId: Encode, Name, Primes>(
-    task: &TrainingTaskData<Name, Primes>,
-    worker: &AccountId,
-    shard_index: u16,
-    epoch: u32,
-) -> ProofContext {
-    ProofContext::new(
-        task.id,
-        epoch,
-        shard_index,
-        worker.encode(),
-        task.model_hash,
-    )
-}
-
-fn prove_for<AccountId: Encode, Name, Primes>(
-    params: &PublicParams,
-    task: &TrainingTaskData<Name, Primes>,
-    worker: &AccountId,
-    shard_index: u16,
-    epoch: u32,
-    secret: u32,
-    seed: u64,
-) -> VssBundle {
-    prove_secret_with_context(
-        params,
-        BigUint::from(secret),
-        seed,
-        &proof_context(task, worker, shard_index, epoch),
-    )
-    .expect("test secrets are within lift_prime and params are valid")
 }
 
 fn test_vrf_keypair() -> sr25519::Pair {
@@ -316,49 +290,8 @@ fn current_submission_context_hash() -> [u8; 32] {
     )
 }
 
-fn encode_public_params(params: &PublicParams) -> PublicParamsPayload {
-    PublicParamsPayloadData {
-        rsa_modulus: encode_biguint(&params.rsa_modulus),
-        generator_g: encode_biguint(&params.generator_g),
-        generator_h: encode_biguint(&params.generator_h),
-        lift_prime: params.lift_prime,
-        threshold: params.threshold as u16,
-        randomness_bound_l: params.randomness_bound_l,
-        params_id: [0u8; 32],
-    }
-}
-
-fn encode_aux_commitment(
-    aux: &flchain_privacy::AuxiliaryCommitment,
-) -> AuxiliaryCommitmentPayloadData<Vec<u8>> {
-    AuxiliaryCommitmentPayloadData {
-        value: encode_biguint(&aux.value),
-        invert_blinding: aux.invert_blinding,
-        square_proof: SquareProofPayloadData {
-            root_commitment: encode_biguint(&aux.square_proof.root_commitment),
-            t_root: encode_biguint(&aux.square_proof.t_root),
-            t_consistency: encode_biguint(&aux.square_proof.t_consistency),
-            z_w: encode_biguint(&aux.square_proof.z_w),
-            z_r: encode_biguint(&aux.square_proof.z_r),
-        },
-    }
-}
-
-fn encode_range_proof(proof: &flchain_privacy::RangeProof) -> RangeProofPayloadData<Vec<u8>> {
-    let lower: [AuxiliaryCommitmentPayloadData<Vec<u8>>; 4] =
-        core::array::from_fn(|i| encode_aux_commitment(&proof.lower[i]));
-    let upper: [AuxiliaryCommitmentPayloadData<Vec<u8>>; 4] =
-        core::array::from_fn(|i| encode_aux_commitment(&proof.upper[i]));
-    RangeProofPayloadData {
-        claimed_value: proof.claimed_value.clone().try_into().expect("u128 value"),
-        lower,
-        upper,
-    }
-}
-
 fn encode_commitment(
     task: &TrainingTask,
-    bundle: &VssBundle,
     worker: Vec<u8>,
     shard_index: u16,
     num_steps: u32,
@@ -369,27 +302,6 @@ fn encode_commitment(
         task_id: task.id,
         shard_index,
         epoch: task.epoch,
-        gradient_commitment: IntegerCommitmentPayloadData {
-            value: encode_biguint(&bundle.commitment.value),
-        },
-        range_proof: encode_range_proof(&bundle.range_proof),
-        public_mod_proof: ModProofPayloadData {
-            claimed_value: bundle.secret.clone().try_into().expect("u128 secret"),
-            shard_prime: bundle.public_mod_proof.shard_prime,
-            shard_residue: bundle.public_mod_proof.shard_residue,
-            commitment_t: encode_biguint(&bundle.public_mod_proof.commitment_t),
-            response_zk: encode_biguint(&bundle.public_mod_proof.response_zk),
-            response_zr: encode_biguint(&bundle.public_mod_proof.response_zr),
-        },
-        mod_proof: ModProofPayloadData {
-            claimed_value: bundle.secret.clone().try_into().expect("u128 secret"),
-            shard_prime: bundle.mod_proofs[shard_index as usize].shard_prime,
-            shard_residue: bundle.mod_proofs[shard_index as usize].shard_residue,
-            commitment_t: encode_biguint(&bundle.mod_proofs[shard_index as usize].commitment_t),
-            response_zk: encode_biguint(&bundle.mod_proofs[shard_index as usize].response_zk),
-            response_zr: encode_biguint(&bundle.mod_proofs[shard_index as usize].response_zr),
-        },
-        gradient_norm_quantized: bundle.secret.clone().try_into().expect("u128 secret"),
         num_samples: 128,
         num_steps,
         dp_sigma_quantized: 800_000,
@@ -410,81 +322,19 @@ fn encode_commitment(
     }
 }
 
-fn bounded(bytes: Vec<u8>) -> ProofBlob {
-    BoundedVec::try_from(bytes).expect("bounded proof bytes")
-}
-
-fn encode_aux_commitment_bounded(
-    aux: &flchain_privacy::AuxiliaryCommitment,
-) -> AuxiliaryCommitmentPayloadData<ProofBlob> {
-    AuxiliaryCommitmentPayloadData {
-        value: bounded(encode_biguint(&aux.value)),
-        invert_blinding: aux.invert_blinding,
-        square_proof: SquareProofPayloadData {
-            root_commitment: bounded(encode_biguint(&aux.square_proof.root_commitment)),
-            t_root: bounded(encode_biguint(&aux.square_proof.t_root)),
-            t_consistency: bounded(encode_biguint(&aux.square_proof.t_consistency)),
-            z_w: bounded(encode_biguint(&aux.square_proof.z_w)),
-            z_r: bounded(encode_biguint(&aux.square_proof.z_r)),
-        },
-    }
-}
-
-fn encode_range_proof_bounded(
-    proof: &flchain_privacy::RangeProof,
-) -> RangeProofPayloadData<ProofBlob> {
-    let lower: [AuxiliaryCommitmentPayloadData<ProofBlob>; 4] =
-        core::array::from_fn(|i| encode_aux_commitment_bounded(&proof.lower[i]));
-    let upper: [AuxiliaryCommitmentPayloadData<ProofBlob>; 4] =
-        core::array::from_fn(|i| encode_aux_commitment_bounded(&proof.upper[i]));
-    RangeProofPayloadData {
-        claimed_value: proof.claimed_value.clone().try_into().expect("u128 value"),
-        lower,
-        upper,
-    }
-}
-
 fn encode_bounded_commitment<Name, Primes>(
     task: &TrainingTaskData<Name, Primes>,
-    bundle: &VssBundle,
     worker: u64,
     shard_index: u16,
     num_steps: u32,
     vrf_output: VrfOutputData,
     submitted_at: u64,
-) -> GradientCommitmentData<u64, ProofBlob> {
+) -> GradientCommitmentData<u64> {
     GradientCommitmentData {
         worker,
         task_id: task.id,
         shard_index,
         epoch: task.epoch,
-        gradient_commitment: IntegerCommitmentPayloadData {
-            value: bounded(encode_biguint(&bundle.commitment.value)),
-        },
-        range_proof: encode_range_proof_bounded(&bundle.range_proof),
-        public_mod_proof: ModProofPayloadData {
-            claimed_value: bundle.secret.clone().try_into().expect("u128 secret"),
-            shard_prime: bundle.public_mod_proof.shard_prime,
-            shard_residue: bundle.public_mod_proof.shard_residue,
-            commitment_t: bounded(encode_biguint(&bundle.public_mod_proof.commitment_t)),
-            response_zk: bounded(encode_biguint(&bundle.public_mod_proof.response_zk)),
-            response_zr: bounded(encode_biguint(&bundle.public_mod_proof.response_zr)),
-        },
-        mod_proof: ModProofPayloadData {
-            claimed_value: bundle.secret.clone().try_into().expect("u128 secret"),
-            shard_prime: bundle.mod_proofs[shard_index as usize].shard_prime,
-            shard_residue: bundle.mod_proofs[shard_index as usize].shard_residue,
-            commitment_t: bounded(encode_biguint(
-                &bundle.mod_proofs[shard_index as usize].commitment_t,
-            )),
-            response_zk: bounded(encode_biguint(
-                &bundle.mod_proofs[shard_index as usize].response_zk,
-            )),
-            response_zr: bounded(encode_biguint(
-                &bundle.mod_proofs[shard_index as usize].response_zr,
-            )),
-        },
-        gradient_norm_quantized: bundle.secret.clone().try_into().expect("u128 secret"),
         num_samples: 128,
         num_steps,
         dp_sigma_quantized: 800_000,
@@ -507,14 +357,13 @@ fn encode_bounded_commitment<Name, Primes>(
 
 #[test]
 fn commitment_verifies_for_valid_submission() {
-    let params = PublicParams::demo(4, 3);
+    let params = TestShards::demo(4, 3);
     let task = task(&params);
     let worker = b"worker-1".to_vec();
-    let bundle = prove_for(&params, &task, &worker, 0, task.epoch, 12_345, 19);
     let vrf_pair = test_vrf_keypair();
     let block_hash = [9u8; 32]; // matches VerificationContext::default()
     let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 0, &block_hash);
-    let commitment = encode_commitment(&task, &bundle, worker, 0, 60, vrf_data);
+    let commitment = encode_commitment(&task, worker, 0, 60, vrf_data);
     let context = VerificationContext {
         worker_record: Some(WorkerRecord {
             avg_norm_quantized: 12_300,
@@ -525,8 +374,7 @@ fn commitment_verifies_for_valid_submission() {
         ..VerificationContext::default()
     };
 
-    let outcome =
-        verify_commitment(&commitment, &task, &encode_public_params(&params), &context).unwrap();
+    let outcome = verify_commitment(&commitment, &task, &context).unwrap();
     assert!(outcome.audit_score.deconstruct() <= Perbill::one().deconstruct());
 }
 
@@ -645,10 +493,9 @@ fn excessive_steps_are_rejected() {
     // upper bound — MaxTrainSteps was referenced only by difficulty
     // adjustment. PoTT derives audited step indices modulo k, so an absurd k
     // dilutes the audited fraction m/k to nothing.
-    let params = PublicParams::demo(3, 2);
+    let params = TestShards::demo(3, 2);
     let task = task(&params);
     let worker = b"worker-1".to_vec();
-    let bundle = prove_for(&params, &task, &worker, 1, task.epoch, 2_222, 21);
     let vrf_pair = test_vrf_keypair();
     let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 1, &[9u8; 32]);
     let context = VerificationContext {
@@ -662,33 +509,25 @@ fn excessive_steps_are_rejected() {
         ..VerificationContext::default()
     };
 
-    let absurd = encode_commitment(
-        &task,
-        &bundle,
-        worker.clone(),
-        1,
-        u32::MAX,
-        vrf_data.clone(),
-    );
+    let absurd = encode_commitment(&task, worker.clone(), 1, u32::MAX, vrf_data.clone());
     assert_eq!(
-        verify_commitment(&absurd, &task, &encode_public_params(&params), &context).unwrap_err(),
+        verify_commitment(&absurd, &task, &context).unwrap_err(),
         VerificationError::ExcessiveSteps
     );
 
     // At the bound it still passes.
-    let at_bound = encode_commitment(&task, &bundle, worker, 1, 500, vrf_data);
-    assert!(verify_commitment(&at_bound, &task, &encode_public_params(&params), &context).is_ok());
+    let at_bound = encode_commitment(&task, worker, 1, 500, vrf_data);
+    assert!(verify_commitment(&at_bound, &task, &context).is_ok());
 }
 
 #[test]
 fn insufficient_steps_are_rejected() {
-    let params = PublicParams::demo(3, 2);
+    let params = TestShards::demo(3, 2);
     let task = task(&params);
     let worker = b"worker-1".to_vec();
-    let bundle = prove_for(&params, &task, &worker, 1, task.epoch, 2_222, 21);
     let vrf_pair = test_vrf_keypair();
     let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 1, &[9u8; 32]);
-    let commitment = encode_commitment(&task, &bundle, worker, 1, 10, vrf_data);
+    let commitment = encode_commitment(&task, worker, 1, 10, vrf_data);
     let context = VerificationContext {
         worker_record: Some(WorkerRecord {
             avg_norm_quantized: 2_200,
@@ -699,8 +538,7 @@ fn insufficient_steps_are_rejected() {
         ..VerificationContext::default()
     };
 
-    let error = verify_commitment(&commitment, &task, &encode_public_params(&params), &context)
-        .unwrap_err();
+    let error = verify_commitment(&commitment, &task, &context).unwrap_err();
     assert_eq!(error, VerificationError::InsufficientSteps);
 }
 
@@ -709,10 +547,9 @@ fn zero_or_huge_num_samples_is_rejected() {
     // MED-6: num_samples is self-reported and becomes the reward-side
     // contribution weight, so zero (work on no data) and absurd values must
     // both be rejected.
-    let params = PublicParams::demo(4, 3);
+    let params = TestShards::demo(4, 3);
     let task = task(&params);
     let worker = b"worker-1".to_vec();
-    let bundle = prove_for(&params, &task, &worker, 1, task.epoch, 2_222, 21);
     let vrf_pair = test_vrf_keypair();
     let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 1, &[9u8; 32]);
     let context = VerificationContext {
@@ -725,33 +562,31 @@ fn zero_or_huge_num_samples_is_rejected() {
         max_samples_per_round: 1_000_000,
         ..VerificationContext::default()
     };
-    let payload = encode_public_params(&params);
 
-    let mut zero = encode_commitment(&task, &bundle, worker.clone(), 1, 60, vrf_data.clone());
+    let mut zero = encode_commitment(&task, worker.clone(), 1, 60, vrf_data.clone());
     zero.num_samples = 0;
     assert_eq!(
-        verify_commitment(&zero, &task, &payload, &context).unwrap_err(),
+        verify_commitment(&zero, &task, &context).unwrap_err(),
         VerificationError::InvalidNumSamples,
     );
 
-    let mut huge = encode_commitment(&task, &bundle, worker, 1, 60, vrf_data);
+    let mut huge = encode_commitment(&task, worker, 1, 60, vrf_data);
     huge.num_samples = 1_000_001;
     assert_eq!(
-        verify_commitment(&huge, &task, &payload, &context).unwrap_err(),
+        verify_commitment(&huge, &task, &context).unwrap_err(),
         VerificationError::InvalidNumSamples,
     );
 }
 
 #[test]
 fn dp_sigma_below_minimum_is_rejected() {
-    let params = PublicParams::demo(4, 3);
+    let params = TestShards::demo(4, 3);
     let task = task(&params);
     let worker = b"worker-1".to_vec();
-    let bundle = prove_for(&params, &task, &worker, 0, task.epoch, 12_345, 19);
     let vrf_pair = test_vrf_keypair();
     let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 0, &[9u8; 32]);
     // encode_commitment sets dp_sigma_quantized = 800_000.
-    let commitment = encode_commitment(&task, &bundle, worker, 0, 60, vrf_data);
+    let commitment = encode_commitment(&task, worker, 0, 60, vrf_data);
     let context = VerificationContext {
         worker_record: Some(WorkerRecord {
             avg_norm_quantized: 12_300,
@@ -763,20 +598,18 @@ fn dp_sigma_below_minimum_is_rejected() {
         ..VerificationContext::default()
     };
 
-    let error = verify_commitment(&commitment, &task, &encode_public_params(&params), &context)
-        .unwrap_err();
+    let error = verify_commitment(&commitment, &task, &context).unwrap_err();
     assert_eq!(error, VerificationError::DpSigmaTooLow);
 }
 
 #[test]
 fn dp_sigma_at_minimum_is_accepted() {
-    let params = PublicParams::demo(4, 3);
+    let params = TestShards::demo(4, 3);
     let task = task(&params);
     let worker = b"worker-1".to_vec();
-    let bundle = prove_for(&params, &task, &worker, 0, task.epoch, 12_345, 19);
     let vrf_pair = test_vrf_keypair();
     let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 0, &[9u8; 32]);
-    let commitment = encode_commitment(&task, &bundle, worker, 0, 60, vrf_data);
+    let commitment = encode_commitment(&task, worker, 0, 60, vrf_data);
     let context = VerificationContext {
         worker_record: Some(WorkerRecord {
             avg_norm_quantized: 12_300,
@@ -788,9 +621,7 @@ fn dp_sigma_at_minimum_is_accepted() {
         ..VerificationContext::default()
     };
 
-    assert!(
-        verify_commitment(&commitment, &task, &encode_public_params(&params), &context).is_ok()
-    );
+    assert!(verify_commitment(&commitment, &task, &context).is_ok());
 }
 
 #[test]
@@ -799,13 +630,12 @@ fn dp_sigma_above_maximum_is_rejected() {
     // (e.g. 80.0 = 80_000_000 quantized) would collapse the per-round epsilon
     // estimate to ~0 while the worker trains at a low sigma. The upper bound
     // closes that loophole.
-    let params = PublicParams::demo(4, 3);
+    let params = TestShards::demo(4, 3);
     let task = task(&params);
     let worker = b"worker-1".to_vec();
-    let bundle = prove_for(&params, &task, &worker, 0, task.epoch, 12_345, 19);
     let vrf_pair = test_vrf_keypair();
     let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 0, &[9u8; 32]);
-    let mut commitment = encode_commitment(&task, &bundle, worker, 0, 60, vrf_data);
+    let mut commitment = encode_commitment(&task, worker, 0, 60, vrf_data);
     commitment.dp_sigma_quantized = 80_000_000; // sigma 80.0
     let context = VerificationContext {
         worker_record: Some(WorkerRecord {
@@ -819,27 +649,23 @@ fn dp_sigma_above_maximum_is_rejected() {
     };
 
     assert_eq!(
-        verify_commitment(&commitment, &task, &encode_public_params(&params), &context)
-            .unwrap_err(),
+        verify_commitment(&commitment, &task, &context).unwrap_err(),
         VerificationError::DpSigmaTooHigh,
     );
 
     // At the bound it still passes.
     commitment.dp_sigma_quantized = 5_000_000;
-    assert!(
-        verify_commitment(&commitment, &task, &encode_public_params(&params), &context).is_ok()
-    );
+    assert!(verify_commitment(&commitment, &task, &context).is_ok());
 }
 
 #[test]
 fn direct_verification_ignores_legacy_worker_norm_records() {
-    let params = PublicParams::demo(4, 3);
+    let params = TestShards::demo(4, 3);
     let task = task(&params);
     let worker = b"worker-1".to_vec();
-    let bundle = prove_for(&params, &task, &worker, 0, task.epoch, 12_345, 19);
     let vrf_pair = test_vrf_keypair();
     let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 0, &[9u8; 32]);
-    let commitment = encode_commitment(&task, &bundle, worker, 0, 60, vrf_data);
+    let commitment = encode_commitment(&task, worker, 0, 60, vrf_data);
 
     // The old sentinel is retained only for storage/API compatibility. Direct
     // verification cannot turn it into an immediate audit in runtime spec 39.
@@ -852,13 +678,7 @@ fn direct_verification_ignores_legacy_worker_norm_records() {
         task_id: task.id,
         ..VerificationContext::default()
     };
-    let outcome = verify_commitment(
-        &commitment,
-        &task,
-        &encode_public_params(&params),
-        &sentinel_record,
-    )
-    .unwrap();
+    let outcome = verify_commitment(&commitment, &task, &sentinel_record).unwrap();
     assert!(!outcome.should_audit, "legacy sentinel must be inert");
 
     // Populated historical values are equally inert.
@@ -871,13 +691,7 @@ fn direct_verification_ignores_legacy_worker_norm_records() {
         task_id: task.id,
         ..VerificationContext::default()
     };
-    let outcome = verify_commitment(
-        &commitment,
-        &task,
-        &encode_public_params(&params),
-        &ordinary_record,
-    )
-    .unwrap();
+    let outcome = verify_commitment(&commitment, &task, &ordinary_record).unwrap();
     assert!(
         !outcome.should_audit,
         "ordinary legacy norm telemetry must not trigger an immediate audit"
@@ -886,15 +700,14 @@ fn direct_verification_ignores_legacy_worker_norm_records() {
 
 #[test]
 fn worker_selected_norm_telemetry_does_not_drive_security_decisions() {
-    let params = PublicParams::demo(4, 3);
+    let params = TestShards::demo(4, 3);
     let task = task(&params);
     let worker = b"worker-1".to_vec();
     // This value is deliberately far outside the worker record's historical
     // range, but it carries a valid range/mod proof for the chosen scalar.
-    let bundle = prove_for(&params, &task, &worker, 0, task.epoch, 12_345, 19);
     let vrf_pair = test_vrf_keypair();
     let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 0, &[9u8; 32]);
-    let commitment = encode_commitment(&task, &bundle, worker, 0, 60, vrf_data);
+    let commitment = encode_commitment(&task, worker, 0, 60, vrf_data);
     let context = VerificationContext {
         worker_record: Some(WorkerRecord {
             avg_norm_quantized: 1,
@@ -906,7 +719,7 @@ fn worker_selected_norm_telemetry_does_not_drive_security_decisions() {
         ..VerificationContext::default()
     };
 
-    let outcome = verify_commitment(&commitment, &task, &encode_public_params(&params), &context)
+    let outcome = verify_commitment(&commitment, &task, &context)
         .expect("valid bounded telemetry must not be rejected as training evidence");
     assert!(
         !outcome.should_audit,
@@ -917,7 +730,6 @@ fn worker_selected_norm_telemetry_does_not_drive_security_decisions() {
 #[test]
 fn pallet_verifies_and_stores_commitments() {
     new_test_ext().execute_with(|| {
-        let params = PublicParams::demo(4, 3);
         let vrf_pair = test_vrf_keypair();
 
         assert_ok!(TaskRegistry::register_worker(
@@ -947,20 +759,6 @@ fn pallet_verifies_and_stores_commitments() {
             10_000,
         ));
         assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
-        assert_ok!(FlPow::set_public_params(
-            RuntimeOrigin::root(),
-            0,
-            PublicParamsPayloadData {
-                rsa_modulus: bounded(encode_biguint(&params.rsa_modulus)),
-                generator_g: bounded(encode_biguint(&params.generator_g)),
-                generator_h: bounded(encode_biguint(&params.generator_h)),
-                lift_prime: params.lift_prime,
-                threshold: params.threshold as u16,
-                randomness_bound_l: params.randomness_bound_l,
-                params_id: [0u8; 32],
-            },
-            [0u8; 32],
-        ));
         assert_ok!(FlPow::update_worker_record(
             RuntimeOrigin::root(),
             1u64,
@@ -973,7 +771,6 @@ fn pallet_verifies_and_stores_commitments() {
         ));
 
         let task = TaskRegistry::tasks(0).expect("task stored");
-        let bundle = prove_for(&params, &task, &1u64, 0, task.epoch, 12_345, 19);
 
         let submission_context_hash = current_submission_context_hash();
         let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 0, &submission_context_hash);
@@ -983,27 +780,6 @@ fn pallet_verifies_and_stores_commitments() {
             task_id: task.id,
             shard_index: 0,
             epoch: task.epoch,
-            gradient_commitment: IntegerCommitmentPayloadData {
-                value: bounded(encode_biguint(&bundle.commitment.value)),
-            },
-            range_proof: encode_range_proof_bounded(&bundle.range_proof),
-            public_mod_proof: ModProofPayloadData {
-                claimed_value: 12_345,
-                shard_prime: bundle.public_mod_proof.shard_prime,
-                shard_residue: bundle.public_mod_proof.shard_residue,
-                commitment_t: bounded(encode_biguint(&bundle.public_mod_proof.commitment_t)),
-                response_zk: bounded(encode_biguint(&bundle.public_mod_proof.response_zk)),
-                response_zr: bounded(encode_biguint(&bundle.public_mod_proof.response_zr)),
-            },
-            mod_proof: ModProofPayloadData {
-                claimed_value: 12_345,
-                shard_prime: bundle.mod_proofs[0].shard_prime,
-                shard_residue: bundle.mod_proofs[0].shard_residue,
-                commitment_t: bounded(encode_biguint(&bundle.mod_proofs[0].commitment_t)),
-                response_zk: bounded(encode_biguint(&bundle.mod_proofs[0].response_zk)),
-                response_zr: bounded(encode_biguint(&bundle.mod_proofs[0].response_zr)),
-            },
-            gradient_norm_quantized: 12_345,
             num_samples: 128,
             num_steps: 60,
             dp_sigma_quantized: 800_000,
@@ -1138,7 +914,6 @@ fn pallet_verifies_and_stores_commitments() {
 #[test]
 fn parent_hash_only_vrf_submission_is_rejected() {
     new_test_ext().execute_with(|| {
-        let params = PublicParams::demo(4, 3);
         let vrf_pair = test_vrf_keypair();
 
         assert_ok!(TaskRegistry::register_worker(
@@ -1168,20 +943,6 @@ fn parent_hash_only_vrf_submission_is_rejected() {
             10_000,
         ));
         assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
-        assert_ok!(FlPow::set_public_params(
-            RuntimeOrigin::root(),
-            0,
-            PublicParamsPayloadData {
-                rsa_modulus: bounded(encode_biguint(&params.rsa_modulus)),
-                generator_g: bounded(encode_biguint(&params.generator_g)),
-                generator_h: bounded(encode_biguint(&params.generator_h)),
-                lift_prime: params.lift_prime,
-                threshold: params.threshold as u16,
-                randomness_bound_l: params.randomness_bound_l,
-                params_id: [0u8; 32],
-            },
-            [0u8; 32],
-        ));
         assert_ok!(FlPow::update_worker_record(
             RuntimeOrigin::root(),
             1u64,
@@ -1195,12 +956,11 @@ fn parent_hash_only_vrf_submission_is_rejected() {
 
         System::set_block_number(7);
         let task = TaskRegistry::tasks(0).expect("task stored");
-        let bundle = prove_for(&params, &task, &1u64, 0, task.epoch, 12_345, 19);
         let parent_hash = frame_system::Pallet::<Test>::parent_hash();
         let mut raw_parent_hash = [0u8; 32];
         raw_parent_hash.copy_from_slice(parent_hash.as_ref());
         let old_vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 0, &raw_parent_hash);
-        let commitment = encode_bounded_commitment(&task, &bundle, 1u64, 0, 60, old_vrf_data, 99);
+        let commitment = encode_bounded_commitment(&task, 1u64, 0, 60, old_vrf_data, 99);
 
         assert_noop!(
             FlPow::submit_commitment(RuntimeOrigin::signed(1), commitment),
@@ -1212,7 +972,6 @@ fn parent_hash_only_vrf_submission_is_rejected() {
 #[test]
 fn pallet_requires_v2_payload_metadata_for_sketch_tasks() {
     new_test_ext().execute_with(|| {
-        let params = PublicParams::demo(4, 3);
         let vrf_pair = test_vrf_keypair();
         let sketch_config = v2_sketch_config();
 
@@ -1243,20 +1002,6 @@ fn pallet_requires_v2_payload_metadata_for_sketch_tasks() {
             10_000,
         ));
         assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
-        assert_ok!(FlPow::set_public_params(
-            RuntimeOrigin::root(),
-            0,
-            PublicParamsPayloadData {
-                rsa_modulus: bounded(encode_biguint(&params.rsa_modulus)),
-                generator_g: bounded(encode_biguint(&params.generator_g)),
-                generator_h: bounded(encode_biguint(&params.generator_h)),
-                lift_prime: params.lift_prime,
-                threshold: params.threshold as u16,
-                randomness_bound_l: params.randomness_bound_l,
-                params_id: sketch_config.params_id,
-            },
-            [0u8; 32],
-        ));
         assert_ok!(FlPow::update_worker_record(
             RuntimeOrigin::root(),
             1u64,
@@ -1269,10 +1014,9 @@ fn pallet_requires_v2_payload_metadata_for_sketch_tasks() {
         ));
 
         let task = TaskRegistry::tasks(0).expect("task stored");
-        let bundle = prove_for(&params, &task, &1u64, 0, task.epoch, 12_345, 19);
         let submission_context_hash = current_submission_context_hash();
         let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 0, &submission_context_hash);
-        let mut commitment = encode_bounded_commitment(&task, &bundle, 1u64, 0, 60, vrf_data, 99);
+        let mut commitment = encode_bounded_commitment(&task, 1u64, 0, 60, vrf_data, 99);
 
         assert_noop!(
             FlPow::submit_commitment(RuntimeOrigin::signed(1), commitment.clone()),
@@ -1333,65 +1077,6 @@ fn pallet_requires_v2_payload_metadata_for_sketch_tasks() {
 }
 
 #[test]
-fn set_public_params_rejects_malformed_setup() {
-    new_test_ext().execute_with(|| {
-        let mut params = PublicParams::demo(4, 3);
-        params.generator_h = params.generator_g.clone();
-
-        assert_ok!(TaskRegistry::create_task(
-            RuntimeOrigin::signed(1),
-            CreateTaskParams {
-                task_profile: Default::default(),
-                epoch: 1,
-                model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
-                parameter_count: 7_000_000_000,
-                num_shards: 4,
-                model_hash: [3u8; 32],
-                min_train_steps: 50,
-                crt_primes: BoundedVec::try_from(vec![59u64, 61, 67, 71]).expect("crt primes"),
-                verification_profile: VerificationProfile::V1Norm,
-                sketch_config: None,
-                expected_round_cost: 0,
-                privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
-            },
-            10_000,
-        ));
-
-        assert_noop!(
-            FlPow::set_public_params(
-                RuntimeOrigin::root(),
-                0,
-                PublicParamsPayloadData {
-                    rsa_modulus: bounded(encode_biguint(&params.rsa_modulus)),
-                    generator_g: bounded(encode_biguint(&params.generator_g)),
-                    generator_h: bounded(encode_biguint(&params.generator_h)),
-                    lift_prime: params.lift_prime,
-                    threshold: params.threshold as u16,
-                    randomness_bound_l: params.randomness_bound_l,
-                    params_id: [0u8; 32],
-                },
-                [0u8; 32],
-            ),
-            crate::Error::<Test>::InvalidPublicParams
-        );
-    });
-}
-
-#[test]
-fn production_policy_rejects_demo_setup() {
-    let params = PublicParams::demo(4, 3);
-    let task = task(&params);
-    let error = crate::validate_public_params_payload(
-        &encode_public_params(&params),
-        &task,
-        false,
-        &[0u8; 32],
-    )
-    .unwrap_err();
-    assert_eq!(error, VerificationError::InvalidPublicParams);
-}
-
-#[test]
 fn vrf_proof_round_trips_correctly() {
     new_test_ext().execute_with(|| {
         let pair = test_vrf_keypair();
@@ -1428,7 +1113,6 @@ fn epoch_transition_updates_current_difficulty() {
     new_test_ext().execute_with(|| {
         assert_eq!(FlPow::current_difficulty_k(), 50);
 
-        let params = PublicParams::demo(4, 3);
         let vrf_pair = test_vrf_keypair();
 
         assert_ok!(TaskRegistry::register_worker(
@@ -1458,20 +1142,6 @@ fn epoch_transition_updates_current_difficulty() {
             10_000,
         ));
         assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
-        assert_ok!(FlPow::set_public_params(
-            RuntimeOrigin::root(),
-            0,
-            PublicParamsPayloadData {
-                rsa_modulus: bounded(encode_biguint(&params.rsa_modulus)),
-                generator_g: bounded(encode_biguint(&params.generator_g)),
-                generator_h: bounded(encode_biguint(&params.generator_h)),
-                lift_prime: params.lift_prime,
-                threshold: params.threshold as u16,
-                randomness_bound_l: params.randomness_bound_l,
-                params_id: [0u8; 32],
-            },
-            [0u8; 32],
-        ));
         assert_ok!(FlPow::update_worker_record(
             RuntimeOrigin::root(),
             1u64,
@@ -1485,7 +1155,6 @@ fn epoch_transition_updates_current_difficulty() {
 
         let task = TaskRegistry::tasks(0).expect("task stored");
         System::set_block_number(1);
-        let bundle = prove_for(&params, &task, &1u64, 0, 1, 12_345, 19);
         let submission_context_hash = current_submission_context_hash();
         let vrf_data = make_vrf_output(&vrf_pair, task.id, 1, 0, &submission_context_hash);
 
@@ -1494,27 +1163,6 @@ fn epoch_transition_updates_current_difficulty() {
             task_id: task.id,
             shard_index: 0,
             epoch: 1,
-            gradient_commitment: IntegerCommitmentPayloadData {
-                value: bounded(encode_biguint(&bundle.commitment.value)),
-            },
-            range_proof: encode_range_proof_bounded(&bundle.range_proof),
-            public_mod_proof: ModProofPayloadData {
-                claimed_value: 12_345,
-                shard_prime: bundle.public_mod_proof.shard_prime,
-                shard_residue: bundle.public_mod_proof.shard_residue,
-                commitment_t: bounded(encode_biguint(&bundle.public_mod_proof.commitment_t)),
-                response_zk: bounded(encode_biguint(&bundle.public_mod_proof.response_zk)),
-                response_zr: bounded(encode_biguint(&bundle.public_mod_proof.response_zr)),
-            },
-            mod_proof: ModProofPayloadData {
-                claimed_value: 12_345,
-                shard_prime: bundle.mod_proofs[0].shard_prime,
-                shard_residue: bundle.mod_proofs[0].shard_residue,
-                commitment_t: bounded(encode_biguint(&bundle.mod_proofs[0].commitment_t)),
-                response_zk: bounded(encode_biguint(&bundle.mod_proofs[0].response_zk)),
-                response_zr: bounded(encode_biguint(&bundle.mod_proofs[0].response_zr)),
-            },
-            gradient_norm_quantized: 12_345,
             num_samples: 128,
             num_steps: 60,
             dp_sigma_quantized: 800_000,
@@ -1539,27 +1187,6 @@ fn epoch_transition_updates_current_difficulty() {
         commitment.submitted_at = u64::MAX;
         commitment.shard_index = 1;
         // Must re-prove for the new shard.
-        let bundle1 = prove_for(&params, &task, &1u64, 1, 1, 12_345, 42);
-        commitment.gradient_commitment = IntegerCommitmentPayloadData {
-            value: bounded(encode_biguint(&bundle1.commitment.value)),
-        };
-        commitment.range_proof = encode_range_proof_bounded(&bundle1.range_proof);
-        commitment.public_mod_proof = ModProofPayloadData {
-            claimed_value: 12_345,
-            shard_prime: bundle1.public_mod_proof.shard_prime,
-            shard_residue: bundle1.public_mod_proof.shard_residue,
-            commitment_t: bounded(encode_biguint(&bundle1.public_mod_proof.commitment_t)),
-            response_zk: bounded(encode_biguint(&bundle1.public_mod_proof.response_zk)),
-            response_zr: bounded(encode_biguint(&bundle1.public_mod_proof.response_zr)),
-        };
-        commitment.mod_proof = ModProofPayloadData {
-            claimed_value: 12_345,
-            shard_prime: bundle1.mod_proofs[1].shard_prime,
-            shard_residue: bundle1.mod_proofs[1].shard_residue,
-            commitment_t: bounded(encode_biguint(&bundle1.mod_proofs[1].commitment_t)),
-            response_zk: bounded(encode_biguint(&bundle1.mod_proofs[1].response_zk)),
-            response_zr: bounded(encode_biguint(&bundle1.mod_proofs[1].response_zr)),
-        };
         let submission_context_hash1 = current_submission_context_hash();
         let vrf_data1 = make_vrf_output(&vrf_pair, task.id, 1, 1, &submission_context_hash1);
         commitment.vrf_output = vrf_data1;
@@ -1581,7 +1208,6 @@ fn epoch_transition_updates_current_difficulty() {
 #[test]
 fn duplicate_submission_is_rejected() {
     new_test_ext().execute_with(|| {
-        let params = PublicParams::demo(4, 3);
         let vrf_pair = test_vrf_keypair();
 
         assert_ok!(TaskRegistry::register_worker(
@@ -1611,20 +1237,6 @@ fn duplicate_submission_is_rejected() {
             10_000,
         ));
         assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
-        assert_ok!(FlPow::set_public_params(
-            RuntimeOrigin::root(),
-            0,
-            PublicParamsPayloadData {
-                rsa_modulus: bounded(encode_biguint(&params.rsa_modulus)),
-                generator_g: bounded(encode_biguint(&params.generator_g)),
-                generator_h: bounded(encode_biguint(&params.generator_h)),
-                lift_prime: params.lift_prime,
-                threshold: params.threshold as u16,
-                randomness_bound_l: params.randomness_bound_l,
-                params_id: [0u8; 32],
-            },
-            [0u8; 32],
-        ));
         assert_ok!(FlPow::update_worker_record(
             RuntimeOrigin::root(),
             1u64,
@@ -1638,7 +1250,6 @@ fn duplicate_submission_is_rejected() {
 
         let task = TaskRegistry::tasks(0).expect("task stored");
         System::set_block_number(1);
-        let bundle = prove_for(&params, &task, &1u64, 0, 1, 12_345, 19);
         let submission_context_hash = current_submission_context_hash();
         let vrf_data = make_vrf_output(&vrf_pair, task.id, 1, 0, &submission_context_hash);
 
@@ -1647,27 +1258,6 @@ fn duplicate_submission_is_rejected() {
             task_id: task.id,
             shard_index: 0,
             epoch: 1,
-            gradient_commitment: IntegerCommitmentPayloadData {
-                value: bounded(encode_biguint(&bundle.commitment.value)),
-            },
-            range_proof: encode_range_proof_bounded(&bundle.range_proof),
-            public_mod_proof: ModProofPayloadData {
-                claimed_value: 12_345,
-                shard_prime: bundle.public_mod_proof.shard_prime,
-                shard_residue: bundle.public_mod_proof.shard_residue,
-                commitment_t: bounded(encode_biguint(&bundle.public_mod_proof.commitment_t)),
-                response_zk: bounded(encode_biguint(&bundle.public_mod_proof.response_zk)),
-                response_zr: bounded(encode_biguint(&bundle.public_mod_proof.response_zr)),
-            },
-            mod_proof: ModProofPayloadData {
-                claimed_value: 12_345,
-                shard_prime: bundle.mod_proofs[0].shard_prime,
-                shard_residue: bundle.mod_proofs[0].shard_residue,
-                commitment_t: bounded(encode_biguint(&bundle.mod_proofs[0].commitment_t)),
-                response_zk: bounded(encode_biguint(&bundle.mod_proofs[0].response_zk)),
-                response_zr: bounded(encode_biguint(&bundle.mod_proofs[0].response_zr)),
-            },
-            gradient_norm_quantized: 12_345,
             num_samples: 128,
             num_steps: 60,
             dp_sigma_quantized: 800_000,
@@ -1733,7 +1323,6 @@ fn legacy_plaintext_vote_is_retired_and_cannot_release_a_pending_audit() {
 #[test]
 fn advance_task_epoch_requires_current_epoch_commitment_then_advances() {
     new_test_ext().execute_with(|| {
-        let params = PublicParams::demo(4, 3);
         let vrf_pair = test_vrf_keypair();
 
         assert_ok!(TaskRegistry::register_worker(
@@ -1763,20 +1352,6 @@ fn advance_task_epoch_requires_current_epoch_commitment_then_advances() {
             10_000,
         ));
         assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
-        assert_ok!(FlPow::set_public_params(
-            RuntimeOrigin::root(),
-            0,
-            PublicParamsPayloadData {
-                rsa_modulus: bounded(encode_biguint(&params.rsa_modulus)),
-                generator_g: bounded(encode_biguint(&params.generator_g)),
-                generator_h: bounded(encode_biguint(&params.generator_h)),
-                lift_prime: params.lift_prime,
-                threshold: params.threshold as u16,
-                randomness_bound_l: params.randomness_bound_l,
-                params_id: [0u8; 32],
-            },
-            [0u8; 32],
-        ));
         assert_ok!(FlPow::update_worker_record(
             RuntimeOrigin::root(),
             1u64,
@@ -1788,10 +1363,9 @@ fn advance_task_epoch_requires_current_epoch_commitment_then_advances() {
             vrf_pair.public().0,
         ));
 
-        let submit_for_epoch = |epoch: u32, secret: u32, seed: u64| {
+        let submit_for_epoch = |epoch: u32| {
             let task = TaskRegistry::tasks(0).expect("task stored");
             assert_eq!(task.epoch, epoch, "on-chain task epoch");
-            let bundle = prove_for(&params, &task, &1u64, 0, epoch, secret, seed);
             let submission_context_hash = current_submission_context_hash();
             let vrf_data = make_vrf_output(&vrf_pair, task.id, epoch, 0, &submission_context_hash);
             let commitment = GradientCommitmentData {
@@ -1799,27 +1373,6 @@ fn advance_task_epoch_requires_current_epoch_commitment_then_advances() {
                 task_id: task.id,
                 shard_index: 0,
                 epoch,
-                gradient_commitment: IntegerCommitmentPayloadData {
-                    value: bounded(encode_biguint(&bundle.commitment.value)),
-                },
-                range_proof: encode_range_proof_bounded(&bundle.range_proof),
-                public_mod_proof: ModProofPayloadData {
-                    claimed_value: secret as u128,
-                    shard_prime: bundle.public_mod_proof.shard_prime,
-                    shard_residue: bundle.public_mod_proof.shard_residue,
-                    commitment_t: bounded(encode_biguint(&bundle.public_mod_proof.commitment_t)),
-                    response_zk: bounded(encode_biguint(&bundle.public_mod_proof.response_zk)),
-                    response_zr: bounded(encode_biguint(&bundle.public_mod_proof.response_zr)),
-                },
-                mod_proof: ModProofPayloadData {
-                    claimed_value: secret as u128,
-                    shard_prime: bundle.mod_proofs[0].shard_prime,
-                    shard_residue: bundle.mod_proofs[0].shard_residue,
-                    commitment_t: bounded(encode_biguint(&bundle.mod_proofs[0].commitment_t)),
-                    response_zk: bounded(encode_biguint(&bundle.mod_proofs[0].response_zk)),
-                    response_zr: bounded(encode_biguint(&bundle.mod_proofs[0].response_zr)),
-                },
-                gradient_norm_quantized: secret as u128,
                 num_samples: 128,
                 num_steps: 60,
                 dp_sigma_quantized: 800_000,
@@ -1844,7 +1397,7 @@ fn advance_task_epoch_requires_current_epoch_commitment_then_advances() {
             crate::Error::<Test>::EpochNotComplete,
         );
 
-        assert_ok!(submit_for_epoch(1, 12_345, 19));
+        assert_ok!(submit_for_epoch(1));
 
         // Permissionless: any signed account can crank once the gate is met.
         assert_ok!(FlPow::advance_task_epoch(RuntimeOrigin::signed(42), 0));
@@ -1858,7 +1411,7 @@ fn advance_task_epoch_requires_current_epoch_commitment_then_advances() {
 
         // The same worker+shard can submit again in the NEW epoch (the
         // duplicate key includes the epoch), and the round can advance again.
-        assert_ok!(submit_for_epoch(2, 12_400, 23));
+        assert_ok!(submit_for_epoch(2));
         assert_eq!(FlPow::verified_commitments(0).len(), 2);
         assert_ok!(FlPow::advance_task_epoch(RuntimeOrigin::signed(1), 0));
         assert_eq!(TaskRegistry::tasks(0).expect("task").epoch, 3);
@@ -1979,21 +1532,19 @@ fn v21_vector_meta_historical_scale_layout_is_unchanged() {
 /// A V2 task + fully valid commitment pair for pure `verify_commitment`
 /// tests of the V2.1 metadata surface.
 fn v2_verify_fixture() -> (
-    PublicParams,
+    TestShards,
     TrainingTask,
     GradientCommitment,
     VerificationContext,
-    PublicParamsPayload,
 ) {
-    let params = PublicParams::demo(4, 3);
+    let params = TestShards::demo(4, 3);
     let mut task = task(&params);
     task.verification_profile = VerificationProfile::V2Sketch;
     task.sketch_config = Some(v2_sketch_config());
     let worker = b"worker-1".to_vec();
-    let bundle = prove_for(&params, &task, &worker, 0, task.epoch, 12_345, 19);
     let vrf_pair = test_vrf_keypair();
     let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 0, &[9u8; 32]);
-    let mut commitment = encode_commitment(&task, &bundle, worker, 0, 60, vrf_data);
+    let mut commitment = encode_commitment(&task, worker, 0, 60, vrf_data);
     commitment.update_root = [8u8; 32];
     commitment.masked_payload_hash = [9u8; 32];
     let context = VerificationContext {
@@ -2005,29 +1556,27 @@ fn v2_verify_fixture() -> (
         task_id: task.id,
         ..VerificationContext::default()
     };
-    let mut payload = encode_public_params(&params);
-    payload.params_id = v2_sketch_config().params_id;
-    (params, task, commitment, context, payload)
+    (params, task, commitment, context)
 }
 
 #[test]
 fn v21_vector_meta_accepted_when_valid() {
-    let (_params, task, mut commitment, context, payload) = v2_verify_fixture();
+    let (_params, task, mut commitment, context) = v2_verify_fixture();
     // Legacy V2.0 (no metadata) stays valid.
-    assert!(verify_commitment(&commitment, &task, &payload, &context).is_ok());
+    assert!(verify_commitment(&commitment, &task, &context).is_ok());
     // Valid V2.1 metadata is accepted, with or without a payload root.
     commitment.vector_meta = Some(v21_meta());
-    assert!(verify_commitment(&commitment, &task, &payload, &context).is_ok());
+    assert!(verify_commitment(&commitment, &task, &context).is_ok());
     commitment.vector_meta = Some(VectorCommitmentMetaData {
         payload_root: Some([5u8; 32]),
         ..v21_meta()
     });
-    assert!(verify_commitment(&commitment, &task, &payload, &context).is_ok());
+    assert!(verify_commitment(&commitment, &task, &context).is_ok());
 }
 
 #[test]
 fn production_payload_root_policy_rejects_legacy_absence() {
-    let (_params, task, mut commitment, context, payload) = v2_verify_fixture();
+    let (_params, task, mut commitment, context) = v2_verify_fixture();
 
     let strict = VerificationContext {
         require_payload_root: true,
@@ -2035,16 +1584,16 @@ fn production_payload_root_policy_rejects_legacy_absence() {
     };
     // Legacy V2.0 has no vector metadata at all.
     assert_eq!(
-        verify_commitment(&commitment, &task, &payload, &strict).unwrap_err(),
+        verify_commitment(&commitment, &task, &strict).unwrap_err(),
         VerificationError::VectorMetaInvalid,
     );
 
     // V2.1 without the new root remains decodable but is not admissible under
     // the production policy.
     commitment.vector_meta = Some(v21_meta());
-    assert!(verify_commitment(&commitment, &task, &payload, &context).is_ok());
+    assert!(verify_commitment(&commitment, &task, &context).is_ok());
     assert_eq!(
-        verify_commitment(&commitment, &task, &payload, &strict).unwrap_err(),
+        verify_commitment(&commitment, &task, &strict).unwrap_err(),
         VerificationError::VectorMetaInvalid,
     );
 
@@ -2052,12 +1601,12 @@ fn production_payload_root_policy_rejects_legacy_absence() {
         payload_root: Some([7u8; 32]),
         ..v21_meta()
     });
-    assert!(verify_commitment(&commitment, &task, &payload, &strict).is_ok());
+    assert!(verify_commitment(&commitment, &task, &strict).is_ok());
 }
 
 #[test]
 fn v21_vector_meta_rejects_malformed_fields() {
-    let (_params, task, commitment, context, payload) = v2_verify_fixture();
+    let (_params, task, commitment, context) = v2_verify_fixture();
     let cases = [
         VectorCommitmentMetaData {
             vector_len: 0,
@@ -2091,7 +1640,7 @@ fn v21_vector_meta_rejects_malformed_fields() {
         let mut tampered = commitment.clone();
         tampered.vector_meta = Some(meta);
         assert_eq!(
-            verify_commitment(&tampered, &task, &payload, &context).unwrap_err(),
+            verify_commitment(&tampered, &task, &context).unwrap_err(),
             VerificationError::VectorMetaInvalid,
         );
     }
@@ -2099,13 +1648,12 @@ fn v21_vector_meta_rejects_malformed_fields() {
 
 #[test]
 fn v21_vector_meta_rejected_on_v1_commitments() {
-    let params = PublicParams::demo(4, 3);
+    let params = TestShards::demo(4, 3);
     let task = task(&params); // V1Norm
     let worker = b"worker-1".to_vec();
-    let bundle = prove_for(&params, &task, &worker, 0, task.epoch, 12_345, 19);
     let vrf_pair = test_vrf_keypair();
     let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 0, &[9u8; 32]);
-    let mut commitment = encode_commitment(&task, &bundle, worker, 0, 60, vrf_data);
+    let mut commitment = encode_commitment(&task, worker, 0, 60, vrf_data);
     commitment.vector_meta = Some(v21_meta());
     let context = VerificationContext {
         worker_record: Some(WorkerRecord {
@@ -2117,8 +1665,7 @@ fn v21_vector_meta_rejected_on_v1_commitments() {
         ..VerificationContext::default()
     };
     assert_eq!(
-        verify_commitment(&commitment, &task, &encode_public_params(&params), &context)
-            .unwrap_err(),
+        verify_commitment(&commitment, &task, &context).unwrap_err(),
         VerificationError::VectorMetaInvalid,
     );
 }
@@ -2132,146 +1679,16 @@ fn v2_commitment_bindings_expose_v21_metadata() {
     });
 }
 
-// === M7: ceremony-bound public parameters ===
-
-#[test]
-fn ceremony_params_id_matches_python_golden_vector() {
-    // Cross-language golden vector (Python twin:
-    // fl/tests/test_ceremony.py::test_ceremony_params_id_golden_vector).
-    let id = crate::ceremony_params_id(
-        &[0x11u8; 32],
-        &[0x01, 0x02],
-        &[0x03],
-        &[0x04],
-        &[59, 61],
-        127,
-        2,
-        999,
-    );
-    assert_eq!(
-        hex_of(&id),
-        "d980dc35345fcc2ae403104766419b0dcd67c346605016bbef3c4c3f5e4a5d30",
-    );
-}
-
-fn hex_of(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-#[test]
-fn production_params_require_ceremony_binding() {
-    let wide = PublicParams::insecure_wide_for_tests(4, 3);
-    let wide_task = task(&wide);
-    let mut payload = encode_public_params(&wide);
-
-    // Production policy + zero transcript hash: rejected.
-    assert_eq!(
-        crate::validate_public_params_payload(&payload, &wide_task, false, &[0u8; 32]).unwrap_err(),
-        VerificationError::CeremonyBindingInvalid,
-    );
-
-    // Non-zero transcript but params_id not derived from it: rejected.
-    let transcript_hash = [0x5Au8; 32];
-    assert_eq!(
-        crate::validate_public_params_payload(&payload, &wide_task, false, &transcript_hash)
-            .unwrap_err(),
-        VerificationError::CeremonyBindingInvalid,
-    );
-
-    // Correct binding: accepted under the production policy.
-    payload.params_id = crate::ceremony_params_id(
-        &transcript_hash,
-        payload.rsa_modulus.as_ref(),
-        payload.generator_g.as_ref(),
-        payload.generator_h.as_ref(),
-        wide_task.crt_primes.as_ref(),
-        wide.lift_prime,
-        wide.threshold as u16,
-        wide.randomness_bound_l,
-    );
-    assert!(
-        crate::validate_public_params_payload(&payload, &wide_task, false, &transcript_hash)
-            .is_ok()
-    );
-
-    // A different transcript hash invalidates the binding again.
-    assert_eq!(
-        crate::validate_public_params_payload(&payload, &wide_task, false, &[0x5Bu8; 32])
-            .unwrap_err(),
-        VerificationError::CeremonyBindingInvalid,
-    );
-
-    // The transcript hash and scalar metadata are unchanged, but replacing
-    // any actual group field or CRT prime produces a different id.
-    let changed_g = (&wide.generator_g + 1u8).to_bytes_be();
-    let replaced_id = crate::ceremony_params_id(
-        &transcript_hash,
-        payload.rsa_modulus.as_ref(),
-        &changed_g,
-        payload.generator_h.as_ref(),
-        wide_task.crt_primes.as_ref(),
-        wide.lift_prime,
-        wide.threshold as u16,
-        wide.randomness_bound_l,
-    );
-    assert_ne!(payload.params_id, replaced_id);
-    let mut changed_primes = wide.crt_primes.clone();
-    changed_primes[0] += 2;
-    assert_ne!(
-        payload.params_id,
-        crate::ceremony_params_id(
-            &transcript_hash,
-            payload.rsa_modulus.as_ref(),
-            payload.generator_g.as_ref(),
-            payload.generator_h.as_ref(),
-            &changed_primes,
-            wide.lift_prime,
-            wide.threshold as u16,
-            wide.randomness_bound_l,
-        )
-    );
-}
-
-#[test]
-fn demo_chains_are_exempt_from_ceremony_binding() {
-    let demo = PublicParams::demo(4, 3);
-    let demo_task = task(&demo);
-    // allow_insecure_demo = true: zero transcript + zero params_id accepted
-    // (existing dev behavior preserved).
-    assert!(
-        crate::validate_public_params_payload(
-            &encode_public_params(&demo),
-            &demo_task,
-            true,
-            &[0u8; 32],
-        )
-        .is_ok()
-    );
-    // Production policy still rejects demo-width params before the binding
-    // check is even relevant.
-    assert_eq!(
-        crate::validate_public_params_payload(
-            &encode_public_params(&demo),
-            &demo_task,
-            false,
-            &[0x5Au8; 32],
-        )
-        .unwrap_err(),
-        VerificationError::InvalidPublicParams,
-    );
-}
-
 // === M7: committed DP policy ===
 
 #[test]
 fn dp_policy_bound_commitment_accepted_and_degenerate_rejected() {
-    let params = PublicParams::demo(4, 3);
+    let params = TestShards::demo(4, 3);
     let task = task(&params);
     let worker = b"worker-1".to_vec();
-    let bundle = prove_for(&params, &task, &worker, 0, task.epoch, 12_345, 19);
     let vrf_pair = test_vrf_keypair();
     let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 0, &[9u8; 32]);
-    let mut commitment = encode_commitment(&task, &bundle, worker, 0, 60, vrf_data);
+    let mut commitment = encode_commitment(&task, worker, 0, 60, vrf_data);
     let context = VerificationContext {
         worker_record: Some(WorkerRecord {
             avg_norm_quantized: 12_300,
@@ -2281,10 +1698,9 @@ fn dp_policy_bound_commitment_accepted_and_degenerate_rejected() {
         task_id: task.id,
         ..VerificationContext::default()
     };
-    let payload = encode_public_params(&params);
 
     // Legacy path: no policy, still accepted.
-    assert!(verify_commitment(&commitment, &task, &payload, &context).is_ok());
+    assert!(verify_commitment(&commitment, &task, &context).is_ok());
 
     // Policy-bound path: valid policy accepted.
     let valid = crate::DpPolicyData {
@@ -2293,7 +1709,7 @@ fn dp_policy_bound_commitment_accepted_and_degenerate_rejected() {
         accountant_id: crate::DP_ACCOUNTANT_ID_RDP,
     };
     commitment.dp_policy = Some(valid);
-    assert!(verify_commitment(&commitment, &task, &payload, &context).is_ok());
+    assert!(verify_commitment(&commitment, &task, &context).is_ok());
 
     // Degenerate policies rejected.
     let degenerate = [
@@ -2322,23 +1738,20 @@ fn dp_policy_bound_commitment_accepted_and_degenerate_rejected() {
         let mut tampered = commitment.clone();
         tampered.dp_policy = Some(policy);
         assert_eq!(
-            verify_commitment(&tampered, &task, &payload, &context).unwrap_err(),
+            verify_commitment(&tampered, &task, &context).unwrap_err(),
             VerificationError::DpPolicyInvalid,
         );
     }
 }
 
-// === ADR 0047: VSS NIZKs are not verified on chain (spec 40) ===
+// === ADR 0055: commitments carry no VSS proofs (spec 44) ===
 
 #[test]
-fn spec40_skips_onchain_nizk_verification_but_keeps_encoding_and_claim_checks() {
-    let params = PublicParams::demo(4, 3);
+fn spec44_shard_index_is_bounded_by_task_shards() {
+    let params = TestShards::demo(4, 3);
     let task = task(&params);
     let worker = b"worker-1".to_vec();
-    let bundle = prove_for(&params, &task, &worker, 0, task.epoch, 12_345, 19);
     let vrf_pair = test_vrf_keypair();
-    let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 0, &[9u8; 32]);
-    let commitment = encode_commitment(&task, &bundle, worker, 0, 60, vrf_data);
     let context = VerificationContext {
         worker_record: Some(WorkerRecord {
             avg_norm_quantized: 12_300,
@@ -2348,45 +1761,28 @@ fn spec40_skips_onchain_nizk_verification_but_keeps_encoding_and_claim_checks() 
         task_id: task.id,
         ..VerificationContext::default()
     };
-    let payload = encode_public_params(&params);
-    assert!(verify_commitment(&commitment, &task, &payload, &context).is_ok());
+    let last = make_vrf_output(&vrf_pair, task.id, task.epoch, 3, &[9u8; 32]);
+    let commitment = encode_commitment(&task, worker.clone(), 3, 60, last);
+    assert!(verify_commitment(&commitment, &task, &context).is_ok());
 
-    // A well-formed but cryptographically invalid proof is admitted: the
-    // runtime no longer spends block time on it, and nothing on chain reads
-    // the scalar it binds (spec 39 telemetry).
-    let mut forged = commitment.clone();
-    for byte in forged.mod_proof.response_zk.iter_mut() {
-        *byte ^= 0x5A;
-    }
-    for byte in forged.public_mod_proof.response_zr.iter_mut() {
-        *byte ^= 0xA5;
-    }
-    if let Some(byte) = forged.range_proof.lower[0].value.iter_mut().last() {
-        *byte ^= 0x01;
-    }
-    assert!(verify_commitment(&forged, &task, &payload, &context).is_ok());
+    let beyond = make_vrf_output(&vrf_pair, task.id, task.epoch, 4, &[9u8; 32]);
+    let commitment = encode_commitment(&task, worker, 4, 60, beyond);
+    assert_eq!(
+        verify_commitment(&commitment, &task, &context).unwrap_err(),
+        VerificationError::UnknownShard,
+    );
+}
 
-    // Malformed encodings are still rejected.
-    let mut malformed = commitment.clone();
-    malformed.mod_proof.response_zk = Default::default();
-    assert_eq!(
-        verify_commitment(&malformed, &task, &payload, &context).unwrap_err(),
-        VerificationError::InvalidBigUintEncoding,
-    );
-
-    // Claim-consistency checks still bind the proofs to the public fields.
-    let mut mismatched = commitment.clone();
-    mismatched.range_proof.claimed_value ^= 1;
-    assert_eq!(
-        verify_commitment(&mismatched, &task, &payload, &context).unwrap_err(),
-        VerificationError::RangeProofMismatch,
-    );
-    let mut mismatched = commitment.clone();
-    mismatched.mod_proof.shard_prime ^= 1;
-    assert_eq!(
-        verify_commitment(&mismatched, &task, &payload, &context).unwrap_err(),
-        VerificationError::ModProofMismatch,
-    );
+#[test]
+fn spec44_commitment_encoding_has_no_proof_payload() {
+    let params = TestShards::demo(4, 3);
+    let task = task(&params);
+    let vrf_pair = test_vrf_keypair();
+    let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 0, &[9u8; 32]);
+    let commitment = encode_commitment(&task, b"worker-1".to_vec(), 0, 60, vrf_data);
+    // The spec-43 layout carried ~2-4 KB of integer commitment and proofs.
+    // Without them the fixed-size fields fit well under half a kilobyte.
+    assert!(commitment.encode().len() < 512);
 }
 
 #[test]
@@ -2408,9 +1804,9 @@ fn spec40_submit_commitment_weight_fits_many_times_per_block() {
 // === M7: on-chain DP budget ===
 
 /// Full extrinsic-path setup shared by the DP budget tests: registered
-/// worker 1, assigned V1 task 0 (4 shards), stored demo params, calibrated
+/// worker 1, assigned V1 task 0 (4 shards), calibrated
 /// worker record and registered VRF key.
-fn setup_worker1_v1_task(params: &PublicParams, vrf_pair: &sr25519::Pair) {
+fn setup_worker1_v1_task(vrf_pair: &sr25519::Pair) {
     assert_ok!(TaskRegistry::register_worker(
         RuntimeOrigin::signed(1),
         80,
@@ -2438,20 +1834,6 @@ fn setup_worker1_v1_task(params: &PublicParams, vrf_pair: &sr25519::Pair) {
         10_000,
     ));
     assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
-    assert_ok!(FlPow::set_public_params(
-        RuntimeOrigin::root(),
-        0,
-        PublicParamsPayloadData {
-            rsa_modulus: bounded(encode_biguint(&params.rsa_modulus)),
-            generator_g: bounded(encode_biguint(&params.generator_g)),
-            generator_h: bounded(encode_biguint(&params.generator_h)),
-            lift_prime: params.lift_prime,
-            threshold: params.threshold as u16,
-            randomness_bound_l: params.randomness_bound_l,
-            params_id: [0u8; 32],
-        },
-        [0u8; 32],
-    ));
     assert_ok!(FlPow::update_worker_record(
         RuntimeOrigin::root(),
         1u64,
@@ -2466,15 +1848,11 @@ fn setup_worker1_v1_task(params: &PublicParams, vrf_pair: &sr25519::Pair) {
 
 /// Build a shard-0 commitment for the task's CURRENT epoch, signed against
 /// the current submission context.
-fn worker1_shard0_commitment(
-    params: &PublicParams,
-    vrf_pair: &sr25519::Pair,
-) -> GradientCommitmentData<u64, ProofBlob> {
+fn worker1_shard0_commitment(vrf_pair: &sr25519::Pair) -> GradientCommitmentData<u64> {
     let task = TaskRegistry::tasks(0).expect("task stored");
-    let bundle = prove_for(params, &task, &1u64, 0, task.epoch, 12_345, 19);
     let submission_context_hash = current_submission_context_hash();
     let vrf_data = make_vrf_output(vrf_pair, task.id, task.epoch, 0, &submission_context_hash);
-    let mut commitment = encode_bounded_commitment(&task, &bundle, 1u64, 0, 60, vrf_data, 99);
+    let mut commitment = encode_bounded_commitment(&task, 1u64, 0, 60, vrf_data, 99);
     commitment.dp_policy = Some(crate::DpPolicyData {
         sample_rate_milli: 1_000,
         clip_norm_quantized: 1_000_000,
@@ -2486,9 +1864,8 @@ fn worker1_shard0_commitment(
 #[test]
 fn legacy_singleton_assignment_is_rejected_after_cohort_upgrade() {
     new_test_ext().execute_with(|| {
-        let params = PublicParams::demo(4, 3);
         let vrf_pair = test_vrf_keypair();
-        setup_worker1_v1_task(&params, &vrf_pair);
+        setup_worker1_v1_task(&vrf_pair);
         assert_eq!(TaskRegistry::task_assignments(0).len(), 4);
 
         // Simulate an in-place spec-37 -> spec-38 upgrade: the task remains
@@ -2496,7 +1873,7 @@ fn legacy_singleton_assignment_is_rejected_after_cohort_upgrade() {
         // cohort rises to three. Commitment admission must fail before any
         // verification, audit or accounting side effect.
         TEST_MIN_WORKERS_PER_SHARD.with(|value| value.set(3));
-        let commitment = worker1_shard0_commitment(&params, &vrf_pair);
+        let commitment = worker1_shard0_commitment(&vrf_pair);
         assert_noop!(
             FlPow::submit_commitment(RuntimeOrigin::signed(1), commitment),
             crate::Error::<Test>::InsufficientShardCohort,
@@ -2514,10 +1891,9 @@ fn legacy_singleton_assignment_is_rejected_after_cohort_upgrade() {
 #[test]
 fn completion_request_rejects_new_commitment_without_side_effects() {
     new_test_ext().execute_with(|| {
-        let params = PublicParams::demo(4, 3);
         let vrf_pair = test_vrf_keypair();
-        setup_worker1_v1_task(&params, &vrf_pair);
-        let commitment = worker1_shard0_commitment(&params, &vrf_pair);
+        setup_worker1_v1_task(&vrf_pair);
+        let commitment = worker1_shard0_commitment(&vrf_pair);
 
         assert_ok!(TaskRegistry::request_task_completion(
             RuntimeOrigin::signed(1),
@@ -2542,12 +1918,11 @@ fn completion_request_rejects_new_commitment_without_side_effects() {
 #[test]
 fn production_samples_are_bounded_by_the_epoch_dataset_commitment() {
     new_test_ext().execute_with(|| {
-        let params = PublicParams::demo(4, 3);
         let vrf_pair = test_vrf_keypair();
-        setup_worker1_v1_task(&params, &vrf_pair);
+        setup_worker1_v1_task(&vrf_pair);
         crate::RequireTranscript::<Test>::put(true);
 
-        let mut commitment = worker1_shard0_commitment(&params, &vrf_pair);
+        let mut commitment = worker1_shard0_commitment(&vrf_pair);
         commitment.transcript_meta = Some(valid_transcript_meta(commitment.num_steps));
         assert_noop!(
             FlPow::submit_commitment(RuntimeOrigin::signed(1), commitment.clone()),
@@ -2581,12 +1956,11 @@ fn production_samples_are_bounded_by_the_epoch_dataset_commitment() {
 #[test]
 fn enabled_dp_budget_requires_policy_bound_attestation() {
     new_test_ext().execute_with(|| {
-        let params = PublicParams::demo(4, 3);
         let vrf_pair = test_vrf_keypair();
-        setup_worker1_v1_task(&params, &vrf_pair);
+        setup_worker1_v1_task(&vrf_pair);
         crate::DpBudgetLimit::<Test>::put(u64::MAX);
 
-        let mut commitment = worker1_shard0_commitment(&params, &vrf_pair);
+        let mut commitment = worker1_shard0_commitment(&vrf_pair);
         commitment.dp_policy = None;
         assert_noop!(
             FlPow::submit_commitment(RuntimeOrigin::signed(1), commitment),
@@ -2599,9 +1973,8 @@ fn enabled_dp_budget_requires_policy_bound_attestation() {
 #[test]
 fn dp_budget_accrues_and_exhausts_per_worker_task() {
     new_test_ext().execute_with(|| {
-        let params = PublicParams::demo(4, 3);
         let vrf_pair = test_vrf_keypair();
-        setup_worker1_v1_task(&params, &vrf_pair);
+        setup_worker1_v1_task(&vrf_pair);
 
         // Enable enforcement with room for exactly one round at the test
         // sigma/steps (sigma 0.8 quantized, 60 steps ~ 93.3 eps-milli).
@@ -2611,7 +1984,7 @@ fn dp_budget_accrues_and_exhausts_per_worker_task() {
 
         assert_ok!(FlPow::submit_commitment(
             RuntimeOrigin::signed(1),
-            worker1_shard0_commitment(&params, &vrf_pair),
+            worker1_shard0_commitment(&vrf_pair),
         ));
         assert_eq!(FlPow::dp_budget_spent_milli(1u64, 0u64), per_round);
 
@@ -2620,7 +1993,7 @@ fn dp_budget_accrues_and_exhausts_per_worker_task() {
         assert_noop!(
             FlPow::submit_commitment(
                 RuntimeOrigin::signed(1),
-                worker1_shard0_commitment(&params, &vrf_pair),
+                worker1_shard0_commitment(&vrf_pair),
             ),
             crate::Error::<Test>::DpBudgetExhausted,
         );
@@ -2632,15 +2005,14 @@ fn dp_budget_accrues_and_exhausts_per_worker_task() {
 #[test]
 fn dp_budget_disabled_charges_nothing() {
     new_test_ext().execute_with(|| {
-        let params = PublicParams::demo(4, 3);
         let vrf_pair = test_vrf_keypair();
-        setup_worker1_v1_task(&params, &vrf_pair);
+        setup_worker1_v1_task(&vrf_pair);
 
         // Mock default: MaxDpBudgetMilli = 0 (disabled).
         assert_eq!(crate::DpBudgetLimit::<Test>::get(), 0);
         assert_ok!(FlPow::submit_commitment(
             RuntimeOrigin::signed(1),
-            worker1_shard0_commitment(&params, &vrf_pair),
+            worker1_shard0_commitment(&vrf_pair),
         ));
         assert_eq!(FlPow::dp_budget_spent_milli(1u64, 0u64), 0);
     });
@@ -2654,12 +2026,11 @@ fn zero_sigma_is_rejected_even_with_an_unbounded_budget() {
     // test exactly at the boundary. The noiseless submission must be rejected
     // regardless of the configured limit.
     new_test_ext().execute_with(|| {
-        let params = PublicParams::demo(4, 3);
         let vrf_pair = test_vrf_keypair();
-        setup_worker1_v1_task(&params, &vrf_pair);
+        setup_worker1_v1_task(&vrf_pair);
         crate::DpBudgetLimit::<Test>::put(u64::MAX);
 
-        let mut commitment = worker1_shard0_commitment(&params, &vrf_pair);
+        let mut commitment = worker1_shard0_commitment(&vrf_pair);
         commitment.dp_sigma_quantized = 0;
         assert_noop!(
             FlPow::submit_commitment(RuntimeOrigin::signed(1), commitment),
@@ -3590,22 +2961,20 @@ fn pott_commitment(
     num_steps: u32,
     meta: Option<crate::TrainingTranscriptMetaData>,
 ) -> (
-    GradientCommitmentData<Vec<u8>, Vec<u8>>,
+    GradientCommitmentData<Vec<u8>>,
     TrainingTaskData<Vec<u8>, Vec<u64>>,
-    crate::PublicParamsPayloadData<Vec<u8>>,
     VerificationContext,
 ) {
-    let params = PublicParams::demo(4, 3);
+    let params = TestShards::demo(4, 3);
     let task = task(&params);
     let worker = b"worker-pott".to_vec();
-    let bundle = prove_for(&params, &task, &worker, 0, task.epoch, 12_345, 19);
     let vrf_pair = test_vrf_keypair();
     let block_hash = [9u8; 32];
     let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 0, &block_hash);
-    let mut commitment = encode_commitment(&task, &bundle, worker, 0, num_steps, vrf_data);
+    let mut commitment = encode_commitment(&task, worker, 0, num_steps, vrf_data);
     commitment.transcript_meta = meta;
     let context = pott_context(&task, &vrf_pair);
-    (commitment, task, encode_public_params(&params), context)
+    (commitment, task, context)
 }
 
 fn valid_transcript_meta(num_leaves: u32) -> crate::TrainingTranscriptMetaData {
@@ -3623,15 +2992,15 @@ fn transcript_meta_is_optional_until_the_chain_requires_it() {
     // RequireTranscript is off, and is rejected the moment it is on. A chain
     // running with it off has NO compute-integrity guarantee — the audit path
     // must score such a round as a failure, not a pass.
-    let (commitment, task, params, context) = pott_commitment(60, None);
-    assert!(verify_commitment(&commitment, &task, &params, &context).is_ok());
+    let (commitment, task, context) = pott_commitment(60, None);
+    assert!(verify_commitment(&commitment, &task, &context).is_ok());
 
     let strict = VerificationContext {
         require_transcript: true,
         ..context
     };
     assert_eq!(
-        verify_commitment(&commitment, &task, &params, &strict).unwrap_err(),
+        verify_commitment(&commitment, &task, &strict).unwrap_err(),
         crate::VerificationError::TranscriptMetaMissing
     );
 }
@@ -3643,14 +3012,14 @@ fn transcript_leaf_count_must_match_the_declared_steps() {
     // recording 5 leaves would only ever be probed over those 5 — the audited
     // fraction m/k silently becomes 100% of a trajectory 8% as long as the one
     // it was paid for.
-    let (commitment, task, params, context) = pott_commitment(60, Some(valid_transcript_meta(5)));
+    let (commitment, task, context) = pott_commitment(60, Some(valid_transcript_meta(5)));
     assert_eq!(
-        verify_commitment(&commitment, &task, &params, &context).unwrap_err(),
+        verify_commitment(&commitment, &task, &context).unwrap_err(),
         crate::VerificationError::TranscriptMetaInvalid
     );
 
-    let (ok, task, params, context) = pott_commitment(60, Some(valid_transcript_meta(60)));
-    assert!(verify_commitment(&ok, &task, &params, &context).is_ok());
+    let (ok, task, context) = pott_commitment(60, Some(valid_transcript_meta(60)));
+    assert!(verify_commitment(&ok, &task, &context).is_ok());
 }
 
 #[test]
@@ -3676,9 +3045,9 @@ fn degenerate_transcript_meta_is_rejected() {
             ..valid_transcript_meta(60)
         },
     ] {
-        let (commitment, task, params, context) = pott_commitment(60, Some(meta));
+        let (commitment, task, context) = pott_commitment(60, Some(meta));
         assert_eq!(
-            verify_commitment(&commitment, &task, &params, &context).unwrap_err(),
+            verify_commitment(&commitment, &task, &context).unwrap_err(),
             crate::VerificationError::TranscriptMetaInvalid
         );
     }

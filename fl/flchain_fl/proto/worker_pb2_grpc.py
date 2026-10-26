@@ -801,7 +801,9 @@ class WorkerDataPlaneV2Stub(object):
     V2 streaming upload plane for large (7B-LoRA-scale) update vectors.
     Workers opt in with FLCHAIN_STREAMING=1; every frame carries the same
     GradientChunkRequest the unary path validates, so server-side chunk
-    validation, receipt bookkeeping and round state are shared.
+    validation, protocol-5 transport-receipt bookkeeping and round state are
+    shared. Per-chunk receipts do not prove completion and are not slashable
+    omission evidence.
     """
 
     def __init__(self, channel):
@@ -831,14 +833,17 @@ class WorkerDataPlaneV2Servicer(object):
     V2 streaming upload plane for large (7B-LoRA-scale) update vectors.
     Workers opt in with FLCHAIN_STREAMING=1; every frame carries the same
     GradientChunkRequest the unary path validates, so server-side chunk
-    validation, receipt bookkeeping and round state are shared.
+    validation, protocol-5 transport-receipt bookkeeping and round state are
+    shared. Per-chunk receipts do not prove completion and are not slashable
+    omission evidence.
     """
 
     def StreamGradientChunks(self, request_iterator, context):
         """Client-streaming upload of one worker's masked vector chunks for one
         round attempt. Frames must arrive with strictly increasing `sequence`
         (resume by re-sending from the sequence after QueryUpload's
-        last_sequence; identical duplicate chunks are idempotently accepted).
+        last_sequence while the same aggregator process retains the session;
+        identical duplicate chunks are idempotently accepted).
         Backpressure: the server processes frames serially off a bounded queue
         and aborts the stream with RESOURCE_EXHAUSTED past the per-stream frame
         budget (AGGREGATOR_MAX_STREAM_FRAMES).
@@ -849,8 +854,9 @@ class WorkerDataPlaneV2Servicer(object):
 
     def QueryUpload(self, request, context):
         """Resume support: the last contiguously received sequence for a
-        (task, epoch, worker, idempotency_token) upload session, so a restarted
-        worker continues instead of re-uploading everything.
+        (task, epoch, worker, idempotency_token) upload session. This can recover
+        a restarted worker against the same live aggregator process; the token is
+        not a durable session journal across an aggregator restart.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -886,7 +892,9 @@ class WorkerDataPlaneV2(object):
     V2 streaming upload plane for large (7B-LoRA-scale) update vectors.
     Workers opt in with FLCHAIN_STREAMING=1; every frame carries the same
     GradientChunkRequest the unary path validates, so server-side chunk
-    validation, receipt bookkeeping and round state are shared.
+    validation, protocol-5 transport-receipt bookkeeping and round state are
+    shared. Per-chunk receipts do not prove completion and are not slashable
+    omission evidence.
     """
 
     @staticmethod

@@ -95,6 +95,7 @@ services:
     read_only: true
     environment:
       AGGREGATOR_HOST: ${FLCHAIN_AGGREGATOR_HOST:-0.0.0.0}
+      AGGREGATOR_NUM_SHARDS: ${AGGREGATOR_NUM_SHARDS:-4}
       # Fixed container port (healthcheck and aggregator:8080 clients rely on
       # it); FLCHAIN_AGGREGATOR_PORT chooses only the host-published port.
       AGGREGATOR_PORT: "8080"
@@ -169,7 +170,6 @@ services:
       # The aggregator host's address, from gen_deployment.py.
       AGGREGATOR_URL: ${AGGREGATOR_URL:-}
       TASK_ID: ${TASK_ID:-0}
-      USE_RUST_VSS: ${USE_RUST_VSS:-1}
       WORKER_ID: ${WORKER_ID:-worker-host}
       WORKER_MODEL: ${WORKER_MODEL:-demo-v2}
       MNIST_DATA_DIR: ${MNIST_DATA_DIR:-}

@@ -3,33 +3,25 @@
 Throughput & latency benchmarks for FLChain components.
 
 Measures:
-  - VSS proof generation time
-  - VSS proof verification time
   - Gradient quantization throughput
   - Secure aggregation overhead
   - End-to-end worker round latency
 
 Usage:
-    python scripts/benchmark.py                    # All benchmarks (demo params)
-    python scripts/benchmark.py --mode vss         # VSS only
-    python scripts/benchmark.py --mode breakdown   # Per-component proof timing
-    python scripts/benchmark.py --mode aggregation # Aggregation only
-    python scripts/benchmark.py --mode e2e         # End-to-end
-    python scripts/benchmark.py --workers 50       # Scale test
-    python scripts/benchmark.py --params-file params.json   # Real 2048-bit params
-    python scripts/benchmark.py --csv out.csv      # Also write CSV
+    python scripts/benchmark.py                       # All benchmarks
+    python scripts/benchmark.py --mode quantization   # Quantization only
+    python scripts/benchmark.py --mode aggregation    # Aggregation only
+    python scripts/benchmark.py --mode e2e            # End-to-end
+    python scripts/benchmark.py --workers 50          # Scale test
+    python scripts/benchmark.py --csv out.csv         # Also write CSV
 
-Params: without --params-file the small INSECURE demo group is used and every
-result is labelled ``params=demo``. Those numbers are meaningless as production
-proof timings (tiny modulus); generate real parameters with
-``scripts/gen_params.py`` and pass ``--params-file`` for headline figures.
+The VSS proof benchmarks (``--mode vss`` / ``breakdown`` / ``--params-file``)
+left with VSS itself in FL protocol 9 (ADR 0055).
 """
 
 import argparse
 import csv
-import hashlib
 import json
-import os
 import statistics
 import sys
 import time
@@ -45,33 +37,9 @@ from flchain_fl import (
     FLWorker,
     InMemoryChainClient,
     SecureAggregator,
-    load_public_params,
 )
 from flchain_fl.gradient_quantizer import GradientQuantizer
 from flchain_fl.secure_agg import PairwiseMaskingProtocol
-from flchain_fl.vss_prover import PublicParams, VSSConfig, VSSProver
-
-try:
-    import flchain_privacy as _rust_privacy
-except ImportError:  # pragma: no cover - exercised when the wheel is not installed
-    _rust_privacy = None
-
-
-def _load_params(params_file: str | None) -> tuple[PublicParams, str, bool]:
-    """Return (params, label, use_rust_backend).
-
-    ``label`` is ``2048-bit`` (or the actual modulus width) for real parameters,
-    else ``demo``; it is attached to every emitted result so demo numbers can
-    never be mistaken for production figures.
-    """
-    if params_file:
-        params = load_public_params(params_file)
-        params.validate(allow_insecure_demo=params.is_demo())
-        label = "demo" if params.is_demo() else f"{params.rsa_modulus.bit_length()}-bit"
-        # Real params require the Rust backend (pure-Python VSS is dev-only).
-        return params, label, not params.is_demo()
-    return PublicParams.demo((59, 61, 67, 71)), "demo", False
-
 
 @dataclass(slots=True)
 class BenchmarkResult:
@@ -83,10 +51,10 @@ class BenchmarkResult:
     min_ms: float
     max_ms: float
     ops_per_sec: float
-    params: str = "demo"
+    params: str = "n/a"
 
 
-def time_iterations(func, n: int, params_label: str = "demo") -> BenchmarkResult:
+def time_iterations(func, n: int, params_label: str = "n/a") -> BenchmarkResult:
     """Run a function n times and collect timing statistics."""
     times = []
     for _ in range(n):
@@ -107,114 +75,6 @@ def time_iterations(func, n: int, params_label: str = "demo") -> BenchmarkResult
         ops_per_sec=round(1000.0 / mean, 1) if mean > 0 else float("inf"),
         params=params_label,
     )
-
-
-def bench_vss_prove(
-    pp: PublicParams, label: str, use_rust: bool, iterations: int = 100
-) -> BenchmarkResult:
-    """Benchmark VSS commitment + NIZK proof generation."""
-    config = VSSConfig(
-        quantization_bits=16, crt_primes=pp.crt_primes, use_rust_backend=use_rust
-    )
-    prover = VSSProver(pp, config)
-
-    def run():
-        prover.commit_and_prove(
-            gradient_norm=2.5,
-            shard_index=0,
-            dp_noise_seed=hashlib.sha256(b"bench_seed_1234").digest(),
-            dp_sigma=1.1,
-        )
-
-    result = time_iterations(run, iterations, label)
-    result.name = "VSS Prove (commit + range_proof + mod_proof)"
-    return result
-
-
-def bench_vss_verify(
-    pp: PublicParams, label: str, use_rust: bool, iterations: int = 100
-) -> BenchmarkResult:
-    """Benchmark VSS NIZK proof verification."""
-    config = VSSConfig(
-        quantization_bits=16, crt_primes=pp.crt_primes, use_rust_backend=use_rust
-    )
-    prover = VSSProver(pp, config)
-
-    bundle = prover.commit_and_prove(
-        gradient_norm=2.5,
-        shard_index=0,
-        dp_noise_seed=hashlib.sha256(b"bench_seed_1234").digest(),
-        dp_sigma=1.1,
-    )
-
-    def run():
-        bundle.verify(pp)
-
-    result = time_iterations(run, iterations, label)
-    result.name = "VSS Verify (range_proof + mod_proof)"
-    return result
-
-
-def bench_vss_breakdown(
-    pp: PublicParams, label: str, iterations: int = 50
-) -> list[BenchmarkResult]:
-    """Per-component proof timing (commit / range proof / mod proof).
-
-    Drives the Rust PyO3 primitives directly so each stage is timed in
-    isolation. Requires the ``flchain_privacy`` wheel; returns an empty list
-    (with a note) otherwise, since the pure-Python fallback does not expose the
-    Boudot square-decomposition components.
-    """
-    if _rust_privacy is None or not hasattr(_rust_privacy, "py_commit_integer"):
-        print("  (breakdown skipped: flchain_privacy wheel with component APIs not installed)")
-        return []
-
-    rust_pp = _rust_privacy.PublicParams.from_components(
-        pp.rsa_modulus.to_bytes((pp.rsa_modulus.bit_length() + 7) // 8, "big"),
-        pp.generator_g.to_bytes((pp.generator_g.bit_length() + 7) // 8, "big"),
-        pp.generator_h.to_bytes((pp.generator_h.bit_length() + 7) // 8, "big"),
-        pp.lift_prime,
-        list(pp.crt_primes),
-        pp.threshold,
-        pp.randomness_bound_l,
-        pp.is_demo(),
-    )
-    secret = 12345
-    shard_prime = int(pp.crt_primes[0])
-    sv = secret.to_bytes((secret.bit_length() + 7) // 8 or 1, "big")
-
-    def rand_bytes(bits: int) -> bytes:
-        v = int.from_bytes(os.urandom(bits // 8), "big") + 2
-        return v.to_bytes((v.bit_length() + 7) // 8, "big")
-
-    randomness = rand_bytes(pp.rsa_modulus.bit_length() + 128)
-
-    results: list[BenchmarkResult] = []
-
-    def do_commit():
-        _rust_privacy.py_commit_integer(rust_pp, sv, randomness)
-
-    commitment = _rust_privacy.py_commit_integer(rust_pp, sv, randomness)
-    r = time_iterations(do_commit, iterations, label)
-    r.name = "  ├─ commit (C_S = g^S h^r mod N)"
-    results.append(r)
-
-    def do_range():
-        _rust_privacy.py_generate_range_proof(rust_pp, commitment, sv, randomness, rand_bytes(320))
-
-    r = time_iterations(do_range, iterations, label)
-    r.name = "  ├─ range proof (Boudot 4+4 square decomposition)"
-    results.append(r)
-
-    def do_mod():
-        _rust_privacy.py_generate_mod_proof(
-            rust_pp, commitment, sv, randomness, shard_prime, rand_bytes(320), rand_bytes(320)
-        )
-
-    r = time_iterations(do_mod, iterations, label)
-    r.name = "  └─ mod proof (shifted-base Σ-protocol)"
-    results.append(r)
-    return results
 
 
 def bench_quantization(iterations: int = 1000) -> BenchmarkResult:
@@ -276,7 +136,7 @@ def bench_e2e_round(
         SecureAggregator().aggregate(task_id=base.chain.task_id, submissions=submissions)
 
     result = time_iterations(run, iterations, label)
-    result.name = f"E2E Round ({num_workers} workers: prove + submit + aggregate)"
+    result.name = f"E2E Round ({num_workers} workers: commit + submit + aggregate)"
     return result
 
 
@@ -311,42 +171,27 @@ def main():
     parser = argparse.ArgumentParser(description="FLChain benchmarks")
     parser.add_argument(
         "--mode",
-        choices=["all", "vss", "breakdown", "aggregation", "e2e", "integration"],
+        choices=["all", "quantization", "aggregation", "e2e", "integration"],
         default="all",
         help="Benchmark mode",
     )
     parser.add_argument("--workers", type=int, default=10, help="Number of workers for scale tests")
     parser.add_argument("--iterations", type=int, default=50, help="Iterations per benchmark")
-    parser.add_argument(
-        "--params-file",
-        default=None,
-        help="Public-params JSON from scripts/gen_params.py (real 2048-bit params). "
-        "Without it, the insecure demo group is used and results are labelled params=demo.",
-    )
     parser.add_argument("--csv", default=None, help="Also write results to this CSV path")
     args = parser.parse_args()
 
-    pp, label, use_rust = _load_params(args.params_file)
+    label = "n/a"
 
     print("=" * 60)
     print("  FLChain Benchmark Suite")
-    print(f"  params: {label}  (rust_backend={use_rust})")
-    if label == "demo":
-        print("  NOTE: demo params — proof timings are NOT production-representative.")
     print("=" * 60)
     print()
 
     results = []
 
-    if args.mode in ("all", "vss"):
-        print("Running VSS benchmarks...")
-        results.append(bench_vss_prove(pp, label, use_rust, args.iterations))
-        results.append(bench_vss_verify(pp, label, use_rust, args.iterations))
+    if args.mode in ("all", "quantization"):
+        print("Running quantization benchmarks...")
         results.append(bench_quantization(args.iterations * 10))
-
-    if args.mode == "breakdown":
-        print("Running VSS component breakdown...")
-        results.extend(bench_vss_breakdown(pp, label, args.iterations))
 
     if args.mode in ("all", "aggregation"):
         print("Running aggregation benchmarks...")

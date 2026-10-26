@@ -9,9 +9,10 @@
 //! [`WeightInfo::submit_commitment`] used to be dominated by on-chain VSS
 //! NIZK verification (tens of 2048-bit modexps, ~1.25 s in wasm32, more than
 //! the normal-class block budget). Spec 40 removed that verification
-//! (ADR 0047); the submission now decodes and structurally validates the
-//! proof payload and verifies the VRF. The bound below is a conservative
-//! over-estimate pending on-hardware benchmarking.
+//! (ADR 0047) and spec 44 removed the proofs themselves (ADR 0055); the
+//! submission now validates the commitment structure and verifies the VRF.
+//! The bound below is a conservative over-estimate pending on-hardware
+//! benchmarking.
 
 use core::marker::PhantomData;
 use frame_support::traits::Get;
@@ -20,12 +21,11 @@ use frame_support::weights::Weight;
 /// `ref_time` (in ps; 1 s = 1e12) charged for the non-storage work of one
 /// `submit_commitment`.
 ///
-/// Since spec 40 (ADR 0047) the runtime no longer verifies the VSS NIZKs
-/// (measured ~1.25 s in wasm32 at 2048 bits, more than the block budget). What
-/// remains is decoding the 2048-bit parameters/proofs and validating their
-/// structure (measured ~1.1 ms in wasm32, `privacy/examples/verify_cost.rs`),
-/// two sr25519 VRF evaluations and the transcript/DP policy checks. 20 ms is a
-/// deliberate over-estimate of that work pending on-hardware benchmarks.
+/// Since spec 44 (ADR 0055) a commitment carries no VSS proofs, so what
+/// remains is two sr25519 VRF evaluations and the transcript/DP policy
+/// checks. 20 ms is a deliberate over-estimate of that work pending
+/// on-hardware benchmarks; it is unchanged from spec 40 so the bound only
+/// gets looser.
 const SUBMIT_VERIFY_REF_TIME: u64 = 20_000_000_000;
 
 /// PoV/proof-size allowance (bytes) for a commitment submission: the bounded
@@ -33,7 +33,6 @@ const SUBMIT_VERIFY_REF_TIME: u64 = 20_000_000_000;
 const SUBMIT_PROOF_SIZE: u64 = 16 * 1024;
 
 pub trait WeightInfo {
-    fn set_public_params() -> Weight;
     fn update_worker_record() -> Weight;
     fn submit_commitment() -> Weight;
     fn register_vrf_key() -> Weight;
@@ -60,27 +59,20 @@ pub trait WeightInfo {
 pub struct SubstrateWeight<T>(PhantomData<T>);
 
 impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
-    fn set_public_params() -> Weight {
-        // Validates params (a few modexp structural checks) + one write.
-        T::DbWeight::get()
-            .reads_writes(1, 1)
-            .saturating_add(Weight::from_parts(50_000_000, 0))
-    }
-
     fn update_worker_record() -> Weight {
         T::DbWeight::get().reads_writes(1, 1)
     }
 
     fn submit_commitment() -> Weight {
         // Reads: task, assignments (also scanned for the fail-closed cohort
-        // check), params, worker record, dedup key, difficulty, DP budget
+        // check), worker record, dedup key, difficulty, DP budget
         // limit and worker/task DP spend.
         // Writes: pending audits, audit selections and both reward-escrow
         // counters, the task-level completion counter, verified commitments,
         // the lightweight V2 shard index, dedup key, epoch range and DP
-        // spend. Plus the decode/VRF verification ref_time and proof size.
+        // spend. Plus the VRF verification ref_time and proof size.
         T::DbWeight::get()
-            .reads_writes(12, 10)
+            .reads_writes(11, 10)
             .saturating_add(Weight::from_parts(
                 SUBMIT_VERIFY_REF_TIME,
                 SUBMIT_PROOF_SIZE,
@@ -272,9 +264,6 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 
 /// Unit weights for mocks/tests (fixed, non-zero).
 impl WeightInfo for () {
-    fn set_public_params() -> Weight {
-        Weight::from_parts(50_000_000, 0)
-    }
     fn update_worker_record() -> Weight {
         Weight::from_parts(10_000_000, 0)
     }
