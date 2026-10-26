@@ -90,6 +90,9 @@ jobs:
           bin="$RUNNER_TEMP/py/bin"
           if [[ "$RUNNER_OS" == Windows ]]; then
             bin="$RUNNER_TEMP/py/Scripts"
+            # maturin-action looks up `python3`, which a Windows venv lacks;
+            # without it the lookup lands on the Store alias stub and fails.
+            cp "$bin/python.exe" "$bin/python3.exe"
           fi
           echo "$bin" >> "$GITHUB_PATH"
           "$bin/python" -c 'import platform, sys; print(sys.version, platform.machine())'
