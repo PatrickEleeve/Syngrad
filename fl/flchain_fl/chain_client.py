@@ -2053,6 +2053,28 @@ class SubstrateRPCClient:
             return None
         return bytes(sketch["params_id"])
 
+    def get_task_num_shards(self, task_id: int) -> int:
+        """Return the finalized task's ``num_shards``.
+
+        The worker's local config only carries a default; assignment
+        validation and shard slicing must use the task's own count.
+        """
+        task = self._query_value(
+            "TaskRegistry",
+            "Tasks",
+            [task_id],
+            block_hash=self._get_finalized_head_hash(),
+        )
+        if not isinstance(task, dict):
+            raise ConnectionError(f"task {task_id} not found on chain")
+        try:
+            num_shards = int(task["num_shards"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ConnectionError(f"task {task_id} has an invalid num_shards") from exc
+        if not 0 < num_shards < 1 << 16:
+            raise ConnectionError(f"task {task_id} has an invalid num_shards")
+        return num_shards
+
     def update_worker_record(
         self,
         *,

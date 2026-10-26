@@ -567,6 +567,18 @@ def test_worker_uses_task_params_id_for_v2_commitment():
     assert client.list_commitments(1)[0]["params_id"] == ceremony_bound_id
 
 
+def test_worker_takes_shard_count_from_the_chain_task():
+    class SixShardChain(InMemoryChainClient):
+        def get_task_num_shards(self, task_id):
+            return 6
+
+    worker = FLWorker(FLConfig(), SixShardChain())
+
+    # The config default carries four legacy primes; the task has six shards.
+    assert len(FLConfig().privacy.crt_primes) == 4
+    assert worker.num_shards == 6
+
+
 def test_worker_trains_then_submits_commitment():
     torch = pytest.importorskip("torch")
     nn = torch.nn

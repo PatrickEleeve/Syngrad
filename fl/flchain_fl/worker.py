@@ -3273,8 +3273,8 @@ class FLWorker:
             sample_rate=config.privacy.dp_sampling_rate,
             clip_norm=config.privacy.max_gradient_norm,
         )
-        # The task's shard count; task-registry still carries one legacy
-        # CRT prime per shard.
+        # The task's shard count. The config's legacy CRT prime list is only
+        # the default; a chain backend overrides it from the task below.
         self.num_shards = len(config.privacy.crt_primes)
         # V2 commitments carry the task's `SketchConfig::params_id`. Until the
         # chain value is read at startup, use the default the task creator
@@ -3310,6 +3310,10 @@ class FLWorker:
             )
             if chain_params_id is not None:
                 self.set_params_id(chain_params_id)
+        if hasattr(self.chain_client, "get_task_num_shards"):
+            self.num_shards = int(
+                self.chain_client.get_task_num_shards(config.chain.task_id)
+            )
         # Keep the quantizer's clip in lockstep with the DP policy clip, so
         # the published privatized norm never exceeds MAX_GRADIENT_NORM.
         self.quantizer = GradientQuantizer(
