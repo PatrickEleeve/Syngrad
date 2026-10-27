@@ -124,7 +124,7 @@ chain/
 | `fl-pow` | Verify commitments, schedule PoTT audits, manage bonded committee votes and chain-owned audit policies | `submit_commitment`, `set_audit_execution_policy`, `assign_task_audit_policy` |
 | `task-registry` | Task lifecycle, two-phase guarded completion, assignments, dataset commitments, reward escrow, and worker/aggregator/verifier bonds | `create_task`, `assign_task`, `request_task_completion`, `complete_task`, `register_worker`, `commit_task_dataset`, `bond_aggregator`, `bond_verifier` |
 | `aggregation` | Per-shard round state machine, openings, proposals, attestations, challenges, and epoch barrier | `crank_round`, `submit_openings`, `propose_aggregate`, `attest_round` |
-| `rewards` | Sovereign-pot-backed reward settlement, maturity, claims, slashing, and reputation | `settle_epoch_rewards_batch`, `mature_rewards` (permissionless cranks), `claim_rewards` (beneficiary), `record_epoch_sketch_status` (bonded aggregator), `slash_account` (Root) |
+| `rewards` | Sovereign-pot-backed reward settlement, maturity, claims, slashing, and reputation | `settle_epoch_rewards_batch`, `mature_rewards` (permissionless cranks), `claim_rewards` (beneficiary), `record_epoch_sketch_status` (live round leader, legacy V2.0 only), `slash_account` (Root) |
 | `dpos` | Elect the Session validator set used by Aura and GRANDPA | `register_candidate`, `delegate`, `run_election` |
 
 ### Privacy Library (`privacy/`)
