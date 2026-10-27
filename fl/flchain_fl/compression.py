@@ -5,7 +5,7 @@ implements the first compressor: **top-k magnitude sparsification with
 error feedback** — coordinates outside the top-k are zeroed for this
 round's committed update, and the zeroed mass is carried in a local
 residual that is added back into the next round's delta before selection
-(Stich et al., "Sparsified SGD with Memory").
+(Stich et al., "Sparsified SGD with Memory", NeurIPS 2018).
 
 Versioning is retained for local/dev experiments. The spec-39 reference worker
 daemon refuses this mode in production because the transform metadata and

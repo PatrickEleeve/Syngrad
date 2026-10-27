@@ -269,8 +269,8 @@ deployment evidence.
 Until runtime spec 44 the worker also committed to a quantized norm scalar
 `S` with an integer commitment in an RSA group (`C_S = g^S · h^r mod N`) and
 two Σ-protocol NIZKs: a Boudot range proof (`0 ≤ S < P_min`) and a
-shifted-base modular-consistency proof. The construction followed a 2025 NYU
-Shanghai capstone report on proof systems over rings.
+shifted-base modular-consistency proof. The construction followed Z. Chen, K. Guo, P. Liu, *A Proof
+System for Rings*, NYU Shanghai CS Capstone, Fall 2025 (advisor M. Wang).
 
 It protected nothing in production. `S` was worker-selected telemetry with no
 proof that training produced it, so spec 39 excluded it from every admission,
@@ -392,9 +392,7 @@ committee + loss reporting (spec 14), not as a cryptographic fact.
 
 | Parameter | Value | Rationale |
 |---|---|---|
-| RSA modulus bits | 2048 | 112-bit classical security (NIST SP 800-131A) |
 | Quantization bits | 16 (V1 norm path; 24 for V2 sketch) | Fixed-point precision (`PrivacyConfig.quantization_bits`) |
-| Security slack bits | 128 | Statistical hiding slack in Σ-protocols |
 | Audit probability | 25% | Raised from 5% once P2b made an audit cost ~0.6% of a round (S8) |
 | DP noise multiplier | 0.8 default | Configurable; enforced through RDP accountant with default target ε = 100 and δ = 1e-5 |
 | Audit reveal budget | 256 records / audited round | `pott.MAX_AUDIT_RECORDS_PER_ROUND`; see "The audit reveals raw records" below |
@@ -487,3 +485,6 @@ above.
 
 1. K. Bonawitz et al. *Practical Secure Aggregation for Privacy-Preserving Machine Learning.* CCS 2017.
 2. M. Abadi et al. *Deep Learning with Differential Privacy.* CCS 2016 (Opacus implementation).
+3. I. Mironov. *Rényi Differential Privacy.* CSF 2017.
+4. I. Mironov, K. Talwar, L. Zhang. *Rényi Differential Privacy of the Sampled Gaussian Mechanism.* arXiv:1908.10530, 2019.
+5. Z. Chen, K. Guo, P. Liu. *A Proof System for Rings.* NYU Shanghai CS Capstone, Fall 2025 (design history only; the construction was removed in spec 44).

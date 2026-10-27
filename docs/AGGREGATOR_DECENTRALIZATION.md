@@ -180,8 +180,7 @@ size, by design (docs/SCALING.md axis 1).
 
 Phase C machinery, instantiated once per model shard: shard i's committee
 (leader + verifiers) aggregates only shard i's coordinate range, with the
-shard's own CRT prime binding shard-level VSS consistency (the reason the
-VSS scheme was chosen — see CLAUDE.md A.5). Cross-shard assembly is
+shard's own coordinate range. Cross-shard assembly is
 concatenation, anchored by one `RoundRecord` per shard plus a parent record
 hashing the shard records. This multiplies aggregate throughput by the
 shard count and is the network-axis unlock for 100+ workers

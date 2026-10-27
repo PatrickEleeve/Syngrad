@@ -3,7 +3,7 @@
 
 \subsection{Motivation}
 
-The blockchain ecosystem faces a fundamental paradox. Bitcoin alone consumes an estimated 150 TWh of electricity annually~\cite{mcmahan2017fedavg}, with miners performing trillions of SHA-256 hash computations per second that serve no purpose beyond determining block authorship. This staggering expenditure of computational resources produces a single bit of useful output per block: the identity of the winning miner. At the same time, the machine learning community faces an acute and growing demand for compute. Pre-training a single large language model at the 70B-parameter scale requires thousands of GPU-hours costing millions of dollars, concentrated in a handful of hyperscale data centers operated by a few corporations.
+The blockchain ecosystem faces a fundamental paradox. Bitcoin alone consumes electricity on the scale of a mid-sized country~\cite{cbeci}, with miners performing trillions of SHA-256 hash computations per second that serve no purpose beyond determining block authorship. This staggering expenditure of computational resources produces a single bit of useful output per block: the identity of the winning miner. At the same time, the machine learning community faces an acute and growing demand for compute. Pre-training a single large language model at the 70B-parameter scale requires thousands of GPU-hours costing millions of dollars, concentrated in a handful of hyperscale data centers operated by a few corporations.
 
 This concentration creates three compounding problems:
 
@@ -12,7 +12,7 @@ This concentration creates three compounding problems:
 
     \item \textbf{Private data silos.} The most valuable training data---medical records, financial transactions, industrial sensor readings, personal communications---is locked behind institutional and regulatory boundaries. Centralized training requires data to be pooled in one location, which is incompatible with GDPR, HIPAA, and similar data sovereignty regulations. Federated Learning~\cite{mcmahan2017fedavg} addresses this by training on data in-situ, but existing FL systems rely on centralized coordination servers that represent single points of failure and trust.
 
-    \item \textbf{Verification gap.} Even in decentralized FL settings, there is no trustless mechanism to verify that a worker actually performed the claimed computation. A rational worker could submit fabricated gradients, free-riding on honest participants while collecting rewards. Existing approaches using zk-SNARKs~\cite{ishai2007zkmpc} require expensive per-circuit trusted setups and force gradients through a lossy float-to-field encoding pipeline.
+    \item \textbf{Verification gap.} Even in decentralized FL settings, there is no trustless mechanism to verify that a worker actually performed the claimed computation. A rational worker could submit fabricated gradients, free-riding on honest participants while collecting rewards. Proving every training step with a general-purpose zero-knowledge proof system remains far too expensive at model scale, and SNARK-based approaches additionally need a trusted setup and force gradients through a lossy float-to-field encoding pipeline.
 \end{enumerate}
 
 \subsection{Core Thesis}

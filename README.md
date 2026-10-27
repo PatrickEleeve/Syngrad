@@ -126,8 +126,9 @@ safer RPC defaults.
 > keys rotate atomically from the DPoS-elected session set.
 >
 > **Security semantics, honestly stated** (see `docs/THREAT_MODEL.md`): the
-> V1Norm profile is a research prototype — its NIZKs prove range/consistency of
-> worker-selected scalar telemetry only, not the gradient vector and not training
+> V1Norm profile is a research prototype — it carries only worker-selected scalar
+> telemetry with no proof attached (the VSS NIZKs were removed in spec 44), and
+> nothing in it establishes the gradient vector or training
 > correctness (that is probabilistic audit + economics). The DP layer is a
 > policy *attestation* over the norm path, not enforced per-sample DP-SGD. A
 > V2 round record is an accountable claim by a bonded, leader-elected
