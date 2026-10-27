@@ -34,7 +34,10 @@ EPOCH = 4
 QUANT_BITS = 16
 SKETCH_DIM = 4
 
-PUBKEYS = [bytes([i + 1]) * 32 for i in range(4)]
+substrate = pytest.importorskip("substrateinterface")
+
+ACCOUNTS = [substrate.Keypair.create_from_uri(f"//S6bWorker{i}") for i in range(4)]
+PUBKEYS = [bytes(account.public_key) for account in ACCOUNTS]
 
 
 def _start_stack(
@@ -69,6 +72,7 @@ def _start_stack(
             EPOCH,
             chain_pubkey=PUBKEYS[index],
             chain_shard_index=shard_indexes[index],
+            registration_signer=ACCOUNTS[index].sign,
         ).accepted
         clients.append(client)
     return server, clients
