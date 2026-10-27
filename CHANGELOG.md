@@ -6,6 +6,8 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+## [v0.5.0] - 2026-10-27
+
 ### Protocol
 
 - Runtime spec 44 / FL protocol 9 removes VSS from the production profile
