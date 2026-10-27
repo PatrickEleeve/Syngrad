@@ -16,6 +16,7 @@ from flchain_fl.aggregator import (  # noqa: E402
     AggregatorWorkerService,
     WorkerDataPlaneV2Service,
 )
+from flchain_fl._encoding import worker_registration_digest  # noqa: E402
 from flchain_fl.chain_client import InMemoryChainClient  # noqa: E402
 from flchain_fl.payload_manifest import (  # noqa: E402
     PAYLOAD_PROTOCOL_VERSION,
@@ -32,11 +33,36 @@ from flchain_fl.worker import (  # noqa: E402
 )
 
 
+try:
+    from substrateinterface import Keypair as _Keypair
+except ImportError:  # pragma: no cover - substrate extra not installed
+    _Keypair = None
+
+_KEYPAIRS: dict[bytes, object] = {}
+
+
+def _chain_key(uri: str, fallback: bytes) -> bytes:
+    if _Keypair is None:
+        return fallback
+    keypair = _Keypair.create_from_uri(uri)
+    _KEYPAIRS[bytes(keypair.public_key)] = keypair
+    return bytes(keypair.public_key)
+
+
+def _registration_signer(chain_key: bytes):
+    keypair = _KEYPAIRS.get(bytes(chain_key))
+    if keypair is None:
+        pytest.skip("signed worker registration requires substrateinterface")
+    return keypair.sign
+
+
 TASK_ID = 41
 EPOCH = 7
 SHARD = 0
 WORKER_ID = "worker-v4"
-CHAIN_KEY = b"\x91" * 32
+CHAIN_KEY = _chain_key("//WorkerV4", b"\x91" * 32)
+KEY_A = _chain_key("//WorkerA", b"\x61" * 32)
+KEY_B = _chain_key("//WorkerB", b"\x62" * 32)
 UPDATE_ROOT = b"\xA5" * 32
 VALUES = [7, -11, 19, 23]
 
@@ -74,20 +100,21 @@ def _register(
     epoch: int = EPOCH,
     chain_key: bytes = CHAIN_KEY,
 ):
-    return service.Register(
-        worker_pb2.WorkerRegisterRequest(
+    request = worker_pb2.WorkerRegisterRequest(
+        worker_id=worker_id,
+        epoch=epoch,
+        chain_pubkey=chain_key,
+        chain_shard_index=SHARD,
+        capability=flchain_pb2.WorkerCapability(
             worker_id=worker_id,
-            epoch=epoch,
-            chain_pubkey=chain_key,
-            chain_shard_index=SHARD,
-            capability=flchain_pb2.WorkerCapability(
-                worker_id=worker_id,
-                max_concurrent_shards=1,
-                active=True,
-            ),
+            max_concurrent_shards=1,
+            active=True,
         ),
-        FakeContext(),
     )
+    request.registration_signature = bytes(
+        _registration_signer(chain_key)(worker_registration_digest(request))
+    )
+    return service.Register(request, FakeContext())
 
 
 def _prepare_request(
@@ -287,6 +314,7 @@ def test_prepare_payload_and_chain_metadata_bind_exact_masked_chunks(monkeypatch
             EPOCH,
             chain_pubkey=CHAIN_KEY,
             chain_shard_index=SHARD,
+            registration_signer=_registration_signer(CHAIN_KEY),
         )
         prepared = client.prepare_v2_payload(
             worker_id=WORKER_ID,
@@ -622,7 +650,7 @@ def test_prepared_payload_store_rejects_second_payload_for_logical_round(
 
 
 def test_prepare_waits_for_assigned_peers_then_freezes_keys_and_context():
-    key_a, key_b = b"\x61" * 32, b"\x62" * 32
+    key_a, key_b = KEY_A, KEY_B
     chain = _new_chain(key_a, key_b)
     service = AggregatorWorkerService(
         min_steps=1,

@@ -1653,6 +1653,24 @@ the field (workers then still need `FLCHAIN_TRUST_WORKER_SHARD=1` on
 multi-worker deployments); old workers interoperate untouched. The
 chain's `verify_commitment` remains the binding shard check.
 
+Worker↔aggregator registration identity (proto, NOT backward compatible for
+account-key workers): `WorkerRegisterRequest.registration_signature` (bytes
+field 6) is an sr25519 signature by `chain_pubkey` over
+`SHA-256("FLCHAIN-AGGREGATOR-WORKER-REGISTRATION-V1\0" || epoch:u32be ||
+len:u64be || worker_id || len:u64be || chain_pubkey || has_shard:u8 ||
+[chain_shard_index:u32be])` (`flchain_fl._encoding.worker_registration_digest`).
+A 32-byte `chain_pubkey` without a valid signature is `PERMISSION_DENIED`;
+any other non-empty value that is not the worker_id bytes is
+`INVALID_ARGUMENT`; an empty or worker_id-derived identity is
+`FAILED_PRECONDITION` when payload commitments are required (production).
+A worker_id registered in any retained epoch stays bound to that identity:
+another identity, an unsigned claim, or filling an empty slot is
+`PERMISSION_DENIED`. `AggregatorClient.register_worker` signs with the chain
+client's `sign_audit_reveal` (or an explicit `registration_signer`). Old
+substrate-backed workers are rejected by new aggregators and must upgrade
+together; in-memory/local workers are unaffected. Aggregator-only: no chain,
+receipt or `FL_PROTOCOL_VERSION` change (ADR 0056).
+
 DA checkpoint encoding (Python-only, no chain change): the stored
 `checkpoint.json` object MAY be gzip bytes — `publish_round_da`
 compresses payloads above its `compress_threshold` (default 64 KiB) with
