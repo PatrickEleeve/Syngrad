@@ -60,6 +60,16 @@ Version tags use the `vX.Y.Z` format.
 
 ### Security
 
+- `binding::verify_coordinate_opening` (pallet-aggregation
+  `submit_openings`) and its Python twin `sketch.verify_coordinate_opening`
+  now take `vector_len` and require a canonical path: `index < vector_len`,
+  exactly `ceil(log2(vector_len))` siblings (`merkle_proof_depth`) and a
+  self-paired odd node's sibling equal to itself. They used to walk a
+  sibling list of any length, so a worker could build an `update_root` that
+  embeds one coordinate index at several depths and choose which value to
+  open after the opening coordinates were derived. Honest proofs from
+  `coordinate_merkle_proof` are unchanged; no wire, storage or golden-vector
+  change.
 - `scripts/check_prod_spec.py` now rejects the public-testnet seed audit
   policy (`[1;32]` runtime fingerprint, `[2;32]` manifest hash) instead of
   warning about it. Since spec 42 no verifier declares the seed fingerprint,

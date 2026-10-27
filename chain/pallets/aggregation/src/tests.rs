@@ -2059,6 +2059,7 @@ fn v21_golden_vectors_match_python() {
         // Every golden opening's Merkle path verifies on-chain-style, and
         // every single-field tamper (value / salt / path / index) fails.
         for opening in entry["openings"].as_array().unwrap() {
+            let vector_len = values.len() as u64;
             let index = opening["index"].as_u64().unwrap();
             let value = opening["value"].as_i64().unwrap() as i128;
             let salt = hex_bytes(opening["salt"].as_str().unwrap());
@@ -2069,10 +2070,11 @@ fn v21_golden_vectors_match_python() {
                 .map(|node| hex32(node.as_str().unwrap()))
                 .collect();
             assert!(binding::verify_coordinate_opening(
-                &root, index, value, &salt, &siblings
+                &root, vector_len, index, value, &salt, &siblings
             ));
             assert!(!binding::verify_coordinate_opening(
                 &root,
+                vector_len,
                 index,
                 value.wrapping_add(1),
                 &salt,
@@ -2081,15 +2083,16 @@ fn v21_golden_vectors_match_python() {
             let mut bad_salt = salt.clone();
             bad_salt[0] ^= 1;
             assert!(!binding::verify_coordinate_opening(
-                &root, index, value, &bad_salt, &siblings
+                &root, vector_len, index, value, &bad_salt, &siblings
             ));
             let mut bad_path = siblings.clone();
             bad_path[0][0] ^= 1;
             assert!(!binding::verify_coordinate_opening(
-                &root, index, value, &salt, &bad_path
+                &root, vector_len, index, value, &salt, &bad_path
             ));
             assert!(!binding::verify_coordinate_opening(
                 &root,
+                vector_len,
                 index ^ 1,
                 value,
                 &salt,
@@ -2127,6 +2130,137 @@ fn v21_golden_vectors_match_python() {
         binding::aggregate_sketch_hash(&total),
         hex32("be74a715707bde17494110d3f5442fd314f0d9b4d01916bc5f7798cf43ab0b74"),
     );
+}
+
+#[test]
+fn coordinate_proof_depth_is_ceil_log2() {
+    let depths: Vec<u32> = [1u64, 2, 3, 4, 5, 8, 9, 128, 129]
+        .iter()
+        .map(|n| binding::merkle_proof_depth(*n))
+        .collect();
+    assert_eq!(depths, vec![0, 1, 2, 2, 3, 3, 4, 7, 8]);
+}
+
+#[test]
+fn canonical_coordinate_openings_verify_and_off_depth_proofs_fail() {
+    for len in 1usize..=17 {
+        let values: Vec<i128> = (0..len).map(|i| i as i128 * 7 - 50).collect();
+        let salts: Vec<Vec<u8>> = (0..len).map(|i| vec![i as u8 + 1; 16]).collect();
+        let root = merkle_root_from_leaves(coordinate_leaves(&values, &salts));
+        let n = len as u64;
+        for index in 0..len {
+            let proof = merkle_proof_for(&values, &salts, index);
+            assert_eq!(proof.len() as u32, binding::merkle_proof_depth(n));
+            assert!(binding::verify_coordinate_opening(
+                &root,
+                n,
+                index as u64,
+                values[index],
+                &salts[index],
+                &proof
+            ));
+            let mut longer = proof.clone();
+            longer.push(root);
+            assert!(!binding::verify_coordinate_opening(
+                &root,
+                n,
+                index as u64,
+                values[index],
+                &salts[index],
+                &longer
+            ));
+            if !proof.is_empty() {
+                assert!(!binding::verify_coordinate_opening(
+                    &root,
+                    n,
+                    index as u64,
+                    values[index],
+                    &salts[index],
+                    &proof[..proof.len() - 1]
+                ));
+            }
+        }
+        assert!(!binding::verify_coordinate_opening(
+            &root,
+            n,
+            n,
+            0,
+            &salts[0],
+            &[]
+        ));
+        assert!(!binding::verify_coordinate_opening(
+            &root,
+            0,
+            0,
+            values[0],
+            &salts[0],
+            &[]
+        ));
+    }
+}
+
+/// A worker-built tree that embeds index 2 at two depths under different
+/// branches of one root: `root = H(leaf(2, A), H(leaf(2, B), filler))`.
+/// Without the depth check both openings verify; with it at most one does
+/// for any `vector_len`.
+#[test]
+fn same_coordinate_at_two_depths_cannot_open_two_values() {
+    let salt = [0x11u8; 16];
+    let leaf_a = binding::hash_leaf(&binding::coordinate_leaf_payload(2, 111, &salt));
+    let leaf_b = binding::hash_leaf(&binding::coordinate_leaf_payload(2, -999, &salt));
+    let filler = sp_io::hashing::sha2_256(b"filler");
+    let inner = binding::hash_node(&leaf_b, &filler);
+    let root = binding::hash_node(&leaf_a, &inner);
+    let short_proof = [inner];
+    let long_proof = [filler, leaf_a];
+
+    // vector_len 4: depth 2, so the one-sibling proof is rejected.
+    assert!(!binding::verify_coordinate_opening(
+        &root,
+        4,
+        2,
+        111,
+        &salt,
+        &short_proof
+    ));
+    assert!(binding::verify_coordinate_opening(
+        &root,
+        4,
+        2,
+        -999,
+        &salt,
+        &long_proof
+    ));
+    // vector_len 2: depth 1, but index 2 is out of range.
+    assert!(!binding::verify_coordinate_opening(
+        &root,
+        2,
+        2,
+        111,
+        &salt,
+        &short_proof
+    ));
+    // vector_len 3: index 2 is the self-paired odd node.
+    assert!(!binding::verify_coordinate_opening(
+        &root,
+        3,
+        2,
+        -999,
+        &salt,
+        &long_proof
+    ));
+    for vector_len in 1u64..=8 {
+        let opened = [(111i128, &short_proof[..]), (-999i128, &long_proof[..])]
+            .iter()
+            .filter(|(value, proof)| {
+                binding::verify_coordinate_opening(&root, vector_len, 2, *value, &salt, proof)
+            })
+            .count();
+        assert!(
+            opened <= 1,
+            "vector_len {vector_len} opened {opened} values"
+        );
+    }
 }
 
 #[test]

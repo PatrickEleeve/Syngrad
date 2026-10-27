@@ -2290,6 +2290,7 @@ pub mod pallet {
                 ensure!(
                     binding::verify_coordinate_opening(
                         &info.update_root,
+                        vector_len as u64,
                         coord.index,
                         opening.value,
                         &opening.salt,

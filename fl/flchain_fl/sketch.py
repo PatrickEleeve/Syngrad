@@ -272,17 +272,50 @@ def merkle_proof(chunks: Sequence[bytes], chunk_index: int) -> list[bytes]:
     return proof
 
 
-def verify_merkle_proof(root: bytes, chunk: bytes, chunk_index: int, proof: Sequence[bytes]) -> bool:
+def merkle_proof_depth(leaf_count: int) -> int:
+    """Sibling count of a canonical proof: ``ceil(log2(leaf_count))``."""
+    if leaf_count < 1:
+        raise ValueError("leaf_count must be positive")
+    return (int(leaf_count) - 1).bit_length()
+
+
+def verify_merkle_proof(
+    root: bytes,
+    chunk: bytes,
+    chunk_index: int,
+    proof: Sequence[bytes],
+    *,
+    leaf_count: int | None = None,
+) -> bool:
+    """Verify a Merkle path.
+
+    With ``leaf_count`` the proof must be canonical for the tree over exactly
+    that many leaves: ``chunk_index < leaf_count``, exactly
+    ``merkle_proof_depth(leaf_count)`` siblings, and a self-paired odd node's
+    sibling equals itself. Without it, proofs of any depth are accepted, so a
+    prover-built tree can open one index to several values.
+    """
     if chunk_index < 0:
         return False
+    width = None
+    if leaf_count is not None:
+        if leaf_count < 1 or chunk_index >= leaf_count:
+            return False
+        if len(proof) != merkle_proof_depth(leaf_count):
+            return False
+        width = int(leaf_count)
     current = _hash_leaf(chunk)
     index = chunk_index
     for sibling in proof:
         if index % 2 == 0:
+            if width is not None and index + 1 == width and sibling != current:
+                return False
             current = _hash_node(current, sibling)
         else:
             current = _hash_node(sibling, current)
         index //= 2
+        if width is not None:
+            width = (width + 1) // 2
     return current == root
 
 
@@ -354,8 +387,14 @@ def verify_coordinate_opening(
     salt: bytes,
     proof: Sequence[bytes],
     *,
+    vector_len: int,
     int_bytes: int = DEFAULT_VECTOR_INT_BYTES,
 ) -> bool:
+    """Verify one coordinate opening against the salted coordinate root over
+    exactly ``vector_len`` leaves (twin of the pallet's
+    ``binding::verify_coordinate_opening``)."""
+    if isinstance(vector_len, bool) or not isinstance(vector_len, int) or vector_len < 1:
+        return False
     try:
         leaf = coordinate_leaf_payload(
             coordinate_index,
@@ -365,7 +404,7 @@ def verify_coordinate_opening(
         )
     except (OverflowError, ValueError):
         return False
-    return verify_merkle_proof(root, leaf, coordinate_index, proof)
+    return verify_merkle_proof(root, leaf, coordinate_index, proof, leaf_count=vector_len)
 
 
 def _hash_leaf(chunk: bytes) -> bytes:
