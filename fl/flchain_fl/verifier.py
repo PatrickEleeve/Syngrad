@@ -814,6 +814,7 @@ def fetch_manifest_checkpoint(
     (kind ``"chunks"``, cids in lexicographic reassembly order) are
     verified part-by-part before the whole is checked against the
     ``"checkpoint"`` entry."""
+    from .da_checkpoint import MAX_CHECKPOINT_BYTES
     from .da_manifest import entry_key
 
     entry = manifest.entry("checkpoint")
@@ -823,6 +824,13 @@ def fetch_manifest_checkpoint(
         (e for e in manifest.entries if e.kind == "chunks"),
         key=lambda e: e.cid,
     )
+    # Leader-declared sizes are checked against the local resource bound
+    # BEFORE fetching; an over-cap checkpoint is not evaluable here, so the
+    # verifier abstains ("unavailable") rather than scoring a DA fault.
+    if int(entry.size) > MAX_CHECKPOINT_BYTES or (
+        sum(int(chunk.size) for chunk in chunk_entries) > MAX_CHECKPOINT_BYTES
+    ):
+        return None, "unavailable"
     if chunk_entries:
         parts: list[bytes] = []
         for chunk in chunk_entries:

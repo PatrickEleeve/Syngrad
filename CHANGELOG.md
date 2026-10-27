@@ -60,6 +60,14 @@ Version tags use the `vX.Y.Z` format.
 
 ### Security
 
+- `RoundCheckpoint.from_json` no longer calls an unbounded `gzip.decompress`
+  on leader-written DA checkpoints. Decompression streams through
+  `zlib.decompressobj(wbits=31)` with `max_length` and rejects output above
+  `MAX_CHECKPOINT_BYTES` (512 MiB, `FLCHAIN_DA_CHECKPOINT_MAX_BYTES`), so a
+  small gzip bomb can no longer exhaust a verifier's or leader's memory.
+  `fetch_manifest_checkpoint` checks the manifest's declared checkpoint and
+  chunk sizes against the same cap before fetching; an over-cap checkpoint
+  is `unavailable` (verifier abstains), never a DA `mismatch`.
 - `scripts/check_prod_spec.py` now rejects the public-testnet seed audit
   policy (`[1;32]` runtime fingerprint, `[2;32]` manifest hash) instead of
   warning about it. Since spec 42 no verifier declares the seed fingerprint,
