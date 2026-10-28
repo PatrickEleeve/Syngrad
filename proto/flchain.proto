@@ -10,6 +10,17 @@ package flchain.v1;
 // means the pre-versioning wire format; receivers MUST NOT guess semantics
 // from empty fields — new behaviours require a new version value or a new
 // message/enum variant.
+//
+// WIDTH NOTE (known limitation, docs/COMPAT.md): this schema is a
+// compatibility view of the chain state — on-chain submissions go through
+// the handwritten SCALE encoder in fl/flchain_fl/chain_client.py, not
+// protobuf. Several scalar fields below are declared WIDER here than their
+// SCALE counterparts (`shard_index` uint32↔u16, `vector_len` uint64↔u32,
+// `quantization_version` uint32↔u16, `accountant_id` uint32↔u8,
+// `scale_log2` uint32↔u8), and `GradientCommitmentData.submitted_at` (u64)
+// has no proto field at all. Changing the proto field types would be a wire
+// break, so the true SCALE width is annotated per field; generated clients
+// must not emit values the chain cannot represent.
 // ============================================================================
 
 // The VSS integer-commitment and NIZK messages (IntegerCommitment,
@@ -27,12 +38,12 @@ enum VerificationProfile {
 }
 
 message SketchConfig {
-  uint32 quantization_bits = 1;
-  double max_l2_norm = 2;
+  uint32 quantization_bits = 1;             // SCALE width on chain: u16
+  double max_l2_norm = 2;                   // Approximate view: on-chain SCALE is u128 fixed-point (max_l2_norm_quantized)
   uint32 sketch_dim = 3;
   uint32 opened_coords_per_round = 4;
   bytes params_id = 5;                        // Opaque task parameter-set tag (was rsa_params_id)
-  uint64 min_worker_stake = 6;
+  uint64 min_worker_stake = 6;              // SCALE width on chain: u128 (proto is narrower)
 }
 
 message SketchCoordinateOpening {
@@ -47,12 +58,12 @@ message SketchOpening {
   string worker_id = 1;
   uint64 task_id = 2;
   uint32 epoch = 3;
-  uint32 shard_index = 4;
+  uint32 shard_index = 4;                    // SCALE width on chain: u16
   bytes update_root = 5;
   bytes sketch_seed = 6;
   repeated sint64 sketch_values = 7;
   repeated SketchCoordinateOpening openings = 8;
-  uint64 vector_length = 9;
+  uint64 vector_length = 9;                  // SCALE width of committed vector_len on chain: u32
 }
 
 // --- VRF Output with Proof ---
@@ -67,7 +78,7 @@ message VrfOutputData {
 message GradientCommitment {
   string worker_id = 1;
   uint64 task_id = 2;
-  uint32 shard_index = 3;
+  uint32 shard_index = 3;                    // SCALE width on chain: u16
   uint32 epoch = 4;
 
   // VSS commitment and NIZK proofs, removed in protocol 9 (ADR 0055).
@@ -100,13 +111,19 @@ message GradientCommitment {
   bytes masked_payload_hash = 18;             // Hash of the masked vector payload sent off-chain
   bytes params_id = 19;                       // 32-byte opaque task parameter-set tag (SketchConfig.params_id)
 
-  // FL protocol version this commitment was produced under (0 = legacy).
+  // Payload protocol version this commitment was produced under (0 = legacy):
+  // PAYLOAD_PROTOCOL_VERSION (currently 5, fl/flchain_fl/payload_manifest.py),
+  // not the envelope FL_PROTOCOL_VERSION.
   uint32 protocol_version = 20;
 
   // M7/spec-12..16 fields. The worker/aggregator gRPC envelope is the pre-M7
   // V1 compatibility view; production chain submissions carry these through
   // the direct SCALE encoder in flchain_fl.chain_client. Declaring them here
   // keeps the protobuf schema aligned with on-chain `GradientCommitmentData`.
+  //
+  // `GradientCommitmentData.submitted_at` (SCALE u64) is intentionally absent
+  // from this proto view — the chain stamps it at admission, so no client
+  // field can or should carry it.
   uint64 dp_sigma_quantized = 21;
   DpPolicyData dp_policy = 22;
   VectorCommitmentMetaData vector_meta = 23;
@@ -116,13 +133,13 @@ message GradientCommitment {
 message DpPolicyData {
   uint32 sample_rate_milli = 1;
   uint64 clip_norm_quantized = 2;
-  uint32 accountant_id = 3;
+  uint32 accountant_id = 3;                  // SCALE width on chain: u8
 }
 
 message VectorCommitmentMetaData {
-  uint64 vector_len = 1;
+  uint64 vector_len = 1;                     // SCALE width on chain: u32
   uint32 chunk_count = 2;
-  uint32 quantization_version = 3;
+  uint32 quantization_version = 3;           // SCALE width on chain: u16
   bytes payload_root = 4;                    // optional on-chain (empty = absent)
 }
 
@@ -130,7 +147,7 @@ message TranscriptMetaData {
   bytes training_commitment = 1;
   bytes transcript_root = 2;
   uint32 num_leaves = 3;
-  uint32 scale_log2 = 4;
+  uint32 scale_log2 = 4;                     // SCALE width on chain: u8
 }
 
 // --- Training Task ---
@@ -154,7 +171,7 @@ message ModelSpec {
   string name = 1;
   string architecture_hash = 2;
   uint64 parameter_count = 3;
-  uint32 num_shards = 4;
+  uint32 num_shards = 4;                     // SCALE width on chain: u16
 }
 
 enum TaskStatus {
@@ -168,15 +185,15 @@ enum TaskStatus {
 
 message WorkerCapability {
   string worker_id = 1;
-  uint32 gpu_memory_gb = 2;
+  uint32 gpu_memory_gb = 2;                 // SCALE width on chain: u16
   uint32 bandwidth_mbps = 3;
-  uint32 reliability_bps = 4;               // Basis points (0-10000)
-  uint32 max_concurrent_shards = 5;
+  uint32 reliability_bps = 4;               // Basis points (0-10000); SCALE width on chain: u16
+  uint32 max_concurrent_shards = 5;         // SCALE width on chain: u16
   bool active = 6;
 }
 
 message ShardAssignment {
-  uint32 shard_index = 1;
+  uint32 shard_index = 1;                   // SCALE width on chain: u16
   string worker_id = 2;
   uint32 start_layer = 3;
   uint32 end_layer = 4;
@@ -188,15 +205,15 @@ message ShardAssignment {
 
 message RewardDistribution {
   string worker_id = 1;
-  uint64 amount = 2;
+  uint64 amount = 2;                        // SCALE width on chain: u128 Balance (proto is narrower)
   uint32 contribution_score = 3;            // Shapley approximation (0-10000)
   uint32 new_reputation = 4;
 }
 
 message SlashRecord {
   string worker_id = 1;
-  uint64 amount = 2;
-  uint32 applied_bps = 3;
+  uint64 amount = 2;                        // SCALE width on chain: u128 Balance (proto is narrower)
+  uint32 applied_bps = 3;                   // SCALE width on chain: u16
   SlashReason reason = 4;
   uint32 epoch = 5;
 }

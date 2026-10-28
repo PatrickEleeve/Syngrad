@@ -71,13 +71,14 @@ impl RdpAccountant {
     /// `noise_multiplier` is sigma (noise_std / clipping_norm).
     /// `sampling_rate` is Poisson subsampling rate q = batch_size / dataset_size.
     pub fn record_step(&mut self, noise_multiplier: f64, sampling_rate: f64) {
-        // A non-finite or NEGATIVE sampling rate must fail CLOSED. Mapping it
-        // to q = 0 made `subsampled_gaussian_rdp` return 0, so the step
-        // contributed ZERO epsilon and vanished from the privacy accounting
-        // entirely — the opposite of what a corrupt input should do (the sigma
-        // path already fails closed). q = 1 charges the full unsubsampled
-        // Gaussian cost for the step.
-        let q = if sampling_rate.is_finite() && sampling_rate >= 0.0 {
+        // A non-finite or NON-POSITIVE sampling rate must fail CLOSED. Letting
+        // q == 0 (or -0.0) through to `subsampled_gaussian_rdp` returns 0, so
+        // the step contributes ZERO epsilon and vanishes from the privacy
+        // accounting entirely — the opposite of what a corrupt input should do
+        // (the sigma path already fails closed). q = 1 charges the full
+        // unsubsampled Gaussian cost for the step. Matches
+        // `fl/flchain_fl/dp.py::RDPAccountant._normalize_sampling_rate`.
+        let q = if sampling_rate.is_finite() && sampling_rate > 0.0 {
             sampling_rate.clamp(0.0, 1.0)
         } else {
             1.0
@@ -265,6 +266,24 @@ mod tests {
         // unsubsampled q = 1 Gaussian cost, like NaN), not clamp to 0 and
         // vanish from the privacy accounting.
         assert_eq!(negative.rdp_epsilons, full.rdp_epsilons);
+    }
+
+    #[test]
+    fn test_zero_sampling_rate_fails_closed() {
+        let mut full = RdpAccountant::new();
+        full.record_step(1.0, 1.0);
+        // q = 0 (including -0.0, which compares equal to 0.0) used to slip
+        // through the clamp and reach `subsampled_gaussian_rdp` as q = 0,
+        // which returned 0 — a free step. It must fail closed and be charged
+        // the full unsubsampled q = 1 Gaussian cost.
+        for rate in [0.0f64, -0.0] {
+            let mut acc = RdpAccountant::new();
+            acc.record_step(1.0, rate);
+            assert_eq!(
+                acc.rdp_epsilons, full.rdp_epsilons,
+                "sampling_rate {rate} must be charged as q = 1"
+            );
+        }
     }
 
     #[test]

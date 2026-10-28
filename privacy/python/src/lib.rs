@@ -1,7 +1,7 @@
 extern crate flchain_privacy as privacy_crate;
 
 use codec::{Decode, Encode};
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 use sp_core::Pair;
@@ -360,12 +360,13 @@ fn py_verify_sr25519_vrf<'py>(
 }
 
 #[pyfunction(name = "generate_x25519_keypair")]
-fn py_generate_x25519_keypair<'py>(py: Python<'py>) -> (Py<PyBytes>, Py<PyBytes>) {
-    let keypair = generate_dh_keypair();
-    (
+fn py_generate_x25519_keypair<'py>(py: Python<'py>) -> PyResult<(Py<PyBytes>, Py<PyBytes>)> {
+    let keypair =
+        generate_dh_keypair().map_err(|_| PyRuntimeError::new_err("os rng is unavailable"))?;
+    Ok((
         PyBytes::new(py, &keypair.private_key).unbind(),
         PyBytes::new(py, &keypair.public_key).unbind(),
-    )
+    ))
 }
 
 #[pyfunction(name = "x25519_public_key_from_private")]

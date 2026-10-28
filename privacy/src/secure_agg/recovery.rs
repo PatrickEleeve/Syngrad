@@ -1,4 +1,4 @@
-//! Threshold dropout recovery for secure aggregation.
+//! Threshold dropout recovery for secure aggregation — **V1 legacy path**.
 //!
 //! When a worker drops after publishing its masked value's pairwise masks
 //! still pollute the survivor sum. This module reconstructs a dropped
@@ -6,6 +6,14 @@
 //! Shamir shares — each verified against the dealer's Ed25519 identity
 //! signature — and then recomputes and cancels the residual pairwise masks
 //! the dropped worker shared with every survivor.
+//!
+//! **Legacy-only — do not use in production.** Every share here is verified
+//! with the V1 [`verify_key_share`] transcript, which binds no
+//! threshold/task/shard/genesis/cohort/attempt context (see
+//! `secure_agg::identity`). Production dropout recovery (ADR 0038) uses the
+//! V2 path (`reconstruct_threshold_secret_v2` + `derive_pairwise_mask_stream`)
+//! driven by `flchain_fl.threshold_unmask`; this module only serves the
+//! offline `ThresholdUnmaskCoordinator` test helper.
 //!
 //! Verification chain (defends against malicious shares):
 //!   1. Every submitted share carries the dealer's signature, checked in
@@ -15,7 +23,7 @@
 //!      registered X25519 public key, otherwise recovery aborts. This
 //!      catches any surviving-but-corrupt share set that slipped through.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::secure_agg::identity::{DealerInfo, SignedKeyShare, verify_key_share};
 use crate::secure_agg::masking::{
@@ -174,6 +182,13 @@ pub fn recover_aggregate(
 /// Recover the true survivor aggregate over the output group
 /// `Z_{2^mask_modulus_bits}`, cancelling every dropped worker's residual
 /// pairwise masks in the SAME modular space and centered-lifting the result.
+///
+/// The caller-described participant set must be self-consistent:
+/// `survivor_masked_values` and `survivor_public_keys` must cover exactly the
+/// same worker ids, no dropped dealer may appear in the survivor maps, and no
+/// dealer may be listed in `dropped` twice. A mis-specified set returns
+/// [`SecureAggError::InvalidParticipantSet`] instead of silently producing a
+/// wrong aggregate.
 pub fn recover_aggregate_mod(
     round: u64,
     survivor_masked_values: &HashMap<String, i64>,
@@ -183,6 +198,35 @@ pub fn recover_aggregate_mod(
 ) -> Result<i64, SecureAggError> {
     if mask_modulus_bits == 0 || mask_modulus_bits > 64 {
         return Err(SecureAggError::InvalidMaskBytes);
+    }
+    // Input-contract checks: a masked value without its public key (or vice
+    // versa) would either be summed without unmasking or skipped silently,
+    // and a worker counted as both survivor and dropped — or a dropped dealer
+    // listed twice — would corrupt the residual cancellation.
+    if survivor_masked_values.len() != survivor_public_keys.len()
+        || !survivor_masked_values
+            .keys()
+            .all(|id| survivor_public_keys.contains_key(id))
+    {
+        return Err(SecureAggError::InvalidParticipantSet(
+            "survivor masked values and public keys cover different worker ids",
+        ));
+    }
+    let mut dropped_ids = HashSet::with_capacity(dropped.len());
+    for worker in dropped {
+        let dealer_id = &worker.dealer.worker_id;
+        if survivor_masked_values.contains_key(dealer_id)
+            || survivor_public_keys.contains_key(dealer_id)
+        {
+            return Err(SecureAggError::InvalidParticipantSet(
+                "dropped worker also appears in the survivor set",
+            ));
+        }
+        if !dropped_ids.insert(dealer_id.as_str()) {
+            return Err(SecureAggError::InvalidParticipantSet(
+                "duplicate dropped worker entry",
+            ));
+        }
     }
     let mut total: u64 = survivor_masked_values
         .values()
@@ -226,7 +270,7 @@ mod tests {
     }
 
     fn make_participant(id: &str, holder_id: u8) -> Participant {
-        let dh = generate_dh_keypair();
+        let dh = generate_dh_keypair().expect("os rng");
         let idk = generate_identity_keypair().unwrap();
         Participant {
             id: id.to_string(),
@@ -391,10 +435,69 @@ mod tests {
         let dropped = make_participant("d", 1);
         // Dealer advertises a DIFFERENT x25519 public key than the shared key.
         let mut dealer = dealer_of(&dropped);
-        dealer.x25519_public_key = generate_dh_keypair().public_key;
+        dealer.x25519_public_key = generate_dh_keypair().expect("os rng").public_key;
         let shares = split_secret(&dropped.dh_private, 1, &[1u8]).unwrap();
         let signed = sign_key_shares(&dropped.identity_signing, round, &dealer, &shares).unwrap();
         let err = reconstruct_dropped_key(round, &dealer, 1, &signed).unwrap_err();
         assert!(matches!(err, SecureAggError::ReconstructionMismatch(_)));
+    }
+
+    #[test]
+    fn mismatched_survivor_maps_are_rejected() {
+        // A masked value whose worker has no public key (and vice versa) used
+        // to silently corrupt the aggregate; it must now fail loudly.
+        let a = make_participant("a", 1);
+        let b = make_participant("b", 2);
+        let masked: HashMap<String, i64> = [(a.id.clone(), 10i64), (b.id.clone(), 20i64)]
+            .into_iter()
+            .collect();
+        let pubs: HashMap<String, [u8; 32]> = [(a.id.clone(), a.dh_public)].into_iter().collect();
+        let err = recover_aggregate(1, &masked, &pubs, &[]).unwrap_err();
+        assert!(matches!(err, SecureAggError::InvalidParticipantSet(_)));
+    }
+
+    #[test]
+    fn dropped_worker_in_survivor_set_is_rejected() {
+        // The same worker id cannot be both a survivor and a dropped dealer.
+        let survivor = make_participant("s", 1);
+        let dropped = make_participant("d", 2);
+        let masked: HashMap<String, i64> =
+            [(survivor.id.clone(), 5i64), (dropped.id.clone(), 7i64)]
+                .into_iter()
+                .collect();
+        let pubs: HashMap<String, [u8; 32]> = [
+            (survivor.id.clone(), survivor.dh_public),
+            (dropped.id.clone(), dropped.dh_public),
+        ]
+        .into_iter()
+        .collect();
+        let worker = DroppedWorker {
+            dealer: dealer_of(&dropped),
+            threshold: 1,
+            submitted_shares: Vec::new(),
+        };
+        let err = recover_aggregate(1, &masked, &pubs, &[worker]).unwrap_err();
+        assert!(matches!(err, SecureAggError::InvalidParticipantSet(_)));
+    }
+
+    #[test]
+    fn duplicate_dropped_worker_is_rejected() {
+        // Two entries for the same dealer would subtract its residual twice.
+        let dropped = make_participant("d", 1);
+        let dealer = dealer_of(&dropped);
+        let workers = [
+            DroppedWorker {
+                dealer: dealer.clone(),
+                threshold: 1,
+                submitted_shares: Vec::new(),
+            },
+            DroppedWorker {
+                dealer,
+                threshold: 1,
+                submitted_shares: Vec::new(),
+            },
+        ];
+        let err = recover_aggregate(1, &HashMap::new(), &HashMap::new(), &workers).unwrap_err();
+        assert!(matches!(err, SecureAggError::InvalidParticipantSet(_)));
     }
 }

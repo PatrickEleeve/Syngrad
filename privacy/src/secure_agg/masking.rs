@@ -91,6 +91,8 @@ pub enum SecureAggError {
     ReconstructionMismatch(String),
     #[error("no surviving holders submitted shares for dropped worker {0}")]
     NoSharesForDropped(String),
+    #[error("inconsistent participant set: {0}")]
+    InvalidParticipantSet(&'static str),
 }
 
 /// Validate a peer X25519 public key before using it in a Diffie-Hellman.
@@ -136,16 +138,16 @@ fn is_valid_peer_public_key(peer_public_key: &[u8; 32]) -> bool {
     false
 }
 
-pub fn generate_dh_keypair() -> DhKeypair {
+pub fn generate_dh_keypair() -> Result<DhKeypair, SecureAggError> {
     let mut private_key = [0u8; 32];
     rand::rngs::OsRng
         .try_fill_bytes(&mut private_key)
-        .expect("os rng is available");
+        .map_err(|_| SecureAggError::RngUnavailable)?;
     let public_key = public_key_from_private(&private_key);
-    DhKeypair {
+    Ok(DhKeypair {
         private_key,
         public_key,
-    }
+    })
 }
 
 pub fn public_key_from_private(private_key: &[u8; 32]) -> [u8; 32] {

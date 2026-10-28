@@ -312,7 +312,7 @@ message MaskedGradientRequest {
   uint32 epoch = 3;
   sint64 masked_norm = 4;                  // gradient_norm + Σ PRG(shared_keys), may be negative per pairwise mask sign
   uint32 num_samples = 5;
-  GradientCommitment commitment = 6;       // On-chain commitment (with NIZK proofs)
+  GradientCommitment commitment = 6;       // On-chain commitment (VSS/NIZK proofs removed in spec 44, ADR 0055)
   map<string, bytes> unmask_commitments = 7; // peer_id → H(task, epoch, keys, signed_i64 share, nonce)
 }
 
@@ -520,7 +520,10 @@ message PrepareThresholdUnmaskRequest {
   uint64 task_id = 2;
   uint32 epoch = 3;
   uint32 shard_index = 4;
-  uint32 protocol_version = 5;  // Must be FL protocol v6.
+  // Must equal the threshold-unmask control-plane protocol — currently 8
+  // (THRESHOLD_UNMASK_PROTOCOL_VERSION in fl/flchain_fl/worker.py), not the
+  // envelope FL_PROTOCOL_VERSION in chain/runtime/src/lib.rs.
+  uint32 protocol_version = 5;
   bytes dh_public_key = 6;
   bytes identity_public_key = 7;
   bytes relay_public_key = 8;
