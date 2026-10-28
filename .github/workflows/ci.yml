@@ -16,9 +16,12 @@ on:
     branches: ["main"]
   workflow_dispatch:
 
+# A newer commit on the same PR/branch cancels the older run so its jobs stop holding
+# the self-hosted runners. main is never cancelled: every merge keeps its own complete
+# run (back-to-back merges used to cancel each other's main CI).
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always

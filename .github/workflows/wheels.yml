@@ -24,9 +24,11 @@ on:
 permissions:
   contents: read
 
+# A newer commit on the same PR/branch cancels the older run so its jobs stop holding
+# the self-hosted runners. Runs on main (workflow_dispatch) are never cancelled.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   build:
