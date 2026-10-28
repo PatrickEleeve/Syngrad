@@ -238,7 +238,8 @@ jobs:
           pip install --force-reinstall --no-deps dist/flchain_privacy_python-*.whl
 
       - name: Install FL package
-        run: pip install -e "fl[dev]"
+        # substrate: Rust-backed e2e tests register with signed sr25519 keys.
+        run: pip install -e "fl[dev,substrate]"
 
       - name: pytest (PyO3 bindings + Rust-backed privacy path)
         run: |
