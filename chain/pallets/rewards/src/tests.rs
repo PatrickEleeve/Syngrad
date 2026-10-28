@@ -111,6 +111,9 @@ impl pallet_fl_pow::Config for Test {
     type FailedChallengeSlashBps = ConstU32<1_000>;
     type WrongVerdictSlashBps = ConstU32<2_000>;
     type MissedRevealSlashBps = ConstU32<500>;
+    // spec 47: worker-side audit-reveal miss slash (ADR 0058), same 500bps
+    // as the verifier missed-reveal constant and the production runtime.
+    type MissedAuditRevealSlashBps = ConstU32<500>;
     type MaxVerifiedCommitmentsPerTask = ConstU32<16>;
     type MinTrainSteps = ConstU32<50>;
     type MaxTrainSteps = ConstU32<500>;
@@ -121,6 +124,8 @@ impl pallet_fl_pow::Config for Test {
     type MinDpSigmaQuantized = ConstU64<0>;
     type MaxDpSigmaQuantized = ConstU64<5_000_000>;
     type MaxSamplesPerRound = ConstU32<1_000_000>;
+    // spec 48: production's per-step sample ceiling (ADR 0059).
+    type MaxBatchSizePerStep = ConstU32<256>;
     type MaxVectorLen = ConstU32<2_000_000_000>;
     type WeightInfo = ();
     type AuditEntropyDelayBlocks = ConstU32<1>;
@@ -130,6 +135,7 @@ impl pallet_fl_pow::Config for Test {
     type MaxAuditVotes = ConstU32<8>;
     type PruneRetentionEpochs = ConstU32<2>;
     type MaxDpBudgetMilli = ConstU64<0>;
+    type EmptyEpochGraceBlocks = ConstU32<10>;
 }
 
 std::thread_local! {

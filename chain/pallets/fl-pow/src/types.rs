@@ -378,6 +378,15 @@ pub struct VerificationContext {
     /// `num_samples` becomes the reward-side contribution weight, so it must
     /// be a positive count and cannot be arbitrarily large.
     pub max_samples_per_round: u32,
+    /// Per-step sample ceiling for the PoTT step budget
+    /// (`Config::MaxBatchSizePerStep`). When `transcript_meta` is present,
+    /// `num_leaves` provably equals `num_steps`, so the declared
+    /// `num_samples` may not exceed `num_leaves * max_batch_size_per_step`.
+    /// The runtime fixes this at the audit reveal budget
+    /// (`MAX_AUDIT_RECORDS_PER_ROUND` = 256 records per audited round): a
+    /// round whose per-step batch exceeds it could never build a reveal, so
+    /// no defensible commitment can claim more samples per step.
+    pub max_batch_size_per_step: u32,
     /// Upper bound on the committed vector length (`vector_meta.vector_len`,
     /// `Config::MaxVectorLen`). The sketch only ever opens
     /// `min(sketch_dim, vector_len)` coordinates, so an absurd vector_len
@@ -412,6 +421,7 @@ impl Default for VerificationContext {
             min_dp_sigma_quantized: 0,
             max_dp_sigma_quantized: 5_000_000,
             max_samples_per_round: 1_000_000,
+            max_batch_size_per_step: 256,
             max_vector_len: 2_000_000_000,
             block_hash: [9u8; 32],
             worker_record: None,

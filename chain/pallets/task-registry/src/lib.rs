@@ -666,10 +666,29 @@ pub mod pallet {
     pub type TaskCompletionRequests<T: Config> =
         StorageMap<_, Blake2_128Concat, TaskId, super::TaskCompletionOf<T>, OptionQuery>;
 
-    // NOTE(M2): `RoundLeaderRotation`, `TaskEpochStartedAt` and
-    // `RoundRecords` migrated to the flchain-aggregation pallet (testnet
-    // reset; no storage migration). Round anchoring is now the aggregation
-    // round state machine (`Rounds` / `RoundOutcomes` / `CanonicalCheckpoint`).
+    // NOTE(M2): `RoundLeaderRotation` and `RoundRecords` migrated to the
+    // flchain-aggregation pallet (testnet reset; no storage migration).
+    // Round anchoring is now the aggregation round state machine
+    // (`Rounds` / `RoundOutcomes` / `CanonicalCheckpoint`).
+
+    /// Block at which the task's CURRENT training epoch started.
+    ///
+    /// Spec 46 re-introduces a map of this name (the pre-M2 one keyed round
+    /// anchoring and was deleted with it — this is a fresh prefix on a reset
+    /// chain, no migration). It is stamped when the task flips to
+    /// `Assigned` and again on every successful
+    /// [`Pallet::advance_task_epoch_unchecked`], so fl-pow's permissionless
+    /// `skip_empty_task_epoch` can enforce the
+    /// `EmptyEpochGraceBlocks` submission window before advancing a
+    /// provably-empty epoch. Absent on a task assigned before spec 46 —
+    /// an unknown epoch age is never proof of staleness, so the skip
+    /// fails closed for such tasks until they advance once (or the chain
+    /// is reset, matching the pre-existing deployment posture). Removed
+    /// when the task completes.
+    #[pallet::storage]
+    #[pallet::getter(fn task_epoch_started_at)]
+    pub type TaskEpochStartedAt<T: Config> =
+        StorageMap<_, Blake2_128Concat, TaskId, BlockNumberFor<T>, OptionQuery>;
 
     #[pallet::event]
     #[pallet::generate_deposit(pub(super) fn deposit_event)]
@@ -825,6 +844,16 @@ pub mod pallet {
             account: T::AccountId,
             count: u32,
         },
+        /// spec 47: part of a worker's `WORKER_RESERVE_ID` bond was slashed
+        /// because an audit closed inconclusive on a missing reveal digest —
+        /// silence the worker alone could have ended inside a window that is
+        /// provably closed on chain. Appended to preserve every pre-spec-47
+        /// event index.
+        WorkerBondSlashed {
+            account: T::AccountId,
+            amount: super::BalanceOf<T>,
+            remaining: super::BalanceOf<T>,
+        },
     }
 
     #[pallet::error]
@@ -941,6 +970,12 @@ pub mod pallet {
         InvalidRuntimeFingerprint,
         /// ADR 0050: the same runtime fingerprint was declared twice.
         DuplicateRuntimeFingerprint,
+        /// spec 45: `epoch` 0 is the chain's pre-start sentinel. Rewards
+        /// settlement never revisits epoch 0 (`settle_epoch_rewards_batch`
+        /// skips `prev_epoch == 0`), so commitments admitted against an
+        /// epoch-0 task could never settle — the task's escrow and reward
+        /// pool would lock forever.
+        InvalidEpoch,
     }
 
     #[pallet::call]
@@ -1109,6 +1144,9 @@ pub mod pallet {
             );
             // LOW-14: a zero-step task trains nothing; refuse it.
             ensure!(params.min_train_steps > 0, Error::<T>::InvalidMinTrainSteps);
+            // spec 45: rewards settlement never revisits epoch 0, so an
+            // epoch-0 task's escrow and reward pool would lock forever.
+            ensure!(params.epoch > 0, Error::<T>::InvalidEpoch);
             // MED-7: CRT primes must be pairwise distinct and prime. Since spec
             // 44 (ADR 0055) nothing consumes them beyond the shard count, but
             // the admission rule is kept so the legacy field stays well formed
@@ -1243,6 +1281,9 @@ pub mod pallet {
             task.status = TaskStatus::Assigned;
             let task_epoch = task.epoch;
             Tasks::<T>::insert(task_id, task);
+            // spec 46: the first training epoch's grace window starts at
+            // assignment — the moment workers can act on it.
+            TaskEpochStartedAt::<T>::insert(task_id, frame_system::Pallet::<T>::block_number());
             let num_assignments = assignments.len() as u32;
             TaskAssignments::<T>::insert(task_id, assignments);
             Self::remove_pending_task(task_epoch, task_id);
@@ -1413,6 +1454,9 @@ pub mod pallet {
             // roll the task status and every cleanup write back instead of
             // deleting the only metadata that can recover the stranded funds.
             TaskAssignments::<T>::remove(task_id);
+            // spec 46: terminal state has no current epoch; reclaim the
+            // epoch-start stamp alongside the other per-task index storage.
+            TaskEpochStartedAt::<T>::remove(task_id);
             let creator =
                 TaskCreators::<T>::get(task_id).ok_or(Error::<T>::EscrowInvariantViolated)?;
             ensure!(
@@ -2241,6 +2285,57 @@ pub mod pallet {
             amount
         }
 
+        /// Slash `bps` of a worker's remaining `WORKER_RESERVE_ID` bond
+        /// (spec 47). Returns the amount actually slashed (zero when the
+        /// account holds no reserve or `bps` is zero — a miss must never be
+        /// an error the audit close path would have to special-case).
+        ///
+        /// Called by fl-pow's `close_audit_vote` when an audit ends
+        /// inconclusive because the audited worker never committed its
+        /// `AuditRevealDigests` entry — a fact only the worker's own missing
+        /// extrinsic explains inside a window that is provably closed on
+        /// chain. Unlike the rewards-pallet stake slash there is no
+        /// `WorkerBonds` ledger entry to keep in sync: the named reserve
+        /// itself is the record, so this reads and burns it directly.
+        ///
+        /// Works while the bond is still reserved, whether the worker is
+        /// registered or waiting out its unbond delay —
+        /// `deregister_worker` keeps the reserve until
+        /// `claim_unbonded_worker` precisely so this stays reachable, the
+        /// same posture as [`Self::slash_verifier_bond`]. A chain running
+        /// with a zero unbonding delay lets a worker release the bond before
+        /// a late close; that is an accepted dev-only posture, identical to
+        /// the existing audit-failure stake slash.
+        pub fn slash_worker_bond(who: &T::AccountId, bps: u32) -> super::BalanceOf<T> {
+            if bps == 0 {
+                return Zero::zero();
+            }
+            let reserved = <T::Currency as frame_support::traits::NamedReservableCurrency<
+                T::AccountId,
+            >>::reserved_balance_named(&WORKER_RESERVE_ID, who);
+            if reserved.is_zero() {
+                return Zero::zero();
+            }
+            let fraction = sp_runtime::Perbill::from_rational(bps.min(10_000), 10_000u32);
+            let amount = fraction * reserved;
+            if amount.is_zero() {
+                return Zero::zero();
+            }
+            let (_imbalance, remainder) =
+                <T::Currency as frame_support::traits::NamedReservableCurrency<
+                    T::AccountId,
+                >>::slash_reserved_named(&WORKER_RESERVE_ID, who, amount);
+            let actual = amount.saturating_sub(remainder);
+            if !actual.is_zero() {
+                Self::deposit_event(Event::WorkerBondSlashed {
+                    account: who.clone(),
+                    amount: actual,
+                    remaining: reserved.saturating_sub(actual),
+                });
+            }
+            actual
+        }
+
         /// Update a worker's chain-maintained reliability score from an
         /// audit outcome (spec 23).
         ///
@@ -2427,6 +2522,9 @@ pub mod pallet {
                 task.epoch = task.epoch.checked_add(1).ok_or(Error::<T>::EpochOverflow)?;
                 Ok(task.epoch)
             })?;
+            // spec 46: stamp the NEW epoch's start — the empty-epoch skip's
+            // grace window measures from here.
+            TaskEpochStartedAt::<T>::insert(task_id, frame_system::Pallet::<T>::block_number());
             Self::deposit_event(Event::TaskEpochAdvanced { task_id, epoch });
             T::TaskEpochObserver::on_task_epoch_advanced(task_id, finished_epoch);
             Ok(epoch)
@@ -2519,6 +2617,9 @@ pub mod pallet {
 
                 task.status = TaskStatus::Assigned;
                 Tasks::<T>::insert(task_id, task);
+                // spec 46: the first training epoch's grace window starts
+                // at assignment — the moment workers can act on it.
+                TaskEpochStartedAt::<T>::insert(task_id, frame_system::Pallet::<T>::block_number());
                 let num_assignments = bounded.len() as u32;
                 TaskAssignments::<T>::insert(task_id, bounded);
                 Self::remove_pending_task(epoch, task_id);

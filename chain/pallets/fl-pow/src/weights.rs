@@ -50,6 +50,9 @@ pub trait WeightInfo {
     fn commit_audit_reveal() -> Weight;
     fn prune_verified_commitments(entries: u32) -> Weight;
     fn prune_audit_results(entries: u32) -> Weight;
+    /// `entries` = `MaxVerifiedCommitmentsPerTask` bound scanned for a
+    /// current-epoch commitment.
+    fn skip_empty_task_epoch(entries: u32) -> Weight;
     /// Weight of the `on_initialize` audit-resolution hook for up to `selections`
     /// pending audit selections at this block.
     fn on_initialize(selections: u32) -> Weight;
@@ -131,11 +134,14 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
     fn close_audit(votes: u32) -> Weight {
         let n = votes as u64;
         // Worst case slashes every committed non-revealer, then retains the
-        // provisional verdict, score and complete committee.
+        // provisional verdict, score and complete committee. spec 47 adds
+        // the attributable-miss path on top: `MissedAuditReveals`, the
+        // reliability `WorkerCapabilities` update and the worker-bond
+        // reserve read/slash — three extra reads and four extra writes.
         T::DbWeight::get()
             .reads_writes(
-                7u64.saturating_add(n.saturating_mul(4)),
-                11u64.saturating_add(n.saturating_mul(3)),
+                10u64.saturating_add(n.saturating_mul(4)),
+                15u64.saturating_add(n.saturating_mul(3)),
             )
             .saturating_add(Weight::from_parts(
                 50_000_000u64.saturating_add(n.saturating_mul(5_000_000)),
@@ -241,6 +247,22 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
             .saturating_add(Weight::from_parts(n.saturating_mul(10_000), 0))
     }
 
+    fn skip_empty_task_epoch(entries: u32) -> Weight {
+        let n = entries as u64;
+        // Reads: task record, completion request, the bounded
+        // verified-commitment vector (scanned for a current-epoch entry)
+        // and the epoch-start stamp. Writes: task epoch + start stamp plus
+        // the epoch observer's difficulty read/write and bounded cohort
+        // sweep.
+        T::DbWeight::get()
+            .reads_writes(6, 5)
+            .saturating_add(Weight::from_parts(
+                30_000_000u64.saturating_add(n.saturating_mul(50_000)),
+                4u64.saturating_mul(1024)
+                    .saturating_add(n.saturating_mul(64)),
+            ))
+    }
+
     fn on_initialize(selections: u32) -> Weight {
         let n = selections as u64;
         // Takes the per-block selection list and, per selection, derives audit
@@ -338,6 +360,13 @@ impl WeightInfo for () {
     }
     fn prune_audit_results(_entries: u32) -> Weight {
         Weight::from_parts(50_000_000, 0)
+    }
+    fn skip_empty_task_epoch(entries: u32) -> Weight {
+        Weight::from_parts(
+            30_000_000u64.saturating_add((entries as u64).saturating_mul(50_000)),
+            4u64.saturating_mul(1024)
+                .saturating_add((entries as u64).saturating_mul(64)),
+        )
     }
     fn on_initialize(selections: u32) -> Weight {
         Weight::from_parts(
