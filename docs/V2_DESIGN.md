@@ -146,7 +146,11 @@ All hashes SHA-256 except the RoundContext hash (Substrate `blake2_256`).
    itself; entry `k` opens derived coordinate `k` as
    `{value, salt, siblings}`. Checks: Merkle path against the commitment's
    `update_root` (the leaf embeds the derived index, so an opening of any
-   other coordinate fails), `|value| <= sketch_config.max_l2_norm_quantized`
+   other coordinate fails; the path must be canonical for the tree over
+   exactly `vector_len` leaves — `index < vector_len`, exactly
+   `ceil(log2(vector_len))` siblings, and a self-paired odd node's sibling
+   equal to itself — so a worker-built tree cannot hide alternative leaves
+   for one index at different depths), `|value| <= sketch_config.max_l2_norm_quantized`
    (quantization range), one opening set per account per attempt,
    vector-length uniformity across the attempt.
 2. `close_openings(task, dropped)` (leader): every epoch commitment must

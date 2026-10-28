@@ -90,7 +90,12 @@ def test_update_roots_openings_and_sketches_match_golden():
             proof = coordinate_merkle_proof(values, salts, coord.index)
             assert [node.hex() for node in proof] == opening["proof"]
             assert verify_coordinate_opening(
-                root, coord.index, opening["value"], salts[coord.index], proof
+                root,
+                coord.index,
+                opening["value"],
+                salts[coord.index],
+                proof,
+                vector_len=len(values),
             )
 
     aggregate = aggregate_sketches_wrapped(sketches)
@@ -108,16 +113,17 @@ def test_tampered_openings_are_rejected():
     value = opening["value"]
     salt = salts[index]
     proof = [bytes.fromhex(node) for node in opening["proof"]]
+    n = len(values)
 
-    assert verify_coordinate_opening(root, index, value, salt, proof)
+    assert verify_coordinate_opening(root, index, value, salt, proof, vector_len=n)
     # Wrong value / salt / path / index / root each fail.
-    assert not verify_coordinate_opening(root, index, value + 1, salt, proof)
-    assert not verify_coordinate_opening(root, index, value, b"\x00" + salt[1:], proof)
+    assert not verify_coordinate_opening(root, index, value + 1, salt, proof, vector_len=n)
+    assert not verify_coordinate_opening(root, index, value, b"\x00" + salt[1:], proof, vector_len=n)
     bad_proof = [bytes([proof[0][0] ^ 1]) + proof[0][1:]] + proof[1:]
-    assert not verify_coordinate_opening(root, index, value, salt, bad_proof)
-    assert not verify_coordinate_opening(root, index ^ 1, value, salt, proof)
+    assert not verify_coordinate_opening(root, index, value, salt, bad_proof, vector_len=n)
+    assert not verify_coordinate_opening(root, index ^ 1, value, salt, proof, vector_len=n)
     bad_root = bytes([root[0] ^ 1]) + root[1:]
-    assert not verify_coordinate_opening(bad_root, index, value, salt, proof)
+    assert not verify_coordinate_opening(bad_root, index, value, salt, proof, vector_len=n)
 
 
 def test_i128_wrapping_matches_twos_complement():

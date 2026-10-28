@@ -1,3 +1,4 @@
+import hashlib
 import pytest
 
 from flchain_fl.sketch import (
@@ -13,6 +14,10 @@ from flchain_fl.sketch import (
     verify_coordinate_opening,
     vector_merkle_root,
     verify_merkle_proof,
+    merkle_proof_depth,
+    coordinate_leaf_payload,
+    _hash_leaf,
+    _hash_node,
 )
 
 
@@ -65,9 +70,72 @@ def test_coordinate_merkle_opening_verifies_selected_value_only():
     root = coordinate_merkle_root(values, salts)
     proof = coordinate_merkle_proof(values, salts, 2)
 
-    assert verify_coordinate_opening(root, 2, 30, salts[2], proof)
-    assert not verify_coordinate_opening(root, 2, 31, salts[2], proof)
-    assert not verify_coordinate_opening(root, 1, 30, salts[2], proof)
+    n = len(values)
+    assert verify_coordinate_opening(root, 2, 30, salts[2], proof, vector_len=n)
+    assert not verify_coordinate_opening(root, 2, 31, salts[2], proof, vector_len=n)
+    assert not verify_coordinate_opening(root, 1, 30, salts[2], proof, vector_len=n)
+
+
+def test_merkle_proof_depth_is_ceil_log2():
+    assert [merkle_proof_depth(n) for n in (1, 2, 3, 4, 5, 8, 9, 128, 129)] == [
+        0, 1, 2, 2, 3, 3, 4, 7, 8,
+    ]
+    with pytest.raises(ValueError):
+        merkle_proof_depth(0)
+
+
+@pytest.mark.parametrize("vector_len", range(1, 18))
+def test_canonical_openings_verify_and_off_depth_proofs_fail(vector_len):
+    values = [index * 7 - 50 for index in range(vector_len)]
+    salts = [bytes([index + 1]) * 16 for index in range(vector_len)]
+    root = coordinate_merkle_root(values, salts)
+    for index in range(vector_len):
+        proof = coordinate_merkle_proof(values, salts, index)
+        assert len(proof) == merkle_proof_depth(vector_len)
+        assert verify_coordinate_opening(
+            root, index, values[index], salts[index], proof, vector_len=vector_len
+        )
+        assert not verify_coordinate_opening(
+            root, index, values[index], salts[index], proof + [root], vector_len=vector_len
+        )
+        if proof:
+            assert not verify_coordinate_opening(
+                root, index, values[index], salts[index], proof[:-1], vector_len=vector_len
+            )
+    # Out-of-range index and an invalid vector_len never verify.
+    assert not verify_coordinate_opening(root, vector_len, 0, salts[0], [], vector_len=vector_len)
+    assert not verify_coordinate_opening(root, 0, values[0], salts[0], [], vector_len=0)
+
+
+def test_same_index_at_two_depths_cannot_open_two_values():
+    # Prover-built tree: root = H(leaf(2, A), H(leaf(2, B), filler)). Under a
+    # depth-agnostic verifier index 2 opens to A with one sibling and to B with
+    # two (index bits 0 then 1 pick both branches).
+    salt = b"\x11" * 16
+    leaf_a = _hash_leaf(coordinate_leaf_payload(2, 111, salt))
+    leaf_b = _hash_leaf(coordinate_leaf_payload(2, -999, salt))
+    filler = hashlib.sha256(b"filler").digest()
+    inner = _hash_node(leaf_b, filler)
+    root = _hash_node(leaf_a, inner)
+    short_proof = [inner]
+    long_proof = [filler, leaf_a]
+
+    # vector_len 4 -> depth 2: only one of the two proofs has the right length.
+    assert not verify_coordinate_opening(root, 2, 111, salt, short_proof, vector_len=4)
+    assert verify_coordinate_opening(root, 2, -999, salt, long_proof, vector_len=4)
+    # vector_len 2 -> depth 1, but index 2 is out of range.
+    assert not verify_coordinate_opening(root, 2, 111, salt, short_proof, vector_len=2)
+    # vector_len 3 -> depth 2; index 2 is the self-paired odd node, so its
+    # first sibling must equal itself.
+    assert not verify_coordinate_opening(root, 2, -999, salt, long_proof, vector_len=3)
+    # Exactly one (index, depth) opening survives for any vector_len.
+    for vector_len in range(1, 9):
+        opened = [
+            value
+            for value, proof in ((111, short_proof), (-999, long_proof))
+            if verify_coordinate_opening(root, 2, value, salt, proof, vector_len=vector_len)
+        ]
+        assert len(opened) <= 1
 
 
 def test_invalid_sketch_config_rejected():

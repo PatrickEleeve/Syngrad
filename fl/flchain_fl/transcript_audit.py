@@ -1113,7 +1113,9 @@ class TranscriptAuditor:
                 proof = [bytes.fromhex(node) for node in entry["proof"]]
             except (KeyError, TypeError, ValueError) as exc:
                 return [AuditFinding(FINDING_MALFORMED, detail=f"update_binding: {exc}")]
-            if not verify_coordinate_opening(update_root, index, value, salt, proof):
+            if not verify_coordinate_opening(
+                update_root, index, value, salt, proof, vector_len=vector_len
+            ):
                 return mismatch(f"coordinate {index} does not open update_root", index)
             target = map_update_coordinate(
                 layouts,
