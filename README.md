@@ -17,8 +17,8 @@ worker-chosen scalar and nothing in production verified it after spec 40.
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
 | Capability | Value |
 |---|---:|
-| Runtime `spec_version` | `44` |
-| FL protocol version | `9` |
+| Runtime `spec_version` | `48` |
+| FL protocol version | `10` |
 | Consensus | `aura, grandpa` |
 | Validator source | `dpos-session` |
 | Audit probability (bps) | `2500` |
@@ -62,7 +62,7 @@ worker-chosen scalar and nothing in production verified it after spec 40.
 | Protobuf package | `flchain.v1` |
 | Protobuf `protocol_version` fields | `18` |
 | Protobuf `protocol_version` read defaults | `0` |
-| Python min supported runtime spec | `44` |
+| Python min supported runtime spec | `48` |
 | PoTT required in production | `True` |
 | Payload root required in production | `True` |
 | Default audit policy configured in production | `True` |
@@ -74,9 +74,10 @@ worker-chosen scalar and nothing in production verified it after spec 40.
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:END -->
 
 The table above is generated from `protocol/current-capabilities.json` and
-describes this unreleased source tree. The release being prepared is `v0.5.0`,
-cut from the runtime spec 44 / FL protocol 9 freeze line (VSS removed,
-ADR 0055; PoTT v4 from ADR 0052 unchanged).
+describes this unreleased source tree. The release being prepared is `v0.5.0`;
+its freeze target is stated in `docs/RELEASE.md` and resolves to the
+`spec_version` / `FL_PROTOCOL_VERSION` recorded in
+`protocol/current-capabilities.json` on the tag commit.
 
 > **Release status (2026-10-25): `v0.5.0` is not published yet.** The setup
 > scripts and Compose files in this checkout default to `v0.5.0`, but its tag,

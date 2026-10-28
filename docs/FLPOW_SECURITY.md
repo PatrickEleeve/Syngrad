@@ -121,6 +121,7 @@ the task profile, because it changes what the network promises data owners.
 | The aggregate equals the sum of committed updates | **Yes** — on-chain sketch recomputation | Real; catches a lying leader |
 | DP noise parameters match what was declared | **Yes** — `dp_noise_commitment` pre-commitment + selected reveal | Binds the scalar's noise policy and entropy, not the worker-selected pre-noise scalar to training |
 | **`num_steps` training steps were performed** | **Partly** — P2a/P2b | The transcript binds the whole trajectory and an audit re-executes `m` of `k` steps. Not a proof of *all* `k`: skipping a fraction `j/k` evades all probes with probability `((k−j)/k)^m` |
+| **`num_samples` is bounded by committed work** | **Yes, spec 48** — admission | `num_samples <= num_leaves × MaxBatchSizePerStep` (256) whenever the commitment carries the PoTT binding, alongside `MaxSamplesPerRound` and `n_records`. A conservative cap, not a recount: audited steps are re-executed, sample counts are not — a worker can still under-train WITHIN the budget |
 | **The update came from the worker's real data** | **Partly** — S2 | `data_root` is pre-committed and audits resolve it from the chain, so records provably predate selection. Cannot show the data is *authentic* rather than plausible synthetic — a permanent limit, see S2 |
 | **The update is not adversarial** | **Yes** — S6a+S6b (mandatory in production) | The chain runs a robust statistic on the opened projection and publishes who it flags; the aggregator drops them from the fold. Production holds and then abandons a round whose verdict is late; dev (`AGGREGATOR_ENFORCE_EXCLUSION`, opt-in) degrades to observe-only |
 | **The audit verdict reflects re-execution** | **Yes** — P2b | `TranscriptAuditor` re-executes beacon-selected steps; the committee votes that result and commits an evidence hash. Verdicts are challengeable (S3.3) |
@@ -475,6 +476,16 @@ idempotent reconciliation before the first-write committee/deadline checks; a
 different digest always conflicts. The worker publishes only
 after the same digest is visible in a newly read GRANDPA-finalized context, and
 it uploads the exact persisted bytes rather than re-signing or re-encoding.
+**Spec 47 (ADR 0058):** never sending call 19 is no longer free. The digest
+is attributable by construction — the worker is its only writer, the
+frozen committee/beacon/policy binding it needs is guaranteed present
+whenever a vote window exists, and `close_audit_vote` can only run after
+that whole window has shut — so an audit that closes `INCONCLUSIVE` with
+a MISSING digest is charged as a miss: the per-worker `MissedAuditReveals`
+counter, one `note_worker_audit(false)` observation into the reliability
+EMA, and `MissedAuditRevealSlashBps` (500 bps) of the worker's bond. It is
+deliberately below the audit-FAIL slash: silence proves the worker stayed
+silent, not that a reveal would have failed re-execution.
 
 A production verifier pins all context reads to one finalized block, fetches
 the object non-destructively, requires its SHA-256 to equal
@@ -544,9 +555,14 @@ non-zero through every provisional/challenge state until terminal pending
 removal. The runtime's O(1) `AuditFinalityProvider` makes permissionless reward
 settlement defer that worker without deleting its contribution. Ready workers
 are reached through a persistent bounded cursor even when the storage prefix
-starts with unresolved entries. A terminal base `INCONCLUSIVE` marks only the
-affected task contribution nonpayable, without a worker slash, FAIL statistic
-or reliability penalty. Therefore a terminal FAIL follows
+starts with unresolved entries. A terminal base `INCONCLUSIVE` marks the
+affected task contribution nonpayable without a FAIL statistic or an
+audit-failure slash — and since spec 47, when the inconclusive close was
+caused by the worker's own missing reveal digest, the worker additionally
+absorbs the attributable-miss price (`MissedAuditReveals` + reliability +
+`MissedAuditRevealSlashBps` bond slash), which is strictly below the
+failure penalty and never tallied as a FAIL. An inconclusive close whose
+digest WAS committed stays fully penalty-free. Therefore a terminal FAIL follows
 the normal pre-settlement exclusion path rather than receiving a clean payout
 and losing only the late-audit percentage slash.
 
@@ -589,6 +605,17 @@ n_records = |shard|                            (public, caps num_samples)
 
 `salt` is worker-chosen and revealed only under audit, so committed record
 hashes cannot be dictionary-attacked against public datasets.
+
+Since spec 48 (ADR 0059) `n_records` is no longer the only honest cap on
+`num_samples`: when the commitment carries the PoTT binding, admission
+also requires `num_samples <= num_leaves * MaxBatchSizePerStep` (256, the
+`MAX_AUDIT_RECORDS_PER_ROUND` reveal budget — a per-step batch larger
+than that could never open an audit). The two caps are complementary,
+not redundant: `n_records` binds the claim to the committed SHARD SIZE,
+the step budget binds it to the committed TRAJECTORY LENGTH. Neither
+proves the samples were actually consumed — that remains a sampled-audit
+question — but the step budget removes the trivially profitable
+"declare `n_records`, train one batch" inflation.
 
 This is what makes any audit meaningful: without it, a worker selected for
 audit can fabricate a dataset *after* selection that is consistent with
@@ -1065,6 +1092,14 @@ State these plainly; they do not go away.
    the chain does not enforce those operational restrictions. Until someone
    RUNS that campaign and resolves the launch scope, item 5 above remains
    unquantified.
+10. **`num_samples` is bounded, not proven.** Spec 48 (ADR 0059) caps the
+    reward weight at `num_leaves × MaxBatchSizePerStep` whenever the PoTT
+    binding is present, which removes the trivially profitable
+    "declare `n_records`, train one batch" inflation. Within that budget a
+    worker can still under-train relative to its claim: the audit
+    re-executes `m` selected steps, it does not recount records — each
+    audited step proves its batch existed, nothing more. Commitments
+    without the binding keep the legacy acceptance rule.
 
 ---
 
@@ -1080,7 +1115,7 @@ audit parameters).
 | `AuditCommitPhaseBlocks` | **100** | Commit interval `[open, open + 100)`; no reveal is accepted yet |
 | `AuditVoteDeadlineBlocks` | **200 total** | Reveal interval `[open + 100, open + 200)`; permissionless close starts at `open + 200`. Base and challenge windows use the same split |
 | `ε` (state tolerance) | **8.0 public-testnet seed** | Genesis placeholder only, not production evidence. The separate development replay floor is `8 · 2^-scale_log2` = 1.22e-4; see §6.9 |
-| `MAX_AUDIT_RECORDS_PER_ROUND` | 256 | The REAL T1 leak bound (`m × batch_size`, ~192 deployed). The legacy `AUDIT_SAMPLE_SIZE = 64` never matched the code. DP accounting still outstanding |
+| `MAX_AUDIT_RECORDS_PER_ROUND` | 256 | The REAL T1 leak bound (`m × batch_size`, ~192 deployed). The legacy `AUDIT_SAMPLE_SIZE = 64` never matched the code. DP accounting still outstanding. Spec 48 reuses the same figure as `MaxBatchSizePerStep`, the on-chain per-step sample ceiling: `num_samples <= num_leaves × 256` whenever the commitment carries the PoTT binding (ADR 0059) |
 | `AGGREGATOR_ENFORCE_EXCLUSION` | **forced on in production**; off elsewhere | S6b enforcement; needs a chain-backed refresher to be useful. Production rejects any value other than `1` |
 | `AGGREGATOR_EXCLUSION_WAIT_SECONDS` | 45 | How long a round waits for the chain's verdict. After it, dev folds unexcluded; production keeps holding until `AGGREGATOR_ROUND_ABORT_SECONDS` (600) and then abandons the round |
 | `commit_grace_seconds` / cap | 20 / 180 | Open-phase commit quiescence (S6b-1) |

@@ -3,8 +3,169 @@
 Baseline snapshot for the production-testnet program (M0). **Every PR that
 changes an interface listed here must update this file in the same commit.**
 
-The current interface boundary is runtime `spec_version` 44 and
-`FL_PROTOCOL_VERSION` 9. Spec 44 removes VSS from the production profile
+The current interface boundary is runtime `spec_version` 48 and
+`FL_PROTOCOL_VERSION` 10. Spec 48 caps the worker-reported
+`num_samples` at admission (ADR 0059): the field is the reward-side
+contribution weight, yet it was bounded only by `MaxSamplesPerRound` and
+the dataset commitment's `n_records` — nothing tied it to actual training
+volume, since the PoTT audit re-executes selected steps but never recounts
+samples. When the commitment carries the PoTT binding, `num_leaves`
+provably equals `num_steps`, so `verify_commitment` now additionally
+requires
+`num_samples <= transcript_meta.num_leaves * MaxBatchSizePerStep`
+(runtime: 256 — the `MAX_AUDIT_RECORDS_PER_ROUND` reveal budget; a round
+whose per-step batch exceeds it could never build a reveal, so no
+defensible commitment can claim more samples per step). The bound uses
+the whole budget, not `budget / AuditedStepsPerRound`, because the audit
+re-executes only `m` steps — an unaudited step may legitimately train on
+a batch as large as the whole budget. Commitments WITHOUT
+`transcript_meta` skip the check entirely (legacy acceptance on
+non-`RequireTranscript` chains is unchanged). One new FlPow
+`#[pallet::constant]` `MaxBatchSizePerStep` and one appended error
+`NumSamplesExceedsStepBudget`; no storage, SCALE layout, call index,
+event or wire-format change, so `transaction_version` (2) and
+`FL_PROTOCOL_VERSION` are unchanged and every existing error index is
+stable.
+
+Spec 47 makes a silent audit
+attributable (ADR 0058): before it, an audit-selected worker that never
+submitted `commit_audit_reveal` (FlPow call 19) always closed
+`INCONCLUSIVE` at zero bond/reliability cost — the reveal digest is the
+worker's own extrinsic, its window provably closed before
+`close_audit_vote` may run, so withholding the reveal was a free
+indefinite cheat. `close_audit_vote` now splits the inconclusive branch
+in two: a MISSING `AuditRevealDigests` entry is a worker miss that
+increments the new per-worker `MissedAuditReveals` map
+(`AccountId -> u32`, saturating counter), feeds `note_worker_audit` a
+failed-audit observation into the chain reliability EMA, and slashes
+`MissedAuditRevealSlashBps` (runtime: 500 bps = 5%, strictly below the
+1,000 bps audit-FAIL rate so silence stays cheaper than a proven FAIL but
+is no longer free) of the worker's `WORKER_RESERVE_ID` reserve through
+task-registry's new `slash_worker_bond` helper. A PRESENT digest whose
+votes never reach quorum stays a pure inconclusive — the envelope fetch
+and re-execution run over off-chain storage/transport, which is
+infrastructure, never worker fault. New additive storage prefix
+`FlPow.MissedAuditReveals` (pre-spec-47 workers read as zero; no
+migration — drain-and-reset per the existing deployment posture),
+appended events `FlPow.AuditRevealMissed` and
+`TaskRegistry.WorkerBondSlashed`, and one new FlPow `#[pallet::constant]`.
+Call indices, `transaction_version` (2), `FL_PROTOCOL_VERSION` and every
+existing error/event index are unchanged.
+
+Python-side deltas under the spec-47/48 boundary (worker/aggregator/verifier;
+wire-compatible additive changes, no chain calls or layouts touched):
+
+- **Authenticated worker registration**:
+  `WorkerRegisterRequest.registration_signature` (field 6, `bytes`,
+  append-only). Whenever `chain_pubkey` is declared, the worker must attach
+  an sr25519 signature over the canonical `FLCHAIN-REGISTER-BINDING-V1`
+  digest of `(worker_id, epoch, chain_pubkey, chain_shard_index)` — unset
+  shard encodes as `0xFFFFFFFF` so it cannot collide with shard 0. The
+  aggregator verifies proof-of-possession before storing the
+  `worker_id → chain_pubkey` binding; a missing/invalid signature is
+  `INVALID_ARGUMENT`, which closes worker-id squatting by key substitution
+  (the immutable-pubkey rekey rule would otherwise lock the real worker
+  out). Registrations with no `chain_pubkey` (in-memory/local backends)
+  stay unsigned and unchanged; in production `chain_pubkey` itself was
+  already required since spec 45. Old encoders leave field 6 empty — a
+  declared key is then rejected rather than silently trusted.
+- **PoTT-bound audits never degrade to DP-only reveals**: when a selected
+  audit is bound to a claimed transcript (non-empty `selected_steps` in the
+  V5 reveal context, or `transcript_meta` on the commitment) and the
+  worker's transcript opening cannot be built, `publish_selected_audit_reveals`
+  withholds the ENTIRE reveal — no digest commit, no envelope, no mailbox or
+  object-store write, no disclosure charge. A bound-but-transcript-less
+  envelope is scored `MALFORMED` (hard finding, votes FAIL, slashes); an
+  absent reveal stays `INCONCLUSIVE` with committee abstention, and spec 47
+  prices the silence through `MissedAuditReveals` instead.
+- **Early audit-disclosure budget gate**: `PottSession.begin_round` accepts
+  `audited_steps_per_round`; when `audited_steps_per_round × batch_size >
+  MAX_AUDIT_RECORDS_PER_ROUND` (256) it raises
+  `AuditDisclosureBudgetExceeded` before the trainer is mutated or a step
+  trains — the reveal-time check in `build_audit_reveal` remains the
+  authoritative gate.
+- **Challenge-attempt unreadable ≠ attempt 0**:
+  `AuditCommitteeVoter` treats a missing/failed/malformed
+  `audit_challenge_attempt` read as UNKNOWN and abstains the challenge entry
+  (`audit_vote_abstained` with an `audit_challenge_attempt_*` reason) rather
+  than fabricating attempt 0, which could rotate a live nonce or bind a
+  commit to the wrong attempt. Genuine 0 remains the base audit's first
+  challenge.
+- **Mask round id binds the cohort shard** (spec-45 Python twin): the
+  `_secure_agg_round_id` digest is `flchain-secagg-round-v2` over
+  `(task_id, epoch, shard)`. Callers pass their own shard only when masking
+  groups are shard-partitioned (`FLCHAIN_SHARD_RANGES=1`, the same predicate
+  as the aggregator's `_shard_partitioned`); the epoch-wide cohort uses the
+  canonical shard 0 so cross-shard pairwise pads still cancel.
+- **Step-budget pre-check for `num_samples`** (spec-48 Python twin, ADR
+  0059): `chain_client._encode_transcript_meta` now takes the declared
+  `num_samples` and, when the PoTT binding is present, rejects
+  `num_samples > num_leaves * MAX_AUDIT_RECORDS_PER_ROUND` locally —
+  the same ceiling the chain's `MaxBatchSizePerStep` (256) fixes — so an
+  indefensible claim fails with an actionable error instead of a wasted
+  `submit_commitment`. Without the binding the chain applies no step
+  budget, so neither does the mirror. Honest workers never trip it: PoTT
+  rounds already cap `AuditedStepsPerRound * batch_size <= 256` at
+  `begin_round`, and the declared count is the actual trained total.
+
+Spec 46 closes the `requireTranscript`
+first-epoch deadlock (ADR 0057): `commit_task_dataset` coverage starts at
+`task.epoch + 1` by design, so on a `requireTranscript` chain a fresh
+task's first epoch could never admit a commitment — every submission was
+refused as unauditable, `VerifiedV2CommitmentShards` stayed empty, the
+spec-45 `ShardWithoutCommitments` gate could never open a round, and
+`task.epoch` could never advance. Task-registry gains a new additive
+storage map `TaskEpochStartedAt` (`TaskId -> BlockNumber`, OptionQuery):
+stamped when a task flips to `Assigned` (manual `assign_task` and the
+epoch observer's auto-assign alike), re-stamped on every successful
+`advance_task_epoch_unchecked` — the one path shared by the fl-pow crank,
+this rescue and the aggregation epoch barrier — and reclaimed with the
+rest of the per-task index storage on `complete_task`. FlPow gains call
+index 20 `skip_empty_task_epoch`, a permissionless crank that advances an
+`Assigned` task whose CURRENT epoch carries ZERO verified commitments
+once `now >= TaskEpochStartedAt + EmptyEpochGraceBlocks` (runtime: 100
+blocks ≈ 5 min). The gate is deliberately the inverse of
+`advance_task_epoch`'s — the skip can never move an epoch that produced
+work, and for V2 tasks no round can be live in the skipped epoch since
+`open_round` requires a verified-commitment shard. A task under a
+completion request is refused (`TaskCompletionPending`): the drain
+frontier owns the epoch, and an empty drain epoch already reports
+`is_drained` and completes normally. New appended errors `EpochNotEmpty`,
+`EpochGraceNotElapsed`, `EpochStartUnknown` (fail-closed when the stamp
+is absent — tasks assigned before spec 46 are unstamped until their next
+advance or a reset, matching the existing deployment posture) and the
+`EmptyTaskEpochSkipped` event. Call indices, `transaction_version` (2)
+and the `FL_PROTOCOL_VERSION` are otherwise unchanged; the additive
+storage map needs no migration on a fresh testnet.
+Spec 45 (ADR 0056) changes the
+`ConflictingProposal` challenge-evidence signature domain — the leader now
+signs `conflict_evidence_digest(round_context_hash ‖ alternative_hash)`
+under `FLCHAIN-AGG-CONFLICT-V1` instead of the bare alternative hash, so a
+replayed everyday receipt signature is no longer valid equivocation
+evidence. The SCALE layout of `RoundChallengeEvidence` is unchanged (all
+three discriminants keep their bytes); the *meaning* of the 64 signature
+bytes changes, so protocol-9 and protocol-10 peers must refuse each other
+on the evidence plane. Spec 45 also: snapshots the attestation committee
+into the new `RoundAttestationRoster` storage map at round open (new
+storage prefix; no migration — a spec-44 chain is drained and reset);
+gives committee loss reports a fixed `LossReportWindowBlocks` (100)
+post-finalization window that permissionless `settle_round` can no longer
+close early; requires `open_round` shards to have ≥1 verified commitment
+(new appended error `ShardWithoutCommitments`) and lets a shard that
+terminally fails count toward the epoch barrier so a dead shard cannot
+wedge a task; skips the withholding slash for attempts that never had
+openings; rejects `create_task` with `epoch = 0` (new appended error
+`InvalidEpoch`); refuses determinate audit verdicts (base and challenge)
+unless the worker's `AuditRevealDigests` entry exists — missing reveal
+material now resolves inconclusive, never PASS/FAIL; raises
+`UnbondingDelayBlocks` to 33_600 (= `MaxSetIdSessionEntries` ×
+`SessionPeriod`) so released bonds stay slashable for the whole
+equivocation-provable window; refuses `submit_round_challenge` while
+`Paused`; and adds `LossReportWindowBlocks` /
+`MaxAttestationCommitteeSize` Config constants. Call indices and
+`transaction_version` (2) are unchanged. The Python client floor moves to
+spec 45 and every signed extrinsic now carries a mortal era (128 blocks).
+Spec 44 removes VSS from the production profile
 (ADR 0055). `GradientCommitmentData` loses `gradient_commitment`,
 `range_proof`, `public_mod_proof`, `mod_proof` and `gradient_norm_quantized`;
 FlPow call 0 `set_public_params`, storage `TaskPublicParams` and
@@ -1071,25 +1232,54 @@ should regenerate rather than copying those values into another manifest.
   on chain (block-budget fix, ADR 0047), no wire-version change. Specs 35–38
   are coordinated reset boundaries; specs 39 and 40 use the drain-and-upgrade
   rule above.
-- Runtime `transaction_version`: **1**
-- FL application protocol: `FL_PROTOCOL_VERSION = 6`
+- Runtime `transaction_version`: **2** (bumped in spec 44; unchanged since)
+- FL application protocol: `FL_PROTOCOL_VERSION = 10`
   (`chain/runtime/src/lib.rs`). Protocol 6 requires the dual-secret,
   encrypted-relay, durable-ACK and finalized-plan threshold-unmask lifecycle
   above. Protocol 5 introduced chain-anchored remote audit reveals; protocol 4
   introduced payload-root-bound transport; protocol 3 introduced the
-  worker-authenticated audit-reveal v2 envelope. Protobuf envelopes still
+  worker-authenticated audit-reveal v2 envelope. Protocols 7–10 (PoTT v3/v4
+  reveals, the VSS-free commitment, domain-separated conflict evidence) are
+  described at the start of this inventory. Protobuf envelopes still
   carry `protocol_version` (0 = legacy pre-versioning); receivers must reject
   versions they do not implement and must never reinterpret a historical
   value reveal as a v6 threshold share.
 - Proto package: `flchain.v1` (`proto/*.proto`; Python stubs checked in at
   `fl/flchain_fl/proto/`, regenerate with grpcio-tools 1.78 / protobuf 6.31.1
   and rewrite imports to relative form).
+- **Known limitation — proto↔SCALE width mismatch:** `proto/flchain.proto`
+  is a compatibility *view* of chain state (production submissions go
+  through the handwritten SCALE encoder in `flchain_fl/chain_client.py`,
+  not protobuf), and several scalar fields are declared wider than their
+  on-chain SCALE counterparts: `GradientCommitment.shard_index` and
+  `ShardAssignment.shard_index` (uint32 ↔ u16),
+  `VectorCommitmentMetaData.vector_len` (uint64 ↔ u32) and
+  `quantization_version` (uint32 ↔ u16), `DpPolicyData.accountant_id`
+  (uint32 ↔ u8), `TranscriptMetaData.scale_log2` (uint32 ↔ u8),
+  `ModelSpec.num_shards`, `WorkerCapability.gpu_memory_gb` /
+  `reliability_bps` / `max_concurrent_shards` and `SlashRecord.applied_bps`
+  (uint32 ↔ u16), `SketchConfig.quantization_bits` (uint32 ↔ u16).
+  `RewardDistribution.amount` / `SlashRecord.amount` are narrower than
+  their u128 Balance counterparts, `SketchConfig.max_l2_norm` is a
+  `double` view of the u128 `max_l2_norm_quantized`, and
+  `GradientCommitmentData.submitted_at` (u64) has no proto field at all —
+  the chain stamps it at admission. Retyping the proto fields would be a
+  wire break, so the true SCALE width is annotated beside each field;
+  clients generated from these schemas must not emit values the chain
+  cannot represent.
 - Python client supported runtime window:
-  `SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION = 40` and
-  `MAX_SUPPORTED_SPEC_VERSION = 40`
-  (`fl/flchain_fl/chain_client.py`; the `CHAIN_MIN_SPEC_VERSION` override is
+  `SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION` and
+  `MAX_SUPPORTED_SPEC_VERSION` (currently both 48;
+  `fl/flchain_fl/chain_client.py`; the `CHAIN_MIN_SPEC_VERSION` override is
   for controlled development only). The current client requires the
-  spec-40 submission weight, the spec-39 norm-telemetry security boundary, protocol-6 threshold-unmask
+  spec-48 `num_samples` step-budget admission rule
+  (`MaxBatchSizePerStep`/`NumSamplesExceedsStepBudget`), the
+  spec-47 attributable audit-reveal-miss surface
+  (`MissedAuditReveals`/`AuditRevealMissed`/`MissedAuditRevealSlashBps`),
+  the spec-46 `TaskEpochStartedAt`/`skip_empty_task_epoch` surface, the
+  spec-45 domain-separated conflict evidence and mortal extrinsic era, the
+  spec-44 VSS-free commitment layout,
+  the spec-40 submission weight, the spec-39 norm-telemetry security boundary, protocol-6 threshold-unmask
   boundary, protocol-5 remote audit binding,
   protocol-4 payload roots and spec-34 backed reward calls 10/11; running it
   against an older or unknown newer runtime is rejected at startup. The client also queries the
@@ -1099,7 +1289,7 @@ should regenerate rather than copying those values into another manifest.
   cannot read pre-21 round state; round-scoped methods take
   `shard_index=0` keywords, with shard 0 dispatched to the legacy call
   names and non-zero shards to the `*_shard` variants. It also speaks the
-  spec-16 surface: `set_public_params(..., transcript_hash=...)`, the
+  spec-16 surface: the
   optional `dp_policy` commitment field, the always-encoded trailing
   `task_profile` field of `CreateTaskParams`, the V2.1 openings
   extrinsics, the `bond_aggregator(endpoint: Option<Vec<u8>>)` SCALE
@@ -1137,6 +1327,24 @@ Spec 13 storage/helpers: `AggregatorEndpoints: AccountId -> BoundedVec<u8, 128>`
 named reserve, tracks the remaining bond, emits `AggregatorBondSlashed`) and
 `Pallet::evict_aggregator(who)` (removes from `AggregatorList` only; bond
 record + remaining reserve stay), both called by the aggregation pallet.
+
+Spec 46 storage: `TaskEpochStartedAt: TaskId -> BlockNumber` (OptionQuery;
+new prefix — the pre-M2 map of this name keyed round anchoring and was
+deleted with it, so there is no migration). Written on `assign_task` /
+auto-assign and inside `advance_task_epoch_unchecked`; removed by
+`complete_task`. Read by FlPow call 20's grace-window check.
+
+Spec 47 storage/helper: `Pallet::slash_worker_bond(who, bps)` slashes the
+`WORKER_RESERVE_ID` named reserve (no `WorkerBonds` ledger exists — the
+reserve itself is the record), emits `WorkerBondSlashed { account,
+amount, remaining }`, and reaches a bond still parked in the unbonding
+delay. Called only by fl-pow's `close_audit_vote` on the attributable
+missing-reveal-digest miss (ADR 0058).
+
+Spec 48 (ADR 0059): NO storage change. One new FlPow `#[pallet::constant]`
+`MaxBatchSizePerStep` (runtime: 256 = `MAX_AUDIT_RECORDS_PER_ROUND`) and
+one appended error `NumSamplesExceedsStepBudget`; `VerificationContext`
+gains `max_batch_size_per_step` (not a storage item).
 
 ### Aggregation (appended in construct_runtime, spec 11 — M2 round state machine)
 Rounds exist only for `V2Sketch` tasks while `Assigned`; V1 tasks keep the
@@ -1242,7 +1450,7 @@ reimplementations must match byte-for-byte.
 |---|---|---|
 | 0 | ~~`set_public_params(task, params, transcript_hash)`~~ | **Removed in spec 44** (ADR 0055) with `TaskPublicParams`, `AllowDemoParams` and `PublicParamsStored`. The index is retired and must never be reused. History: spec 16 added `transcript_hash` and the `FLCHAIN-PARAMS-V1` ceremony binding |
 | 1 | `update_worker_record(worker, avg, std)` | Root (statistical baseline bootstrap) |
-| 2 | `submit_commitment(commitment)` | signed worker (feeds Rewards via `FlPowObserver`). **Spec 44**: the commitment no longer carries the integer commitment, range proof, both mod proofs or `gradient_norm_quantized` (SCALE layout change; reset required, see header). Admission is structural, policy and binding checks only. **Spec 12**: `GradientCommitment` gained a trailing OPTIONAL `vector_meta: Option<{vector_len: u32, chunk_count: u32, quantization_version: u16 (=1), payload_root: Option<[u8;32]>}>` (SCALE layout change — old encoders must append `0x00`). `Some` opts the commitment into on-chain opening verification (V2.1); `None` keeps legacy V2.0 semantics. V1Norm commitments must not carry it (`VectorMetaInvalid`). **Spec 16 (M7)**: a second trailing OPTIONAL `dp_policy: Option<{sample_rate_milli: u32, clip_norm_quantized: u64, accountant_id: u8}>` (pre-spec-16 encoders append another `0x00`); `Some` binds the full DP policy into the `dp_noise_commitment` preimage and is checked non-degenerate (`DpPolicyInvalid`; accountant id 1 = RDP). Production-style chains with `DpBudgetLimit > 0` require `Some`; the legacy `None` form remains available only when the budget is disabled. Submissions also charge the conservative on-chain DP budget per (worker, task): storage `DpBudgetSpentMilli`, limit `DpBudgetLimit` (genesis `dpBudgetLimitMilli`, 0 = disabled — dev/local set 0), rejection error `DpBudgetExhausted`, event `DpBudgetCharged` (formula: docs/PRIVACY.md) |
+| 2 | `submit_commitment(commitment)` | signed worker (feeds Rewards via `FlPowObserver`). **Spec 44**: the commitment no longer carries the integer commitment, range proof, both mod proofs or `gradient_norm_quantized` (SCALE layout change; reset required, see header). Admission is structural, policy and binding checks only. **Spec 12**: `GradientCommitment` gained a trailing OPTIONAL `vector_meta: Option<{vector_len: u32, chunk_count: u32, quantization_version: u16 (=1), payload_root: Option<[u8;32]>}>` (SCALE layout change — old encoders must append `0x00`). `Some` opts the commitment into on-chain opening verification (V2.1); `None` keeps legacy V2.0 semantics. V1Norm commitments must not carry it (`VectorMetaInvalid`). **Spec 16 (M7)**: a second trailing OPTIONAL `dp_policy: Option<{sample_rate_milli: u32, clip_norm_quantized: u64, accountant_id: u8}>` (pre-spec-16 encoders append another `0x00`); `Some` binds the full DP policy into the `dp_noise_commitment` preimage and is checked non-degenerate (`DpPolicyInvalid`; accountant id 1 = RDP). Production-style chains with `DpBudgetLimit > 0` require `Some`; the legacy `None` form remains available only when the budget is disabled. Submissions also charge the conservative on-chain DP budget per (worker, task): storage `DpBudgetSpentMilli`, limit `DpBudgetLimit` (genesis `dpBudgetLimitMilli`, 0 = disabled — dev/local set 0), rejection error `DpBudgetExhausted`, event `DpBudgetCharged` (formula: docs/PRIVACY.md). **Spec 48 (ADR 0059)**: when `transcript_meta` is present, `num_samples` must not exceed `transcript_meta.num_leaves * MaxBatchSizePerStep` (runtime: 256 — the audit reveal record budget); over-budget claims fail with the appended `NumSamplesExceedsStepBudget` error. Commitments without the binding keep the pre-spec-48 `num_samples` rules |
 | 3 | `register_vrf_key(key)` | signed. Spec 16 hardening: first registration records `VrfKeyRegisteredAt`; retrying the same key is idempotent, changing it is rejected (`VrfKeyAlreadyRegistered`) so a future delayed DP beacon cannot be key-ground |
 | 4 | `vote_audit(task, worker, epoch, shard, passed, score_bps)` | **retired in spec 33** — ABI/index retained but every call returns `LegacyAuditVoteRetired`; bootstrap delegates now use calls 8–10 over a snapshotted committee |
 | 5 | `prune_verified_commitments(task, before_epoch)` | Root, or any signed after `PruneRetentionEpochs` |
@@ -1250,7 +1458,7 @@ reimplementations must match byte-for-byte.
 | 7 | `prune_audit_results(task, before_epoch)` | Root, or any signed after retention |
 | 8 | `commit_audit_vote(task, worker, epoch, shard, commitment)` | sampled audit-committee member; accepted only before `AuditVoteCommitDeadlines[key]` |
 | 9 | `reveal_audit_vote(task, worker, epoch, shard, passed, score_bps, evidence_hash, nonce)` | sampled audit-committee member with a matching commitment; accepted only after commit phase and before `AuditVoteDeadlines[key]` |
-| 10 | `close_audit_vote(task, worker, epoch, shard)` | any signed at/after the reveal deadline; stores a determinate PASS/FAIL as provisional `AuditVerdictSettled`, or closes without quorum as terminal `INCONCLUSIVE` and withholds the affected task contribution without worker punishment |
+| 10 | `close_audit_vote(task, worker, epoch, shard)` | any signed at/after the reveal deadline; stores a determinate PASS/FAIL as provisional `AuditVerdictSettled`, or closes without quorum as terminal `INCONCLUSIVE` and withholds the affected task contribution without worker punishment. **Spec 47 (ADR 0058)**: the inconclusive branch splits — a MISSING `AuditRevealDigests` entry is attributable worker silence (call 19 is worker-only and its whole first-write window is provably closed before this call may run), so the close now also increments `MissedAuditReveals[worker]` (saturating u32), feeds `note_worker_audit(false)` into the reliability EMA and slashes `MissedAuditRevealSlashBps` (runtime: 500 bps) of the `WORKER_RESERVE_ID` reserve, emitting `AuditRevealMissed`; a COMMITTED digest that never reaches quorum stays a pure penalty-free inconclusive (envelope fetch/re-execution is off-chain infrastructure) |
 | 11 | `challenge_audit_verdict(task, worker, epoch, shard)` | bonded non-worker verifier before the challenge deadline; draws a larger committee from the retained base beacon, disjoint from the worker, challenger and complete base committee; at most two successfully opened attempts |
 | 12 | `close_audit_challenge(task, worker, epoch, shard)` | any signed after the challenge-vote deadline; a determinate result uniquely finalizes the second verdict; the first inconclusive attempt retains evidence for one rotated retry, while the second uniquely finalizes the stored base verdict without slashing its challenger |
 | 13 | `set_audit_execution_policy(policy)` | Root; stores an immutable validated execution policy |
@@ -1259,7 +1467,8 @@ reimplementations must match byte-for-byte.
 | 16 | `commit_audit_challenge_vote(task, worker, epoch, shard, commitment)` | **new in spec 33** — sampled second-opinion member before its commit deadline; commits under `challenge_key(base_audit_key)` so challenge votes cannot enter the settled base verdict |
 | 17 | `reveal_audit_challenge_vote(task, worker, epoch, shard, passed, score_bps, evidence_hash, nonce)` | **new in spec 33** — matching challenge-domain commitment, accepted only during its disjoint reveal phase; uses the retained base policy snapshot |
 | 18 | `retry_audit_committee(task, worker, epoch, shard)` | **new in spec 33** — any signed account, for the exact pending audit after its beacon/policy snapshot exists and only before any committee/deadline/provisional verdict/challenge exists; sampling reuses the frozen audit beacon, an unavailable draw leaves the audit pending without worker failure, and success opens the normal commit/reveal window |
-| 19 | `commit_audit_reveal(task, worker, epoch, shard, reveal_digest)` | **new in spec 36 / FL protocol 5** — signed audited worker only; first write requires a non-zero SHA-256 digest, the exact pending audit, frozen beacon/policy, a non-empty base committee and a live commit phase. An identical digest retry is idempotent even after committee/deadline cleanup while the audit remains pending; any differing digest is permanently rejected. The digest remains through a provisional verdict and challenge attempts and is removed only at terminal resolution |
+| 19 | `commit_audit_reveal(task, worker, epoch, shard, reveal_digest)` | **new in spec 36 / FL protocol 5** — signed audited worker only; first write requires a non-zero SHA-256 digest, the exact pending audit, frozen beacon/policy, a non-empty base committee and a live commit phase. An identical digest retry is idempotent even after committee/deadline cleanup while the audit remains pending; any differing digest is permanently rejected. The digest remains through a provisional verdict and challenge attempts and is removed only at terminal resolution. **Spec 47**: never calling it before its deadline is the attributable miss that call 10 prices (`MissedAuditReveals` + reliability + `MissedAuditRevealSlashBps`) |
+| 20 | `skip_empty_task_epoch(task)` | **new in spec 46** — any signed account. Advances an `Assigned` task whose CURRENT epoch carries zero verified commitments once `now >= TaskEpochStartedAt + EmptyEpochGraceBlocks` (runtime: 100 blocks). The exact inverse of `advance_task_epoch`'s gate — an epoch that produced work is refused (`EpochNotEmpty`), a completion-requested task is refused (`TaskCompletionPending`), a missing stamp fails closed (`EpochStartUnknown`), and inside the window the call is refused (`EpochGraceNotElapsed`). Emits `EmptyTaskEpochSkipped`; advances via the shared `advance_task_epoch_unchecked` so `TaskEpochObserver` runs as on any normal advance |
 
 ### Rewards (index 7)
 | idx | call | origin |
