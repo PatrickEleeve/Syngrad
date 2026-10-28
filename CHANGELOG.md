@@ -6,6 +6,24 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Operations
+
+- Calibration gzip artifacts are decompressed in bounded chunks instead of
+  requesting an allocation at the full 8 GiB artifact cap, which could raise
+  `MemoryError` even for a tiny valid bundle on a small VM. Compressed and
+  expanded size limits and artifact hash/format checks remain unchanged.
+- Live smoke serializes the fixed-port matrix on the shared self-hosted WSL
+  machine, and serializes workflow runs across refs. Separate runner agents
+  and workspaces do not isolate localhost services; overlapping variants
+  could register workers or assign tasks on another variant's chain.
+- The standard operator now automatically rescues entirely empty task epochs
+  through the existing permissionless `skip_empty_task_epoch` call (spec 46),
+  including the RequireTranscript first-epoch case. It preflights all gates at
+  one finalized block, runs once per task rather than per shard, and bounds
+  retries with `OPERATOR_EMPTY_EPOCH_RETRY_BLOCKS` (default 20). Unknown state
+  does not authorize a skip; runtime gates remain authoritative. No runtime or
+  FL protocol bump, reset, or calibration fingerprint change is needed.
+
 ### Security
 
 - Aggregator `Register` now requires a 32-byte `chain_pubkey` to carry an

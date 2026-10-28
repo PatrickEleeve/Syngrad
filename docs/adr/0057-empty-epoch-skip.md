@@ -84,6 +84,18 @@ Adopt **(c)**.
 
 ## Consequences
 
+The standard operator (`scripts/auditor_settle_loop.py`) preflights this rescue
+once per task before either the V1 epoch driver or the V2 per-shard drivers.
+It reads the task, epoch start, grace constant, completion request and verified
+commitments at one GRANDPA-finalized block. Missing/invalid state or RPC errors
+never authorize a skip. Eligibility is still rechecked by the runtime at
+dispatch, so a competing commitment, completion request or operator is safe.
+`OPERATOR_EMPTY_EPOCH_RETRY_BLOCKS` (default 20, positive) bounds signed retries
+for an unchanged epoch/start frontier, including after ambiguous submission
+errors; the limiter survives RPC client replacement. A process restart derives
+eligibility from chain state again. This operator-only addition changes no
+runtime, storage, proof, wire format or calibration source fingerprint.
+
 - The first-epoch rescue costs one grace window (≈5 min) before workers
   can submit — bounded, permissionless, and audible via
   `EmptyTaskEpochSkipped`.

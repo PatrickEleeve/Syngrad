@@ -221,10 +221,17 @@ def read_json_artifact(path: str | Path) -> dict[str, Any]:
     raw = artifact_path.read_bytes()
     try:
         if raw.startswith(b"\x1f\x8b"):
+            expanded = bytearray()
             with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as zipped:
-                raw = zipped.read(size_limit + 1)
-            if len(raw) > size_limit:
-                raise ArtifactError(f"artifact expands beyond {size_limit} bytes")
+                while chunk := zipped.read(
+                    min(64 * 1024, size_limit + 1 - len(expanded))
+                ):
+                    expanded.extend(chunk)
+                    if len(expanded) > size_limit:
+                        raise ArtifactError(
+                            f"artifact expands beyond {size_limit} bytes"
+                        )
+            raw = bytes(expanded)
         parsed = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
     except (
         EOFError,

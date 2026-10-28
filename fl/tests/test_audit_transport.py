@@ -29,6 +29,7 @@ from flchain_fl.worker import FLWorker
 
 from scripts import auditor_settle_loop
 from scripts.auditor_settle_loop import (
+    EmptyEpochCrank,
     RewardMaturityCrank,
     _build_operator_audit_reveal_store,
     close_elapsed_audit_challenges,
@@ -745,6 +746,241 @@ def test_settlement_frontier_resumes_from_task_markers_without_history_replay():
         )
         == 12
     )
+
+
+class _EmptyEpochChain:
+    def __init__(self):
+        self.head = "0x" + "ab" * 32
+        self.block = 120
+        self.task = {"status": "Assigned", "epoch": 3}
+        self.started = 20
+        self.grace = 100
+        self.completion = None
+        self.commitments = []
+        self.reads = []
+        self.calls = []
+        self.submit_error = None
+        self.advance = True
+
+    def _get_finalized_head_hash(self):
+        return self.head
+
+    def _query_value(self, pallet, storage, params=None, *, block_hash=None):
+        if storage != "AuditResults":
+            assert block_hash == self.head
+        assert params == (None if pallet == "System" else [TASK_ID])
+        self.reads.append((pallet, storage))
+        return {
+            ("System", "Number"): self.block,
+            ("TaskRegistry", "Tasks"): self.task,
+            ("TaskRegistry", "TaskEpochStartedAt"): self.started,
+            ("TaskRegistry", "TaskCompletionRequests"): self.completion,
+            ("FlPow", "VerifiedCommitments"): self.commitments,
+            ("FlPow", "AuditResults"): [],
+        }[(pallet, storage)]
+
+    def _constant(self, pallet, name, *, default, required, block_hash):
+        assert (pallet, name) == ("FlPow", "EmptyEpochGraceBlocks")
+        assert required and block_hash == self.head
+        return self.grace
+
+    def skip_empty_task_epoch(self, task_id):
+        assert task_id == TASK_ID
+        self.calls.append(task_id)
+        if self.submit_error:
+            raise self.submit_error
+        if self.advance:
+            self.task["epoch"] += 1
+            self.started = self.block
+        return "submitted"
+
+
+def _empty_epoch_crank(chain):
+    return EmptyEpochCrank(chain, task_id=TASK_ID, retry_blocks=20)
+
+
+@pytest.mark.parametrize("status", ["Assigned", {"Assigned": None}])
+def test_empty_epoch_crank_rescues_at_exact_grace_with_one_finalized_snapshot(status):
+    chain = _EmptyEpochChain()
+    chain.task["status"] = status
+    chain.commitments = [{"epoch": 2}]  # Historical work does not block rescue.
+    assert _empty_epoch_crank(chain).run_once() is True
+    assert chain.task["epoch"] == 4
+    assert chain.calls == [TASK_ID]
+    assert ("FlPow", "VerifiedCommitments") in chain.reads
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("block", 119),
+        ("started", None),
+        ("completion", {"drain_epoch": 3}),
+        ("completion", {}),
+        ("commitments", [{"epoch": 3}]),
+        ("task", None),
+        ("task", {"status": "Completed", "epoch": 3}),
+        ("task", {"status": "Pending", "epoch": 3}),
+        ("task", {"status": "unknown", "epoch": 3}),
+    ],
+)
+def test_empty_epoch_crank_does_not_submit_when_ineligible(field, value):
+    chain = _EmptyEpochChain()
+    setattr(chain, field, value)
+    assert _empty_epoch_crank(chain).run_once() is False
+    assert chain.calls == []
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("block", None),
+        ("block", True),
+        ("started", -1),
+        ("started", 121),
+        ("grace", 0),
+        ("grace", None),
+        ("grace", True),
+        ("grace", "100"),
+        ("task", []),
+        ("task", {"status": "Assigned", "epoch": "3"}),
+        ("commitments", None),
+        ("commitments", {}),
+        ("commitments", [None]),
+        ("commitments", [{"epoch": None}]),
+    ],
+)
+def test_empty_epoch_crank_fails_closed_on_malformed_snapshot(field, value):
+    chain = _EmptyEpochChain()
+    setattr(chain, field, value)
+    with pytest.raises(ConnectionError):
+        _empty_epoch_crank(chain).run_once()
+    assert chain.calls == []
+
+
+@pytest.mark.parametrize(
+    "method", ["_get_finalized_head_hash", "_query_value", "_constant"]
+)
+def test_empty_epoch_crank_fails_closed_on_rpc_error(monkeypatch, method):
+    chain = _EmptyEpochChain()
+
+    def unavailable(*args, **kwargs):
+        raise ConnectionError("RPC unavailable")
+
+    monkeypatch.setattr(chain, method, unavailable)
+    with pytest.raises(ConnectionError, match="RPC unavailable"):
+        _empty_epoch_crank(chain).run_once()
+    assert chain.calls == []
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        "EpochNotEmpty",
+        "EpochGraceNotElapsed",
+        "EpochStartUnknown",
+        "TaskCompletionPending",
+        "TaskNotAssigned",
+        "TaskNotFound",
+    ],
+)
+def test_empty_epoch_crank_tolerates_dispatch_races_and_limits_fees(error):
+    chain = _EmptyEpochChain()
+    chain.submit_error = RuntimeError(error)
+    crank = _empty_epoch_crank(chain)
+    assert crank.run_once() is False
+    chain.block += 19
+    assert crank.run_once() is False
+    assert chain.calls == [TASK_ID]
+    chain.block += 1
+    assert crank.run_once() is False
+    assert chain.calls == [TASK_ID, TASK_ID]
+
+
+def test_empty_epoch_crank_limits_ambiguous_submission_retries():
+    chain = _EmptyEpochChain()
+    chain.submit_error = ConnectionError("inclusion timeout")
+    crank = _empty_epoch_crank(chain)
+    with pytest.raises(ConnectionError, match="inclusion timeout"):
+        crank.run_once()
+    assert crank.run_once() is False
+    chain.block += 20
+    chain.submit_error = None
+    assert crank.run_once() is True
+    assert chain.calls == [TASK_ID, TASK_ID]
+
+
+def test_empty_epoch_crank_uses_chain_state_after_competitor_or_restart():
+    chain = _EmptyEpochChain()
+    first, competitor = _empty_epoch_crank(chain), _empty_epoch_crank(chain)
+    assert first.run_once() is True
+    assert competitor.run_once() is False
+    assert _empty_epoch_crank(chain).run_once() is False  # Restart.
+    chain.block += chain.grace
+    assert competitor.run_once() is True
+    assert chain.calls == [TASK_ID, TASK_ID]
+
+
+def test_empty_epoch_crank_throttles_unchanged_success_and_reconnect():
+    chain = _EmptyEpochChain()
+    chain.advance = False
+    crank = _empty_epoch_crank(chain)
+    assert crank.run_once() is True
+    replacement = _EmptyEpochChain()
+    crank.chain = replacement
+    assert crank.run_once() is False
+    assert replacement.calls == []
+    replacement.block += 20
+    assert crank.run_once() is True
+
+
+def test_empty_epoch_crank_rejects_zero_retry_window():
+    with pytest.raises(ValueError, match="RETRY_BLOCKS must be >= 1"):
+        EmptyEpochCrank(_EmptyEpochChain(), task_id=TASK_ID, retry_blocks=0)
+
+
+@pytest.mark.parametrize("profile", ["V1Norm", "V2Sketch"])
+def test_operator_runs_empty_epoch_rescue_once_before_profile_and_shards(
+    monkeypatch, profile
+):
+    chain = _EmptyEpochChain()
+    events = []
+    submit = chain.skip_empty_task_epoch
+
+    def rescue(task_id):
+        events.append("skip")
+        return submit(task_id)
+
+    chain.skip_empty_task_epoch = rescue
+    chain.get_task_epoch = lambda task_id: chain.task["epoch"]
+    chain.get_task_verification_profile = lambda task_id: profile
+    chain.list_commitments = lambda task_id: []
+    chain.crank_round = lambda task_id, shard_index: events.append(shard_index)
+    chain.get_round = lambda task_id, shard_index: None
+
+    class StopLoop(BaseException):
+        pass
+
+    def stop(*args, **kwargs):
+        raise StopLoop
+
+    monkeypatch.setattr(auditor_settle_loop, "TASK_ID", TASK_ID)
+    monkeypatch.setattr(auditor_settle_loop, "OPERATOR_SHARDS", [0, 1])
+    monkeypatch.setattr(auditor_settle_loop, "RESOLVE_AUDITS", False)
+    monkeypatch.setattr(auditor_settle_loop, "REVEAL_BACKEND", "")
+    monkeypatch.setattr(auditor_settle_loop, "AUDIT_CLEANUP_STATE", "")
+    monkeypatch.setattr(
+        auditor_settle_loop, "validate_audit_transport_config", lambda **kw: None
+    )
+    monkeypatch.setattr(auditor_settle_loop, "_build_chain_with_retry", lambda: chain)
+    monkeypatch.setattr(
+        auditor_settle_loop, "discover_settlement_frontier", lambda *a, **kw: 0
+    )
+    monkeypatch.setattr(auditor_settle_loop, "close_elapsed_audit_votes", stop)
+    monkeypatch.setattr(auditor_settle_loop.time, "sleep", stop)
+    with pytest.raises(StopLoop):
+        auditor_settle_loop.main()
+    assert events == (["skip", 0, 1] if profile == "V2Sketch" else ["skip"])
 
 
 class _RewardMaturityChain:

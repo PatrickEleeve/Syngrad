@@ -1,6 +1,8 @@
 # Production Readiness Plan
 
-Status: **accepted plan** (2026-07; reconciled with spec 39 on 2026-09-03).
+Status: **accepted plan**. Current implementation facts are tracked in
+`protocol/current-capabilities.json` and `docs/COMPAT.md`; smoke evidence is
+revision-scoped in B3, not automatically inherited by later specs.
 This document is the authoritative classification of remaining work against
 the bar of a FINAL production-grade network — a public chain carrying real
 value, real stake and real training workloads. Items are classified by
@@ -18,7 +20,7 @@ protocol-6 threshold unmasking and WeightInfo-backed dispatch weights. Spec 38
 adds a deterministic three-distinct-workers-per-shard assignment rule so the
 threshold path is reachable from ordinary chain assignment. The earlier
 two-worker smoke predates that rule and is not evidence for a protocol-6
-cohort. A current-revision green single-host smoke is now recorded (B3:
+cohort. A historical green single-host smoke is recorded (B3:
 Live smoke run 37449075352 on `c9d132b`); even so, multiple accounts and
 processes on one machine prove functional reachability, not independent
 operators, holders or failure domains.
@@ -320,7 +322,7 @@ reconciled during deployment acceptance.
 **Status: implementation and targeted process-restart recovery landed in FL
 protocol 4 / runtime spec 35; protocol 6 / spec 37 added completion evidence,
 and spec 38 makes the required same-shard cohort chain-reachable. The
-current-revision single-host live smoke is green (B3); real multi-host
+historical spec-39 single-host live smoke is green (B3); current-spec and real multi-host
 restart/partition validation remains.** Production genesis sets `RequirePayloadRoot=true`, so every new vector
 commitment must contain valid vector metadata and a non-zero `payload_root`.
 Dev/test genesis may explicitly disable the flag. The on-chain metadata field
@@ -377,9 +379,9 @@ remasked or spent again. The aggregator persists admitted inputs and round
 phase before acknowledgement, and its global-model checkpoint records an
 applied-round marker before the active journal retires the inputs. Targeted
 unit/integration restart and fault-injection tests cover both crash windows.
-The current spec-39 cohort-enabled live process smoke is green on the current
-revision (B3); real multi-host partition/restart acceptance remains
-unmeasured.
+The spec-39 cohort-enabled live process smoke is recorded in B3. It does not
+establish acceptance for later specs; real multi-host partition/restart
+acceptance remains unmeasured.
 
 Production `submit_commitment` does not return after best-head inclusion alone.
 It waits until the exact `(worker, task, epoch, shard)` key is visible through
@@ -391,7 +393,7 @@ worker failure.
 This item protects the masked worker-to-aggregator payload. Protocol 5's A5
 path separately transports selected audit material; it does not replace A7's
 masked-payload recovery. Current evidence includes targeted unit/integration
-coverage and the green current-revision cohort-enabled spec-39 single-host
+coverage and the historical green cohort-enabled spec-39 single-host
 matrix (B3); no real multi-machine result is claimed.
 
 ### A4-followup / B4. Fleet ε calibration (LAUNCH BLOCKER)
@@ -535,9 +537,26 @@ payload-root-bound protocol-6 completion receipt whose sr25519 signature
 verifies; the `smoke-logs-*` artifacts are retained until 2027-01-04.
 Re-record this evidence when the runtime spec or FL protocol changes.
 
-**Remaining:** complete B2. The green matrix is one CI host: it closes
-functional regression coverage only, not fleet or operator-independence
-evidence.
+**Remaining:** re-record the full matrix against the current runtime/FL
+protocol before release, then complete B2. The recorded green matrix is one CI
+host: it closes functional regression coverage only for its revision, not
+fleet or operator-independence evidence. CI infrastructure failures and
+incomplete runs establish neither PASS nor a source-code regression.
+
+The self-hosted WSL machine runs multiple runner agents, but the smoke harness
+uses fixed localhost ports. The matrix is serialized (`max-parallel: 1`), and
+the workflow concurrency group is shared across refs without cancelling an
+active run. Separate workspaces alone do not isolate RPC/gRPC/P2P services;
+overlapping runs can mutate the wrong chain, so their results are invalid
+acceptance evidence.
+
+The standard operator also drives the spec-46 empty-epoch rescue (ADR 0057).
+It checks one finalized task-level snapshot before normal V1/V2 progression;
+the grace window, zero-work gate and completion-drain exclusion remain
+authoritative on chain. Unit/operator-loop tests cover those gates, dispatch
+races and restart/reconnect behavior. Live RequireTranscript first-epoch
+recovery still needs explicit process-level acceptance; an ordinary smoke
+without that starting state does not prove it.
 
 ## C. Launch-shape dependent
 
@@ -563,11 +582,11 @@ profile is therefore `HorizontalAdapterFL` with one condition attached:
   moment `v ≈ g²` sits below the `2^-16` state-hash grid, so its audit can
   only ever return INCONCLUSIVE, never FAIL. An inconclusive audit makes the
   contribution non-payable, so an AdamW LoRA worker would forfeit ~25% of
-  payouts (the audit rate) with no deterrence in return. The `lora` profile
-  currently builds AdamW (`fl/flchain_fl/model_zoo.py`); a follow-up PR
-  after #101 switches it to SGD with momentum and makes the chain-pinned
-  execution profile (ADR 0044) refuse a production calibration policy for
-  AdamW, so the restriction is enforced rather than conventional.
+  payouts (the audit rate) with no deterrence in return. The `lora` trainer
+  already uses SGD with momentum (`fl/flchain_fl/model_zoo.py`), and
+  `runtime_profile.AUDITABLE_OPTIMIZERS` admits only SGD for a valid execution
+  profile (ADR 0044). No optimizer switch remains to implement. This does not
+  constitute fleet calibration or evidence for long-running checkpoints.
 * B4 then calibrates `lora` + SGD-momentum as its own stratum (one more
   ~2,995 zero-failure held-out rounds at 95%), CPU-only like the rest of the
   first profile.
@@ -603,9 +622,9 @@ does not satisfy B2 or prove independent operators/failure domains.
 
 ## Operational prerequisites (no development)
 
-* ~~Record a green current-revision GitHub Actions run for every spec-39 smoke
-  variant and retain the logs.~~ Done for `c9d132b` (B3, run 37449075352);
-  repeat on every spec/protocol bump. A timeout or assertion failure is a
+* Record a green current-revision GitHub Actions run for every smoke variant
+  and retain the logs. Historical spec-39 evidence is recorded for `c9d132b`
+  (B3, run 37449075352); repeat on every spec/protocol bump. A timeout or assertion failure is a
   product/harness result, not a billing/quota waiver.
 * GitHub Actions has twice stopped starting jobs for billing reasons (run
   36258715381 after `c9d132b`: "recent account payments have failed or your
@@ -653,9 +672,9 @@ does not satisfy B2 or prove independent operators/failure domains.
 Historical A1/A2/A3/A4/A6/C1 implementation work and A7 targeted restart
 recovery are landed. The current release order is:
 
-1. ~~obtain a green spec-39 default/streaming/shard-range nightly with complete
-   three-account cohorts and mandatory protocol-6 completion-receipt checks~~
-   — done on `c9d132b` (B3; single host only) →
+1. obtain a green current-spec default/streaming/shard-range nightly with
+   complete three-account cohorts and mandatory protocol-6 completion-receipt
+   checks (historical spec-39 evidence: `c9d132b`, B3; single host only) →
 2. complete A5 IAM/KMS/retention review and protocol-5 multi-host acceptance →
 3. run B1 target-hardware weights and B4 held-out fleet ε calibration →
 4. run B2 real multi-machine acceptance, then finish external review,

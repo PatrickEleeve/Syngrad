@@ -209,6 +209,16 @@ def test_production_data_plane_overlays_split_private_key_from_worker():
     assert "--alice" not in node
 
 
+def test_live_smoke_serializes_matrix_and_refs_on_shared_runner_host():
+    smoke = (ROOT / ".github" / "workflows" / "smoke.yml").read_text(encoding="utf-8")
+    concurrency = smoke.split("\nconcurrency:", 1)[1].split("\nenv:", 1)[0]
+    assert "group: ${{ github.workflow }}" in concurrency
+    assert "github.ref" not in concurrency
+    assert "cancel-in-progress: false" in concurrency
+    matrix = smoke.split("  three-daemon-smoke:", 1)[1].split("    name:", 1)[0]
+    assert "max-parallel: 1" in matrix
+
+
 def test_host_compose_persists_pott_and_supports_remote_reveal_mount():
     host = (ROOT / "docker" / "docker-compose.host.yml").read_text(encoding="utf-8")
     assert 'profiles: ["verifier"]' in host
@@ -250,6 +260,7 @@ def test_host_compose_persists_pott_and_supports_remote_reveal_mount():
     assert "OPERATOR_AUDIT_CLEANUP_STATE" in operator
     assert "OPERATOR_MATURE_BATCHES_PER_TICK" in operator
     assert "OPERATOR_MATURE_ITEMS_PER_BATCH" in operator
+    assert "OPERATOR_EMPTY_EPOCH_RETRY_BLOCKS" in operator
 
     aggregator_image = (ROOT / "docker" / "Dockerfile.aggregator").read_text(
         encoding="utf-8"

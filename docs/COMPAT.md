@@ -27,6 +27,17 @@ event or wire-format change, so `transaction_version` (2) and
 `FL_PROTOCOL_VERSION` are unchanged and every existing error index is
 stable.
 
+Operator-only follow-up under the same spec-48 / protocol-10 boundary:
+`scripts/auditor_settle_loop.py` now drives the existing FlPow call 20
+`skip_empty_task_epoch` once per task before normal V1/V2 progression. A single
+finalized snapshot preflights the on-chain gates; unknown state fails closed.
+The positive `OPERATOR_EMPTY_EPOCH_RETRY_BLOCKS` setting (default 20) rate-limits
+attempts for an unchanged epoch/start frontier, including dispatch races and
+ambiguous inclusion errors. No runtime, storage, SCALE, call, wire, receipt or
+proof-domain change; no version bump, migration or reset is required. The
+operator script is outside `runtime_profile.RUNTIME_SOURCE_FILES`, so this
+change also leaves the PoTT calibration fingerprint unchanged.
+
 Spec 47 makes a silent audit
 attributable (ADR 0058): before it, an audit-selected worker that never
 submitted `commit_audit_reveal` (FlPow call 19) always closed
