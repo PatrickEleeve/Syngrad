@@ -7895,6 +7895,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 quantized_value,
                 bytes(coordinate_opening.chunk_salt),
                 [bytes(item) for item in coordinate_opening.merkle_proof],
+                vector_len=vector_length,
                 int_bytes=self._v2_int_bytes,
             ):
                 context.abort(

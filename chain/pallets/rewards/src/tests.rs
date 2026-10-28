@@ -221,6 +221,29 @@ fn set_round_loss(task_id: u64, epoch: u32, delta_milli: i32) {
     });
 }
 
+std::thread_local! {
+    /// (task_id, epoch, worker) -> the account the aggregation pallet would
+    /// accept as that worker's legacy sketch reporter (live round leader).
+    static LEGACY_SKETCH_REPORTERS: std::cell::RefCell<
+        std::collections::BTreeMap<(u64, u32, u64), u64>,
+    > = const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+/// Mock of the aggregation pallet's legacy sketch-reporter authorization.
+pub struct TestLegacySketchReporter;
+impl crate::LegacySketchReporterProvider<u64> for TestLegacySketchReporter {
+    fn is_authorized(task_id: u64, epoch: u32, worker: &u64, reporter: &u64) -> bool {
+        LEGACY_SKETCH_REPORTERS
+            .with(|map| map.borrow().get(&(task_id, epoch, *worker)) == Some(reporter))
+    }
+}
+
+fn set_legacy_sketch_reporter(task_id: u64, epoch: u32, worker: u64, reporter: u64) {
+    LEGACY_SKETCH_REPORTERS.with(|map| {
+        map.borrow_mut().insert((task_id, epoch, worker), reporter);
+    });
+}
+
 impl crate::Config for Test {
     type MaxRewardRecipients = ConstU32<8>;
     type MaxSlashHistory = ConstU32<4>;
@@ -238,12 +261,14 @@ impl crate::Config for Test {
     // is byte-identical to the pre-S5 weighting.
     type Alignment = ();
     type ChainEpoch = TestChainEpoch;
+    type LegacySketchReporter = TestLegacySketchReporter;
 }
 
 fn new_test_ext() -> sp_io::TestExternalities {
     FINALIZED_ROUNDS.with(|set| set.borrow_mut().clear());
     TERMINAL_FAILED_ROUNDS.with(|set| set.borrow_mut().clear());
     ROUND_LOSS.with(|map| map.borrow_mut().clear());
+    LEGACY_SKETCH_REPORTERS.with(|map| map.borrow_mut().clear());
     CHAIN_EPOCH.with(|cell| cell.set(0));
     AUDIT_FINALITY_QUERIES.with(|cell| cell.set(0));
     let mut storage = frame_system::GenesisConfig::<Test>::default()
@@ -1895,6 +1920,109 @@ fn legacy_sketch_report_cannot_clobber_chain_verified_status() {
 }
 
 #[test]
+fn legacy_sketch_report_requires_round_leader_and_live_round() {
+    // An unrelated bonded aggregator must not whitewash a worker that never
+    // opened its sketch (nor slash an honest one): only the live round
+    // leader the aggregation pallet authorizes may report.
+    new_test_ext().execute_with(|| {
+        const LEADER: u64 = 98;
+        const MALLORY: u64 = 99;
+        for who in [LEADER, MALLORY] {
+            assert_ok!(TaskRegistry::bond_aggregator(
+                RuntimeOrigin::signed(who),
+                None
+            ));
+        }
+        let task = create_funded_task(100_000);
+        note_commitment(task, 1, 7, 0, 256, 90, true);
+        note_commitment(task, 1, 10, 0, 256, 90, true);
+        set_legacy_sketch_reporter(task, 1, 7, LEADER);
+        set_legacy_sketch_reporter(task, 1, 10, LEADER);
+
+        for (worker, status) in [
+            (7, SketchVerificationStatus::Verified),
+            (10, SketchVerificationStatus::SketchMismatch),
+        ] {
+            assert_noop!(
+                Rewards::record_epoch_sketch_status(
+                    RuntimeOrigin::signed(MALLORY),
+                    task,
+                    1,
+                    worker,
+                    status,
+                ),
+                crate::Error::<Test>::NotLegacySketchReporter,
+            );
+        }
+        // No authorization source at all (e.g. a V2.1 worker outside the
+        // verified opening set) fails closed.
+        note_commitment(task, 1, 11, 0, 256, 90, true);
+        assert_noop!(
+            Rewards::record_epoch_sketch_status(
+                RuntimeOrigin::signed(LEADER),
+                task,
+                1,
+                11,
+                SketchVerificationStatus::Verified,
+            ),
+            crate::Error::<Test>::NotLegacySketchReporter,
+        );
+        assert!(Rewards::epoch_sketch_status((task, 1, 7)).is_none());
+        assert!(Rewards::epoch_sketch_status((task, 1, 10)).is_none());
+        assert!(Rewards::epoch_sketch_status((task, 1, 11)).is_none());
+
+        assert_ok!(Rewards::record_epoch_sketch_status(
+            RuntimeOrigin::signed(LEADER),
+            task,
+            1,
+            10,
+            SketchVerificationStatus::Verified,
+        ));
+
+        // Statuses freeze once the round is terminal, even for the leader.
+        mark_round_finalized(task, 1);
+        assert_noop!(
+            Rewards::record_epoch_sketch_status(
+                RuntimeOrigin::signed(LEADER),
+                task,
+                1,
+                7,
+                SketchVerificationStatus::Verified,
+            ),
+            crate::Error::<Test>::SketchRoundTerminal,
+        );
+
+        let task_b = create_funded_task(100_000);
+        note_commitment(task_b, 1, 7, 0, 256, 90, true);
+        set_legacy_sketch_reporter(task_b, 1, 7, LEADER);
+        mark_round_terminal_failure(task_b, 1);
+        assert_noop!(
+            Rewards::record_epoch_sketch_status(
+                RuntimeOrigin::signed(LEADER),
+                task_b,
+                1,
+                7,
+                SketchVerificationStatus::SketchMismatch,
+            ),
+            crate::Error::<Test>::SketchRoundTerminal,
+        );
+
+        // At settlement the unreported worker is still slashed for the
+        // missing opening; the leader-verified one is paid.
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+        assert_eq!(
+            Rewards::slash_history(7)[0].reason,
+            SlashReason::MissingSketchOpening
+        );
+        assert_eq!(Rewards::slash_count(10), 0);
+    });
+}
+
+#[test]
 fn settlement_reads_round_loss_from_provider() {
     new_test_ext().execute_with(|| {
         // Two V2 workers on two tasks in the same epoch; only task A has a
@@ -2272,15 +2400,14 @@ fn settle_epoch_rewards_v2_verified_sketch_contributor() {
     new_test_ext().execute_with(|| {
         let task = create_funded_task(100_000);
         note_commitment(task, 1, 7, 0, 256, 90, true);
-        // Both settlement gates must hold: the aggregation round for the
-        // epoch is Finalized AND the sketch status is Verified.
-        mark_round_finalized(task, 1);
 
-        // Sketch statuses are reported by bonded aggregators, not Root.
+        // Legacy sketch statuses are reported by the round's bonded leader,
+        // not Root, and only while the round is still live.
         assert_ok!(TaskRegistry::bond_aggregator(
             RuntimeOrigin::signed(9),
             None
         ));
+        set_legacy_sketch_reporter(task, 1, 7, 9);
         assert_noop!(
             Rewards::record_epoch_sketch_status(
                 RuntimeOrigin::signed(11),
@@ -2298,6 +2425,9 @@ fn settle_epoch_rewards_v2_verified_sketch_contributor() {
             7,
             SketchVerificationStatus::Verified,
         ));
+        // Both settlement gates must hold: the aggregation round for the
+        // epoch is Finalized AND the sketch status is Verified.
+        mark_round_finalized(task, 1);
 
         assert_ok!(Rewards::settle_epoch_rewards_batch(
             RuntimeOrigin::root(),
@@ -2328,6 +2458,7 @@ fn settle_epoch_defers_v2_contribution_until_round_is_terminal() {
             RuntimeOrigin::signed(9),
             None
         ));
+        set_legacy_sketch_reporter(task, 1, 7, 9);
         assert_ok!(Rewards::record_epoch_sketch_status(
             RuntimeOrigin::signed(9),
             task,
@@ -2468,12 +2599,12 @@ fn settle_epoch_slashes_v2_sketch_mismatch() {
         fund_backed_reward(7, 10_000);
         let task = create_funded_task(100_000);
         note_commitment(task, 1, 7, 0, 256, 90, true);
-        mark_round_finalized(task, 1);
 
         assert_ok!(TaskRegistry::bond_aggregator(
             RuntimeOrigin::signed(9),
             None
         ));
+        set_legacy_sketch_reporter(task, 1, 7, 9);
         assert_ok!(Rewards::record_epoch_sketch_status(
             RuntimeOrigin::signed(9),
             task,
@@ -2481,6 +2612,7 @@ fn settle_epoch_slashes_v2_sketch_mismatch() {
             7,
             SketchVerificationStatus::SketchMismatch,
         ));
+        mark_round_finalized(task, 1);
 
         assert_ok!(Rewards::settle_epoch_rewards_batch(
             RuntimeOrigin::root(),

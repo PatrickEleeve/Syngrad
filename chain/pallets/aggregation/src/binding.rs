@@ -15,6 +15,9 @@
 //!   itself; the empty tree root is `sha256("flchain-v2-empty-merkle")`.
 //!   Path verification walks the leaf index's parity upward
 //!   (`even → H(cur ‖ sib)`, `odd → H(sib ‖ cur)`, `index /= 2`).
+//!   A proof is only canonical for the tree over exactly `vector_len`
+//!   leaves: `index < vector_len`, exactly `merkle_proof_depth(vector_len)`
+//!   siblings, and a self-paired odd node's sibling equals itself.
 //! * **Opening seed**:
 //!   `sha256("flchain-v2.1-opening-seed" ‖ round_seed(32) ‖ round_ctx_hash(32))`
 //!   where `round_ctx_hash = RoundContext::hash()` of the ROUND'S OWN shard
@@ -133,26 +136,49 @@ pub fn hash_node(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     sha2_256(&preimage)
 }
 
-/// Verify a coordinate opening against a salted coordinate Merkle root.
+/// Number of siblings in a canonical proof for a tree of `leaf_count`
+/// leaves: `ceil(log2(leaf_count))` (0 for a single leaf).
+pub fn merkle_proof_depth(leaf_count: u64) -> u32 {
+    if leaf_count <= 1 {
+        0
+    } else {
+        u64::BITS - (leaf_count - 1).leading_zeros()
+    }
+}
+
+/// Verify a coordinate opening against a salted coordinate Merkle root over
+/// exactly `vector_len` leaves. The proof length, the in-range index and the
+/// odd-node rule pin every opening of `index` to the single leaf position of
+/// the canonical tree, so a worker-built tree cannot embed alternative leaves
+/// for one index at different depths.
 pub fn verify_coordinate_opening(
     root: &[u8; 32],
+    vector_len: u64,
     index: u64,
     value: i128,
     salt: &[u8],
     siblings: &[[u8; 32]],
 ) -> bool {
-    if salt.is_empty() {
+    if salt.is_empty() || index >= vector_len {
+        return false;
+    }
+    if siblings.len() as u64 != merkle_proof_depth(vector_len) as u64 {
         return false;
     }
     let mut current = hash_leaf(&coordinate_leaf_payload(index, value, salt));
     let mut position = index;
+    let mut width = vector_len;
     for sibling in siblings {
         current = if position.is_multiple_of(2) {
+            if position + 1 == width && sibling != &current {
+                return false;
+            }
             hash_node(&current, sibling)
         } else {
             hash_node(sibling, &current)
         };
         position /= 2;
+        width = width.div_ceil(2);
     }
     &current == root
 }

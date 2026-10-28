@@ -2290,6 +2290,7 @@ pub mod pallet {
                 ensure!(
                     binding::verify_coordinate_opening(
                         &info.update_root,
+                        vector_len as u64,
                         coord.index,
                         opening.value,
                         &opening.salt,
@@ -3138,6 +3139,41 @@ pub mod pallet {
         /// direction).
         pub fn is_epoch_round_finalized(task_id: TaskId, epoch: u32) -> bool {
             FinalizedEpochRounds::<T>::contains_key(task_id, epoch)
+        }
+
+        /// Whether `reporter` may file a legacy V2.0 sketch status for
+        /// `worker`'s `(task_id, epoch)` contribution. Backs the rewards
+        /// pallet's `LegacySketchReporterProvider` (wired in the runtime).
+        ///
+        /// Requires all of: `epoch` is the task's live training epoch; the
+        /// worker has at least one verified V2 commitment for it and none
+        /// carries V2.1 vector metadata (on-chain openings are the only
+        /// source of `Verified` for those); and `reporter` is the current
+        /// attempt's leader of a still-live round on a shard the worker
+        /// committed to.
+        pub fn is_legacy_sketch_reporter(
+            task_id: TaskId,
+            epoch: u32,
+            worker: &T::AccountId,
+            reporter: &T::AccountId,
+        ) -> bool {
+            let Some(task) = flchain_task_registry::Pallet::<T>::tasks(task_id) else {
+                return false;
+            };
+            if task.epoch != epoch {
+                return false;
+            }
+            let infos: Vec<_> = T::CommitmentSource::verified_v2_commitments(task_id, epoch)
+                .into_iter()
+                .filter(|info| &info.worker == worker)
+                .collect();
+            if infos.is_empty() || infos.iter().any(|info| info.vector_len.is_some()) {
+                return false;
+            }
+            infos.iter().any(|info| {
+                Rounds::<T>::get(task_id, info.shard_index)
+                    .is_some_and(|state| state.phase.is_live() && &state.leader == reporter)
+            })
         }
 
         /// Transactional hook for task-registry's completion request.

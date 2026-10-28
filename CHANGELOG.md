@@ -33,6 +33,19 @@ Version tags use the `vX.Y.Z` format.
   in production when that fails. The Python client supports exactly spec 42.
   Changes fingerprinted runtime sources: recalibrate.
 
+### Security
+
+- `Rewards::record_epoch_sketch_status` now accepts a legacy V2.0 sketch
+  status only from the bonded leader of the live round on a shard the worker
+  committed to, only for a worker with no V2.1 commitment, and only before the
+  epoch's round is finalized or terminally failed. Before this, any account
+  that posted an aggregator bond could mark any worker without on-chain
+  verification `Verified` (dodging the missing-opening slash) or
+  `SketchMismatch` (slashing an honest worker). New rewards `Config` item
+  `LegacySketchReporter` (runtime: `Aggregation::is_legacy_sketch_reporter`)
+  and appended errors `NotLegacySketchReporter` / `SketchRoundTerminal`. No
+  storage or call-signature change.
+
 ### Release
 
 - Release defaults move from the never-published `v0.4.0` to `v0.5.0`, the
@@ -68,6 +81,16 @@ Version tags use the `vX.Y.Z` format.
   `fetch_manifest_checkpoint` checks the manifest's declared checkpoint and
   chunk sizes against the same cap before fetching; an over-cap checkpoint
   is `unavailable` (verifier abstains), never a DA `mismatch`.
+- `binding::verify_coordinate_opening` (pallet-aggregation
+  `submit_openings`) and its Python twin `sketch.verify_coordinate_opening`
+  now take `vector_len` and require a canonical path: `index < vector_len`,
+  exactly `ceil(log2(vector_len))` siblings (`merkle_proof_depth`) and a
+  self-paired odd node's sibling equal to itself. They used to walk a
+  sibling list of any length, so a worker could build an `update_root` that
+  embeds one coordinate index at several depths and choose which value to
+  open after the opening coordinates were derived. Honest proofs from
+  `coordinate_merkle_proof` are unchanged; no wire, storage or golden-vector
+  change.
 - `scripts/check_prod_spec.py` now rejects the public-testnet seed audit
   policy (`[1;32]` runtime fingerprint, `[2;32]` manifest hash) instead of
   warning about it. Since spec 42 no verifier declares the seed fingerprint,
