@@ -1,4 +1,4 @@
-# FLChain aggregator image with Rust VSS bindings.
+# FLChain aggregator image with Rust privacy bindings.
 
 FROM rust:1.96.1-bookworm AS rust-toolchain
 

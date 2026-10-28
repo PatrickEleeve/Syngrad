@@ -237,7 +237,7 @@ pub mod pallet {
         /// Permit V1 norm-only tasks.
         ///
         /// Production runtimes should set this to `false`; local/demo tests can
-        /// enable it for backwards-compatible VSS-only flows.
+        /// enable it for backwards-compatible V1 norm-only flows.
         #[pallet::constant]
         type AllowV1Tasks: Get<bool>;
 

@@ -3,7 +3,7 @@
 
 \flchain{} employs three complementary privacy and integrity layers: differential privacy, secure aggregation and probabilistic audit. Each has its own trust boundary, and none of them proves that every claimed training step ran.
 
-\paragraph{Design history.} Earlier protocol versions also carried a scalar Verifiable Secret Sharing (VSS) layer: an integer commitment over an RSA group with range and modular-consistency NIZKs. It bound and bounded only a worker-selected norm scalar, so it validated neither the update vector nor training provenance. Runtime spec~40 stopped verifying its proofs on chain because they exceeded the block budget, and protocol~9 (runtime spec~44) removed it from the production profile (ADR~0055). The integrity controls described below never depended on it.
+\paragraph{Design history.} Earlier protocol versions also carried a scalar commitment layer (called ``VSS'' in earlier documentation): an integer commitment over an RSA group with range and modular-consistency NIZKs. It bound and bounded only a worker-selected norm scalar, so it validated neither the update vector nor training provenance. Runtime spec~40 stopped verifying its proofs on chain because they exceeded the block budget, and protocol~9 (runtime spec~44) removed it from the production profile (ADR~0055). The integrity controls described below never depended on it.
 
 \subsection{Layer 1: Differential Privacy}
 
@@ -21,7 +21,7 @@ The shipped default path clips and noises a scalar norm, binds its declared poli
     \end{equation}
     where $B$ is the mini-batch size and $\sigma$ is the noise multiplier.
 
-    \item \textbf{R\'enyi Differential Privacy (RDP) accounting}: We use the RDP accountant~\cite{mironov2017renyi} for tight composition, tracking the cumulative privacy budget $(\varepsilon, \delta)$ across all training epochs. The accountant converts between RDP of order $\alpha$ and standard $(\varepsilon, \delta)$-DP via:
+    \item \textbf{R\'enyi Differential Privacy (RDP) accounting}: We use the RDP accountant~\cite{mironov2017renyi}, with the integer-order binomial bound for the sampled Gaussian mechanism~\cite{mironov2019sgm}, for tight composition, tracking the cumulative privacy budget $(\varepsilon, \delta)$ across all training epochs. The accountant converts between RDP of order $\alpha$ and standard $(\varepsilon, \delta)$-DP via:
     \begin{equation}
         \varepsilon(\delta) = \min_{\alpha > 1} \left( \varepsilon_{\text{RDP}}(\alpha) + \frac{\log(1/\delta)}{\alpha - 1} \right)
     \end{equation}
