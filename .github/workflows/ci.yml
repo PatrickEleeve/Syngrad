@@ -17,11 +17,12 @@ on:
   workflow_dispatch:
 
 # A newer commit on the same PR/branch cancels the older run so its jobs stop holding
-# the self-hosted runners. main is never cancelled: every merge keeps its own complete
-# run (back-to-back merges used to cancel each other's main CI).
+# the self-hosted runners. On main each run gets its own group (run_id): a shared group
+# would still cancel a *pending* run even with cancel-in-progress false, and back-to-back
+# merges used to cancel each other's main CI.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
