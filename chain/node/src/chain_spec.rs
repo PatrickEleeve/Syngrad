@@ -194,10 +194,10 @@ fn is_dev_seed_uri(uri: &str) -> bool {
     // Degenerate raw hex seeds. The check reads only the seed stem so a
     // derivation path (`0x11..11//stash`, `0x11..11/0`) cannot slip the same
     // publicly reproducible key past this gate.
-    if let Some(seed) = decode_hex_seed(uri.split('/').next().unwrap_or(uri)) {
-        if seed.iter().all(|byte| *byte == seed[0]) {
-            return true;
-        }
+    if let Some(seed) = decode_hex_seed(uri.split('/').next().unwrap_or(uri))
+        && seed.iter().all(|byte| *byte == seed[0])
+    {
+        return true;
     }
     let prefix = normalized_mnemonic_prefix(uri);
     WELL_KNOWN_BIP39.contains(&prefix.as_str())
