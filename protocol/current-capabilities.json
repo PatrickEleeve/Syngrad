@@ -262,7 +262,7 @@
   "protobuf_protocol_version_default_values": [
     0
   ],
-  "protobuf_schema_sha256": "5ffd4fde18c693f9e4282e8073ef2382b26f36db97b4317c502384f6ec56b718",
+  "protobuf_schema_sha256": "6488d841c7f41cc7964bd1ec062b03f707c9639859fdc4a682fdae2455ab2b4f",
   "python_min_supported_runtime_spec": 44,
   "python_max_supported_runtime_spec": 44,
   "receipt_domain_separators": [
@@ -275,6 +275,7 @@
     "FLCHAIN-AGGREGATOR-ROUND-PHASE-V1",
     "FLCHAIN-AGGREGATOR-ROUND-RESULT-V1",
     "FLCHAIN-AGGREGATOR-ROUND-SETTLED-V1",
+    "FLCHAIN-AGGREGATOR-WORKER-REGISTRATION-V1",
     "FLCHAIN-AUDIT-CHALLENGE-COMMITTEE-V1",
     "FLCHAIN-AUDIT-CHALLENGE-V1",
     "FLCHAIN-AUDIT-COMMITTEE-V1",

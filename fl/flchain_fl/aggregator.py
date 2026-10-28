@@ -30,6 +30,9 @@ from ._encoding import (
 from ._encoding import (
     signed_i64_from_bytes as _signed_i64_from_bytes,
 )
+from ._encoding import (
+    worker_registration_digest as _worker_registration_digest,
+)
 from .ipfs_client import IPFSClient, LocalFileStorage
 from .model_sharding import ModelShard, shard_for_index
 from .ops_report import OpsReportWriter
@@ -2141,22 +2144,53 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                     "chain_shard_index is out of range for the task shard count",
                 )
 
+        claimed_pubkey = bytes(request.chain_pubkey)
+        derived_identity = _expected_proof_worker_bytes(request.worker_id)
+        if len(claimed_pubkey) == 32:
+            # A chain account key must be proven: the shared bearer token
+            # does not tie the caller to any worker identity.
+            if not _verify_sr25519_binding(
+                claimed_pubkey,
+                _worker_registration_digest(request),
+                bytes(request.registration_signature),
+            ):
+                context.abort(
+                    grpc.StatusCode.PERMISSION_DENIED,
+                    "registration_signature does not prove ownership of chain_pubkey",
+                )
+        elif claimed_pubkey and claimed_pubkey != derived_identity:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "chain_pubkey must be empty, the worker_id bytes, or a 32-byte account key",
+            )
+        elif self._require_payload_commitment:
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "registration requires a signed 32-byte chain_pubkey when payload "
+                "commitments are required",
+            )
+        effective_identity = claimed_pubkey or derived_identity
+
         with self._lock:
             self._prepare_epoch_locked(request.epoch, context)
+            # A worker_id stays bound to the chain identity it registered with
+            # in every retained epoch, so it cannot be re-claimed per epoch.
+            for bound_epoch, bound_workers in self._workers_by_epoch.items():
+                bound = bound_workers.get(request.worker_id)
+                if bound is None:
+                    continue
+                bound_identity = bytes(bound.chain_pubkey) or derived_identity
+                if bound_identity != effective_identity:
+                    context.abort(
+                        grpc.StatusCode.PERMISSION_DENIED,
+                        "worker_id is already registered to a different chain identity"
+                        if bound_epoch != request.epoch
+                        else "chain_pubkey changed for an already-registered worker_id",
+                    )
             workers = self._workers_by_epoch.setdefault(request.epoch, {})
             existing = workers.get(request.worker_id)
             if existing is not None:
                 assignment_index = existing.assignment_index
-                # A worker may re-register within an epoch (e.g. after restart);
-                # keep the chain identity consistent and reject a changed pubkey.
-                new_pubkey = bytes(request.chain_pubkey)
-                if new_pubkey and existing.chain_pubkey and new_pubkey != existing.chain_pubkey:
-                    context.abort(
-                        grpc.StatusCode.INVALID_ARGUMENT,
-                        "chain_pubkey changed for an already-registered worker_id",
-                    )
-                if new_pubkey and not existing.chain_pubkey:
-                    existing.chain_pubkey = new_pubkey
                 if declared_shard is not None and declared_shard != existing.declared_shard:
                     # Mirror the rekey rule: earlier submissions were validated
                     # against the old expectation, so a changed declaration is

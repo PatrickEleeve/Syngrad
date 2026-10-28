@@ -1120,8 +1120,10 @@ def test_aggregator_enforces_per_worker_chunk_budget():
 def test_aggregator_signs_receipts_and_worker_persists_them(tmp_path, monkeypatch):
     from flchain_fl.receipts import ReceiptStore, receipt_digest_v3
 
+    substrate = pytest.importorskip("substrateinterface")
+    account = substrate.Keypair.create_from_uri("//WorkerR")
     signer = _FakeReceiptSigner()
-    chain_pubkey = b"\x21" * 32
+    chain_pubkey = bytes(account.public_key)
     server = _hardening_server(receipt_signer=signer)
     server.service.set_receipt_context(11, 4, 2, task_epoch=7)
     bound_port = server.start()
@@ -1129,7 +1131,9 @@ def test_aggregator_signs_receipts_and_worker_persists_them(tmp_path, monkeypatc
     client = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="dh")
     try:
         client.wait_until_ready(timeout=5)
-        client.register_worker("worker-r", 7, chain_pubkey=chain_pubkey)
+        client.register_worker(
+            "worker-r", 7, chain_pubkey=chain_pubkey, registration_signer=account.sign
+        )
         chunks, vector_length, manifest = _prepare_v4_chunks(
             client,
             worker_id="worker-r",

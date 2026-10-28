@@ -23,6 +23,7 @@ try:
 except ImportError:  # pragma: no cover - exercised when the wheel is not installed
     _rust_privacy = None
 
+from ._encoding import worker_registration_digest
 from .audit_reveal_state import (
     DISCLOSURE_BASE_AUDITS_FIELD,
     DISCLOSURE_BASE_RECORDS_FIELD,
@@ -593,6 +594,7 @@ class AggregatorClient:
         *,
         chain_pubkey: bytes = b"",
         chain_shard_index: int | None = None,
+        registration_signer: Any | None = None,
         gpu_memory_gb: int = 16,
         bandwidth_mbps: int = 1_000,
         reliability_bps: int = 9_500,
@@ -617,6 +619,14 @@ class AggregatorClient:
             # scheduler's assignment), so the aggregator's coordination
             # checks expect it instead of its own registration-order guess.
             request.chain_shard_index = int(chain_shard_index)
+        if len(request.chain_pubkey) == 32:
+            signer = registration_signer or getattr(
+                self._chain_client, "sign_audit_reveal", None
+            )
+            if callable(signer):
+                request.registration_signature = bytes(
+                    signer(worker_registration_digest(request))
+                )
         response = self._call_with_retry(
             "register_worker",
             lambda: self._stub.Register(

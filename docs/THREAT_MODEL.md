@@ -150,6 +150,14 @@ following boundary:
   frozen cohort hash as well as the request. The derived 64-bit context id is
   not the sole cross-cohort replay boundary, and the shared bearer token is not
   participant identity.
+* **Signed registration.** `Register` accepts a 32-byte `chain_pubkey` only
+  with an sr25519 signature over the worker_id, epoch, key and declared shard,
+  and a worker_id stays bound to that key in every retained epoch; production
+  rejects unsigned identities. Residual: the first registration of a worker_id
+  on a fresh aggregator process (or after its epochs leave the retention
+  window) is trust-on-first-use, so a token holder that registers a not-yet-seen
+  worker_id under its own key first still denies that name. It cannot claim an
+  identity it does not hold, and the chain still checks commitment signatures.
 * **Durability before admission.** An uploaded envelope is not evidence that a
   holder can recover it. Every intended holder decrypts, fsyncs, and ACKs the
   canonical envelope hash before the distribution barrier opens. A missing or

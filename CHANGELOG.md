@@ -6,6 +6,17 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Security
+
+- Aggregator `Register` now requires a 32-byte `chain_pubkey` to carry an
+  sr25519 `registration_signature` over the worker_id, epoch, key and declared
+  shard, and keeps a worker_id bound to its chain identity across retained
+  epochs. A holder of the shared `AGGREGATOR_AUTH_TOKEN` can no longer claim
+  another worker's worker_id or chain key and lock it out of a round.
+  Production (payload commitments required) rejects registrations without a
+  signed account key. Substrate-backed workers and aggregators must upgrade
+  together (`WorkerRegisterRequest` field 6, see `docs/COMPAT.md`).
+
 ### Protocol
 
 - Runtime spec 44 / FL protocol 9 removes VSS from the production profile

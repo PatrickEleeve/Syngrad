@@ -58,3 +58,26 @@ def model_hash_bytes(value: str) -> bytes:
     if len(raw) != 32:
         raw = hashlib.sha256(raw).digest()
     return raw
+
+
+WORKER_REGISTRATION_DOMAIN = b"FLCHAIN-AGGREGATOR-WORKER-REGISTRATION-V1\x00"
+
+
+def worker_registration_digest(request: Any) -> bytes:
+    """Digest a worker signs with its chain key to register with an aggregator.
+
+    Binds the claimed ``chain_pubkey`` to ``worker_id``, the epoch and the
+    declared shard so a holder of the shared aggregator token cannot claim a
+    worker_id under someone else's chain identity.
+    """
+    out = bytearray(WORKER_REGISTRATION_DOMAIN)
+    out.extend(int(request.epoch).to_bytes(4, "big"))
+    for part in (str(request.worker_id).encode("utf-8"), bytes(request.chain_pubkey)):
+        out.extend(len(part).to_bytes(8, "big"))
+        out.extend(part)
+    if request.HasField("chain_shard_index"):
+        out.append(1)
+        out.extend(int(request.chain_shard_index).to_bytes(4, "big"))
+    else:
+        out.append(0)
+    return hashlib.sha256(bytes(out)).digest()

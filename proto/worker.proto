@@ -233,6 +233,12 @@ message WorkerRegisterRequest {
   // binding shard check). Unset preserves the legacy registration-order
   // behaviour.
   optional uint32 chain_shard_index = 5;
+  // sr25519 signature by `chain_pubkey` over the domain-separated
+  // registration digest (FLCHAIN-AGGREGATOR-WORKER-REGISTRATION-V1:
+  // epoch, worker_id, chain_pubkey, chain_shard_index). Required whenever
+  // `chain_pubkey` is a 32-byte account key, so a holder of the shared
+  // aggregator token cannot claim another worker's chain identity.
+  bytes registration_signature = 6;
 }
 
 message WorkerRegisterResponse {
