@@ -22,6 +22,8 @@ Environment:
   LEADER_OPENINGS_GRACE_SECONDS    openings grace window (default 60)
   LEADER_CHECKPOINT_MODEL          checkpoint model family
                                    (default WORKER_MODEL, then "demo-v2")
+  FLCHAIN_DEPLOYMENT_MODE          production (default), local, or devnet;
+                                   only non-production allows a missing DA store
   FLCHAIN_OBJECT_STORE=s3|local    DA store (required in production)
 
 Reuses the operator/verifier loop skeleton: reconnect on websocket death,
@@ -55,7 +57,10 @@ CHECKPOINT_MODEL = (
     or "demo-v2"
 )
 AGGREGATOR_URL = os.getenv("AGGREGATOR_URL", "aggregator:8080")
-DEPLOYMENT_MODE = normalize_deployment_mode(os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local"))
+# Default to the production posture (mirroring verifier_loop.py): only an
+# explicit FLCHAIN_DEPLOYMENT_MODE=local/devnet allows starting without a
+# working DA object store.
+DEPLOYMENT_MODE = normalize_deployment_mode(os.getenv("FLCHAIN_DEPLOYMENT_MODE", "production"))
 
 #: Deterministic chain rejections that are expected in normal operation
 #: (races with our own previous pass, another leader's slot, settled rounds).

@@ -147,6 +147,9 @@ fi
 # protocol-6 receipt verification depends on it.
 export CHAIN_SIGNER_URI=//Bob
 export CHAIN_ALLOW_DEV_KEYS=1
+# The daemon loops now default FLCHAIN_DEPLOYMENT_MODE to production; this
+# single-host rehearsal opts back into the local posture explicitly.
+export FLCHAIN_DEPLOYMENT_MODE=local
 # Do not inherit an operator shell's chain or sudo target into the local
 # aggregator/daemons. Explicit setup commands below opt into //Alice only for
 # their short, sequential governance calls.
