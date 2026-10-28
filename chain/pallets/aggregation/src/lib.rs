@@ -76,6 +76,7 @@ pub use types::{
 };
 
 use frame_support::BoundedVec;
+use sp_std::vec::Vec;
 
 /// One task-epoch V2 commitment binding as seen by this pallet, provided by
 /// the fl-pow pallet through the runtime (no crate dependency in either
