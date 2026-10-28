@@ -244,16 +244,30 @@ def _account_key(account: "str | bytes") -> bytes:
         return bytes(account)
     text = str(account)
     if text.startswith("0x") and len(text) == 66:
-        try:
-            return bytes.fromhex(text[2:])
-        except ValueError:
-            pass
+        # A 0x-prefixed 64-hex string is unambiguously meant to be a raw
+        # public key — never reinterpret a malformed one as a name.
+        return bytes.fromhex(text[2:])
     try:
         from substrateinterface.utils.ss58 import ss58_decode
 
         return bytes.fromhex(ss58_decode(text))
-    except Exception:  # noqa: BLE001 - not ss58 (in-memory worker names)
+    except ImportError:
         return text.encode()
+    except Exception:  # noqa: BLE001 - decode failed
+        if _looks_like_ss58(text):
+            raise ValueError(f"malformed SS58 address: {text!r}")
+        return text.encode()
+
+
+_SS58_ALPHABET = frozenset("123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz")
+
+
+def _looks_like_ss58(text: str) -> bool:
+    """Could this string have been intended as an SS58 address? If so a
+    decode failure must not silently reinterpret it as a name — that mints
+    a different identity and makes exclusions look enforced while they are
+    not."""
+    return 44 <= len(text) <= 56 and all(c in _SS58_ALPHABET for c in text)
 
 
 def _cohort_commitment(
@@ -2134,6 +2148,16 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "reliability_bps out of range [0, 10000]")
         if cap.max_concurrent_shards < 1 or cap.max_concurrent_shards > 256:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "max_concurrent_shards out of range [1, 256]")
+
+        # spec 45: in production every registration must carry the worker's
+        # chain identity up front. An empty-pubkey row is pure worker_id
+        # squat surface — it can never submit (proof_worker is checked
+        # against it downstream) yet it pins the id away from its owner.
+        if _is_production() and not bytes(request.chain_pubkey):
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "production registrations must declare chain_pubkey",
+            )
 
         declared_shard: int | None = None
         if request.HasField("chain_shard_index"):
@@ -7392,6 +7416,14 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         raw: bytes,
         context,
     ) -> int:
+        # DEV/TEST ONLY: the 8-byte raw share path has NO adversarial
+        # security — it trusts the revealer's plaintext contribution with no
+        # DH commitment binding, so a malicious revealer can blind-inject
+        # arbitrary coordinate values into the unmask. It exists only for
+        # legacy local fixtures; production enforces the threshold/committed
+        # path below and `evaluate_production_preflight` plus
+        # scripts/validate_deployment_env.py refuse
+        # FLCHAIN_ALLOW_INSECURE_UNMASK=1 outright.
         if _allow_insecure_unmask() and len(raw) == 8:
             return _signed_i64_from_bytes(raw)
 
@@ -8526,6 +8558,7 @@ _PRODUCTION_FORBIDDEN_OPT_INS = (
     "FLCHAIN_ALLOW_SIMPLE_AGG",
     "FLCHAIN_ALLOW_UNAUTHENTICATED_GRPC",
     "FLCHAIN_ALLOW_EXTERNAL_PROOF_WORKER",
+    "FLCHAIN_TRUST_WORKER_SHARD",
 )
 
 

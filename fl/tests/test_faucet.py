@@ -81,8 +81,13 @@ class _FakeSubstrate:
     def get_account_nonce(self, address):
         return self.nonce
 
-    def create_signed_extrinsic(self, *, call, keypair, nonce):
-        return {"call": call, "keypair": keypair.ss58_address, "nonce": nonce}
+    def create_signed_extrinsic(self, *, call, keypair, nonce, era=None):
+        return {
+            "call": call,
+            "keypair": keypair.ss58_address,
+            "nonce": nonce,
+            "era": era,
+        }
 
     def submit_extrinsic(self, extrinsic, wait_for_inclusion=False):
         if self.fail_submit:

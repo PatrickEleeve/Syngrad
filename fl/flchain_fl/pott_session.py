@@ -47,7 +47,24 @@ from .pott import (
     trajectory_skeleton,
 )
 
-__all__ = ["PottSession", "PottConfig", "pott_enabled"]
+__all__ = [
+    "AuditDisclosureBudgetExceeded",
+    "PottSession",
+    "PottConfig",
+    "pott_enabled",
+]
+
+
+class AuditDisclosureBudgetExceeded(ValueError):
+    """A round whose audit reveal could never fit the T1 disclosure bound.
+
+    The audit re-executes ``AuditedStepsPerRound`` transcript steps and each
+    step opening discloses the WHOLE batch that produced it, so one audited
+    round reveals ``audited_steps_per_round * batch_size`` records. When that
+    product exceeds ``MAX_AUDIT_RECORDS_PER_ROUND`` the round is statically
+    undefendable and must be refused at claim time — not trained, committed
+    and only then discovered by the reveal-time check.
+    """
 
 
 def pott_enabled() -> bool:
@@ -222,6 +239,7 @@ class PottSession:
         beacon: bytes,
         num_steps: int,
         dp_sigma: float,
+        audited_steps_per_round: int | None = None,
     ) -> TranscriptRecorder:
         """Attach a recorder and a PRF loader to `trainer` for this round.
 
@@ -230,6 +248,16 @@ class PottSession:
         so this must be called again for the next epoch — a stale seed would
         train on a repeated batch sequence AND bind the transcript to the wrong
         round.
+
+        ``audited_steps_per_round`` is the chain's ``AuditedStepsPerRound``
+        constant when the caller can read it. When provided, a round whose
+        ``audited_steps_per_round * batch_size`` would exceed
+        ``MAX_AUDIT_RECORDS_PER_ROUND`` is refused BEFORE the trainer is
+        mutated — such a round could never open an audit inside the T1
+        disclosure bound, so training it would only spend DP budget and
+        compute on a contribution that cannot defend itself. ``None`` defers
+        to the reveal-time check in `build_audit_reveal`, which remains the
+        authoritative gate.
         """
         from .data_loader import PrfIndexLoader
         from .trainer import LocalTrainer
@@ -250,6 +278,22 @@ class PottSession:
                 "batch selection cannot be made reproducible"
             )
         batch_size = _infer_batch_size(trainer.data_loader)
+        if audited_steps_per_round is not None:
+            # The T1 bound is per audited ROUND, not per step: an audit
+            # re-executes `audited_steps_per_round` transcript steps and each
+            # step opening reveals the whole batch that produced it. A round
+            # that cannot fit inside it can never be defended — refuse it
+            # here, before the recorder/loader mutation, rather than letting
+            # `build_audit_reveal` discover the same overflow after training.
+            disclosed = int(audited_steps_per_round) * batch_size
+            if disclosed > MAX_AUDIT_RECORDS_PER_ROUND:
+                raise AuditDisclosureBudgetExceeded(
+                    "audit reveal would disclose "
+                    f"{disclosed} records ({audited_steps_per_round} audited "
+                    f"steps x batch_size {batch_size}) which exceeds "
+                    f"MAX_AUDIT_RECORDS_PER_ROUND={MAX_AUDIT_RECORDS_PER_ROUND}; "
+                    "reduce batch_size before claiming this round"
+                )
         version = POTT_VERSION_CURRENT
         #: PoTT v4 (ADR 0052): the per-step state is the trainable parameters
         #: only; the frozen ones are bound once, through `frozen_root` below.

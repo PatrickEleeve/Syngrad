@@ -204,6 +204,60 @@ def test_begin_round_swaps_the_loader_and_binds_the_round(tmp_path):
     assert session.transcript_for(3) is not None
 
 
+def test_begin_round_rejects_a_round_that_can_never_open_its_audit(tmp_path):
+    # The T1 leak is audited_steps x batch_size per audited ROUND: a product
+    # over MAX_AUDIT_RECORDS_PER_ROUND is statically undefendable, so it must
+    # be refused at claim — before the trainer is mutated or a step trained —
+    # not discovered by build_audit_reveal after the budget is spent.
+    torch = pytest.importorskip("torch")
+    from flchain_fl.pott import MAX_AUDIT_RECORDS_PER_ROUND
+    from flchain_fl.pott_session import AuditDisclosureBudgetExceeded
+    from flchain_fl.trainer import LocalTrainer, TrainerConfig
+
+    model = _DemoModel(torch)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1, momentum=0.9)
+    loader = PrfIndexLoader(
+        _TensorDataset(torch, 8), seed=b"\x00" * 32, batch_size=4
+    )
+    trainer = LocalTrainer(
+        model=model,
+        optimizer=optimizer,
+        data_loader=loader,
+        loss_fn=lambda output, batch: torch.nn.functional.mse_loss(
+            output, batch["target"]
+        ),
+        config=TrainerConfig(max_grad_norm=1.0),
+    )
+    session = _session(tmp_path)
+
+    # 65 audited steps x batch_size 4 = 260 > 256.
+    over_budget = MAX_AUDIT_RECORDS_PER_ROUND // 4 + 1
+    with pytest.raises(AuditDisclosureBudgetExceeded, match="MAX_AUDIT_RECORDS"):
+        session.begin_round(
+            trainer,
+            epoch=3,
+            beacon=b"\x07" * 32,
+            num_steps=4,
+            dp_sigma=1.1,
+            audited_steps_per_round=over_budget,
+        )
+    # The refusal precedes every round-scoped mutation: no recorder is
+    # attached and the loader is not re-seeded onto the round's PRF seed.
+    assert trainer.transcript_recorder is None
+    assert trainer.data_loader is loader
+
+    # The same round inside the bound still claims normally.
+    recorder = session.begin_round(
+        trainer,
+        epoch=3,
+        beacon=b"\x07" * 32,
+        num_steps=4,
+        dp_sigma=1.1,
+        audited_steps_per_round=MAX_AUDIT_RECORDS_PER_ROUND // 4,
+    )
+    assert recorder.transcript is not None
+
+
 def test_optimizer_state_enters_the_chain_once_momentum_exists(tmp_path):
     # Without the optimizer state in the leaf, a single-step re-execution of
     # SGD-with-momentum (mnist-cnn) or AdamW (lora) cannot reproduce the
@@ -292,6 +346,34 @@ def test_transcript_meta_encoder_refuses_a_leaf_count_mismatch():
     # `None` stays `None`: a pre-PoTT commitment is a valid SCALE encoding,
     # just an unauditable round.
     assert _encode_transcript_meta(None, num_steps=60) is None
+
+
+def test_transcript_meta_encoder_mirrors_the_spec48_step_budget():
+    # ADR 0059: `num_samples` is the reward-side contribution weight but
+    # was only bounded by MaxSamplesPerRound / n_records — unlinkable from
+    # actual training volume since the audit replays steps, it does not
+    # recount samples. The chain now requires
+    # num_samples <= num_leaves * MaxBatchSizePerStep (256); this mirror
+    # fails the claim locally instead of burning a submission.
+    from flchain_fl.chain_client import _encode_transcript_meta
+
+    meta = {
+        "training_commitment": b"\x11" * 32,
+        "transcript_root": b"\x22" * 32,
+        "num_leaves": 5,
+        "scale_log2": 16,
+    }
+    budget = 5 * 256
+    # Over the budget -> the chain would reject NumSamplesExceedsStepBudget.
+    with pytest.raises(ValueError, match="MaxBatchSizePerStep"):
+        _encode_transcript_meta(meta, num_steps=5, num_samples=budget + 1)
+    # At the budget -> admissible.
+    assert _encode_transcript_meta(meta, num_steps=5, num_samples=budget) is not None
+    # No declared count -> no step-budget opinion.
+    assert _encode_transcript_meta(meta, num_steps=5) is not None
+    # No binding -> the chain applies no step budget, so neither does the
+    # mirror (a RequireTranscript chain rejects the submission earlier).
+    assert _encode_transcript_meta(None, num_steps=5, num_samples=10**9) is None
 
 
 # --- audit reveal (P2b) --------------------------------------------------

@@ -782,7 +782,27 @@ class AuditCommitteeVoter:
                 continue
 
             pending = self._pending.get(key_hex)
-            challenge_attempt = self._challenge_attempt(base_key) if is_challenge else 0
+            if is_challenge:
+                challenge_attempt, attempt_error = self._challenge_attempt(base_key)
+                if challenge_attempt is None:
+                    # The attempt counter keys the pre-counter-state adoption
+                    # and the nonce rotation below. Using a fabricated 0 for
+                    # "unreadable" could rotate a live nonce or bind a commit
+                    # to the wrong attempt, so an unknown attempt abstains
+                    # the whole entry; the durable pending vote survives for
+                    # the next pass.
+                    events.append(
+                        {
+                            "event": "audit_vote_abstained",
+                            "audit_key": key_hex,
+                            "challenge": True,
+                            "worker": worker,
+                            "reason": attempt_error,
+                        }
+                    )
+                    continue
+            else:
+                challenge_attempt = 0
             if (
                 pending is not None
                 and pending.challenge
@@ -971,15 +991,31 @@ class AuditCommitteeVoter:
             return None, "audit_vote_phase_deadline_malformed"
         return window, ""
 
-    def _challenge_attempt(self, base_key: bytes) -> int:
+    def _challenge_attempt(self, base_key: bytes) -> tuple[int | None, str]:
+        """The live challenge attempt, or ``(None, reason)`` when unreadable.
+
+        A genuine 0 is a real state — the base audit's first challenge. A
+        missing reader, RPC failure or malformed value must NOT collapse into
+        that same 0: the caller rotates nonces and adopts pre-counter state
+        on the exact attempt, and acting on a fabricated 0 would bind this
+        verifier's commit to the wrong attempt.
+        """
         reader = getattr(self._chain, "audit_challenge_attempt", None)
         if not callable(reader):
-            return 0
+            return None, "audit_challenge_attempt_rpc_unavailable"
         try:
             attempt = reader(base_key)
-            return max(0, int(attempt or 0))
-        except Exception:  # noqa: BLE001 - unknown means do not rotate state
-            return 0
+        except Exception:  # noqa: BLE001 - infrastructure gap means abstain
+            return None, "audit_challenge_attempt_rpc_unavailable"
+        if attempt is None:
+            return None, "audit_challenge_attempt_unavailable"
+        try:
+            attempt = int(attempt)
+        except (TypeError, ValueError, OverflowError):
+            return None, "audit_challenge_attempt_malformed"
+        if attempt < 0:
+            return None, "audit_challenge_attempt_malformed"
+        return attempt, ""
 
     # -- steps -----------------------------------------------------------
 
@@ -1364,6 +1400,16 @@ class AuditCommitteeVoter:
                     expected_digest=expected_digest,
                     verifier=verifier,
                 )
+            # Legacy unverified peek: only meaningful for the in-memory chain
+            # double, which lacks `get_audit_reveal_context`. On a real chain
+            # deployment this path trusts the transport's bytes blindly — in
+            # production there is no excuse for accepting them: abstain.
+            from .config import normalize_deployment_mode
+
+            if normalize_deployment_mode(
+                os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local")
+            ) == "production":
+                return None
             return self._reveal_store.peek(worker, task_id, epoch, shard_index)
         except Exception:  # noqa: BLE001 - tamper/transport failure means abstain
             # A bad mailbox signature or malformed file can be caused by a

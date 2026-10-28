@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import os
 import struct
+import warnings
 from dataclasses import dataclass, field
 
 try:
@@ -122,6 +123,8 @@ class SimpleMaskingProtocol:
         round_id: int,
         value: int,
     ) -> int:
+        if os.getenv("FLCHAIN_ALLOW_SIMPLE_AGG", "0") != "1":
+            raise RuntimeError("simple masking is disabled unless FLCHAIN_ALLOW_SIMPLE_AGG=1")
         masked = value
         for peer_id in peer_ids:
             masked += cls._pairwise_mask(worker_id, peer_id, round_id)
@@ -647,7 +650,15 @@ class DHMaskingProtocol:
 
 
 # ---------------------------------------------------------------------------
-# Verifiable t-of-n dropout recovery
+# Verifiable t-of-n dropout recovery (V1 LEGACY path)
+#
+# The classes below drive the *V1* signed-share transcript
+# (``flchain-secure-agg-keyshare-v1``), which binds only
+# ``(round, dealer, holder)`` — no task/epoch/shard/genesis/cohort/threshold
+# context. Production threshold unmasking (ADR 0038, protocol >= 6) uses the
+# V2 share path implemented in ``flchain_fl.threshold_unmask`` and the
+# ``*_v2`` Rust bindings. These helpers are retained for offline/tests only;
+# do NOT wire them into a production round.
 # ---------------------------------------------------------------------------
 
 
@@ -691,9 +702,21 @@ def split_and_sign_key_shares(
     """Dealer-side setup: Shamir-split a worker's X25519 private key and sign
     each share with its Ed25519 identity key.
 
+    .. deprecated:: V1 legacy path — the per-share signature binds only
+       ``(round, dealer, holder)`` with no adversarial context binding
+       (threshold/task/shard/genesis/cohort). Do not use in production; use
+       the V2 share path in ``flchain_fl.threshold_unmask`` instead.
+
     Returns a list of signed-share dicts ``{holder_id, share, signature}``,
     one per entry of ``holder_ids``, ready to distribute to the holders.
     """
+    warnings.warn(
+        "split_and_sign_key_shares uses the V1 legacy share transcript with "
+        "no adversarial context binding; it is retained for tests only and "
+        "must not be used in production (use the V2 threshold-unmask path)",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     backend = backend or _rust_privacy
     if backend is None:
         raise RuntimeError(
@@ -713,6 +736,13 @@ def split_and_sign_key_shares(
 @dataclass
 class ThresholdUnmaskCoordinator:
     """Verifiable t-of-n dropout recovery for DH secure aggregation.
+
+    .. deprecated:: V1 LEGACY-ONLY — the underlying signed-share transcript
+       binds only ``(round, dealer, holder)`` with no
+       threshold/task/shard/genesis/cohort context. Do not use in production:
+       the protocol >= 6 path is ``flchain_fl.threshold_unmask`` with the V2
+       ``sign_key_share_v2`` / ``reconstruct_threshold_secret_v2`` bindings.
+       This coordinator is retained for offline/tests only.
 
     Unlike the semi-honest value-based unmask path (where survivors simply
     *report* their pairwise mask contributions and the aggregator trusts the
@@ -737,6 +767,14 @@ class ThresholdUnmaskCoordinator:
     _shares: dict[str, dict[int, dict]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        warnings.warn(
+            "ThresholdUnmaskCoordinator uses the V1 legacy share transcript "
+            "with no adversarial context binding; it is retained for tests "
+            "only and must not be used in production (use the V2 "
+            "threshold-unmask path)",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         if self.backend is None:
             self.backend = _rust_privacy
         if self.backend is None:
@@ -841,7 +879,11 @@ class ThresholdUnmaskCoordinator:
         worker's pairwise masks.
 
         Raises :class:`ShareRejected` if any registered dropped worker is
-        still below its share threshold.
+        still below its share threshold. The Rust backend also raises
+        ``ValueError`` when ``survivor_masked_values`` and
+        ``survivor_public_keys`` cover different worker ids or overlap a
+        registered dropped worker — an inconsistent participant set is an
+        error, never a silently wrong aggregate.
         """
         not_ready = self.pending()
         if not_ready:

@@ -98,13 +98,37 @@ class DAFetcher:
         return cls(base_url=base_url, base_dir=base_dir, backend_name=backend_name)
 
     def fetch(self, key: str) -> bytes:
-        """Fetch one object by its DA storage key; raises on failure."""
-        if self._base_dir is not None:
-            return (self._base_dir / key).read_bytes()
-        import urllib.request
+        """Fetch one object by its DA storage key; raises on failure.
 
-        with urllib.request.urlopen(f"{self._base_url}/{key}", timeout=10) as response:
-            return response.read()
+        The object is audit reveal material — bounded by
+        ``pott.MAX_AUDIT_RECORDS_PER_ROUND`` step records — so an honest
+        backend never approaches DA_FETCH_MAX_BYTES. A malicious or
+        misconfigured endpoint (or a symlink to something huge under
+        ``_base_dir``) must not be able to OOM the verifier: read at most
+        the cap plus one byte and fail closed past it.
+        """
+        limit = DA_FETCH_MAX_BYTES + 1
+        if self._base_dir is not None:
+            with open(self._base_dir / key, "rb") as handle:
+                data = handle.read(limit)
+        else:
+            import urllib.request
+
+            with urllib.request.urlopen(
+                f"{self._base_url}/{key}", timeout=10
+            ) as response:
+                data = response.read(limit)
+        if len(data) > DA_FETCH_MAX_BYTES:
+            raise ValueError(
+                f"DA object {key!r} exceeds {DA_FETCH_MAX_BYTES} bytes"
+            )
+        return data
+
+#: Upper bound on one DA fetch. Audit reveal material is bounded by
+#: ``pott.MAX_AUDIT_RECORDS_PER_ROUND`` transcript records; 64 MiB is far
+#: above any honest payload and far below anything that can exhaust the
+#: verifier process.
+DA_FETCH_MAX_BYTES = 64 * 1024 * 1024
 
 #: Domain prefix of the canonical chain-side participant root (sha256 over
 #: the frozen participant ACCOUNTS). Deliberately the same prefix the

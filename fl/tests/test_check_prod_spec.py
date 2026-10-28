@@ -1366,3 +1366,156 @@ def test_cli_strict_provenance_success_mismatch_and_required_files(tmp_path):
     )
     assert missing.returncode == 2
     assert "requires --calibration-manifest" in missing.stderr
+
+
+# --- well-known dev account identities --------------------------------------
+
+# //Alice's sr25519 pubkey — the same bytes ``account_id_from_seed("//Alice")``
+# derives on the Rust side. The checker must catch it under every JSON
+# encoding an AccountId32 takes: hex, a byte array, or SS58 under any prefix.
+_ALICE_PUBKEY = (
+    "d43593c715fdd31c61141abd04a99fd6822c8558854ccde39a5684e7a56da27d"
+)
+_ALICE_SS58_42 = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
+_ALICE_SS58_POLKADOT = "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5"
+_BOB_SS58_42 = "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
+# A valid SS58 address whose 0xab.. account is not a known dev identity.
+_NON_DEV_SS58 = "5Fwo3QRR77JrxbjWi12sbWdZvJgM9ETUBM8imfFk1wAKouXw"
+_NON_DEV_PUBKEY = "ab" * 32
+
+
+def _identity_patch_spec(patch_extra: dict) -> dict:
+    spec = _patch_spec(
+        {
+            "dpBudgetLimitMilli": 100_000,
+            "requireTranscript": True,
+            "defaultAuditPolicy": _valid_audit_policy(),
+        },
+        {"allowUnattestedFinalize": False},
+    )
+    spec["genesis"]["runtimeGenesis"]["patch"].update(patch_extra)
+    return spec
+
+
+@pytest.mark.parametrize(
+    "encoded",
+    [
+        "0x" + _ALICE_PUBKEY,
+        _ALICE_SS58_42,
+        _ALICE_SS58_POLKADOT,
+        list(bytes.fromhex(_ALICE_PUBKEY)),
+    ],
+    ids=["hex", "ss58-42", "ss58-0-polkadot", "byte-array"],
+)
+def test_patch_spec_rejects_dev_sudo_key(encoded):
+    spec = _identity_patch_spec({"sudo": {"key": encoded}})
+
+    violations, _ = check_spec(spec)
+
+    assert any("sudo.key" in item and "//Alice" in item for item in violations)
+
+
+@pytest.mark.parametrize("position", [0, 1], ids=["stash", "controller"])
+def test_patch_spec_rejects_dev_session_keys(position):
+    entry = [_NON_DEV_SS58, _NON_DEV_SS58, {"aura": "0x" + "00" * 32}]
+    entry[position] = _ALICE_SS58_42
+    spec = _identity_patch_spec({"session": {"keys": [entry]}})
+
+    violations, _ = check_spec(spec)
+
+    assert any(
+        "session.keys[0]" in item and "//Alice" in item for item in violations
+    )
+
+
+def test_patch_spec_rejects_dev_endowed_balance():
+    spec = _identity_patch_spec(
+        {
+            "balances": {
+                "balances": [
+                    [_NON_DEV_PUBKEY, 1_000_000],
+                    ["0x" + _ALICE_PUBKEY, 1_000_000],
+                ]
+            }
+        }
+    )
+
+    violations, _ = check_spec(spec)
+
+    assert any(
+        "balances.balances[1]" in item and "//Alice" in item
+        for item in violations
+    )
+
+
+def test_patch_spec_operator_identities_pass():
+    spec = _identity_patch_spec(
+        {
+            "sudo": {"key": _NON_DEV_SS58},
+            "session": {
+                "keys": [
+                    [
+                        _NON_DEV_PUBKEY,
+                        _NON_DEV_PUBKEY,
+                        {"aura": "0x" + "00" * 32},
+                    ]
+                ]
+            },
+            "balances": {"balances": [[_NON_DEV_PUBKEY, 1_000_000]]},
+        }
+    )
+
+    violations, warnings = check_spec(spec)
+
+    assert violations == []
+    assert warnings == []
+
+
+def test_raw_spec_rejects_dev_sudo_key():
+    spec = _raw_spec(None, "0x00", budget="0xa086010000000000")
+    spec["genesis"]["raw"]["top"]["0x" + storage_key("Sudo", "Key")] = (
+        "0x" + _ALICE_PUBKEY
+    )
+
+    violations, _ = check_spec(spec)
+
+    assert any(
+        "Sudo.Key" in item and "//Alice" in item for item in violations
+    )
+
+
+@pytest.mark.parametrize(
+    ("pallet", "item"),
+    [
+        ("System", "Account"),
+        ("Session", "NextKeys"),
+        ("Session", "KeyOwner"),
+    ],
+)
+def test_raw_spec_rejects_dev_keyed_storage(pallet, item):
+    # Map storage keys are <twox128(pallet)><twox128(item)><hasher output
+    # ending in the account bytes>, so a key whose trailing 32 bytes are a
+    # dev pubkey is the dev account's map entry.
+    spec = _raw_spec(None, "0x00", budget="0xa086010000000000")
+    map_key = "0x" + storage_key(pallet, item) + "11" * 16 + _ALICE_PUBKEY
+    spec["genesis"]["raw"]["top"][map_key] = "0x01"
+
+    violations, _ = check_spec(spec)
+
+    assert any("//Alice" in item for item in violations)
+
+
+def test_raw_spec_operator_sudo_key_passes():
+    spec = _raw_spec(None, "0x00", budget="0xa086010000000000")
+    spec["genesis"]["raw"]["top"]["0x" + storage_key("Sudo", "Key")] = (
+        "0x" + _NON_DEV_PUBKEY
+    )
+    map_key = (
+        "0x" + storage_key("System", "Account") + "11" * 16 + _NON_DEV_PUBKEY
+    )
+    spec["genesis"]["raw"]["top"][map_key] = "0x01"
+
+    violations, warnings = check_spec(spec)
+
+    assert violations == []
+    assert warnings == []

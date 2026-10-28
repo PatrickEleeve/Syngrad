@@ -150,6 +150,7 @@ def test_an_excluded_worker_is_masked_out_of_the_finalized_aggregate(monkeypatch
                 epoch=EPOCH,
                 dropped_worker_ids=dropped,
                 vector_length=len(vectors[0]),
+                shard_index=0,
             )
             salts, root = committed[index]
             _open(clients[index], index, vectors[index], salts, root, seed)
@@ -290,6 +291,7 @@ def test_the_round_waits_for_a_pending_verdict_then_applies_it(monkeypatch):
                 epoch=EPOCH,
                 dropped_worker_ids=["worker-2"],
                 vector_length=4,
+                shard_index=0,
             )
             salts, root = committed[index]
             _open(clients[index], index, vectors[index], salts, root, seed)

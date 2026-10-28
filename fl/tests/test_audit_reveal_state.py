@@ -197,6 +197,17 @@ class _V5RevealChain(InMemoryChainClient):
 def _selected_v5_worker(monkeypatch, tmp_path, *, finalize_commit_immediately):
     chain = _V5RevealChain(finalize_commit_immediately=finalize_commit_immediately)
     worker, state = _worker_with_state(monkeypatch, tmp_path, chain)
+    # The fixture context pins selected_steps, so the audit is PoTT-bound:
+    # a transcript-less reveal would be withheld since spec 46. Stub the
+    # transcript opening at the class level so restarted FLWorker objects
+    # inside a test answer the same way.
+    monkeypatch.setattr(
+        FLWorker,
+        "_pott_audit_reveal",
+        lambda self, epoch, shard: {
+            "steps": [{"index": 0, "batch": [{"index": 0}]}]
+        },
+    )
     worker.process_round(
         gradient_norm=1.2,
         shard_index=0,
@@ -270,6 +281,90 @@ def test_v5_worker_refuses_conflicting_finalized_digest(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match="conflicts with private prepared"):
         worker.publish_selected_audit_reveals(mailbox)
     assert mailbox.peek_encoded(*key) is None
+
+
+def test_v5_worker_withholds_reveal_when_bound_audit_lacks_transcript(
+    monkeypatch, tmp_path
+):
+    """A PoTT-bound audit answered without its transcript is MALFORMED
+    evidence — the verifier votes FAIL and slashes. Withholding the whole
+    reveal keeps the audit INCONCLUSIVE instead."""
+    worker, chain, _state = _selected_v5_worker(
+        monkeypatch, tmp_path, finalize_commit_immediately=True
+    )
+    key = ("worker-1", 1, 1, 0)
+    mailbox = AuditRevealStore(tmp_path / "v5-withheld-mailbox")
+    # The transcript opening cannot be built (e.g. states were not retained).
+    monkeypatch.setattr(
+        FLWorker, "_pott_audit_reveal", lambda self, epoch, shard: None
+    )
+
+    assert worker.publish_selected_audit_reveals(mailbox) == 0
+
+    # Nothing commits a digest, signs, prepares an envelope, journals a
+    # disclosure charge, or touches the store: the reveal simply never
+    # happened, and the committee abstains on an absent reveal.
+    assert chain.committed_digest is None
+    assert chain.finalized_digest is None
+    assert chain.sign_calls == 0
+    reveal = worker.audit_reveals[key]
+    assert PREPARED_ENVELOPE_DIGEST_FIELD not in reveal
+    assert DISCLOSURE_CHARGED_FIELD not in reveal
+    assert reveal[OPENING_PUBLISHED_FIELD] is False
+    assert mailbox.peek_encoded(*key) is None
+
+
+def test_local_worker_withholds_reveal_when_commitment_claims_transcript(
+    monkeypatch, tmp_path
+):
+    """The legacy mailbox path makes the same choice: a commitment that
+    advertised ``transcript_meta`` gets no DP-only fallback envelope."""
+    chain = InMemoryChainClient()
+    worker, _state = _worker_with_state(monkeypatch, tmp_path, chain)
+    worker.process_round(
+        gradient_norm=1.2,
+        shard_index=0,
+        num_samples=32,
+        epoch=1,
+        transcript_meta={
+            "training_commitment": b"t" * 32,
+            "transcript_root": b"r" * 32,
+            "num_leaves": 50,
+            "scale_log2": 16,
+        },
+    )
+    key = ("worker-1", 1, 1, 0)
+    chain.pending_audits[1] = [{"worker": "worker-1", "epoch": 1, "shard_index": 0}]
+    mailbox = AuditRevealStore(tmp_path / "local-withheld-mailbox")
+    worker._pott_audit_reveal = lambda _epoch, _shard: None
+
+    assert worker.publish_selected_audit_reveals(mailbox) == 0
+    reveal = worker.audit_reveals[key]
+    assert DISCLOSURE_CHARGED_FIELD not in reveal
+    assert reveal[OPENING_PUBLISHED_FIELD] is False
+    assert mailbox.peek(*key) is None
+
+
+def test_local_worker_still_publishes_dp_only_reveal_when_unbound(
+    monkeypatch, tmp_path
+):
+    """A commitment that claimed no transcript is not PoTT-bound: the
+    DP-only reveal remains publishable (positive control)."""
+    chain = InMemoryChainClient()
+    worker, _state = _worker_with_state(monkeypatch, tmp_path, chain)
+    worker.process_round(
+        gradient_norm=1.2,
+        shard_index=0,
+        num_samples=32,
+        epoch=1,
+    )
+    key = ("worker-1", 1, 1, 0)
+    chain.pending_audits[1] = [{"worker": "worker-1", "epoch": 1, "shard_index": 0}]
+    mailbox = AuditRevealStore(tmp_path / "local-dp-only-mailbox")
+    worker._pott_audit_reveal = lambda _epoch, _shard: None
+
+    assert worker.publish_selected_audit_reveals(mailbox) == 1
+    assert mailbox.peek(*key) is not None
 
 
 def test_recovery_query_uses_backend_audit_identity_not_friendly_worker_id():

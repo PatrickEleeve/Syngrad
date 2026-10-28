@@ -17,6 +17,7 @@ from flchain_fl.receipts import (
     ReceiptStore,
     blake2_256,
     completion_receipt_digest,
+    conflict_evidence_digest,
     proposal_binding_hash,
     receipt_digest,
     receipt_digest_v3,
@@ -55,6 +56,20 @@ def test_proposal_binding_hash_matches_rust_golden_vector():
         digest.hex()
         == "8d6bf5a10fa7e2ef16ad80060e90f53a11e3c43c1b7bdfdd88b3c86f8f21a92f"
     )
+
+
+def test_conflict_evidence_digest_matches_rust_golden_vector():
+    # Locked against chain/pallets/aggregation tests
+    # (m4_digest_layouts_match_python_golden_vectors). spec 45: the verified
+    # message is bound to the challenged attempt's RoundContext hash, so an
+    # everyday receipt signature cannot be replayed as equivocation evidence.
+    digest = conflict_evidence_digest(bytes(range(32)), bytes([0xAB]) * 32)
+    assert (
+        digest.hex()
+        == "130a5ae4abc3fa70baeace53451cee0d8e4ff4e54cc381460a9023ccc6dfc6ac"
+    )
+    assert digest != conflict_evidence_digest(bytes(range(32)), bytes([0xAC]) * 32)
+    assert digest != conflict_evidence_digest(bytes([9]) * 32, bytes([0xAB]) * 32)
 
 
 def test_receipt_digest_is_domain_separated_and_field_sensitive():
