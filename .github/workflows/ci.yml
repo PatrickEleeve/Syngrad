@@ -289,7 +289,9 @@ jobs:
   docker-config:
     name: Docker Compose config
     runs-on: [self-hosted, patrick-wsl]
-    timeout-minutes: 5
+    # 15, not 5: the job itself takes under a minute, but patrick-wsl can stall ~5 min
+    # around job completion, which used to trip the 5-minute limit (e.g. run 40393233372).
+    timeout-minutes: 15
 
     steps:
       - uses: actions/checkout@v4
@@ -415,7 +417,9 @@ jobs:
   security:
     name: Security audit
     runs-on: [self-hosted, patrick-wsl]
-    timeout-minutes: 5
+    # 15, not 5: the job itself takes under a minute, but patrick-wsl can stall ~5 min
+    # around job completion, which used to trip the 5-minute limit (e.g. run 40393233372).
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: fl
