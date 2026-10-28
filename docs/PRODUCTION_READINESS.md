@@ -550,6 +550,18 @@ active run. Separate workspaces alone do not isolate RPC/gRPC/P2P services;
 overlapping runs can mutate the wrong chain, so their results are invalid
 acceptance evidence.
 
+The current source also has a V2 bootstrap dependency cycle: the runtime refuses
+to open a shard round without verified commitments (`ShardWithoutCommitments`),
+while workers wait for a finalized live round before training, and threshold
+payload preparation requires that round's receipt authority before commitment
+submission. The in-memory backend permits the initial empty crank, so its green
+tests do not establish real-chain bootstrap liveness. Empty-epoch rescue does
+not break this cycle. Resolve the startup protocol separately, preserving the
+per-shard barrier and finalized receipt authority; do not remove those gates
+merely to pass a smoke. Runtime-fingerprint declaration also needs live SCALE
+coverage: its current list-of-integers representation is rejected by the H256
+codec used for worker/verifier declarations.
+
 The standard operator also drives the spec-46 empty-epoch rescue (ADR 0057).
 It checks one finalized task-level snapshot before normal V1/V2 progression;
 the grace window, zero-work gate and completion-drain exclusion remain
