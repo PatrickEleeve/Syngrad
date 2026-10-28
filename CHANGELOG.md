@@ -33,6 +33,19 @@ Version tags use the `vX.Y.Z` format.
   in production when that fails. The Python client supports exactly spec 42.
   Changes fingerprinted runtime sources: recalibrate.
 
+### Security
+
+- `Rewards::record_epoch_sketch_status` now accepts a legacy V2.0 sketch
+  status only from the bonded leader of the live round on a shard the worker
+  committed to, only for a worker with no V2.1 commitment, and only before the
+  epoch's round is finalized or terminally failed. Before this, any account
+  that posted an aggregator bond could mark any worker without on-chain
+  verification `Verified` (dodging the missing-opening slash) or
+  `SketchMismatch` (slashing an honest worker). New rewards `Config` item
+  `LegacySketchReporter` (runtime: `Aggregation::is_legacy_sketch_reporter`)
+  and appended errors `NotLegacySketchReporter` / `SketchRoundTerminal`. No
+  storage or call-signature change.
+
 ### Release
 
 - Release defaults move from the never-published `v0.4.0` to `v0.5.0`, the

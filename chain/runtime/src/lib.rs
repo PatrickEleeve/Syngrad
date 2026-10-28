@@ -808,6 +808,20 @@ impl pallet_rewards::RoundFinalizedProvider for AggregationRoundFinalized {
     }
 }
 
+/// Legacy V2.0 sketch-status authorization: only the live round leader of a
+/// shard the worker committed to, for a worker without V2.1 vector metadata.
+pub struct AggregationLegacySketchReporter;
+impl pallet_rewards::LegacySketchReporterProvider<AccountId> for AggregationLegacySketchReporter {
+    fn is_authorized(
+        task_id: pallet_task_registry::TaskId,
+        epoch: u32,
+        worker: &AccountId,
+        reporter: &AccountId,
+    ) -> bool {
+        Aggregation::is_legacy_sketch_reporter(task_id, epoch, worker, reporter)
+    }
+}
+
 /// Reward escrow wiring: a contribution cannot settle while FL-PoW is still
 /// resolving its delayed audit draw or while any scheduled/provisional audit
 /// for that worker and training epoch remains open.
@@ -869,6 +883,7 @@ impl pallet_rewards::Config for Runtime {
     type RoundLoss = AggregationRoundLoss;
     type Alignment = AggregationAlignment;
     type ChainEpoch = DposEpochProvider;
+    type LegacySketchReporter = AggregationLegacySketchReporter;
 }
 
 // Reward funding crosses the task-registry/rewards pallet boundary as a real

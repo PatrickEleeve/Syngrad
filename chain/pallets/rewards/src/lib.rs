@@ -72,6 +72,33 @@ pub trait RoundLossProvider {
     fn loss_delta_milli(task_id: flchain_task_registry::TaskId, epoch: u32) -> Option<i32>;
 }
 
+/// Who may file a legacy V2.0 sketch status through
+/// [`Pallet::record_epoch_sketch_status`]. The runtime wires this to
+/// `flchain_aggregation::Pallet::is_legacy_sketch_reporter`: only the live
+/// round leader of a shard the worker committed to, and only for a worker
+/// whose commitments carry no V2.1 vector metadata.
+///
+/// The `()` implementation authorizes nobody (fail closed).
+pub trait LegacySketchReporterProvider<AccountId> {
+    fn is_authorized(
+        task_id: flchain_task_registry::TaskId,
+        epoch: u32,
+        worker: &AccountId,
+        reporter: &AccountId,
+    ) -> bool;
+}
+
+impl<AccountId> LegacySketchReporterProvider<AccountId> for () {
+    fn is_authorized(
+        _task_id: flchain_task_registry::TaskId,
+        _epoch: u32,
+        _worker: &AccountId,
+        _reporter: &AccountId,
+    ) -> bool {
+        false
+    }
+}
+
 impl RoundLossProvider for () {
     fn loss_delta_milli(_task_id: flchain_task_registry::TaskId, _epoch: u32) -> Option<i32> {
         None
@@ -245,9 +272,9 @@ pub mod pallet {
 
     use super::{
         AlignmentProvider, AuditFinalityProvider, ContributionScore, DEFAULT_REPUTATION,
-        MAX_REPUTATION, PendingRewardData, RewardId, RoundFinalizedProvider, RoundLossProvider,
-        SketchVerificationStatus, SlashReason, SlashRecord, TaskContributionScore, apply_slash,
-        quality_factor_bps, update_reputation,
+        LegacySketchReporterProvider, MAX_REPUTATION, PendingRewardData, RewardId,
+        RoundFinalizedProvider, RoundLossProvider, SketchVerificationStatus, SlashReason,
+        SlashRecord, TaskContributionScore, apply_slash, quality_factor_bps, update_reputation,
     };
 
     #[pallet::config]
@@ -329,6 +356,11 @@ pub mod pallet {
         /// windows compare this clock, not per-task training epochs, which
         /// are independent across tasks.
         type ChainEpoch: Get<u32>;
+
+        /// Authorization source for the legacy V2.0
+        /// `record_epoch_sketch_status` path (wired to the aggregation
+        /// pallet's live round leader in the runtime).
+        type LegacySketchReporter: LegacySketchReporterProvider<Self::AccountId>;
     }
 
     #[pallet::pallet]
@@ -986,6 +1018,13 @@ pub mod pallet {
         /// The epoch's aggregate pool contains currency that was not drawn
         /// into the sovereign pot by the spec-34 funding path.
         EpochRewardPoolBackingMismatch,
+        /// Only the live round leader of a shard the worker committed to may
+        /// report a legacy V2.0 sketch status, and only for a worker whose
+        /// commitments carry no V2.1 vector metadata.
+        NotLegacySketchReporter,
+        /// The epoch's aggregation round already reached a terminal outcome;
+        /// legacy sketch statuses are frozen.
+        SketchRoundTerminal,
     }
 
     #[pallet::call]
@@ -1027,7 +1066,12 @@ pub mod pallet {
         // cannot inject contributions or forge audit results.
 
         /// Report a legacy V2.0 sketch verification outcome for one
-        /// `(task, epoch, worker)`. Only bonded aggregators may report.
+        /// `(task, epoch, worker)`.
+        ///
+        /// Only the bonded leader of the live round that aggregates the
+        /// worker's shard may report, only for a worker whose commitments
+        /// carry no V2.1 vector metadata, and only before the epoch's round
+        /// is terminal (see [`Config::LegacySketchReporter`]).
         ///
         /// V2.1 rounds are chain-verified via
         /// [`Pallet::note_epoch_sketch_verified`]; this path cannot overwrite
@@ -1053,6 +1097,15 @@ pub mod pallet {
             ensure!(
                 EpochTaskContributions::<T>::contains_key((task_id, epoch, &worker)),
                 Error::<T>::ContributionNotTracked
+            );
+            ensure!(
+                !T::RoundFinalized::is_finalized(task_id, epoch)
+                    && !T::RoundFinalized::is_terminal_failure(task_id, epoch),
+                Error::<T>::SketchRoundTerminal
+            );
+            ensure!(
+                T::LegacySketchReporter::is_authorized(task_id, epoch, &worker, &who),
+                Error::<T>::NotLegacySketchReporter
             );
             EpochSketchStatus::<T>::insert((task_id, epoch, &worker), status);
             Self::deposit_event(Event::EpochSketchStatusRecorded {

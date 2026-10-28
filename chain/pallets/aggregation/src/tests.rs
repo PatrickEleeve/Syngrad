@@ -5131,3 +5131,88 @@ fn s6a_leaves_a_small_cohort_unscored_rather_than_clean() {
         )));
     });
 }
+
+#[test]
+fn legacy_sketch_reporter_is_live_leader_of_legacy_worker_shard() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        let epoch = TaskRegistry::tasks(task).unwrap().epoch;
+        const LEGACY_WORKER: u64 = 1;
+        const V21_WORKER: u64 = 2;
+        const NO_COMMITMENT: u64 = 3;
+        ensure_legacy_commitment(task, 0);
+        register_v2_commitment(
+            task,
+            epoch,
+            crate::V2CommitmentInfo {
+                worker: V21_WORKER,
+                shard_index: 0,
+                update_root: [2u8; 32],
+                vector_len: Some(FIXTURE_SKETCH_DIM as u32),
+                payload_root: Some([5u8; 32]),
+                masked_payload_hash: [0u8; 32],
+            },
+        );
+        // No round is open yet, so nobody is authorized.
+        assert!(!Aggregation::is_legacy_sketch_reporter(
+            task,
+            epoch,
+            &LEGACY_WORKER,
+            &AGG_A
+        ));
+        assert!(!Aggregation::is_legacy_sketch_reporter(
+            task,
+            epoch,
+            &LEGACY_WORKER,
+            &AGG_B
+        ));
+        assert_ok!(Aggregation::crank_round(
+            RuntimeOrigin::signed(ANYONE),
+            task
+        ));
+        let leader = current_leader(task);
+        let other = other_aggregator(leader);
+
+        assert!(Aggregation::is_legacy_sketch_reporter(
+            task,
+            epoch,
+            &LEGACY_WORKER,
+            &leader
+        ));
+        // A different bonded aggregator is not the round leader.
+        assert!(!Aggregation::is_legacy_sketch_reporter(
+            task,
+            epoch,
+            &LEGACY_WORKER,
+            &other
+        ));
+        // V2.1 commitments are verified only by on-chain openings.
+        assert!(!Aggregation::is_legacy_sketch_reporter(
+            task,
+            epoch,
+            &V21_WORKER,
+            &leader
+        ));
+        assert!(!Aggregation::is_legacy_sketch_reporter(
+            task,
+            epoch,
+            &NO_COMMITMENT,
+            &leader
+        ));
+        // Only the task's live epoch has a live round.
+        assert!(!Aggregation::is_legacy_sketch_reporter(
+            task,
+            epoch + 1,
+            &LEGACY_WORKER,
+            &leader
+        ));
+
+        run_round_to_finalized(task);
+        assert!(!Aggregation::is_legacy_sketch_reporter(
+            task,
+            epoch,
+            &LEGACY_WORKER,
+            &leader
+        ));
+    });
+}
