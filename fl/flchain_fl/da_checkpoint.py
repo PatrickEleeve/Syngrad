@@ -29,15 +29,62 @@ without torch/grpc.
 
 from __future__ import annotations
 
-import gzip
 import json
 import math
+import os
+import zlib
 from dataclasses import dataclass
 from typing import Any
 
-__all__ = ["CHECKPOINT_VERSION", "RoundCheckpoint"]
+__all__ = [
+    "CHECKPOINT_VERSION",
+    "MAX_CHECKPOINT_BYTES",
+    "RoundCheckpoint",
+    "decompress_checkpoint_bytes",
+]
 
 CHECKPOINT_VERSION = 2
+
+#: Upper bound on a DA checkpoint's bytes, both as stored (compressed) and
+#: after gzip decompression. The payload is written by the round leader, so
+#: without a bound a small gzip of zeros expands until the verifier runs out
+#: of memory. Override with ``FLCHAIN_DA_CHECKPOINT_MAX_BYTES`` when the model
+#: family needs more — this is a resource bound, not a security boundary.
+MAX_CHECKPOINT_BYTES = int(
+    os.getenv("FLCHAIN_DA_CHECKPOINT_MAX_BYTES", str(512 * 1024 * 1024))
+)
+
+_GZIP_MAGIC = b"\x1f\x8b"
+_DECOMPRESS_STEP = 1024 * 1024
+
+
+def decompress_checkpoint_bytes(data: bytes, max_bytes: int | None = None) -> bytes:
+    """Bounded gzip decompression (multi-member, like ``gzip.decompress``).
+
+    Raises ``ValueError`` as soon as the output would exceed ``max_bytes``
+    (default ``MAX_CHECKPOINT_BYTES``), so memory stays bounded by the limit
+    regardless of the compression ratio."""
+    limit = MAX_CHECKPOINT_BYTES if max_bytes is None else int(max_bytes)
+    out = bytearray()
+    remaining = bytes(data)
+    while remaining:
+        decompressor = zlib.decompressobj(wbits=31)
+        pending = remaining
+        while not decompressor.eof:
+            try:
+                chunk = decompressor.decompress(
+                    pending, min(_DECOMPRESS_STEP, limit + 1 - len(out))
+                )
+            except zlib.error as exc:
+                raise ValueError(f"invalid gzip DA checkpoint: {exc}") from exc
+            out += chunk
+            if len(out) > limit:
+                raise ValueError(f"DA checkpoint decompresses beyond {limit} bytes")
+            pending = decompressor.unconsumed_tail
+            if not chunk and not pending and not decompressor.eof:
+                raise ValueError("truncated gzip DA checkpoint")
+        remaining = decompressor.unused_data
+    return bytes(out)
 
 
 @dataclass(slots=True)
@@ -149,8 +196,12 @@ class RoundCheckpoint:
     def from_json(cls, data: bytes | str) -> "RoundCheckpoint":
         # Large checkpoints are stored gzip-compressed in the DA layer
         # (deterministic mtime=0 bytes); sniff the magic transparently.
-        if isinstance(data, (bytes, bytearray)) and bytes(data[:2]) == b"\x1f\x8b":
-            data = gzip.decompress(bytes(data))
+        if len(data) > MAX_CHECKPOINT_BYTES:
+            raise ValueError(
+                f"DA checkpoint exceeds {MAX_CHECKPOINT_BYTES} bytes"
+            )
+        if isinstance(data, (bytes, bytearray)) and bytes(data[:2]) == _GZIP_MAGIC:
+            data = decompress_checkpoint_bytes(bytes(data))
         obj = json.loads(
             data.decode("utf-8") if isinstance(data, (bytes, bytearray)) else data
         )

@@ -73,6 +73,14 @@ Version tags use the `vX.Y.Z` format.
 
 ### Security
 
+- `RoundCheckpoint.from_json` no longer calls an unbounded `gzip.decompress`
+  on leader-written DA checkpoints. Decompression streams through
+  `zlib.decompressobj(wbits=31)` with `max_length` and rejects output above
+  `MAX_CHECKPOINT_BYTES` (512 MiB, `FLCHAIN_DA_CHECKPOINT_MAX_BYTES`), so a
+  small gzip bomb can no longer exhaust a verifier's or leader's memory.
+  `fetch_manifest_checkpoint` checks the manifest's declared checkpoint and
+  chunk sizes against the same cap before fetching; an over-cap checkpoint
+  is `unavailable` (verifier abstains), never a DA `mismatch`.
 - `binding::verify_coordinate_opening` (pallet-aggregation
   `submit_openings`) and its Python twin `sketch.verify_coordinate_opening`
   now take `vector_len` and require a canonical path: `index < vector_len`,

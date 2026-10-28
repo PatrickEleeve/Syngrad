@@ -493,3 +493,39 @@ def test_publish_round_da_shard_layout_and_verifier_shard_crosscheck(tmp_path):
     verdict = verifier.run_once()
     assert verdict.dimensions["da"] == "mismatch"
     assert verdict.approve is False
+
+
+def test_checkpoint_over_the_size_cap_makes_da_unverified_without_fetch(
+    tmp_path, monkeypatch
+):
+    from flchain_fl import da_checkpoint
+
+    store = LocalDirObjectStore(tmp_path)
+
+    def _setup(round_id, attempt):
+        _manifest, digest = publish_round_da(
+            store,
+            task_id=0,
+            round_id=round_id,
+            attempt=attempt,
+            epoch=1,
+            transcript={"round_id": round_id},
+            checkpoint=_checkpoint([0.5] * 200),
+        )
+        return digest
+
+    verifier = _verifier_for(tmp_path, _setup)
+    monkeypatch.setattr(da_checkpoint, "MAX_CHECKPOINT_BYTES", 16)
+    fetched = []
+    original_fetch = verifier._da_fetcher.fetch
+
+    def _tracking_fetch(key):
+        fetched.append(key)
+        return original_fetch(key)
+
+    monkeypatch.setattr(verifier._da_fetcher, "fetch", _tracking_fetch)
+    verdict = verifier.run_once()
+    # An over-cap checkpoint is a local resource refusal: abstain, never FAIL.
+    assert verdict.dimensions["da"] == "unverified"
+    assert verdict.approve is None
+    assert not any("checkpoint.json" in key for key in fetched)
