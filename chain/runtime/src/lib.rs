@@ -114,7 +114,55 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // event are gone. Error indices are unchanged. `VerifiedCommitments`
     // changes SCALE layout with no migration: drain and reset (docs/COMPAT.md).
     // The call change bumps `transaction_version` to 2.
-    spec_version: 44,
+    // 45: FL_PROTOCOL_VERSION 10 (ADR 0056). `ConflictingProposal` challenge
+    // evidence now binds the leader's signature to a domain-separated digest
+    // of (round context ‖ alternative hash) instead of the raw hash, so a
+    // receipt signature can no longer be replayed as equivocation evidence.
+    // Attestation committees are snapshotted at round open; committee loss
+    // reports keep a fixed post-finalization window that `settle_round`
+    // cannot close early; `open_round` requires a verified-commitment shard;
+    // `create_task` rejects epoch 0; audit verdicts require the worker's
+    // committed reveal digest to be determinate; `UnbondingDelayBlocks`
+    // covers the full equivocation-provable window. Call indices unchanged.
+    // 46: FL_PROTOCOL_VERSION 10 (unchanged). Closes the RequireTranscript
+    // first-epoch deadlock: `commit_task_dataset` coverage starts at
+    // `task.epoch + 1`, so a fresh task's first epoch could never admit a
+    // commitment and `task.epoch` could never advance. Task-registry gains
+    // `TaskEpochStartedAt` (stamped at assignment and each epoch advance;
+    // additive storage, no migration — pre-spec-46 tasks get the stamp on
+    // their next advance). FlPow gains call 20 `skip_empty_task_epoch`, a
+    // permissionless crank that advances an epoch carrying ZERO verified
+    // commitments once `EmptyEpochGraceBlocks` has elapsed, and the
+    // `EmptyTaskEpochSkipped` event plus the `EpochNotEmpty`,
+    // `EpochGraceNotElapsed` and `EpochStartUnknown` errors.
+    // 47: FL_PROTOCOL_VERSION 10 (unchanged). A PoTT audit that closes
+    // INCONCLUSIVE because the audited worker never committed its
+    // `AuditRevealDigests` entry (call 19) is now attributable worker
+    // silence rather than free abstention (ADR 0058): `close_audit_vote`
+    // counts it in the new per-worker `MissedAuditReveals` map, feeds the
+    // chain-maintained reliability score a failed-audit observation, and
+    // slashes `MissedAuditRevealSlashBps` (500 bps) of the worker's
+    // `WORKER_RESERVE_ID` bond via task-registry's new `slash_worker_bond`.
+    // The "digest committed but unreachable/undecodable" inconclusive
+    // subpath stays penalty-free — off-chain fetch is infrastructure,
+    // never worker fault. New additive storage prefix `MissedAuditReveals`
+    // (zero-filled for pre-spec-47 workers), appended events
+    // `FlPow.AuditRevealMissed` and `TaskRegistry.WorkerBondSlashed`, one
+    // new Config constant. Call indices and `transaction_version` (2) are
+    // unchanged.
+    // 48: FL_PROTOCOL_VERSION 10 (unchanged). Closes the `num_samples`
+    // reward-inflation channel (ADR 0059): admission capped the
+    // self-reported count only by `MaxSamplesPerRound` and the dataset
+    // commitment's `n_records`, so a worker could claim `n_records`
+    // samples while training tiny batches — the audit re-executes
+    // selected steps, it does not recount samples. When the commitment
+    // carries the PoTT binding, `verify_commitment` now also requires
+    // `num_samples <= transcript_meta.num_leaves * MaxBatchSizePerStep`
+    // (runtime: 256, the audit reveal budget; a round whose per-step
+    // batch exceeds it can never be revealed). No meta, no new check.
+    // New appended error `NumSamplesExceedsStepBudget` and one new
+    // `#[pallet::constant]`; no storage, SCALE, call or wire change.
+    spec_version: 48,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 2,
@@ -166,7 +214,14 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
 /// mod proofs or norm scalar, and tasks no longer have RSA public parameters
 /// (ADR 0055). The `submit_commitment` SCALE layout and the protobuf
 /// `GradientCommitment` change, so v8 and v9 peers must refuse each other.
-pub const FL_PROTOCOL_VERSION: u32 = 9;
+///
+/// v10: aggregation challenge evidence for a conflicting proposal signs the
+/// domain-separated `conflict_evidence_digest` (round context ‖ alternative
+/// hash) rather than the bare hash, and the legacy secure-agg round id binds
+/// the shard (ADR 0056). A v9 verifier verifying the raw hash would accept
+/// replayed receipt signatures as equivocation proof, so v9 and v10 peers
+/// must refuse each other on the evidence plane.
+pub const FL_PROTOCOL_VERSION: u32 = 10;
 
 /// A one-block post-settlement boundary keeps reward settlement and maturity
 /// independently observable. Audit/challenge finality is enforced before
@@ -209,9 +264,12 @@ parameter_types! {
     /// pallet-session drives the DPoS election at every boundary.
     pub const SessionPeriod: u64 = 200;
     pub const SessionOffset: u64 = 0;
-    /// GRANDPA equivocation reports stay actionable for 7 sessions
-    /// (1400 blocks). The DPoS unbonding delay must be >= this so an
-    /// equivocator cannot withdraw stake before the report lands.
+    /// Mempool TTL for GRANDPA equivocation-report extrinsics — how long a
+    /// submitted report stays valid in the transaction pool, NOT how long an
+    /// equivocation remains provable. The provable window is
+    /// `MaxSetIdSessionEntries` sessions (168 × 200 = 33_600 blocks) and the
+    /// DPoS unbonding delay must be >= THAT so an equivocator cannot
+    /// withdraw stake before late-surfacing evidence can still be proven.
     pub const ReportLongevity: u64 = 1400;
 }
 
@@ -363,8 +421,9 @@ impl pallet_grandpa::Config for Runtime {
     type WeightInfo = ();
     type MaxAuthorities = ConstU32<32>;
     type MaxNominators = ConstU32<0>;
-    // Set-id -> session mappings kept for equivocation report validation;
-    // must cover at least ReportLongevity / SessionPeriod sessions.
+    // Set-id -> session mappings kept for equivocation report validation.
+    // This bounds the provable window (168 sessions = 33_600 blocks);
+    // UnbondingDelayBlocks is sized to it, not to ReportLongevity.
     type MaxSetIdSessionEntries = ConstU64<168>;
     type KeyOwnerProof = sp_session::MembershipProof;
     type EquivocationReportSystem =
@@ -411,9 +470,11 @@ impl pallet_dpos::Config for Runtime {
     type MaxActiveDelegates = ConstU32<21>;
     type MinCandidateStake = MinCandidateStake;
     type SessionKeyRegistered = SessionKeyFilter;
-    // 7 sessions (1400 blocks) >= ReportLongevity: released bonds stay
-    // reserved (slashable) until every possible equivocation report expires.
-    type UnbondingDelayBlocks = ConstU32<1_400>;
+    // 168 sessions (33_600 blocks) = MaxSetIdSessionEntries × SessionPeriod:
+    // released bonds stay reserved (slashable) for the entire window in
+    // which a GRANDPA equivocation can still be proven — not merely for the
+    // report's mempool TTL (ReportLongevity).
+    type UnbondingDelayBlocks = ConstU32<33_600>;
     type MaxUnbondingChunks = ConstU32<8>;
     // Bound per-call delegation cleanup on candidate unregister/slash so a
     // popular candidate cannot blow the fixed extrinsic weight (Codex P1);
@@ -594,6 +655,9 @@ impl pallet_aggregation::AttestationCommitteeProvider<AccountId> for DposAttesta
     fn member_count() -> u32 {
         Dpos::active_delegates().len() as u32
     }
+    fn members() -> Vec<AccountId> {
+        Dpos::active_delegates().into_inner()
+    }
 }
 
 /// M4 adapter: detached sr25519 verification of leader signatures on
@@ -618,6 +682,12 @@ impl pallet_aggregation::Config for Runtime {
     // ~2 minutes at 3 s blocks per live phase before the permissionless
     // crank may time an attempt out (matches the old rotation timeout).
     type PhaseTimeoutBlocks = ConstU32<40>;
+    // Committee loss reports stay accepted for 100 blocks (~5 min) after
+    // finalization regardless of when the permissionless settle runs.
+    type LossReportWindowBlocks = ConstU32<100>;
+    // Roster snapshots are pinned at round open; bound above
+    // MaxActiveDelegates (21) so a snapshot can never truncate.
+    type MaxAttestationCommitteeSize = ConstU32<64>;
     // Default target_round_interval_blocks between rounds (~30 s at 3 s
     // blocks, the FL-PoW target round time); per-task override via
     // `set_round_interval`.
@@ -721,6 +791,15 @@ impl pallet_fl_pow::Config for Runtime {
     // Self-reported per-round sample count upper bound (MED-6): num_samples is
     // the reward-side contribution weight, so it must be positive and bounded.
     type MaxSamplesPerRound = ConstU32<1_000_000>;
+    // spec 48 (ADR 0059): when the commitment carries the PoTT binding,
+    // num_samples may not exceed num_leaves * MaxBatchSizePerStep. 256 is the
+    // audit reveal budget (MAX_AUDIT_RECORDS_PER_ROUND records per audited
+    // round): a round whose per-step batch exceeds it could never build a
+    // reveal, so no defensible commitment can claim more samples per step.
+    // The bound intentionally covers the whole budget, not budget /
+    // AuditedStepsPerRound, because the audit re-executes only m of k steps
+    // and unaudited steps may legitimately train on the whole budget.
+    type MaxBatchSizePerStep = ConstU32<256>;
     // Sanity ceiling for the committed vector length (vector_meta.vector_len),
     // well above the largest representable model-shard update vector this
     // chain targets (7B model / 4 shards ~ 1.75B coordinates).
@@ -772,6 +851,12 @@ impl pallet_fl_pow::Config for Runtime {
     type FailedChallengeSlashBps = ConstU32<1_000>;
     type WrongVerdictSlashBps = ConstU32<2_000>;
     type MissedRevealSlashBps = ConstU32<500>;
+    // spec 47: worker-side counterpart — an audited worker that never
+    // commits its reveal digest inside the committee's commit window is
+    // charged 5% of its remaining bond per miss (ADR 0058). Half the
+    // audit-FAIL rate keeps silence strictly cheaper than a proven FAIL
+    // while ending the zero-cost cheat; ~20 audited misses drain the bond.
+    type MissedAuditRevealSlashBps = ConstU32<500>;
     type MaxAuditVotes = ConstU32<32>;
     // Epochs settle quickly (operator loop); keep 2 rounds of history before
     // permissionless pruning may reclaim the bounded buffers.
@@ -791,6 +876,11 @@ impl pallet_fl_pow::Config for Runtime {
     // exhaustion guarantee; multi-round tasks beyond that are a per-chain
     // deployment decision, not a runtime default.
     type MaxDpBudgetMilli = ConstU64<100_000>;
+    // spec 46: an empty epoch must live ~5 min (10 default round
+    // intervals) before the permissionless skip may advance it — long
+    // enough for honest workers to land a first commitment, short enough
+    // that a deadlock-rescue crank is not a DoS vector.
+    type EmptyEpochGraceBlocks = ConstU32<100>;
 }
 
 /// Settlement gate wiring: V2 contributions for epoch E only settle once the
@@ -1083,8 +1173,8 @@ mod tests {
     };
 
     use super::{
-        AccountId, Aggregation, Balances, Dpos, FlPow, Rewards, Runtime, RuntimeOrigin, System,
-        TaskRegistry, new_test_ext,
+        AccountId, Aggregation, Balances, Dpos, FlPow, Rewards, Runtime, RuntimeEvent,
+        RuntimeOrigin, System, TaskRegistry, new_test_ext,
     };
     use flchain_rewards::SlashReason;
     use flchain_task_registry::{CreateTaskParams, SketchConfig, VerificationProfile};
@@ -1568,6 +1658,216 @@ mod tests {
                 Aggregation::finalize_unattested(RuntimeOrigin::signed(account(2)), 0),
                 flchain_aggregation::Error::<super::Runtime>::UnattestedFinalizeDisabled
             );
+        });
+    }
+
+    /// spec 46: the RequireTranscript first-epoch deadlock, reproduced across
+    /// the real pallet boundaries this tree ships. `commit_task_dataset`
+    /// coverage starts at `task.epoch + 1`, so a fresh task's first epoch can
+    /// never admit a commitment — every submission is refused as unauditable,
+    /// `VerifiedV2CommitmentShards` stays empty, `open_round` cannot mint a
+    /// participant set (`ShardWithoutCommitments`), and the epoch barrier
+    /// could never complete. `skip_empty_task_epoch` is the designed rescue:
+    /// a permissionless crank that advances a provably-empty epoch after its
+    /// `EmptyEpochGraceBlocks` window (runtime: 100 blocks), measured from
+    /// `TaskEpochStartedAt`.
+    #[test]
+    fn require_transcript_first_epoch_deadlock_and_empty_epoch_skip_rescue() {
+        use codec::Encode;
+        use sp_core::{Pair, crypto::VrfSecret};
+
+        new_test_ext().execute_with(|| {
+            System::set_block_number(1);
+            // Production-flavoured transcript binding plus a resolvable audit
+            // policy — the same shape the fl-pow genesis build would write.
+            flchain_fl_pow::RequireTranscript::<Runtime>::put(true);
+            let policy = flchain_fl_pow::AuditExecutionPolicyData {
+                epsilon_quantized: 8_000_000,
+                epsilon_scale: 6,
+                min_reexecuted_steps: 3,
+                model_runtime_fingerprint: [1u8; 32],
+                calibration_manifest_hash: [2u8; 32],
+            };
+            flchain_fl_pow::AuditPolicies::<Runtime>::insert(0u32, policy);
+            flchain_fl_pow::AuditPolicyCount::<Runtime>::put(1u32);
+            flchain_fl_pow::DefaultAuditPolicy::<Runtime>::put(0u32);
+
+            // One shard needs the three-worker cohort; each worker declares
+            // the policy's runtime fingerprint so assignment can place it
+            // (ADR 0050).
+            let workers = [account(70), account(71), account(72)];
+            for worker in &workers {
+                fund(worker, 1_000_000);
+                assert_ok!(TaskRegistry::register_worker(
+                    RuntimeOrigin::signed(worker.clone()),
+                    48,
+                    2_500,
+                    9_500,
+                    1,
+                ));
+                assert_ok!(TaskRegistry::set_worker_runtime_fingerprints(
+                    RuntimeOrigin::signed(worker.clone()),
+                    BoundedVec::try_from(vec![[1u8; 32]]).expect("one fingerprint fits"),
+                ));
+            }
+            // Worker 70 is the submitter: norm record + VRF key.
+            let vrf_pair = sp_core::sr25519::Pair::from_seed(&[77u8; 32]);
+            assert_ok!(FlPow::update_worker_record(
+                RuntimeOrigin::root(),
+                workers[0].clone(),
+                12_300,
+                100,
+            ));
+            assert_ok!(FlPow::register_vrf_key(
+                RuntimeOrigin::signed(workers[0].clone()),
+                vrf_pair.public().0,
+            ));
+            // A bonded aggregator so `open_round` can elect a leader.
+            let aggregator = account(9);
+            fund(&aggregator, 1_000_000);
+            assert_ok!(TaskRegistry::bond_aggregator(
+                RuntimeOrigin::signed(aggregator),
+                Some(b"aggregator:8080".to_vec()),
+            ));
+
+            let creator = account(50);
+            fund(&creator, 1_000_000);
+            assert_ok!(TaskRegistry::create_task(
+                RuntimeOrigin::signed(creator),
+                CreateTaskParams {
+                    task_profile: Default::default(),
+                    epoch: 1,
+                    model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
+                    parameter_count: 7_000_000_000,
+                    num_shards: 1,
+                    model_hash: [1u8; 32],
+                    min_train_steps: 50,
+                    crt_primes: BoundedVec::try_from(vec![59u64]).expect("crt primes"),
+                    verification_profile: VerificationProfile::V2Sketch,
+                    sketch_config: Some(v2_sketch_config()),
+                    expected_round_cost: 0,
+                    privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
+                },
+                10_000,
+            ));
+            assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
+            assert_eq!(
+                flchain_task_registry::TaskEpochStartedAt::<Runtime>::get(0),
+                Some(1u64)
+            );
+
+            // The worker pre-commits its dataset; by design coverage starts
+            // at `task.epoch + 1` = 2, never the current epoch 1.
+            assert_ok!(TaskRegistry::commit_task_dataset(
+                RuntimeOrigin::signed(workers[0].clone()),
+                0,
+                [7u8; 32],
+                500,
+            ));
+            assert_eq!(
+                TaskRegistry::worker_dataset_commitment(0, workers[0].clone())
+                    .expect("dataset commitment")
+                    .effective_from_epoch,
+                2
+            );
+
+            // The deadlock: epoch 1 must produce a verified commitment to
+            // advance, but no commitment can ever be admitted against it.
+            let build_commitment = |epoch: u32| {
+                let submission_context_hash = (
+                    b"FLCHAIN-AUDIT-SUBMISSION-CONTEXT-V1".as_slice(),
+                    System::parent_hash().as_ref() as &[u8],
+                    System::block_number(),
+                )
+                    .encode()
+                    .using_encoded(sp_io::hashing::blake2_256);
+                let vrf_input =
+                    flchain_fl_pow::construct_vrf_input(0, epoch, 0, &submission_context_hash);
+                let vrf_signature = vrf_pair.vrf_sign(&vrf_input.into_sign_data());
+                flchain_fl_pow::GradientCommitmentData::<AccountId> {
+                    worker: workers[0].clone(),
+                    task_id: 0,
+                    shard_index: 0,
+                    epoch,
+                    num_samples: 128,
+                    num_steps: 50,
+                    dp_sigma_quantized: 800_000,
+                    dp_noise_commitment: core::array::from_fn(|i| (i as u8).wrapping_mul(31)),
+                    vrf_output: flchain_fl_pow::encode_vrf_proof(&vrf_signature),
+                    submitted_at: 0,
+                    model_hash: [1u8; 32],
+                    verification_profile: VerificationProfile::V2Sketch,
+                    update_root: [5u8; 32],
+                    masked_payload_hash: [6u8; 32],
+                    params_id: [7u8; 32],
+                    vector_meta: None,
+                    dp_policy: Some(flchain_fl_pow::DpPolicyData {
+                        sample_rate_milli: 1_000,
+                        clip_norm_quantized: 1_000_000,
+                        accountant_id: flchain_fl_pow::DP_ACCOUNTANT_ID_RDP,
+                    }),
+                    transcript_meta: Some(flchain_fl_pow::TrainingTranscriptMetaData {
+                        training_commitment: [9u8; 32],
+                        transcript_root: [8u8; 32],
+                        num_leaves: 50,
+                        scale_log2: 16,
+                    }),
+                }
+            };
+            assert_noop!(
+                FlPow::submit_commitment(
+                    RuntimeOrigin::signed(workers[0].clone()),
+                    build_commitment(1),
+                ),
+                flchain_fl_pow::Error::<Runtime>::DatasetCommitmentMissing,
+            );
+            // And with zero verified V2 commitments, `open_round` cannot
+            // mint a participant set — spec 45's fail-closed gate.
+            assert_noop!(
+                Aggregation::crank_round(RuntimeOrigin::signed(account(42)), 0),
+                flchain_aggregation::Error::<Runtime>::ShardWithoutCommitments,
+            );
+
+            // The rescue is gated on the epoch's grace window (runtime: 100
+            // blocks from the block-1 assignment stamp).
+            assert_noop!(
+                FlPow::skip_empty_task_epoch(RuntimeOrigin::signed(account(42)), 0),
+                flchain_fl_pow::Error::<Runtime>::EpochGraceNotElapsed,
+            );
+            System::set_block_number(101);
+            assert_ok!(FlPow::skip_empty_task_epoch(
+                RuntimeOrigin::signed(account(42)),
+                0
+            ));
+            assert_eq!(TaskRegistry::tasks(0).expect("task").epoch, 2);
+            assert_eq!(
+                flchain_task_registry::TaskEpochStartedAt::<Runtime>::get(0),
+                Some(101u64)
+            );
+            assert!(System::events().iter().any(|record| matches!(
+                record.event,
+                RuntimeEvent::FlPow(flchain_fl_pow::Event::EmptyTaskEpochSkipped {
+                    task_id: 0,
+                    skipped_epoch: 1,
+                    epoch: 2,
+                })
+            )));
+
+            // Epoch 2 IS covered by the dataset commitment: the worker lands
+            // a normal verified V2 commitment, the shard index reports shard
+            // 0, and the aggregation cadence can open a real round — the
+            // task is unbricked without bypassing the epoch barrier.
+            System::set_block_number(102);
+            assert_ok!(FlPow::submit_commitment(
+                RuntimeOrigin::signed(workers[0].clone()),
+                build_commitment(2),
+            ));
+            assert_eq!(FlPow::v2_commitment_shards(0, 2), vec![0u16]);
+            assert_ok!(Aggregation::crank_round(
+                RuntimeOrigin::signed(account(42)),
+                0
+            ));
+            assert!(Aggregation::rounds(0, 0).is_some());
         });
     }
 }

@@ -137,20 +137,33 @@ def test_manifest_declares_the_live_runtime_capabilities():
     } <= set(manifest["receipt_domain_separators"])
 
 
-def test_spec44_runtime_and_python_floor_keep_protocol_v9():
+def test_spec48_runtime_and_python_floor_keep_protocol_v10():
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     assert (
         manifest["runtime_spec_version"],
         manifest["fl_protocol_version"],
         manifest["python_min_supported_runtime_spec"],
         manifest["python_max_supported_runtime_spec"],
-    ) == (44, 9, 44, 44)
+    ) == (48, 10, 48, 48)
+    # ADR 0059: the num_samples step budget is the audit reveal record
+    # budget — a per-step batch larger than this could never be revealed.
+    assert manifest["fl_pow_max_batch_size_per_step"] == 256
     assert manifest["min_workers_per_shard"] == 3
     # ADR 0050: hardware-class-scoped assignment and committees.
     assert manifest["runtime_fingerprint_limit"] == 8
     assert manifest["set_worker_runtime_fingerprints_call_index"] == 19
     assert manifest["set_verifier_runtime_fingerprints_call_index"] == 20
     assert manifest["undeclared_accounts_policy"] == "ineligible"
+    # ADR 0057: the empty-epoch rescue for the RequireTranscript
+    # first-epoch deadlock is a permissionless crank at FlPow call 20.
+    assert manifest["empty_epoch_skip_call_index"] == 20
+    assert manifest["empty_epoch_grace_blocks"] == 100
+    assert manifest["empty_epoch_skip_gate"] == (
+        "permissionless-zero-verified-commitments-past-grace"
+    )
+    assert manifest["epoch_start_stamp_storage"] == (
+        "TaskRegistry.TaskEpochStartedAt"
+    )
     # ADR 0055: no VSS state in the call set either (call 0 stays retired).
     fl_pow = (ROOT / "chain/pallets/fl-pow/src/lib.rs").read_text(encoding="utf-8")
     assert "pub fn set_public_params(" not in fl_pow

@@ -347,6 +347,26 @@ pub mod pallet {
         #[pallet::constant]
         type MaxSamplesPerRound: Get<u32>;
 
+        /// spec 48 (ADR 0059): per-step sample ceiling applied when the
+        /// commitment carries the PoTT binding.
+        ///
+        /// The remaining inflation channel after `MaxSamplesPerRound` and the
+        /// `n_records` cap was a worker declaring `num_samples = n_records`
+        /// while training tiny batches — the audit replays selected steps but
+        /// never recounts samples. Once `transcript_meta` is present,
+        /// `num_leaves` provably equals `num_steps`, so the declared count
+        /// may not exceed `num_leaves * MaxBatchSizePerStep`. The runtime
+        /// fixes this at the audit disclosure budget
+        /// (`MAX_AUDIT_RECORDS_PER_ROUND` = 256): any round whose per-step
+        /// batch exceeded it could never construct a reveal, so no
+        /// defensible commitment can claim more samples per step. The bound
+        /// deliberately covers the full budget rather than `budget /
+        /// AuditedStepsPerRound`, because the audit only re-executes `m`
+        /// steps — unaudited steps may legitimately train on the whole
+        /// budget as one batch.
+        #[pallet::constant]
+        type MaxBatchSizePerStep: Get<u32>;
+
         /// Upper bound on the committed vector length (`vector_meta.vector_len`).
         ///
         /// The aggregation pallet opens `min(sketch_dim, vector_len)`
@@ -478,6 +498,22 @@ pub mod pallet {
         #[pallet::constant]
         type MissedRevealSlashBps: Get<u32>;
 
+        /// spec 47: bps of the audited WORKER's `WORKER_RESERVE_ID` bond
+        /// slashed when `close_audit_vote` ends an audit inconclusive
+        /// because no `AuditRevealDigests` entry exists — the worker never
+        /// sent its own `commit_audit_reveal` inside the committee's commit
+        /// window, which that close call has already proved shut.
+        ///
+        /// Deliberately far below the audit-FAIL slash: a missing digest
+        /// proves only silence, not that a reveal would have failed
+        /// re-execution. The constant exists to make silence cost
+        /// something — repeated misses accumulate in `MissedAuditReveals`
+        /// and drag the reliability EMA — without turning a one-off crash
+        /// into a fraud penalty. Setting it to `0` disables the bond
+        /// component (counter and reliability still apply).
+        #[pallet::constant]
+        type MissedAuditRevealSlashBps: Get<u32>;
+
         /// Epochs that must elapse past a task's current epoch before
         /// permissionless pruning may reclaim that epoch's bounded storage.
         #[pallet::constant]
@@ -497,6 +533,22 @@ pub mod pallet {
         /// proves that the declared mechanism executed.
         #[pallet::constant]
         type MaxDpBudgetMilli: Get<u64>;
+
+        /// spec 46: how long a task's CURRENT epoch must live before the
+        /// permissionless `skip_empty_task_epoch` may advance it while it
+        /// carries ZERO verified commitments.
+        ///
+        /// Measured from task-registry's `TaskEpochStartedAt` stamp
+        /// (assignment, then each epoch advance). The window exists so a
+        /// crank cannot churn through epochs faster than honest workers can
+        /// land their first commitment: skipping is only safe once an epoch
+        /// had a fair submission window and produced NOTHING. On a
+        /// `RequireTranscript` chain the first epoch can never produce one
+        /// (dataset coverage starts at `task.epoch + 1`), so the window is
+        /// also the price of each rescue skip; it must comfortably exceed
+        /// the workers' off-chain reaction loop (~one round interval).
+        #[pallet::constant]
+        type EmptyEpochGraceBlocks: Get<u32>;
     }
 
     #[pallet::pallet]
@@ -987,6 +1039,26 @@ pub mod pallet {
     pub type AuditRevealDigests<T: Config> =
         StorageMap<_, Blake2_128Concat, [u8; 32], [u8; 32], OptionQuery>;
 
+    /// spec 47: per-worker count of audits that closed INCONCLUSIVE because
+    /// the worker never committed an [`AuditRevealDigests`] entry inside the
+    /// committee's commit window — the attributable half of an inconclusive
+    /// close.
+    ///
+    /// A saturating `u32`: deliberately cumulative rather than decaying,
+    /// because what matters is the total pattern (a worker whose miss count
+    /// keeps climbing is burning bond at `MissedAuditRevealSlashBps` per
+    /// audited miss AND sinking its reliability EMA). Decay lives in the
+    /// reliability score itself, which `note_worker_audit` moves back up on
+    /// later passing audits; this map stays the operator-visible evidence
+    /// ledger.
+    ///
+    /// Additive storage; a spec-46 chain reads it as all-zero until the
+    /// first post-upgrade miss (drain-and-reset per docs/COMPAT.md).
+    #[pallet::storage]
+    #[pallet::getter(fn missed_audit_reveals)]
+    pub type MissedAuditReveals<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, u32, ValueQuery>;
+
     #[pallet::event]
     #[pallet::generate_deposit(pub(super) fn deposit_event)]
     pub enum Event<T: Config> {
@@ -1166,6 +1238,30 @@ pub mod pallet {
             shard_index: u16,
             reveal_digest: [u8; 32],
         },
+        /// spec 46: the permissionless empty-epoch skip advanced a task
+        /// whose previous epoch carried ZERO verified commitments past its
+        /// `EmptyEpochGraceBlocks` window. `skipped_epoch` is the epoch
+        /// that produced nothing; `epoch` is the task's new epoch.
+        EmptyTaskEpochSkipped {
+            task_id: flchain_task_registry::TaskId,
+            skipped_epoch: u32,
+            epoch: u32,
+        },
+        /// spec 47: an audit closed INCONCLUSIVE because the audited worker
+        /// never committed its `AuditRevealDigests` entry inside the
+        /// committee's commit window — the attributable half of an
+        /// inconclusive close. The miss was charged with the small
+        /// `MissedAuditRevealSlashBps` bond slash plus a reliability
+        /// decrement; `misses` is the worker's cumulative
+        /// `MissedAuditReveals` count after this close. Still not a FAIL:
+        /// no re-execution evidence exists either way.
+        AuditRevealMissed {
+            task_id: flchain_task_registry::TaskId,
+            worker: T::AccountId,
+            epoch: u32,
+            shard_index: u16,
+            misses: u32,
+        },
     }
 
     #[pallet::error]
@@ -1335,6 +1431,26 @@ pub mod pallet {
         /// legacy pre-spec-38 state or corrupt storage; never accept work into
         /// a round that the secure aggregation path cannot unmask.
         InsufficientShardCohort,
+        /// spec 46: `skip_empty_task_epoch` refused — the task's CURRENT
+        /// epoch already carries at least one verified commitment, so only
+        /// the normal advance path (V1 crank / aggregation barrier) may
+        /// move it. The skip exists strictly for epochs that produced
+        /// nothing.
+        EpochNotEmpty,
+        /// spec 46: the current epoch is still inside its
+        /// `EmptyEpochGraceBlocks` submission window measured from
+        /// `TaskEpochStartedAt`; the empty-epoch skip is not yet allowed.
+        EpochGraceNotElapsed,
+        /// spec 46: the task's current-epoch start stamp is missing — the
+        /// task predates `TaskEpochStartedAt` or is unmigrated state. An
+        /// unknown epoch age is never proof of staleness: fail closed.
+        EpochStartUnknown,
+        /// spec 48 (ADR 0059): the commitment's PoTT binding fixes
+        /// `num_steps`, so the self-reported `num_samples` may not exceed
+        /// `num_leaves * MaxBatchSizePerStep` — the per-step batch ceiling
+        /// the audit's reveal budget already implies. A worker can no longer
+        /// claim `n_records` samples while training tiny batches.
+        NumSamplesExceedsStepBudget,
     }
 
     #[pallet::genesis_config]
@@ -1546,6 +1662,7 @@ pub mod pallet {
                 min_dp_sigma_quantized: T::MinDpSigmaQuantized::get(),
                 max_dp_sigma_quantized: T::MaxDpSigmaQuantized::get(),
                 max_samples_per_round: T::MaxSamplesPerRound::get(),
+                max_batch_size_per_step: T::MaxBatchSizePerStep::get(),
                 max_vector_len: T::MaxVectorLen::get(),
                 block_hash: submission_context_hash,
                 worker_record,
@@ -1919,6 +2036,87 @@ pub mod pallet {
             Ok(())
         }
 
+        /// Advance an assigned task whose CURRENT epoch has produced no
+        /// verified commitments at all, once that epoch has lived past
+        /// `Config::EmptyEpochGraceBlocks` — the spec-46 rescue path for
+        /// the `RequireTranscript` first-epoch deadlock.
+        ///
+        /// Why this exists: `commit_task_dataset` coverage starts at
+        /// `task.epoch + 1` by design, so on a `RequireTranscript` chain a
+        /// fresh task's first epoch can NEVER admit a commitment — every
+        /// submission is refused as unauditable, `VerifiedV2CommitmentShards`
+        /// stays empty, the aggregation `ShardWithoutCommitments` gate can
+        /// never open a round for the epoch, and the epoch barrier can
+        /// never complete. The task sat at `params.epoch` forever.
+        ///
+        /// The gate is deliberately symmetric with `advance_task_epoch`:
+        /// that call requires at least one verified commitment in the
+        /// current epoch; this one requires EXACTLY ZERO. The skip can
+        /// therefore never bypass the commit → aggregate → settle loop of
+        /// an epoch that produced work — for V2 tasks in particular no
+        /// round can be live in the current epoch, since `open_round`
+        /// requires a verified-commitment shard. It is also safe for V1:
+        /// the same emptiness check inverts `advance_task_epoch`'s gate.
+        ///
+        /// The grace window is the anti-churn bound: without it a crank
+        /// could skip epochs faster than workers can submit. Permissionless
+        /// like every epoch crank — the gate is on-chain state, so no
+        /// trust in the caller is required.
+        #[pallet::call_index(20)]
+        #[pallet::weight(<T as Config>::WeightInfo::skip_empty_task_epoch(
+            T::MaxVerifiedCommitmentsPerTask::get()
+        ))]
+        #[frame_support::transactional]
+        pub fn skip_empty_task_epoch(
+            origin: OriginFor<T>,
+            task_id: flchain_task_registry::TaskId,
+        ) -> DispatchResult {
+            ensure_signed(origin)?;
+            let task =
+                flchain_task_registry::Tasks::<T>::get(task_id).ok_or(Error::<T>::TaskNotFound)?;
+            ensure!(
+                task.status == TaskStatus::Assigned,
+                Error::<T>::TaskNotAssigned
+            );
+            // A completion request owns the epoch's drain bookkeeping
+            // (`drain_epoch == task.epoch` at request time). Skipping past
+            // it would strand the frozen drain frontier: every subsequent
+            // `open_round` is rejected while `task.epoch != drain_epoch`,
+            // so the drain could never finish and the escrow could never
+            // unlock. An EMPTY drain epoch is not stuck — the
+            // `begin_completion_drain` snapshot records no pending shards
+            // and `is_drained` reports it complete, so the task completes
+            // through the normal drain path instead of skipping.
+            ensure!(
+                flchain_task_registry::Pallet::<T>::task_accepts_new_work(task_id),
+                Error::<T>::TaskCompletionPending
+            );
+            let has_current_epoch_commitment = VerifiedCommitments::<T>::get(task_id)
+                .iter()
+                .any(|commitment| commitment.epoch == task.epoch);
+            ensure!(!has_current_epoch_commitment, Error::<T>::EpochNotEmpty);
+            // The epoch must have had a fair submission window. An absent
+            // stamp means the task predates the map — an unverifiable age
+            // is never proof of staleness, so fail closed rather than let
+            // anyone churn an epoch that merely looks young.
+            let started_at = flchain_task_registry::TaskEpochStartedAt::<T>::get(task_id)
+                .ok_or(Error::<T>::EpochStartUnknown)?;
+            let grace_end =
+                started_at.saturating_add(T::EmptyEpochGraceBlocks::get().saturated_into());
+            ensure!(
+                frame_system::Pallet::<T>::block_number() >= grace_end,
+                Error::<T>::EpochGraceNotElapsed
+            );
+            let skipped_epoch = task.epoch;
+            let epoch = flchain_task_registry::Pallet::<T>::advance_task_epoch_unchecked(task_id)?;
+            Self::deposit_event(Event::EmptyTaskEpochSkipped {
+                task_id,
+                skipped_epoch,
+                epoch,
+            });
+            Ok(())
+        }
+
         /// Prune audit results for `task_id` from epochs strictly before
         /// `before_epoch`, reclaiming slots in the per-task `AuditResults`
         /// buffer.
@@ -2193,7 +2391,12 @@ pub mod pallet {
             let threshold = members.saturating_mul(2).div_ceil(3).max(1);
             let pass_votes = reveals.iter().filter(|(_, p, _)| *p).count() as u32;
             let fail_votes = reveals.len() as u32 - pass_votes;
-            let second_verdict = if pass_votes >= threshold {
+            // spec 45: same evidence rule as the base vote — a second
+            // committee that could not have re-executed any reveal cannot
+            // produce a determinate adjudication either.
+            let second_verdict = if !AuditRevealDigests::<T>::contains_key(key) {
+                None
+            } else if pass_votes >= threshold {
                 Some(true)
             } else if fail_votes >= threshold {
                 Some(false)
@@ -2361,7 +2564,30 @@ pub mod pallet {
             let threshold = members.saturating_mul(2).div_ceil(3).max(1);
             let pass_votes = reveals.iter().filter(|(_, p, _)| *p).count() as u32;
             let fail_votes = reveals.len() as u32 - pass_votes;
-            let verdict = if pass_votes >= threshold {
+            // spec 45: a determinate verdict claims the committee
+            // re-executed the worker's reveal. With no committed
+            // `AuditRevealDigests` entry there was never anything to
+            // re-execute, so either sign would be fabricated — a colluding
+            // committee could otherwise settle a PASS that no honest
+            // challenge could ever overturn. Evidence-free verdicts
+            // collapse to inconclusive (never a fabricated PASS, never a
+            // fabricated FAIL).
+            //
+            // spec 47: the two ways to reach `None` stay apart. A MISSING
+            // digest is attributable to the worker — call 19 is the
+            // worker's own extrinsic, the committee/beacon/policy binding
+            // it needed is already proved present by the committee check
+            // above, and reaching this point proves its whole first-write
+            // window (`AuditVoteCommitDeadlines` ⊂ `AuditVoteDeadlines`)
+            // has closed — so the miss is priced in the `None` branch
+            // below. A PRESENT digest whose votes never reach quorum is
+            // the non-attributable inconclusive case: fetching and
+            // re-executing the committed envelope runs over off-chain
+            // storage/transport, which stays penalty-free.
+            let reveal_missing = !AuditRevealDigests::<T>::contains_key(key);
+            let verdict = if reveal_missing {
+                None
+            } else if pass_votes >= threshold {
                 Some(true)
             } else if fail_votes >= threshold {
                 Some(false)
@@ -2438,6 +2664,36 @@ pub mod pallet {
                     // would permanently consume one of the task's bounded
                     // audit slots until later audits start being dropped.
                     T::CommitmentObserver::on_audit_inconclusive(task_id, epoch, &worker);
+                    if reveal_missing {
+                        // spec 47: silence was free — a selected worker
+                        // could withhold its reveal forever, absorb an
+                        // INCONCLUSIVE that only withheld this round's
+                        // reward, and repeat at zero bond risk. The miss is
+                        // attributable by construction (only the worker can
+                        // write the digest, and the whole write window is
+                        // provably shut here), so charge it as a MISS:
+                        // cumulative counter, one reliability decrement,
+                        // and the deliberately small
+                        // `MissedAuditRevealSlashBps` bond slash —
+                        // strictly below the audit-FAIL penalty, because
+                        // absence of evidence proves silence, never fraud.
+                        let misses = MissedAuditReveals::<T>::mutate(&worker, |count| {
+                            *count = count.saturating_add(1);
+                            *count
+                        });
+                        flchain_task_registry::Pallet::<T>::note_worker_audit(&worker, false);
+                        flchain_task_registry::Pallet::<T>::slash_worker_bond(
+                            &worker,
+                            T::MissedAuditRevealSlashBps::get(),
+                        );
+                        Self::deposit_event(Event::AuditRevealMissed {
+                            task_id,
+                            worker: worker.clone(),
+                            epoch,
+                            shard_index,
+                            misses,
+                        });
+                    }
                     Self::remove_pending_audit(task_id, &worker, epoch, shard_index)?;
                     Self::deposit_event(Event::AuditInconclusive {
                         task_id,
@@ -3021,6 +3277,9 @@ pub mod pallet {
                 VerificationError::DpSigmaTooLow => Error::<T>::DpSigmaTooLow,
                 VerificationError::DpSigmaTooHigh => Error::<T>::DpSigmaTooHigh,
                 VerificationError::InvalidNumSamples => Error::<T>::InvalidNumSamples,
+                VerificationError::NumSamplesExceedsStepBudget => {
+                    Error::<T>::NumSamplesExceedsStepBudget
+                }
                 VerificationError::WorkerNotRegistered => Error::<T>::WorkerRecordMissing,
                 VerificationError::StatisticalAnomaly => Error::<T>::StatisticalAnomaly,
                 VerificationError::VrfKeyMissing => Error::<T>::VrfKeyMissing,

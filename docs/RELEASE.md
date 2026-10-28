@@ -203,11 +203,15 @@ permission (or via the GitHub UI). Do not attempt to bypass the denial.
 - `v0.4.0` — **never published.** It was prepared for runtime spec 38 / FL
   protocol 6, and `main` moved on before a tag was cut. Its `CHANGELOG.md`
   section is kept as history. No tag will be created for it.
-- `v0.5.0` — **prepared, not published** (as of 2026-10-25). It is the
-  release for the runtime spec 44 / FL protocol 9 freeze line (VSS removed,
-  ADR 0055; PoTT v4 from ADR 0052 unchanged). Spec 44 changes the commitment
-  layout with no migration, so a spec-43 chain must be reset
-  (`docs/COMPAT.md`). The checkout's defaults name `v0.5.0`. Until the tag exists,
+- `v0.5.0` — **prepared, not published** (as of 2026-10-25). Its freeze
+  target is the runtime `spec_version` / `FL_PROTOCOL_VERSION` recorded in
+  `protocol/current-capabilities.json` (generated from
+  `chain/runtime/src/lib.rs`) on the commit the tag is cut from; earlier
+  revisions of this note named the spec 44 / FL protocol 9 line (VSS removed,
+  ADR 0055; PoTT v4 from ADR 0052 unchanged) before the tree moved on. Spec 44
+  changed the commitment layout with no migration, so any pre-spec-44 chain
+  must still be reset (`docs/COMPAT.md`). The checkout's defaults name
+  `v0.5.0`. Until the tag exists,
   prebuilt setup fails fast and the documented deployment path is the source
   build (`docs/DEPLOYMENT.md`, "Building from source"). The `flchain-fl`
   package version is part of the runtime fingerprint

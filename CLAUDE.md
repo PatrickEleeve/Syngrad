@@ -110,11 +110,22 @@ flchain/
 │       │   │   └── tests.rs
 │       │   └── Cargo.toml
 │       │
-│       └── dpos/                      # DPoS delegate election & block authoring
+│       ├── dpos/                      # DPoS delegate election & block authoring
+│       │   ├── src/
+│       │   │   ├── lib.rs
+│       │   │   ├── election.rs        # Top-N stake-weighted delegate selection
+│       │   │   ├── rotation.rs        # Round-robin slot assignment
+│       │   │   └── tests.rs
+│       │   └── Cargo.toml
+│       │
+│       └── aggregation/               # Per-shard round state machine
 │           ├── src/
-│           │   ├── lib.rs
-│           │   ├── election.rs        # Top-N stake-weighted delegate selection
-│           │   ├── rotation.rs        # Round-robin slot assignment
+│           │   ├── lib.rs             # Rounds, deadlines, leader election, epoch barrier
+│           │   ├── types.rs           # RoundPhase, RoundState, attempt records
+│           │   ├── binding.rs         # V2.1 coordinate-opening Merkle binding (Rust twin of sketch.py)
+│           │   ├── alignment.rs       # Per-worker contribution signal from opened projections
+│           │   ├── robust.rs          # Robust outlier statistic over opened coordinates
+│           │   ├── weights.rs         # Extrinsic weight info
 │           │   └── tests.rs
 │           └── Cargo.toml
 │
@@ -241,32 +252,33 @@ Epoch N (10 minutes)
 ### Key Constants
 
 ```rust
-// chain/pallets/fl-pow/src/lib.rs
+// chain/runtime/src/lib.rs — parameter_types! and pallet Config values.
+// (The fl-pow pallet exposes these as Config items; the runtime fixes the
+// values below.)
 
 // === Consensus parameters ===
-pub const EPOCH_DURATION_BLOCKS: u32 = 200;        // ~10 min at 3s blocks
-pub const BLOCK_TIME_MS: u64 = 3000;               // 3 second block time
-pub const NUM_DELEGATES: u32 = 21;                  // Active DPoS delegates
-pub const MIN_TRAIN_STEPS: u32 = 50;                // Minimum k (adaptive)
-pub const MAX_TRAIN_STEPS: u32 = 500;               // Upper bound for k
-pub const AUDIT_PROBABILITY: f64 = 0.25;            // 25% (raised in S8: P2b made
-                                                    // an audit cost ~0.6% of a round)
-// SUPERSEDED by P2b/S7. The real T1 leak is `AuditedStepsPerRound *
-// batch_size` records per audited round (~192 deployed), NOT 64 — check 4
-// re-executes a step and needs the WHOLE batch that produced it, so it
-// cannot be sampled down. The enforced bound is
-// `pott.MAX_AUDIT_RECORDS_PER_ROUND = 256`; see docs/PRIVACY.md.
-pub const AUDIT_SAMPLE_SIZE: usize = 64;            // (superseded, unused)
-// SUPERSEDED by P2b. The audit no longer compares gradient statistics by
-// cosine similarity — it re-executes `AuditedStepsPerRound` steps of the
-// worker's committed transcript and compares the recomputed parameter
-// state under an L-inf tolerance ε (see fl/flchain_fl/transcript_audit.py).
-// This constant is unused; kept only so the delta against the original
-// design is legible.
-pub const COSINE_SIM_THRESHOLD: f64 = 0.95;         // (superseded)
-pub const SLASH_FRACTION: Perbill = Perbill::from_percent(10);
-pub const MAX_GRADIENT_NORM: f64 = 10.0;            // Gradient clipping bound
-pub const MIN_WORKERS_PER_EPOCH: u32 = 10;          // Minimum for aggregation
+pub const SessionPeriod: u64 = 200;                 // One chain epoch: ~10 min at 3s blocks
+type BlockTimeMs = ConstU64<3_000>;                 // 3 second block time
+type MaxActiveDelegates = ConstU32<21>;             // Active DPoS delegates
+type MinTrainSteps = ConstU32<50>;                  // Minimum k (adaptive)
+type MaxTrainSteps = ConstU32<500>;                 // Upper bound for k
+pub const AuditProbability: Perbill = Perbill::from_percent(25);
+                                                  // 25% (raised in S8: P2b made
+                                                  // an audit cost ~0.6% of a round)
+type AuditedStepsPerRound = ConstU32<AUDITED_STEPS_PER_ROUND>; // = 3.
+// The real T1 leak is `AuditedStepsPerRound * batch_size` records per
+// audited round (~192 deployed) — check 4 re-executes a step and needs the
+// WHOLE batch that produced it, so it cannot be sampled down. The enforced
+// bound is `pott.MAX_AUDIT_RECORDS_PER_ROUND = 256`; see docs/PRIVACY.md.
+// The legacy `AUDIT_SAMPLE_SIZE = 64` figure never existed in code.
+// The audit re-executes `AuditedStepsPerRound` steps of the worker's
+// committed transcript and compares the recomputed parameter state under an
+// L-inf tolerance ε (see fl/flchain_fl/transcript_audit.py); the legacy
+// `COSINE_SIM_THRESHOLD = 0.95` figure never existed in code either.
+type AuditFailureSlashBps = ConstU16<1_000>;        // 10% audit-failure slash
+type MinWorkersPerShard = ConstU32<3>;              // Same-shard cohort floor
+// `MAX_GRADIENT_NORM` (default 10.0) is a worker/verifier env var
+// (fl/flchain_fl/worker.py, scripts/verifier_loop.py), not a chain constant.
 
 // === VSS parameters: removed in spec 44 (ADR 0055) ===
 // RSA_MODULUS_BITS, SECURITY_SLACK_BITS, P_min and L are gone. TrainingTask
@@ -838,9 +850,10 @@ later removed in spec 44 / protocol 9, ADR 0055.)
 
 ### Prerequisites
 
-The ordinary setup path uses the v0.5.0 release (prepared for the spec 44 /
-protocol 9 freeze line; not published until its tag is cut — see
-`docs/RELEASE.md`). Node-only setup verifies
+The ordinary setup path uses the v0.5.0 release (its freeze target is the
+runtime spec / FL protocol recorded in `protocol/current-capabilities.json`
+on the tag commit — see `docs/RELEASE.md` for the release posture; not
+published until its tag is cut). Node-only setup verifies
 the exact Release `SHA256SUMS` entry without requiring Python; Python roles also
 validate `release-manifest.json` and runtime/protocol compatibility. It does not
 invoke Cargo or `maturin` and does not create `target/`:

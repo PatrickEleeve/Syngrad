@@ -99,6 +99,7 @@ def _register(
     *,
     epoch: int = EPOCH,
     chain_key: bytes = CHAIN_KEY,
+    signer=None,
 ):
     request = worker_pb2.WorkerRegisterRequest(
         worker_id=worker_id,
@@ -662,14 +663,14 @@ def test_prepare_waits_for_assigned_peers_then_freezes_keys_and_context():
     service.set_receipt_context(
         TASK_ID, 1, 0, shard_index=SHARD, task_epoch=EPOCH
     )
-    _register(service, "worker-a", chain_key=key_a)
+    _register(service, "worker-a", chain_key=key_a, signer=_registration_signer(key_a))
     request_a = _prepare_request(worker_id="worker-a", dh_key=b"\x71" * 32)
 
     waiting_registration = service.PrepareVectorUpload(request_a, FakeContext())
     assert not waiting_registration.ready
     assert "register" in waiting_registration.message
 
-    _register(service, "worker-b", chain_key=key_b)
+    _register(service, "worker-b", chain_key=key_b, signer=_registration_signer(key_b))
     waiting_key = service.PrepareVectorUpload(request_a, FakeContext())
     assert not waiting_key.ready
     assert "DH key" in waiting_key.message

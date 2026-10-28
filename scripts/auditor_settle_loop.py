@@ -21,7 +21,9 @@ default the legacy shard 0). V1 tasks keep the legacy fl-pow
 Set ``OPERATOR_UNATTESTED_FINALIZE=0`` whenever verifier sidecars run —
 the dev bridge would otherwise race the attestation committee and finalize
 rounds before any vote lands. Default: on in local/dev mode (legacy
-single-daemon behaviour), off in ``FLCHAIN_DEPLOYMENT_MODE=production``.
+single-daemon behaviour), off in ``FLCHAIN_DEPLOYMENT_MODE=production`` —
+which is also the default when the variable is unset, so a devnet run must
+opt in explicitly.
 
 Run one instance per devnet (any machine), e.g. in the worker image:
 
@@ -29,6 +31,7 @@ Run one instance per devnet (any machine), e.g. in the worker image:
       --network docker_default -v <repo>/fl:/app/fl:ro \
       -v <repo>/scripts/auditor_settle_loop.py:/app/loop.py:ro \
       -e PYTHONPATH=/app/fl -e CHAIN_ALLOW_DEV_KEYS=1 \
+      -e FLCHAIN_DEPLOYMENT_MODE=devnet \
       --entrypoint python docker-worker /app/loop.py
 
 Workers publish DP reveal material only after the corresponding commitment is
@@ -68,7 +71,11 @@ OPERATOR_SHARDS = [
     int(raw) for raw in os.getenv("OPERATOR_SHARDS", "0").split(",") if raw.strip()
 ]
 SETTLE_LAG = 1  # settle epochs strictly older than (current - SETTLE_LAG)
-DEPLOYMENT_MODE = normalize_deployment_mode(os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local"))
+# Default to the production posture (mirroring verifier_loop.py): only an
+# explicit FLCHAIN_DEPLOYMENT_MODE=local/devnet opts back into the
+# single-daemon dev behaviour (UNATTESTED_FINALIZE, RESOLVE_AUDITS and the
+# //Alice,//Bob,//Charlie committee URIs below).
+DEPLOYMENT_MODE = normalize_deployment_mode(os.getenv("FLCHAIN_DEPLOYMENT_MODE", "production"))
 REVEAL_BACKEND = os.getenv("FLCHAIN_AUDIT_REVEAL_STORE", "").strip().lower()
 REVEAL_DIRECTORY = os.getenv("FLCHAIN_DP_AUDIT_REVEAL_DIR")
 MIN_DP_SIGMA_QUANTIZED = int(os.getenv("MIN_DP_SIGMA_QUANTIZED", "0"))

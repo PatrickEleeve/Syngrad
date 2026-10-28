@@ -919,6 +919,11 @@ def main() -> int:
             findings.append("production mode rejects plaintext gRPC opt-in")
         if env.get("FLCHAIN_ALLOW_INSECURE_UNMASK") == "1":
             findings.append("production mode rejects insecure DH unmask shares")
+        if env.get("FLCHAIN_TRUST_WORKER_SHARD") == "1":
+            findings.append(
+                "production mode rejects worker-declared shard override "
+                "(FLCHAIN_TRUST_WORKER_SHARD)"
+            )
         for key in sorted(RETIRED_VSS_VARS & env.keys()):
             findings.append(
                 f"{key} was retired with VSS in FL protocol 9 (ADR 0055); remove it"

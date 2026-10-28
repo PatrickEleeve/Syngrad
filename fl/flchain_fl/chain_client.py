@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import ipaddress
 import json
+import logging
 import os
 import socket
 import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, ClassVar
+from urllib.parse import urlsplit
 
 from ._encoding import int_to_bytes as _int_to_bytes
 from ._encoding import mapping_get as _mapping_get
@@ -18,6 +21,8 @@ from .receipts import (
     COMPLETION_RECEIPT_PROTOCOL_VERSIONS,
 )
 from .round_commitment import CommitmentBundle
+
+logger = logging.getLogger(__name__)
 
 PUBLIC_DEV_KEY_URIS = frozenset(
     {"//Alice", "//Bob", "//Charlie", "//Dave", "//Eve", "//Ferdie"}
@@ -71,16 +76,34 @@ def _account_identity_bytes(account: Any) -> bytes:
         return bytes(account)
     text = str(account or "")
     if text.startswith("0x") and len(text) == 66:
-        try:
-            return bytes.fromhex(text[2:])
-        except ValueError:
-            pass
+        # A 0x-prefixed 64-hex string is unambiguously meant to be a raw
+        # public key — never reinterpret a malformed one as a name.
+        return bytes.fromhex(text[2:])
     try:
         from substrateinterface.utils.ss58 import ss58_decode
 
         return bytes.fromhex(ss58_decode(text))
-    except Exception:  # noqa: BLE001 - plain in-memory identity / malformed input
+    except ImportError:
         return text.encode()
+    except Exception:  # noqa: BLE001 - decode failed
+        if _looks_like_ss58(text):
+            raise ValueError(f"malformed SS58 address: {text!r}")
+        # Plain in-memory identity names (local-mode doubles), not accounts.
+        return text.encode()
+
+
+_SS58_ALPHABET = frozenset("123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz")
+
+
+def _looks_like_ss58(text: str) -> bool:
+    """Heuristic: could this string have been intended as an SS58 address?
+
+    A 32-byte account in SS58 renders as ~47-48 base58 chars. If a string in
+    that shape fails to decode, silently re-encoding it as UTF-8 would mint a
+    DIFFERENT identity — comparisons could then appear to succeed while
+    enforcing nothing. Fail closed instead.
+    """
+    return 44 <= len(text) <= 56 and all(c in _SS58_ALPHABET for c in text)
 
 
 def _find_vector_commitment(
@@ -134,6 +157,41 @@ def _validate_signer_uri(label: str, value: str) -> None:
             "signers must use a mnemonic/seed URI. Set CHAIN_ALLOW_DEV_KEYS=1 "
             "only for local tests"
         )
+
+
+def _warn_if_plaintext_rpc_endpoint(rpc_url: str) -> None:
+    """Warn when production mode reaches the node over plaintext ``ws://``.
+
+    A cleartext endpoint gives the endpoint operator full censorship power
+    over this client's extrinsics — for example starving a
+    ``reveal_audit_vote`` until the chain applies the missed-reveal slash
+    (``MissedRevealSlashBps``). This stays a warning, never an error: local
+    development legitimately runs ``ws://``.
+    """
+    mode = normalize_deployment_mode(os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local"))
+    if mode != "production":
+        return
+    try:
+        parsed = urlsplit(str(rpc_url))
+    except ValueError:
+        return
+    if parsed.scheme != "ws":
+        return
+    host = (parsed.hostname or "").strip().lower()
+    if host in {"localhost", "127.0.0.1", "::1"}:
+        return
+    try:
+        if ipaddress.ip_address(host).is_loopback:
+            return
+    except ValueError:
+        pass
+    logger.warning(
+        "FLCHAIN_DEPLOYMENT_MODE=production with a plaintext ws:// RPC endpoint "
+        "%s: the endpoint operator can observe and censor this client's "
+        "extrinsics (e.g. starving reveal_audit_vote until MissedRevealSlashBps "
+        "applies); prefer wss:// or a trusted network path",
+        rpc_url,
+    )
 
 
 @dataclass(slots=True)
@@ -226,14 +284,29 @@ class AuditRevealContext:
     training_commitment: bytes
     payload_root: bytes | None
     reveal_digest: bytes | None
-    protocol_version: int = 5
+    protocol_version: int | None = None
 
     def __post_init__(self) -> None:
-        if int(self.protocol_version) != 5:
-            raise ValueError("audit-reveal context protocol_version must be 5")
+        # The envelope codec owns the version this context must carry. Track
+        # it instead of pinning a literal: spec 37/41/43 bumped
+        # ``audit_reveal_v5.FL_PROTOCOL_VERSION`` while a literal ``5`` stayed
+        # here and silently broke every real reveal until found in audit.
+        from .audit_reveal_v5 import (
+            FL_PROTOCOL_VERSION as _AUDIT_REVEAL_FL_PROTOCOL_VERSION,
+        )
+
+        if self.protocol_version is not None and int(self.protocol_version) != (
+            _AUDIT_REVEAL_FL_PROTOCOL_VERSION
+        ):
+            raise ValueError(
+                "audit-reveal context protocol_version must be "
+                f"{_AUDIT_REVEAL_FL_PROTOCOL_VERSION}"
+            )
         if not isinstance(self.audit_policy, AuditExecutionPolicy):
             raise TypeError("audit_policy must be an AuditExecutionPolicy")
-        object.__setattr__(self, "protocol_version", 5)
+        object.__setattr__(
+            self, "protocol_version", _AUDIT_REVEAL_FL_PROTOCOL_VERSION
+        )
         object.__setattr__(self, "task_id", int(self.task_id))
         object.__setattr__(self, "epoch", int(self.epoch))
         object.__setattr__(self, "shard_index", int(self.shard_index))
@@ -856,6 +929,22 @@ class InMemoryChainClient:
             raise KeyError(f"task {task_id} is not registered")
         self.tasks[task_id].epoch += 1
         return "advanced"
+
+    def skip_empty_task_epoch(self, task_id: int) -> str:
+        """Spec 46 mirror: rescue an entirely empty epoch.
+
+        The in-memory client has no block clock, so the grace-period gate
+        cannot be modeled here; the verified-commitment emptiness gate is
+        (mirroring ``EpochNotEmpty``)."""
+        task = self._require_task(task_id)
+        current = int(task.epoch)
+        if any(
+            int(dict(record).get("epoch", -1)) == current
+            for record in self.list_commitments(task_id)
+        ):
+            raise ValueError(f"task {task_id} epoch {current} is not empty")
+        task.epoch += 1
+        return "skipped"
 
     def get_task_verification_profile(self, task_id: int) -> str:
         del task_id
@@ -1699,6 +1788,7 @@ class SubstrateRPCClient:
             ) from exc
 
         self._rpc_url = rpc_url
+        _warn_if_plaintext_rpc_endpoint(rpc_url)
         self._auto_seal = auto_seal
         self._task_parameter_count = 7_000_000_000
         self._default_worker_stats = {
@@ -1754,11 +1844,21 @@ class SubstrateRPCClient:
     #: Spec 44 carries FL protocol 9 (ADR 0055): the VSS fields and
     #: ``set_public_params`` are gone, so the submission layout differs from
     #: spec 43 and an older runtime cannot decode this client's commitments.
-    MIN_SUPPORTED_SPEC_VERSION = 44
+    #: Spec 46 adds FlPow call 20 ``skip_empty_task_epoch`` — the
+    #: permissionless empty-epoch rescue for the RequireTranscript
+    #: first-epoch deadlock — and the additive ``TaskEpochStartedAt`` map.
+    #: Spec 47 makes a missing ``commit_audit_reveal`` digest an
+    #: attributable worker miss (``MissedAuditReveals``, reliability, a
+    #: small bond slash) instead of a free inconclusive audit (ADR 0058);
+    #: storage/events/one constant only — no call or wire change.
+    #: Spec 48 caps ``num_samples`` at ``num_leaves * MaxBatchSizePerStep``
+    #: (256) whenever the commitment carries the PoTT binding (ADR 0059) —
+    #: admission semantics change only, no storage/SCALE/call change.
+    MIN_SUPPORTED_SPEC_VERSION = 48
     #: Newer runtimes may change DP-policy bounds or commitment semantics.
     #: Refuse unknown versions until this client has been reviewed against
     #: their capability manifest.
-    MAX_SUPPORTED_SPEC_VERSION = 44
+    MAX_SUPPORTED_SPEC_VERSION = 48
 
     def _check_runtime_capability(self) -> None:
         mode = normalize_deployment_mode(os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local"))
@@ -2414,6 +2514,23 @@ class SubstrateRPCClient:
         call = self._substrate.compose_call(
             call_module="FlPow",
             call_function="advance_task_epoch",
+            call_params={"task_id": task_id},
+        )
+        return self._submit_call(call, keypair=self._signer)
+
+    def skip_empty_task_epoch(self, task_id: int) -> str:
+        """Spec 46: rescue an entirely empty task epoch.
+
+        Permissionless: the chain gates the call on the task being assigned,
+        accepting new work, having zero verified commitments in the current
+        epoch, and the epoch's start block being older than
+        ``EmptyEpochGraceBlocks``. This is the only progression path for an
+        epoch no worker can submit into (e.g. a RequireTranscript task's
+        initial epoch, whose dataset commitments only activate at epoch+1).
+        """
+        call = self._substrate.compose_call(
+            call_module="FlPow",
+            call_function="skip_empty_task_epoch",
             call_params={"task_id": task_id},
         )
         return self._submit_call(call, keypair=self._signer)
@@ -4821,7 +4938,9 @@ class SubstrateRPCClient:
             "vector_meta": _encode_vector_meta(payload.get("vector_meta")),
             "dp_policy": _encode_dp_policy(payload.get("dp_policy")),
             "transcript_meta": _encode_transcript_meta(
-                payload.get("transcript_meta"), num_steps=int(payload["num_steps"])
+                payload.get("transcript_meta"),
+                num_steps=int(payload["num_steps"]),
+                num_samples=int(payload["num_samples"]),
             ),
         }
 
@@ -4958,6 +5077,14 @@ class SubstrateRPCClient:
                 call=extrinsic_call,
                 keypair=signing_keypair,
                 nonce=nonce,
+                # Mortal era (spec 45): an immortal extrinsic that is dropped
+                # from the pool but kept alive elsewhere can resurface blocks
+                # later and re-execute — for non-idempotent calls that is a
+                # replay. `period` counts from the finalized head; substrate
+                # -interface fills in `current` itself. 128 blocks ≈ 6.4 min
+                # at 3 s: long enough to ride out congestion, short enough
+                # that a resurrected tx cannot replay a later epoch.
+                era={"period": _EXTRINSIC_MORTALITY_PERIOD},
             )
             receipt = self._retry_rpc(
                 "submit_extrinsic",
@@ -5736,6 +5863,10 @@ _RETRYABLE_SUBMISSION_MARKERS = (
 
 _INCLUSION_TIMEOUT_MARKER = "timed out waiting for extrinsic"
 
+# Mortality window for every signed extrinsic this client submits (see the
+# `era=` argument at the single create_signed_extrinsic call site).
+_EXTRINSIC_MORTALITY_PERIOD = 128
+
 
 def _timed_out_hash(exc: Exception) -> str:
     """Best-effort extrinsic hash out of a TimeoutError message
@@ -6051,7 +6182,10 @@ def _encode_dp_policy(policy: Any) -> dict[str, Any] | None:
 
 
 def _encode_transcript_meta(
-    meta: dict[str, Any] | None, *, num_steps: int
+    meta: dict[str, Any] | None,
+    *,
+    num_steps: int,
+    num_samples: int | None = None,
 ) -> dict[str, Any] | None:
     """Encode the optional P2a PoTT binding (docs/FLPOW_SECURITY.md S1).
 
@@ -6062,6 +6196,12 @@ def _encode_transcript_meta(
     `num_steps`, and disagreement raises here rather than at the chain. The
     pallet rejects a mismatch anyway; failing locally turns a wasted round
     into an actionable error at the place that can explain it.
+
+    Spec 48 (ADR 0059): when `num_samples` is provided and the binding is
+    present, the claim is additionally capped by
+    ``num_leaves * MAX_AUDIT_RECORDS_PER_ROUND`` — the same per-step batch
+    ceiling the chain's ``MaxBatchSizePerStep`` constant fixes. Without the
+    binding the chain applies no step budget, so neither does this mirror.
     """
     if meta is None:
         return None
@@ -6072,6 +6212,19 @@ def _encode_transcript_meta(
             f"{num_steps} steps; the chain derives audited step indices modulo "
             "the leaf count, so these must agree"
         )
+    if num_samples is not None:
+        from .pott import MAX_AUDIT_RECORDS_PER_ROUND
+
+        if num_samples > num_leaves * MAX_AUDIT_RECORDS_PER_ROUND:
+            raise ValueError(
+                f"commitment declares {num_samples} samples over "
+                f"{num_leaves} committed steps, but the chain's "
+                f"MaxBatchSizePerStep budget "
+                f"({MAX_AUDIT_RECORDS_PER_ROUND}, the audit reveal record "
+                "budget) caps a defensible round at "
+                f"{num_leaves * MAX_AUDIT_RECORDS_PER_ROUND} — the runtime "
+                "rejects this as NumSamplesExceedsStepBudget"
+            )
     return {
         "training_commitment": list(_hash32_bytes(meta["training_commitment"])),
         "transcript_root": list(_hash32_bytes(meta["transcript_root"])),

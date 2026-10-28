@@ -858,6 +858,7 @@ def test_calibration_measures_a_zero_false_positive_rate_in_process():
     pytest.importorskip("torch")
     import importlib.util
     import pathlib
+    import sys
 
     spec = importlib.util.spec_from_file_location(
         "calibrate_audit_epsilon",
@@ -866,7 +867,13 @@ def test_calibration_measures_a_zero_false_positive_rate_in_process():
         / "calibrate_audit_epsilon.py",
     )
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    # exec_module does not register the module itself; dataclass string
+    # annotations resolve `cls.__module__` through sys.modules on 3.13+.
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.modules.pop(spec.name, None)
 
     deviations = module.measure(
         model_name="demo",

@@ -727,6 +727,51 @@ fn complete_task_releases_per_task_storage_and_frees_a_slot() {
 }
 
 #[test]
+fn task_epoch_started_at_tracks_assignment_advance_and_completion() {
+    // spec 46: `TaskEpochStartedAt` is the timestamp the permissionless
+    // empty-epoch skip's grace window measures from. It must exist exactly
+    // while a task has a live current epoch: stamped when the task flips to
+    // `Assigned`, re-stamped on every `advance_task_epoch_unchecked`
+    // (manual crank, empty-epoch skip and the aggregation epoch barrier
+    // share this one path), and reclaimed with the rest of the per-task
+    // index storage on completion.
+    new_test_ext().execute_with(|| {
+        System::set_block_number(7);
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            16,
+            1_000,
+            9_900,
+            1,
+        ));
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::signed(CREATOR),
+            default_task_params(1),
+            BUDGET,
+        ));
+
+        // Pending task: no current epoch, no stamp.
+        assert!(TaskRegistry::task_epoch_started_at(0).is_none());
+
+        System::set_block_number(8);
+        assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
+        assert_eq!(TaskRegistry::task_epoch_started_at(0), Some(8u64));
+
+        // The same stamp path covers every epoch advance (fl-pow crank,
+        // empty-epoch skip, aggregation barrier): block 9 becomes the new
+        // epoch's start.
+        System::set_block_number(9);
+        assert_ok!(TaskRegistry::advance_task_epoch_unchecked(0));
+        assert_eq!(TaskRegistry::tasks(0).expect("task exists").epoch, 2);
+        assert_eq!(TaskRegistry::task_epoch_started_at(0), Some(9u64));
+
+        // Completion reclaims the stamp with the other per-task indexes.
+        request_and_complete_task(RuntimeOrigin::root(), 0);
+        assert!(TaskRegistry::task_epoch_started_at(0).is_none());
+    });
+}
+
+#[test]
 fn complete_task_refunds_only_the_undrawn_reward_escrow() {
     new_test_ext().execute_with(|| {
         System::set_block_number(1);
@@ -1009,6 +1054,20 @@ fn create_task_rejects_zero_min_train_steps() {
         assert_noop!(
             TaskRegistry::create_task(RuntimeOrigin::signed(CREATOR), params, BUDGET),
             crate::Error::<Test>::InvalidMinTrainSteps
+        );
+    });
+}
+
+#[test]
+fn create_task_rejects_epoch_zero() {
+    // spec 45: rewards settlement never revisits epoch 0, so an epoch-0
+    // task's escrow and reward pool would lock forever.
+    new_test_ext().execute_with(|| {
+        let mut params = default_task_params(1);
+        params.epoch = 0;
+        assert_noop!(
+            TaskRegistry::create_task(RuntimeOrigin::signed(CREATOR), params, BUDGET),
+            crate::Error::<Test>::InvalidEpoch
         );
     });
 }
@@ -2105,6 +2164,80 @@ fn delayed_deregistration_keeps_bond_reserved_until_claim() {
             TaskRegistry::claim_unbonded_worker(RuntimeOrigin::signed(1)),
             crate::Error::<Test>::NoPendingUnbond
         );
+    });
+}
+
+#[test]
+fn slash_worker_bond_burns_a_fraction_of_the_named_reserve() {
+    // spec 47: fl-pow's attributable audit-reveal miss calls this helper.
+    // Each hit takes `bps` of the REMAINING reserve, so repeated misses
+    // converge on the bond without overshooting; unbonded accounts yield
+    // zero rather than an error the caller would have to special-case.
+    new_test_ext().execute_with(|| {
+        frame_system::Pallet::<Test>::set_block_number(1);
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            80,
+            5_000,
+            9_000,
+            2
+        ));
+        let bond = named_worker_reserve(1);
+        assert!(bond > 0);
+
+        let first = TaskRegistry::slash_worker_bond(&1, 500);
+        assert_eq!(first, bond / 20);
+        assert_eq!(named_worker_reserve(1), bond - first);
+
+        let second = TaskRegistry::slash_worker_bond(&1, 500);
+        // 5% of the remainder, floored: (bond - first) * 500 / 10_000.
+        assert_eq!(second, (bond - first) / 20);
+        assert_eq!(named_worker_reserve(1), bond - first - second);
+        assert!(
+            frame_system::Pallet::<Test>::events()
+                .iter()
+                .any(|record| matches!(
+                    record.event,
+                    RuntimeEvent::TaskRegistry(crate::Event::WorkerBondSlashed { account: 1, .. })
+                ))
+        );
+
+        // Never bonded: a miss still returns cleanly with nothing to burn.
+        assert_eq!(TaskRegistry::slash_worker_bond(&2, 500), 0);
+        // A zero-bps call is a no-op, not a rounding error.
+        assert_eq!(TaskRegistry::slash_worker_bond(&1, 0), 0);
+        assert_eq!(named_worker_reserve(1), bond - first - second);
+    });
+}
+
+#[test]
+fn slash_worker_bond_still_reaches_a_worker_waiting_out_its_unbond() {
+    // Same posture as `slash_verifier_bond`: the reserve survives
+    // deregistration until the matured claim, so a worker cannot dodge an
+    // attributable-miss slash by unbonding inside the audit window.
+    new_test_ext().execute_with(|| {
+        frame_system::Pallet::<Test>::set_block_number(10);
+        crate::UnbondingDelay::<Test>::put(100u64);
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            80,
+            5_000,
+            9_000,
+            2
+        ));
+        let bond = named_worker_reserve(1);
+        assert_ok!(TaskRegistry::deregister_worker(RuntimeOrigin::signed(1)));
+        assert_eq!(named_worker_reserve(1), bond);
+
+        let slashed = TaskRegistry::slash_worker_bond(&1, 500);
+        assert_eq!(slashed, bond / 20);
+        assert_eq!(named_worker_reserve(1), bond - slashed);
+
+        frame_system::Pallet::<Test>::set_block_number(110);
+        assert_ok!(TaskRegistry::claim_unbonded_worker(RuntimeOrigin::signed(
+            1
+        )));
+        assert_eq!(named_worker_reserve(1), 0);
     });
 }
 

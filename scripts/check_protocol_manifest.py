@@ -30,17 +30,75 @@ FL_POW_VERIFICATION_PATH = (
     ROOT / "chain" / "pallets" / "fl-pow" / "src" / "verification.rs"
 )
 REWARDS_PATH = ROOT / "chain" / "pallets" / "rewards" / "src" / "lib.rs"
+REWARDS_SLASHING_PATH = (
+    ROOT / "chain" / "pallets" / "rewards" / "src" / "slashing.rs"
+)
 AGGREGATION_PATH = ROOT / "chain" / "pallets" / "aggregation" / "src" / "lib.rs"
 TASK_REGISTRY_PATH = ROOT / "chain" / "pallets" / "task-registry" / "src" / "lib.rs"
 PROD_SPEC_PATH = ROOT / "chain" / "specs" / "production-genesis-patch.json"
 PY_CLIENT_PATH = ROOT / "fl" / "flchain_fl" / "chain_client.py"
 
-DOMAIN_PATTERN = re.compile(rb"FLCHAIN-[A-Z0-9-]+")
+DOMAIN_PATTERN = re.compile(rb"FLCHAIN-[A-Z0-9-]+|flchain-[a-z0-9][a-z0-9._-]*")
 # Repository/document markers may share the FLCHAIN prefix but are not
 # cryptographic domain separators. Keeping this denylist beside the scanner
 # prevents newly tracked tooling from silently becoming part of the public
 # protocol inventory (the bootstrap bug caught by PR #73's Linux CI).
-NON_PROTOCOL_TOKENS = frozenset({"FLCHAIN-CURRENT-IMPLEMENTATION"})
+NON_PROTOCOL_TOKENS = frozenset(
+    {
+        "FLCHAIN-CURRENT-IMPLEMENTATION",
+        # Versioned `flchain-*` strings that pass the lowercase filter below
+        # but are not protocol separators: golden-vector/test labels, the
+        # Flower-simulation format tag, fleet-calibration artifact names and
+        # an ops-script local-state schema.
+        "flchain-v21-golden",
+        "flchain-v2.1-vector-binding",
+        "flchain-flower-simulation-v1",
+        "flchain-cal-cpu-v1",
+        "flchain-cal-cpu-v1-a",
+        "flchain-cal-cpu-v1-b",
+        "flchain-audit-reveal-cleanup-v1",
+    }
+)
+# Every production lowercase `flchain-*` protocol separator carries a
+# version tag — a `v` immediately followed by a digit anywhere in the
+# token. Requiring one keeps the scanner default-deny for the crowded
+# lowercase namespace: binary names, artifact names and directory names
+# share the prefix and must never silently enter the public protocol
+# inventory. A future unversioned domain must be added to
+# UNVERSIONED_LOWERCASE_DOMAINS explicitly, which is exactly the
+# intentional-review step the inventory exists to force.
+LOWERCASE_DOMAIN_VERSION_TAG = re.compile(r"v\d")
+UNVERSIONED_LOWERCASE_DOMAINS = frozenset(
+    {
+        # Hash input for the dev/local deterministic DP beacon
+        # (fl/flchain_fl/worker.py); local-mode domains are tracked like the
+        # FLCHAIN-LOCAL-* uppercase ones.
+        "flchain-local-dp-beacon",
+    }
+)
+
+
+def _protocol_token(token: str) -> str | None:
+    """Return the normalized protocol token, or ``None`` for non-protocol hits.
+
+    Uppercase ``FLCHAIN-*`` tokens are already constrained to the separator
+    shape and keep the historical denylist-only behaviour. Lowercase
+    ``flchain-*`` tokens must additionally carry a version tag or be
+    explicitly allowlisted; trailing separators left by sentence punctuation
+    are stripped first so ``flchain-mask-v2.`` normalizes onto the real
+    domain.
+    """
+
+    if token.startswith("flchain-"):
+        token = token.rstrip("._-")
+        if (
+            token not in UNVERSIONED_LOWERCASE_DOMAINS
+            and LOWERCASE_DOMAIN_VERSION_TAG.search(token) is None
+        ):
+            return None
+    if token in NON_PROTOCOL_TOKENS:
+        return None
+    return token
 
 
 def _fail(message: str) -> int:
@@ -1225,8 +1283,8 @@ def extract_domain_separators() -> list[str]:
         except OSError:
             continue
         for match in DOMAIN_PATTERN.findall(data):
-            token = match.decode("ascii")
-            if token not in NON_PROTOCOL_TOKENS:
+            token = _protocol_token(match.decode("ascii"))
+            if token is not None:
                 domains.add(token)
     return sorted(domains)
 
@@ -1267,6 +1325,291 @@ def extract_runtime_fingerprint_contract() -> dict[str, Any]:
     }
 
 
+def extract_epoch_lifecycle_contract() -> dict[str, Any]:
+    """spec 46: the permissionless empty-epoch rescue for the
+    RequireTranscript first-epoch deadlock.
+
+    `commit_task_dataset` coverage starts at `task.epoch + 1` by design, so
+    a fresh task's first epoch can never admit a commitment. The rescue
+    advances a task epoch that carries ZERO verified commitments once its
+    `TaskEpochStartedAt` stamp is older than `EmptyEpochGraceBlocks`; the
+    stamp must be written on assignment, on every
+    `advance_task_epoch_unchecked`, and reclaimed on completion.
+    """
+
+    runtime = RUNTIME_PATH.read_text(encoding="utf-8")
+    task_registry = TASK_REGISTRY_PATH.read_text(encoding="utf-8")
+    fl_pow = FL_POW_PATH.read_text(encoding="utf-8")
+
+    skip_index = _pallet_call_index(fl_pow, "skip_empty_task_epoch", FL_POW_PATH)
+    grace_blocks = int(
+        _regex_one(
+            r"^\s*type EmptyEpochGraceBlocks\s*=\s*ConstU32<([\d_]+)>;",
+            runtime,
+            RUNTIME_PATH,
+        ).replace("_", "")
+    )
+    if grace_blocks <= 0:
+        raise ValueError("EmptyEpochGraceBlocks must be positive")
+
+    skip_body = _rust_function_body(fl_pow, "skip_empty_task_epoch", FL_POW_PATH)
+    required_markers = (
+        # Gate order: assigned task -> no completion request (the drain
+        # frontier owns the epoch) -> zero current-epoch verified
+        # commitments -> stamped, grace-elapsed epoch start -> the shared
+        # unchecked advance (which fires TaskEpochObserver).
+        "task_accepts_new_work",
+        "EpochNotEmpty",
+        "TaskEpochStartedAt",
+        "EpochGraceNotElapsed",
+        "EpochStartUnknown",
+        "advance_task_epoch_unchecked",
+        "EmptyTaskEpochSkipped",
+    )
+    missing = [marker for marker in required_markers if marker not in skip_body]
+    if missing:
+        raise ValueError(
+            "skip_empty_task_epoch no longer enforces the empty-epoch rescue "
+            f"contract; missing {', '.join(missing)}"
+        )
+
+    for function_name in (
+        "assign_task",
+        "auto_assign_pending_tasks_bounded",
+        "advance_task_epoch_unchecked",
+    ):
+        body = _rust_function_body(
+            task_registry, function_name, TASK_REGISTRY_PATH
+        )
+        if "TaskEpochStartedAt::<T>::insert" not in body:
+            raise ValueError(
+                f"{function_name} no longer stamps the epoch-start block"
+            )
+    complete_body = _rust_function_body(
+        task_registry, "complete_task", TASK_REGISTRY_PATH
+    )
+    if "TaskEpochStartedAt::<T>::remove" not in complete_body:
+        raise ValueError(
+            "complete_task no longer reclaims the epoch-start stamp"
+        )
+
+    return {
+        "empty_epoch_skip_call_index": skip_index,
+        "empty_epoch_grace_blocks": grace_blocks,
+        "empty_epoch_skip_gate": "permissionless-zero-verified-commitments-past-grace",
+        "epoch_start_stamp_storage": "TaskRegistry.TaskEpochStartedAt",
+    }
+
+
+def _const_binding(text: str, name: str, width: str, path: Path) -> int:
+    """Extract one `type <name> = ConstU<width><N>;` runtime binding."""
+
+    return int(
+        _regex_one(
+            rf"^\s*type {re.escape(name)}\s*=\s*Const{width}<([\d_]+)>;",
+            text,
+            path,
+        ).replace("_", "")
+    )
+
+
+def _snake_case(name: str) -> str:
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
+
+
+def extract_economic_consensus_parameters() -> dict[str, Any]:
+    """Pin the consensus/economic constants that price and deter misuse.
+
+    Bonds, slash schedules and the round/session timing bounds below are
+    public interface — the S8 deterrence inequality and every slashing
+    decision read them — but the manifest did not previously track them,
+    so a constants-only edit could slip past the protocol-review gate.
+    Extracting each value from the runtime Config impls (and the rewards
+    slash table) makes any drift a manifest diff.
+
+    The task-registry `AuditProbabilityBps` / `AuditFailureSlashBps`
+    constants are HAND-MAINTAINED mirrors of `FlPow::AuditProbability` and
+    `SlashReason::AuditFailure::base_bps()`. The cross-source equality is
+    asserted here rather than in Rust because the pallet crates compile
+    independently — task-registry cannot name fl-pow or rewards constants —
+    and the pallet-side unit test
+    (`economic_constants_match_the_live_parameters`) pins the mock Config
+    values, not the runtime wiring.
+    """
+
+    runtime = RUNTIME_PATH.read_text(encoding="utf-8")
+    slashing = REWARDS_SLASHING_PATH.read_text(encoding="utf-8")
+
+    audit_percent = int(
+        _regex_one(
+            r"pub const AuditProbability:\s*Perbill\s*=\s*"
+            r"Perbill::from_percent\((\d+)\);",
+            runtime,
+            RUNTIME_PATH,
+        )
+    )
+
+    enum_body = _regex_one(
+        r"(?s)pub enum SlashReason\s*\{(.*?)\n\}",
+        slashing,
+        REWARDS_SLASHING_PATH,
+    )
+    slash_variants = re.findall(
+        r"^\s*([A-Z]\w*)\s*,", enum_body, re.MULTILINE
+    )
+    if not slash_variants:
+        raise ValueError(
+            f"cannot enumerate SlashReason variants in {REWARDS_SLASHING_PATH}"
+        )
+
+    def slash_table(function_name: str) -> dict[str, int]:
+        body = _rust_function_body(
+            slashing, function_name, REWARDS_SLASHING_PATH
+        )
+        table = {
+            variant: int(raw.replace("_", ""))
+            for variant, raw in re.findall(
+                r"Self::(\w+)\s*=>\s*([\d_]+)", body
+            )
+        }
+        if set(table) != set(slash_variants):
+            raise ValueError(
+                f"SlashReason::{function_name} must tabulate every variant; "
+                f"found {sorted(table)} vs {sorted(slash_variants)}"
+            )
+        return table
+
+    base_bps = slash_table("base_bps")
+    escalation_bps = slash_table("escalation_bps")
+    reputation_penalty = slash_table("reputation_penalty")
+    apply_body = _rust_function_body(
+        slashing, "apply_slash", REWARDS_SLASHING_PATH
+    )
+    cap_bps = int(
+        _regex_one(r"\.min\(([\d_]+)\)", apply_body, REWARDS_SLASHING_PATH).replace(
+            "_", ""
+        )
+    )
+    if cap_bps > 10_000:
+        raise ValueError("the worker slash cap must not exceed 100% of bond")
+
+    mirrored_probability = _const_binding(
+        runtime, "AuditProbabilityBps", "U16", RUNTIME_PATH
+    )
+    mirrored_slash = _const_binding(
+        runtime, "AuditFailureSlashBps", "U16", RUNTIME_PATH
+    )
+    if mirrored_probability != audit_percent * 100:
+        raise ValueError(
+            "task-registry AuditProbabilityBps must equal "
+            "FlPow::AuditProbability in basis points"
+        )
+    if mirrored_slash != base_bps["AuditFailure"]:
+        raise ValueError(
+            "task-registry AuditFailureSlashBps must equal "
+            "SlashReason::AuditFailure::base_bps()"
+        )
+
+    return {
+        "session_period_blocks": int(
+            _regex_one(
+                r"pub const SessionPeriod:\s*u64\s*=\s*([\d_]+);",
+                runtime,
+                RUNTIME_PATH,
+            ).replace("_", "")
+        ),
+        "block_time_ms": _const_binding(
+            runtime, "BlockTimeMs", "U64", RUNTIME_PATH
+        ),
+        "max_active_delegates": _const_binding(
+            runtime, "MaxActiveDelegates", "U32", RUNTIME_PATH
+        ),
+        "dpos_unbonding_delay_blocks": _const_binding(
+            runtime, "UnbondingDelayBlocks", "U32", RUNTIME_PATH
+        ),
+        "default_unbonding_delay_blocks": _const_binding(
+            runtime, "DefaultUnbondingDelayBlocks", "U64", RUNTIME_PATH
+        ),
+        "min_train_steps": _const_binding(
+            runtime, "MinTrainSteps", "U32", RUNTIME_PATH
+        ),
+        "max_train_steps": _const_binding(
+            runtime, "MaxTrainSteps", "U32", RUNTIME_PATH
+        ),
+        "fl_pow_max_batch_size_per_step": _const_binding(
+            runtime, "MaxBatchSizePerStep", "U32", RUNTIME_PATH
+        ),
+        "phase_timeout_blocks": _const_binding(
+            runtime, "PhaseTimeoutBlocks", "U32", RUNTIME_PATH
+        ),
+        "max_attempts_per_round": _const_binding(
+            runtime, "MaxAttemptsPerRound", "U32", RUNTIME_PATH
+        ),
+        "default_round_interval_blocks": _const_binding(
+            runtime, "DefaultRoundIntervalBlocks", "U32", RUNTIME_PATH
+        ),
+        "loss_report_window_blocks": _const_binding(
+            runtime, "LossReportWindowBlocks", "U32", RUNTIME_PATH
+        ),
+        "max_attestation_committee_size": _const_binding(
+            runtime, "MaxAttestationCommitteeSize", "U32", RUNTIME_PATH
+        ),
+        "min_worker_bond": _const_binding(
+            runtime, "MinWorkerBond", "U128", RUNTIME_PATH
+        ),
+        "min_aggregator_bond": _const_binding(
+            runtime, "MinAggregatorBond", "U128", RUNTIME_PATH
+        ),
+        "min_verifier_bond": _const_binding(
+            runtime, "MinVerifierBond", "U128", RUNTIME_PATH
+        ),
+        "min_task_reward_budget": _const_binding(
+            runtime, "MinTaskRewardBudget", "U128", RUNTIME_PATH
+        ),
+        "economic_safety_margin_x100": _const_binding(
+            runtime, "EconomicSafetyMarginX100", "U32", RUNTIME_PATH
+        ),
+        "task_registry_audit_probability_bps": mirrored_probability,
+        "task_registry_audit_failure_slash_bps": mirrored_slash,
+        "aggregation_wrong_aggregate_slash_bps": _const_binding(
+            runtime, "WrongAggregateSlashBps", "U32", RUNTIME_PATH
+        ),
+        "aggregation_conflicting_proposal_slash_bps": _const_binding(
+            runtime, "ConflictingProposalSlashBps", "U32", RUNTIME_PATH
+        ),
+        "aggregation_selective_omission_slash_bps": _const_binding(
+            runtime, "SelectiveOmissionSlashBps", "U32", RUNTIME_PATH
+        ),
+        "aggregation_withholding_slash_bps": _const_binding(
+            runtime, "WithholdingSlashBps", "U32", RUNTIME_PATH
+        ),
+        "fl_pow_failed_challenge_slash_bps": _const_binding(
+            runtime, "FailedChallengeSlashBps", "U32", RUNTIME_PATH
+        ),
+        "fl_pow_wrong_verdict_slash_bps": _const_binding(
+            runtime, "WrongVerdictSlashBps", "U32", RUNTIME_PATH
+        ),
+        "fl_pow_missed_reveal_slash_bps": _const_binding(
+            runtime, "MissedRevealSlashBps", "U32", RUNTIME_PATH
+        ),
+        "fl_pow_missed_audit_reveal_slash_bps": _const_binding(
+            runtime, "MissedAuditRevealSlashBps", "U32", RUNTIME_PATH
+        ),
+        "worker_slash_base_bps": {
+            _snake_case(variant): bps for variant, bps in base_bps.items()
+        },
+        "worker_slash_escalation_bps": {
+            _snake_case(variant): bps
+            for variant, bps in escalation_bps.items()
+        },
+        "worker_slash_reputation_penalty": {
+            _snake_case(variant): penalty
+            for variant, penalty in reputation_penalty.items()
+        },
+        "worker_slash_cap_bps": cap_bps,
+    }
+
+
 def build_manifest() -> dict[str, Any]:
     manifest = {
         "$comment": (
@@ -1281,6 +1624,8 @@ def build_manifest() -> dict[str, Any]:
     manifest.update(extract_reward_contract())
     manifest.update(extract_task_completion_contract())
     manifest.update(extract_runtime_fingerprint_contract())
+    manifest.update(extract_epoch_lifecycle_contract())
+    manifest.update(extract_economic_consensus_parameters())
     manifest.update(extract_production_flags())
     manifest.update(extract_protobuf())
     manifest.update(extract_python_floor())

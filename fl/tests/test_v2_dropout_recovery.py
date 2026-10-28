@@ -152,6 +152,7 @@ def test_dropout_before_chunks_recovers_survivor_aggregate(monkeypatch):
                 epoch=EPOCH,
                 dropped_worker_ids=dropped,
                 vector_length=len(vectors[0]),
+                shard_index=0,
             )
             salts, update_root = committed[index]
             _open(clients[index], index, vectors[index], salts, update_root, seed)
@@ -280,6 +281,7 @@ def test_tampered_unmask_reveal_is_rejected_by_precommitted_hash():
             epoch=EPOCH,
             dropped_worker_ids=["worker-2"],
             vector_length=len(vectors[0]),
+            shard_index=0,
         )
         assert response["worker-2"].accepted is True
     finally:
@@ -328,6 +330,7 @@ def test_dropout_after_chunks_before_opening_recovers():
                 epoch=EPOCH,
                 dropped_worker_ids=dropped,
                 vector_length=len(vectors[0]),
+                shard_index=0,
             )
 
         result = server.service.v2_round_result(TASK_ID, EPOCH)

@@ -152,15 +152,30 @@ fn normalized_mnemonic_prefix(uri: &str) -> String {
     stem.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// True when `uri` is backed by a well-known public key and must never govern
-/// a `ChainType::Live` chain.
+/// Decode a `0x<64 hex>` raw seed into its 32 bytes; `None` when malformed.
+fn decode_hex_seed(seed: &str) -> Option<[u8; 32]> {
+    let hex = seed.strip_prefix("0x")?;
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut decoded = [0u8; 32];
+    for (index, output) in decoded.iter_mut().enumerate() {
+        *output = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(decoded)
+}
+
+/// True when `uri` is backed by a well-known public key or a trivially
+/// guessable seed and must never govern a `ChainType::Live` chain.
 ///
 /// The rule is broader than the named dev accounts: Substrate treats ANY
 /// `//<path>` SURI without a mnemonic as derived from the well-known empty
 /// dev phrase, so `//ci-sudo-…`, `//prod-signer` or `//Alice//stash` all have
 /// publicly reproducible private keys. Reject every `//`-prefixed SURI, not
 /// just the canonical names. Published BIP39 test vectors are rejected for
-/// the same reason.
+/// the same reason. A raw `0x<32-byte>` seed whose bytes are all identical
+/// (`0x00..00`, `0x11..11`, …) is no better: its private key is guessable in
+/// a single try, so it is Live-illegal as well.
 fn is_dev_seed_uri(uri: &str) -> bool {
     let uri = uri.trim();
     if uri.starts_with("//") {
@@ -174,6 +189,14 @@ fn is_dev_seed_uri(uri: &str) -> bool {
     // Canonical public development mnemonic, with or without a derivation
     // path (`DEV_PHRASE//Alice`). `Pair::from_string` accepts both.
     if uri == DEV_PHRASE || uri.starts_with(&format!("{DEV_PHRASE}/")) {
+        return true;
+    }
+    // Degenerate raw hex seeds. The check reads only the seed stem so a
+    // derivation path (`0x11..11//stash`, `0x11..11/0`) cannot slip the same
+    // publicly reproducible key past this gate.
+    if let Some(seed) = decode_hex_seed(uri.split('/').next().unwrap_or(uri))
+        && seed.iter().all(|byte| *byte == seed[0])
+    {
         return true;
     }
     let prefix = normalized_mnemonic_prefix(uri);
@@ -353,6 +376,29 @@ fn public_testnet_telemetry() -> Result<Option<TelemetryEndpoints>, String> {
 const PUBLIC_TESTNET_SUDO_ACCOUNT_ENV: &str = "FLCHAIN_TESTNET_SUDO_ACCOUNT_ID";
 const PUBLIC_TESTNET_VALIDATORS_ENV: &str = "FLCHAIN_TESTNET_VALIDATORS_JSON";
 
+/// Public keys of the well-known development identities, derived at check
+/// time so nothing here hardcodes a key that could drift away from
+/// `account_id_from_seed`. Covers the sr25519 (account / Aura) and ed25519
+/// (GRANDPA) derivations of every `DEV_SEED_NAMES` entry: a `ChainType::Live`
+/// spec must never carry a public key whose private key is public.
+fn dev_public_keys() -> &'static std::collections::BTreeSet<[u8; 32]> {
+    static KEYS: std::sync::LazyLock<std::collections::BTreeSet<[u8; 32]>> =
+        std::sync::LazyLock::new(|| {
+            let mut keys = std::collections::BTreeSet::new();
+            for name in DEV_SEED_NAMES {
+                let suri = format!("//{name}");
+                if let Ok(pair) = sr25519::Pair::from_string(&suri, None) {
+                    keys.insert(pair.public().0);
+                }
+                if let Ok(pair) = ed25519::Pair::from_string(&suri, None) {
+                    keys.insert(pair.public().0);
+                }
+            }
+            keys
+        });
+    &KEYS
+}
+
 fn decode_public_hex_32(value: &str, context: &str) -> Result<[u8; 32], String> {
     let bytes = value.as_bytes();
     if bytes.len() != 66 || &bytes[..2] != b"0x" {
@@ -384,6 +430,11 @@ fn decode_public_hex_32(value: &str, context: &str) -> Result<[u8; 32], String> 
     if decoded == [0u8; 32] {
         return Err(format!(
             "{context} must not be the all-zero identity (input not echoed)"
+        ));
+    }
+    if dev_public_keys().contains(&decoded) {
+        return Err(format!(
+            "{context} must not be a well-known development public key (input not echoed)"
         ));
     }
     Ok(decoded)
@@ -1154,6 +1205,11 @@ mod tests {
         use sp_core::crypto::DEV_PHRASE;
 
         const HEX_A: &str = "0x1111111111111111111111111111111111111111111111111111111111111111";
+        const HEX_ZERO: &str = "0x0000000000000000000000000000000000000000000000000000000000000000";
+        // A raw seed whose 32 bytes are NOT all identical remains a
+        // legitimate operator input.
+        const HEX_OPERATOR: &str =
+            "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
         assert!(is_dev_seed_uri(DEV_PHRASE));
         assert!(is_dev_seed_uri(&format!("{DEV_PHRASE}//Alice")));
@@ -1165,7 +1221,74 @@ mod tests {
         ));
         assert!(is_dev_seed_uri(&format!("{MNEMONIC_A}//0")));
         assert!(is_dev_seed_uri(&format!("{MNEMONIC_A}/0")));
-        assert!(!is_dev_seed_uri(HEX_A));
+        // Degenerate raw seeds — every byte identical — are as guessable as
+        // the named dev keys, including under a derivation path.
+        assert!(is_dev_seed_uri(HEX_ZERO));
+        assert!(is_dev_seed_uri(HEX_A));
+        assert!(is_dev_seed_uri(&format!("0x{}", "ff".repeat(32))));
+        assert!(is_dev_seed_uri(&format!("{HEX_A}//stash")));
+        assert!(is_dev_seed_uri(&format!("{HEX_A}/0")));
+        assert!(!is_dev_seed_uri(HEX_OPERATOR));
+        assert!(!is_dev_seed_uri(&format!("{HEX_OPERATOR}//stash")));
+    }
+
+    fn public_hex_key(public: [u8; 32]) -> String {
+        format!(
+            "0x{}",
+            public
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        )
+    }
+
+    #[test]
+    fn strict_public_identity_decoder_rejects_well_known_dev_keys() {
+        use sp_core::Pair;
+        use sp_core::{ed25519, sr25519};
+
+        for name in ["Alice", "Bob", "Charlie", "Dave", "Eve", "Ferdie"] {
+            let suri = format!("//{name}");
+            let aura = sr25519::Pair::from_string(&suri, None)
+                .expect("dev sr25519 derivation is static")
+                .public()
+                .0;
+            let grandpa = ed25519::Pair::from_string(&suri, None)
+                .expect("dev ed25519 derivation is static")
+                .public()
+                .0;
+            for public in [aura, grandpa] {
+                let encoded = public_hex_key(public);
+                let err = decode_public_hex_32(&encoded, "validator entry 0 account_id")
+                    .expect_err("a dev public key must fail closed");
+                assert!(
+                    err.contains("development public key"),
+                    "unexpected diagnostic: {err}"
+                );
+                assert!(!err.contains(&encoded), "error echoed input: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn public_validator_parser_rejects_dev_account_id() {
+        use sp_core::{Pair, sr25519};
+
+        let alice = sr25519::Pair::from_string("//Alice", None)
+            .expect("dev sr25519 derivation is static")
+            .public()
+            .0;
+        let validator = serde_json::json!({
+            "account_id": public_hex_key(alice),
+            "aura_public_key": public_key(2),
+            "grandpa_public_key": public_key(3),
+        });
+        let err = parse_public_testnet_validators(&serde_json::json!([validator]).to_string())
+            .expect_err("a validator account built on a dev key must fail closed");
+        assert!(
+            err.contains("development public key"),
+            "unexpected diagnostic: {err}"
+        );
     }
 
     fn valid_audit_policy() -> serde_json::Value {

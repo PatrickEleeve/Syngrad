@@ -49,6 +49,10 @@ class TestQuantizeDequantizeApproximate:
 class TestMaskCancellationAnyValues:
     """For any list of values and worker count, masked sum == original sum."""
 
+    @pytest.fixture(autouse=True)
+    def _allow_simple_masking(self, monkeypatch):
+        monkeypatch.setenv("FLCHAIN_ALLOW_SIMPLE_AGG", "1")
+
     @given(
         values=st.lists(
             st.integers(min_value=-10_000, max_value=10_000),

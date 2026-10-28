@@ -19,6 +19,97 @@ Version tags use the `vX.Y.Z` format.
 
 ### Protocol
 
+- Runtime spec 48 / FL protocol 10 (unchanged): closes the `num_samples`
+  reward-inflation channel (ADR 0059). The field is the reward-side
+  contribution weight, yet admission bounded it only by
+  `MaxSamplesPerRound` and the dataset commitment's `n_records` — nothing
+  tied the claim to actual training volume, because the PoTT audit
+  re-executes selected steps and never recounts samples. A worker could
+  declare `num_samples = n_records` while training tiny batches and
+  inflate its contribution score. When the commitment carries the PoTT
+  binding, `num_leaves` provably equals `num_steps`, so
+  `verify_commitment` now also requires
+  `num_samples <= transcript_meta.num_leaves * MaxBatchSizePerStep` —
+  new FlPow constant, runtime value 256 = `MAX_AUDIT_RECORDS_PER_ROUND`
+  (a round whose per-step batch exceeds the reveal budget could never
+  open an audit, so no defensible commitment can claim more samples per
+  step). The whole budget is used rather than `budget /
+  AuditedStepsPerRound` because the audit re-executes only `m` steps and
+  an unaudited step may legitimately train on a full-budget batch.
+  Commitments without `transcript_meta` skip the check, preserving legacy
+  acceptance on non-`RequireTranscript` chains. New appended error
+  `NumSamplesExceedsStepBudget`; no storage, SCALE layout, call index,
+  event or wire-format change — `transaction_version` (2) and the
+  protocol version are unchanged and every existing error index is
+  stable. The Python client supports exactly spec 48 and mirrors the
+  bound in `_encode_transcript_meta` so an indefensible claim fails
+  locally instead of burning a submission.
+- Runtime spec 47 / FL protocol 10 (unchanged): an audit-selected worker
+  that never submits `commit_audit_reveal` is no longer a free
+  `INCONCLUSIVE` (ADR 0058). `close_audit_vote` splits the inconclusive
+  branch: a MISSING `AuditRevealDigests` entry is attributable worker
+  silence — only the worker can write the digest and its whole
+  first-write window is provably closed by the time the tally runs — so
+  it now increments the new per-worker `MissedAuditReveals` map
+  (saturating u32), feeds `note_worker_audit` a failed-audit observation
+  into the chain reliability EMA, and slashes
+  `MissedAuditRevealSlashBps` (500 bps) of the worker's
+  `WORKER_RESERVE_ID` reserve via task-registry's new
+  `slash_worker_bond`. A committed digest whose votes never reach quorum
+  stays a pure inconclusive — envelope fetch/re-execution is off-chain
+  infrastructure, never worker fault, so both hard invariants hold: the
+  miss is priced but never becomes a fabricated FAIL, and the
+  transport-failure path is untouched. New additive storage prefix
+  `MissedAuditReveals` (drain-and-reset), appended events
+  `FlPow.AuditRevealMissed` / `TaskRegistry.WorkerBondSlashed`, one new
+  FlPow constant. Call indices, `transaction_version` (2) and the
+  protocol version are unchanged. The Python client supports exactly
+  spec 47.
+- Runtime spec 46 / FL protocol 10 (unchanged): closes the
+  `requireTranscript` first-epoch deadlock (ADR 0057). Dataset
+  pre-commitments take effect at `task.epoch + 1` by design, so a fresh
+  task's first epoch could never admit a commitment — every submission
+  was refused as unauditable, `VerifiedV2CommitmentShards` stayed empty,
+  `open_round` could never mint a participant set, and `task.epoch`
+  could never advance. Task-registry adds `TaskEpochStartedAt`, stamped
+  on assignment (manual and auto-assign) and re-stamped inside the
+  single `advance_task_epoch_unchecked` path every advance shares, then
+  reclaimed on `complete_task`. FlPow call index 20
+  `skip_empty_task_epoch` is a permissionless crank that advances an
+  `Assigned` task whose CURRENT epoch carries zero verified commitments
+  once `EmptyEpochGraceBlocks` (runtime: 100 blocks ≈ 5 min) has
+  elapsed — the exact inverse of `advance_task_epoch`'s gate, so it can
+  never move an epoch that produced work and never bypasses a
+  completion-request drain (`TaskCompletionPending`). New errors
+  `EpochNotEmpty` / `EpochGraceNotElapsed` / `EpochStartUnknown` (a
+  missing stamp fails closed — pre-spec-46 tasks are unstamped until
+  their next advance) and the `EmptyTaskEpochSkipped` event. Call
+  indices, `transaction_version` (2) and the protocol version are
+  otherwise unchanged; the additive storage map needs no migration on a
+  fresh testnet. The Python client supports exactly spec 46.
+- Runtime spec 45 / FL protocol 10: evidence-domain and liveness hardening
+  (ADR 0056). `ConflictingProposal` challenge evidence signs
+  `conflict_evidence_digest` (`FLCHAIN-AGG-CONFLICT-V1` ‖ round context ‖
+  alternative hash) — replayed receipt signatures are no longer valid
+  equivocation evidence; the SCALE layout and all three evidence
+  discriminants are unchanged. `open_round` requires a
+  verified-commitment shard and dead shards now count toward the epoch
+  barrier instead of wedging it; zero-opening attempts skip the
+  withholding slash. Attestation committees are snapshotted at round open
+  (new `RoundAttestationRoster` storage; drain-and-reset, no migration).
+  Loss reports keep a 100-block post-finalization window that
+  `settle_round` cannot close early. `create_task` rejects epoch 0.
+  Determinate audit verdicts require the worker's `AuditRevealDigests`
+  entry — missing reveal material closes inconclusive.
+  `UnbondingDelayBlocks` is 33_600 (full equivocation-provable window);
+  challenges refuse while `Paused`. Python: extrinsics carry a 128-block
+  mortal era; malformed SS58/hex identities fail closed;
+  `FLCHAIN_TRUST_WORKER_SHARD` is production-forbidden; DA fetches cap at
+  64 MiB; the unverified legacy reveal peek is disabled in production;
+  registrations must declare `chain_pubkey` in production; the legacy
+  secure-agg round id binds the shard (`flchain-secagg-round-v2`);
+  `generate_dh_keypair` returns `Result` instead of panicking. The Python
+  client supports exactly spec 45.
 - Runtime spec 44 / FL protocol 9 removes VSS from the production profile
   (ADR 0055). `GradientCommitment` drops the integer commitment, range proof,
   both mod proofs and the on-chain `gradient_norm_quantized`; FlPow call 0
@@ -60,7 +151,9 @@ Version tags use the `vX.Y.Z` format.
 ### Release
 
 - Release defaults move from the never-published `v0.4.0` to `v0.5.0`, the
-  release prepared for the runtime spec 43 / FL protocol 8 freeze line:
+  release whose freeze target resolves to the runtime spec / FL protocol in
+  `protocol/current-capabilities.json` on the tag commit (see
+  `docs/RELEASE.md` for the current posture):
   `scripts/lib/release-assets.sh`, `scripts/setup.ps1`, every Compose image
   default, `docker/compose.env.example` and `flchain-fl` 0.5.0. The package
   version is part of the runtime fingerprint, so this lands before B4

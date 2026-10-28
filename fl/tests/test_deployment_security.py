@@ -59,6 +59,39 @@ def test_compose_defaults_are_secure_by_default():
     assert "multiple --chain arguments" in entrypoint
 
 
+def test_daemon_loops_default_to_production_deployment_mode():
+    # The loops resolve FLCHAIN_DEPLOYMENT_MODE at import time. An operator
+    # who forgets the variable must get the production posture, never the
+    # single-daemon local behaviour (unattested finalize, plaintext reveal
+    # stores, missing-DA-store tolerance).
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key != "FLCHAIN_DEPLOYMENT_MODE"
+    }
+    env["PYTHONPATH"] = os.pathsep.join([str(ROOT), str(ROOT / "fl")])
+    code = (
+        "import scripts.auditor_settle_loop as operator, "
+        "scripts.leader_loop as leader; "
+        "print(operator.DEPLOYMENT_MODE, leader.DEPLOYMENT_MODE)"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(ROOT),
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.split() == ["production", "production"]
+    # verifier_loop resolves its mode inside main(); assert the same default.
+    verifier_source = (ROOT / "scripts" / "verifier_loop.py").read_text(
+        encoding="utf-8"
+    )
+    assert 'os.getenv("FLCHAIN_DEPLOYMENT_MODE", "production")' in verifier_source
+
+
 def test_single_node_example_env_uses_an_authoring_chain_spec():
     # A lone node on the three-authority `local` spec never authors (0 peers
     # => offline, force_authoring=false); the single-node example must use dev.

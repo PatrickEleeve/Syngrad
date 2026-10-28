@@ -3,7 +3,7 @@ use crate as flchain_aggregation;
 use flchain_task_registry as pallet_task_registry;
 use frame_support::{
     BoundedVec, assert_noop, assert_ok, construct_runtime, derive_impl,
-    traits::{ConstBool, ConstU16, ConstU32, ConstU128},
+    traits::{ConstBool, ConstU16, ConstU32, ConstU128, Get},
 };
 use sp_runtime::BuildStorage;
 
@@ -90,6 +90,7 @@ impl crate::Config for Test {
     type FlProtocolVersion = FlProtocolVersionForTest;
     type MaxAttemptsPerRound = ConstU32<3>;
     type PhaseTimeoutBlocks = ConstU32<10>;
+    type LossReportWindowBlocks = ConstU32<20>;
     type DefaultRoundIntervalBlocks = ConstU32<5>;
     type RetentionRounds = ConstU32<2>;
     // M7: seed entropy comes from the block hash 3 blocks below the head.
@@ -109,6 +110,7 @@ impl crate::Config for Test {
     type CommitmentSource = MockCommitments;
     type SketchStatus = MockSketchStatus;
     type AttestationCommittee = MockCommittee;
+    type MaxAttestationCommitteeSize = ConstU32<32>;
     type MaxAttestationVotes = ConstU32<8>;
     type LeaderSignature = MockLeaderSignature;
     type WrongAggregateSlashBps = ConstU32<3_000>;
@@ -139,6 +141,9 @@ impl crate::AttestationCommitteeProvider<u64> for MockCommittee {
     }
     fn member_count() -> u32 {
         COMMITTEE.with(|cell| cell.borrow().len() as u32)
+    }
+    fn members() -> Vec<u64> {
+        COMMITTEE.with(|cell| cell.borrow().clone())
     }
 }
 
@@ -241,6 +246,12 @@ fn commitment_read_counts() -> (u32, u32) {
 /// round). No-op when the test already registered a commitment for that
 /// (task, epoch, shard) — the V2.1 tests are untouched.
 fn ensure_legacy_commitment(task_id: u64, shard: u16) {
+    ensure_legacy_commitment_for(task_id, shard, 1);
+}
+
+/// Same as [`ensure_legacy_commitment`] but for a chosen worker — used when
+/// the shard must open while a specific worker stays a non-participant.
+fn ensure_legacy_commitment_for(task_id: u64, shard: u16, worker: u64) {
     let epoch = TaskRegistry::tasks(task_id).unwrap().epoch;
     let registered = V2_COMMITMENTS.with(|cell| {
         cell.borrow()
@@ -252,7 +263,7 @@ fn ensure_legacy_commitment(task_id: u64, shard: u16) {
             task_id,
             epoch,
             crate::V2CommitmentInfo {
-                worker: 1,
+                worker,
                 shard_index: shard,
                 update_root: [1u8; 32],
                 vector_len: None,
@@ -434,6 +445,7 @@ fn crank_rejects_unknown_shard() {
 fn crank_opens_round_one_for_assigned_v2_task() {
     new_test_ext().execute_with(|| {
         let task = setup_v2_task();
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -512,6 +524,10 @@ fn crank_requires_bonded_aggregators() {
             BUDGET,
         ));
         assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
+        // spec 45: the dead-shard gate fires before the aggregator check —
+        // seed a verified commitment so the NoAggregators path is the one
+        // under test.
+        ensure_legacy_commitment(0, 0);
         assert_noop!(
             Aggregation::crank_round(RuntimeOrigin::signed(ANYONE), 0),
             crate::Error::<Test>::NoAggregators,
@@ -523,6 +539,7 @@ fn crank_requires_bonded_aggregators() {
 fn next_round_opens_only_after_interval() {
     new_test_ext().execute_with(|| {
         let task = setup_v2_task();
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -538,6 +555,7 @@ fn next_round_opens_only_after_interval() {
         );
 
         System::set_block_number(8);
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -574,6 +592,7 @@ fn round_interval_is_task_configurable_by_creator_or_root_only() {
         assert_eq!(Aggregation::round_interval_blocks(task), 20);
 
         // The custom cadence actually gates the next round.
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -585,6 +604,7 @@ fn round_interval_is_task_configurable_by_creator_or_root_only() {
             crate::Error::<Test>::IntervalNotElapsed,
         );
         System::set_block_number(21);
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -609,6 +629,7 @@ fn full_happy_path_finalizes_checkpoint_and_advances_epoch() {
     new_test_ext().execute_with(|| {
         let task = setup_v2_task();
         let epoch_before = TaskRegistry::tasks(task).expect("task").epoch;
+        ensure_legacy_commitment(task, 0);
         ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
@@ -711,6 +732,7 @@ fn illegal_and_duplicate_transitions_are_rejected() {
             crate::Error::<Test>::RoundNotFound,
         );
 
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -800,6 +822,7 @@ fn illegal_and_duplicate_transitions_are_rejected() {
 fn oversized_checkpoint_cid_is_rejected() {
     new_test_ext().execute_with(|| {
         let task = setup_v2_task();
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -833,6 +856,7 @@ fn oversized_checkpoint_cid_is_rejected() {
 fn non_leader_cannot_drive_transitions() {
     new_test_ext().execute_with(|| {
         let task = setup_v2_task();
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -876,6 +900,7 @@ fn non_leader_cannot_drive_transitions() {
 fn finalize_unattested_is_gated_by_chain_flag() {
     new_test_ext().execute_with(|| {
         let task = setup_v2_task();
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -922,6 +947,7 @@ fn finalize_unattested_is_gated_by_chain_flag() {
 fn crank_before_deadline_is_rejected() {
     new_test_ext().execute_with(|| {
         let task = setup_v2_task();
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -939,6 +965,7 @@ fn crank_before_deadline_is_rejected() {
 fn timeout_archives_attempt_and_rotates_leader_mid_round() {
     new_test_ext().execute_with(|| {
         let task = setup_v2_task();
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -952,6 +979,7 @@ fn timeout_archives_attempt_and_rotates_leader_mid_round() {
         ));
 
         System::set_block_number(20);
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -1011,6 +1039,7 @@ fn exhausted_attempts_close_the_round_and_cadence_continues() {
             );
             now += 11;
             System::set_block_number(now);
+            ensure_legacy_commitment(task, 0);
             assert_ok!(Aggregation::crank_round(
                 RuntimeOrigin::signed(ANYONE),
                 task
@@ -1025,14 +1054,17 @@ fn exhausted_attempts_close_the_round_and_cadence_continues() {
         assert_eq!(outcome.phase, RoundPhase::Closed);
         assert!(outcome.proposal.is_none());
 
-        // A Closed round never touches the checkpoint, advances the task
-        // epoch, or writes the epoch->round settlement index. It retains the
-        // epoch it attempted so completion/reward logic can recognize a
-        // terminal aggregation failure instead of treating it as pending.
+        // A Closed round never touches the checkpoint or writes the
+        // epoch->round settlement index. It retains the epoch it attempted
+        // so completion/reward logic can recognize a terminal aggregation
+        // failure instead of treating it as pending. Since spec 45 the
+        // close also releases the shard from the epoch barrier; when every
+        // expected shard has failed the dead epoch advances with nothing
+        // produced (this task's only shard just Closed).
         assert!(Aggregation::canonical_checkpoint(task, 0).is_none());
-        assert_eq!(TaskRegistry::tasks(task).expect("task").epoch, 1);
+        assert_eq!(TaskRegistry::tasks(task).expect("task").epoch, 2);
         assert_eq!(outcome.task_epoch, Some(1));
-        assert!(!Aggregation::is_epoch_round_finalized(task, 1));
+        assert!(Aggregation::is_epoch_round_finalized(task, 1));
         assert!(
             !Aggregation::is_epoch_round_terminal_failure(task, 1),
             "without a completion request, Closed is only an attempt-cycle terminal and cadence may recover"
@@ -1040,6 +1072,7 @@ fn exhausted_attempts_close_the_round_and_cadence_continues() {
 
         // Cadence continues: round 2 opens after the interval.
         System::set_block_number(now + 5);
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -1048,6 +1081,133 @@ fn exhausted_attempts_close_the_round_and_cadence_continues() {
         assert_eq!(state.round_id, 2);
         assert_eq!(state.attempt, 1);
         assert_eq!(state.phase, RoundPhase::Open);
+    });
+}
+
+#[test]
+fn crank_rejects_shard_without_verified_commitments() {
+    // spec 45 regression: a crank-provided shard id that passes the bounds
+    // check but holds no verified commitment must never enter
+    // EpochActiveShards — its round can never produce a participant set,
+    // and its registration would hold the epoch barrier open forever.
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task_with_shards(2);
+        ensure_legacy_commitment(task, 0);
+        assert_noop!(
+            Aggregation::crank_round_shard(RuntimeOrigin::signed(ANYONE), task, 1),
+            crate::Error::<Test>::ShardWithoutCommitments,
+        );
+        assert_ok!(Aggregation::crank_round_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            0
+        ));
+        let epoch = TaskRegistry::tasks(task).expect("task").epoch;
+        let active = crate::EpochActiveShards::<Test>::get(task, epoch);
+        assert!(active.contains(&0));
+        assert!(!active.contains(&1));
+        assert!(Aggregation::rounds(task, 1).is_none());
+    });
+}
+
+#[test]
+fn closed_round_releases_shard_from_epoch_barrier() {
+    // spec 45 regression: before the release, a shard whose round Closed
+    // without finalizing stayed in EpochActiveShards forever — the barrier
+    // could never complete, so the task's epoch was permanently wedged.
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task_with_shards(2);
+        let epoch0 = TaskRegistry::tasks(task).expect("task").epoch;
+        ensure_legacy_commitment(task, 0);
+        ensure_legacy_commitment(task, 1);
+        assert_ok!(Aggregation::crank_round_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            0
+        ));
+        assert_ok!(Aggregation::crank_round_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            1
+        ));
+
+        // Exhaust shard 0's attempts: every timeout closes without an
+        // outcome, and the round goes terminal Closed.
+        let mut now = 1u64;
+        for _ in 1..=3u32 {
+            let state = Aggregation::rounds(task, 0).expect("state");
+            now = now.max(state.phase_deadline) + 1;
+            System::set_block_number(now);
+            ensure_legacy_commitment(task, 0);
+            assert_ok!(Aggregation::crank_round_shard(
+                RuntimeOrigin::signed(ANYONE),
+                task,
+                0
+            ));
+        }
+        assert_eq!(
+            Aggregation::rounds(task, 0).expect("state").phase,
+            RoundPhase::Closed
+        );
+        // The dead shard was released from the expectation set — the
+        // barrier now waits only on shard 1.
+        let active = crate::EpochActiveShards::<Test>::get(task, epoch0);
+        assert!(!active.contains(&0));
+        assert!(active.contains(&1));
+
+        // Shard 1's finalize now completes the barrier (previously wedged
+        // by the dead sibling) and the task epoch advances.
+        run_shard_round_to_attesting(task, 1);
+        assert_ok!(Aggregation::finalize_unattested_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            1
+        ));
+        assert_eq!(TaskRegistry::tasks(task).expect("task").epoch, epoch0 + 1);
+    });
+}
+
+#[test]
+fn timeout_without_openings_does_not_slash_a_blameless_leader() {
+    // spec 45 regression: a V2.1 cohort REQUIRES the openings path, so when
+    // no worker submits an opening the leader literally cannot make
+    // progress — the timeout is worker-side silence, not withholding.
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        let epoch = TaskRegistry::tasks(task).expect("task").epoch;
+        // A pure-V2.1 cohort (openings mandatory — legacy skip rejected).
+        register_v2_commitment(
+            task,
+            epoch,
+            crate::V2CommitmentInfo {
+                worker: 1,
+                shard_index: 0,
+                update_root: [9u8; 32],
+                vector_len: Some(4),
+                payload_root: None,
+                masked_payload_hash: [0u8; 32],
+            },
+        );
+        assert_ok!(Aggregation::crank_round(
+            RuntimeOrigin::signed(ANYONE),
+            task
+        ));
+        let leader = current_leader(task);
+        let bond_before = aggregator_bond(leader);
+
+        // The attempt times out with zero openings: no slash, but the
+        // attempt still fails and rotates (liveness preserved).
+        let state = Aggregation::rounds(task, 0).expect("state");
+        System::set_block_number(state.phase_deadline + 1);
+        assert_ok!(Aggregation::crank_round(
+            RuntimeOrigin::signed(ANYONE),
+            task
+        ));
+        assert_eq!(aggregator_bond(leader), bond_before);
+        let retried = Aggregation::rounds(task, 0).expect("state");
+        assert_eq!(retried.attempt, 2);
+        assert_eq!(retried.phase, RoundPhase::Open);
+        assert_ne!(retried.leader, leader);
     });
 }
 
@@ -1135,6 +1295,7 @@ fn carried_sibling_prevents_partial_barrier_but_does_not_wedge_completion_drain(
             vec![0]
         );
 
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round_shard(
             RuntimeOrigin::signed(ANYONE),
             task,
@@ -1176,6 +1337,7 @@ fn closing_task_drains_one_verified_round_then_stops_cadence() {
         // A contribution accepted before the request remains actionable even
         // though the task no longer admits new training work.
         assert!(Aggregation::has_completion_work(task, 1));
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -1187,6 +1349,7 @@ fn closing_task_drains_one_verified_round_then_stops_cadence() {
             assert_eq!(state.round_id, 1);
             assert_eq!(state.attempt, expected_attempt);
             System::set_block_number(state.phase_deadline + 1);
+            ensure_legacy_commitment(task, 0);
             assert_ok!(Aggregation::crank_round(
                 RuntimeOrigin::signed(ANYONE),
                 task
@@ -1225,6 +1388,7 @@ fn completion_request_keeps_an_existing_live_round_retryable() {
     new_test_ext().execute_with(|| {
         let task = setup_v2_task();
         ensure_legacy_commitment(task, 0);
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -1236,6 +1400,7 @@ fn completion_request_keeps_an_existing_live_round_retryable() {
 
         let first = Aggregation::rounds(task, 0).expect("live round");
         System::set_block_number(first.phase_deadline + 1);
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -1265,6 +1430,7 @@ fn completion_drain_freezes_every_committed_shard_before_barrier() {
         let mut active = Aggregation::epoch_active_shards(task, 1).to_vec();
         active.sort_unstable();
         assert_eq!(active, vec![0, 1]);
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round_shard(
             RuntimeOrigin::signed(ANYONE),
             task,
@@ -1284,6 +1450,7 @@ fn completion_drain_freezes_every_committed_shard_before_barrier() {
 
         // The sibling contribution remains drainable. Only its finalization
         // completes the frozen two-shard barrier and advances the task.
+        ensure_legacy_commitment(task, 1);
         assert_ok!(Aggregation::crank_round_shard(
             RuntimeOrigin::signed(ANYONE),
             task,
@@ -1311,6 +1478,7 @@ fn completion_request_after_live_round_freezes_unopened_committed_sibling() {
 
         // Shard 0 was already live while normal cadence still admitted work;
         // shard 1 had a verified contribution but no round yet.
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round_shard(
             RuntimeOrigin::signed(ANYONE),
             task,
@@ -1342,6 +1510,7 @@ fn completion_request_after_live_round_freezes_unopened_committed_sibling() {
 
         // The unopened sibling remains permissionlessly drainable and alone
         // completes the frozen barrier.
+        ensure_legacy_commitment(task, 1);
         assert_ok!(Aggregation::crank_round_shard(
             RuntimeOrigin::signed(ANYONE),
             task,
@@ -1369,6 +1538,7 @@ fn round_context_binds_round_attempt_shard_and_task() {
     new_test_ext().execute_with(|| {
         let task = setup_v2_task_with_shards(2);
         assert!(Aggregation::round_context(task, 0).is_none());
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -1389,6 +1559,7 @@ fn round_context_binds_round_attempt_shard_and_task() {
         // opens, then bound into the domain.
         assert_eq!(ctx.hash(), ctx.clone().hash());
         assert!(Aggregation::round_context(task, 1).is_none());
+        ensure_legacy_commitment(task, 1);
         assert_ok!(Aggregation::crank_round_shard(
             RuntimeOrigin::signed(ANYONE),
             task,
@@ -1401,6 +1572,7 @@ fn round_context_binds_round_attempt_shard_and_task() {
         // Attempt bump (retry) changes the domain: a proof for attempt 1
         // cannot be replayed into attempt 2.
         System::set_block_number(20);
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -1420,6 +1592,7 @@ fn round_context_binds_round_attempt_shard_and_task() {
             1
         ));
         System::set_block_number(40);
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -1462,10 +1635,12 @@ fn one_stuck_task_does_not_block_another() {
         let task_b = TaskRegistry::next_task_id() - 1;
         assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), task_b));
 
+        ensure_legacy_commitment(task_a, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task_a
         ));
+        ensure_legacy_commitment(task_b, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task_b
@@ -1486,6 +1661,7 @@ fn one_stuck_task_does_not_block_another() {
 
         // And task B's next round opens on schedule regardless of task A.
         System::set_block_number(6);
+        ensure_legacy_commitment(task_b, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task_b
@@ -1502,6 +1678,7 @@ fn one_stuck_task_does_not_block_another() {
 fn settle_requires_finalized_outcome_and_is_idempotent_rejecting() {
     new_test_ext().execute_with(|| {
         let task = setup_v2_task();
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -1542,6 +1719,7 @@ fn settled_closed_rounds_prune_only_after_retention() {
         let mut now = 1u64;
 
         // Round 1: finalize + settle.
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -1556,6 +1734,7 @@ fn settled_closed_rounds_prune_only_after_retention() {
         // Round 2: finalize but do NOT settle.
         now += 5;
         System::set_block_number(now);
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -1571,6 +1750,7 @@ fn settled_closed_rounds_prune_only_after_retention() {
         // Round 3 opens: now 1 + 2 <= 3, round 1 becomes prunable.
         now += 5;
         System::set_block_number(now);
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -1580,6 +1760,7 @@ fn settled_closed_rounds_prune_only_after_retention() {
         run_round_to_finalized(task);
         now += 5;
         System::set_block_number(now);
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -1637,6 +1818,7 @@ fn prune_preserves_round_alignment_until_rewards_consume_it() {
         let task = setup_v2_task();
         let epoch = TaskRegistry::tasks(task).expect("task").epoch;
 
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -1648,12 +1830,14 @@ fn prune_preserves_round_alignment_until_rewards_consume_it() {
             1
         ));
         System::set_block_number(System::block_number() + 5);
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
         ));
         run_round_to_finalized(task);
         System::set_block_number(System::block_number() + 5);
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -1715,6 +1899,7 @@ fn set_paused_is_root_only_and_blocks_first_crank() {
         // Unpausing restores the cadence: the next crank opens Round 1.
         assert_ok!(Aggregation::set_paused(RuntimeOrigin::root(), false));
         assert!(!Aggregation::paused());
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -1733,6 +1918,7 @@ fn pause_freezes_cadence_but_settle_and_prune_still_drain_inflight_rounds() {
 
         // Round 1: open → finalize → settle (so it is non-current once round 2
         // opens, and thus eligible for pruning).
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -1747,6 +1933,7 @@ fn pause_freezes_cadence_but_settle_and_prune_still_drain_inflight_rounds() {
         // Round 2: open → finalize, but leave it unsettled so we can settle it
         // *after* pausing (proving settle is not gated by the pause).
         System::set_block_number(6);
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -1783,6 +1970,7 @@ fn pause_freezes_cadence_but_settle_and_prune_still_drain_inflight_rounds() {
 
         // Unpause: the cadence resumes and Round 3 opens.
         assert_ok!(Aggregation::set_paused(RuntimeOrigin::root(), false));
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -1958,6 +2146,7 @@ fn expected_aggregate_hash(task_id: u64, vectors: &[&WorkerVector]) -> [u8; 32] 
 
 /// Drive the fixture round to `SeedFinalized` and return the leader.
 fn run_to_seed_finalized(task_id: u64) -> u64 {
+    ensure_legacy_commitment(task_id, 0);
     assert_ok!(Aggregation::crank_round(
         RuntimeOrigin::signed(ANYONE),
         task_id
@@ -2737,6 +2926,7 @@ fn aggregator_listed(who: u64) -> bool {
 fn attest_quorum_approve_finalizes_round() {
     new_test_ext().execute_with(|| {
         let task = setup_v2_task();
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -2783,6 +2973,7 @@ fn attest_quorum_approve_finalizes_round() {
 fn attest_quorum_reject_challenges_slashes_and_evicts_leader() {
     new_test_ext().execute_with(|| {
         let task = setup_v2_task();
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -2825,6 +3016,7 @@ fn attest_quorum_reject_challenges_slashes_and_evicts_leader() {
 fn attestation_deadline_without_quorum_challenges_with_withholding_slash() {
     new_test_ext().execute_with(|| {
         let task = setup_v2_task();
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -2842,6 +3034,7 @@ fn attestation_deadline_without_quorum_challenges_with_withholding_slash() {
         // Attesting deadline passes -> crank archives the attempt as
         // Challenged (not TimedOut) with the small withholding slash.
         System::set_block_number(60);
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -2863,6 +3056,7 @@ fn attestation_deadline_without_quorum_challenges_with_withholding_slash() {
 fn attest_rejects_non_member_duplicate_and_wrong_hash() {
     new_test_ext().execute_with(|| {
         let task = setup_v2_task();
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -2894,6 +3088,7 @@ fn attest_rejects_non_member_duplicate_and_wrong_hash() {
 fn attest_vote_bound_to_proposal_is_invalid_after_rotation() {
     new_test_ext().execute_with(|| {
         let task = setup_v2_task();
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -2904,6 +3099,7 @@ fn attest_vote_bound_to_proposal_is_invalid_after_rotation() {
         // payload — but the RoundContext (attempt) changed, so the old
         // proposal hash no longer verifies.
         System::set_block_number(60);
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -2927,6 +3123,7 @@ fn attest_vote_bound_to_proposal_is_invalid_after_rotation() {
 fn attest_round_requires_attesting_phase() {
     new_test_ext().execute_with(|| {
         let task = setup_v2_task();
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -2942,6 +3139,7 @@ fn attest_round_requires_attesting_phase() {
 fn conflicting_proposal_challenge_slashes_and_evicts() {
     new_test_ext().execute_with(|| {
         let task = setup_v2_task();
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -2976,14 +3174,31 @@ fn conflicting_proposal_challenge_slashes_and_evicts() {
             crate::Error::<Test>::ChallengeInvalid,
         );
 
+        // A signature over the RAW alternative hash is no longer evidence:
+        // the digest must be bound to this attempt's RoundContext (spec 45),
+        // so everyday receipt signatures cannot be replayed as equivocation.
+        assert_noop!(
+            Aggregation::submit_round_challenge(
+                RuntimeOrigin::signed(ANYONE),
+                task,
+                crate::RoundChallengeEvidence::ConflictingProposal {
+                    alternative_proposal_hash: alternative,
+                    signature: mock_signature(leader, &alternative),
+                },
+            ),
+            crate::Error::<Test>::ChallengeInvalid,
+        );
+
         // Valid leader-signed conflicting proposal: 30% slash + eviction,
         // and the live Attesting attempt is archived as Challenged.
+        let ctx_hash = Aggregation::round_context(task, 0).unwrap().hash();
+        let evidence_digest = Aggregation::conflict_evidence_digest(&ctx_hash, &alternative);
         assert_ok!(Aggregation::submit_round_challenge(
             RuntimeOrigin::signed(ANYONE),
             task,
             crate::RoundChallengeEvidence::ConflictingProposal {
                 alternative_proposal_hash: alternative,
-                signature: mock_signature(leader, &alternative),
+                signature: mock_signature(leader, &evidence_digest),
             },
         ));
         assert_eq!(aggregator_bond(leader), 3_500);
@@ -3001,6 +3216,7 @@ fn conflicting_proposal_challenge_slashes_and_evicts() {
 fn conflicting_proposal_challenge_is_single_shot_per_attempt() {
     new_test_ext().execute_with(|| {
         let task = setup_v2_task();
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -3014,25 +3230,28 @@ fn conflicting_proposal_challenge_is_single_shot_per_attempt() {
         ));
 
         let alternative = [0xCDu8; 32];
+        let ctx_hash = Aggregation::round_context(task, 0).unwrap().hash();
+        let evidence_digest = Aggregation::conflict_evidence_digest(&ctx_hash, &alternative);
         assert_ok!(Aggregation::submit_round_challenge(
             RuntimeOrigin::signed(ANYONE),
             task,
             crate::RoundChallengeEvidence::ConflictingProposal {
                 alternative_proposal_hash: alternative,
-                signature: mock_signature(leader, &alternative),
+                signature: mock_signature(leader, &evidence_digest),
             },
         ));
         assert_eq!(aggregator_bond(leader), 3_500);
 
         // A second signed alternative cannot slash the same attempt again.
         let another = [0xEFu8; 32];
+        let another_digest = Aggregation::conflict_evidence_digest(&ctx_hash, &another);
         assert_noop!(
             Aggregation::submit_round_challenge(
                 RuntimeOrigin::signed(ANYONE),
                 task,
                 crate::RoundChallengeEvidence::ConflictingProposal {
                     alternative_proposal_hash: another,
-                    signature: mock_signature(leader, &another),
+                    signature: mock_signature(leader, &another_digest),
                 },
             ),
             crate::Error::<Test>::ChallengeAlreadyClaimed,
@@ -3045,6 +3264,7 @@ fn conflicting_proposal_challenge_is_single_shot_per_attempt() {
 fn omission_challenge_verifies_receipt_and_slashes() {
     new_test_ext().execute_with(|| {
         let task = setup_v2_task();
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -3171,6 +3391,7 @@ fn omission_v3_challenge_binds_root_chunk_version_and_round_context() {
                 masked_payload_hash: [0x33; 32],
             },
         );
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -3446,6 +3667,7 @@ fn omission_v3_rejects_missing_legacy_payload_root() {
                 masked_payload_hash: [0x33; 32],
             },
         );
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -3509,6 +3731,7 @@ fn omission_v3_finalized_round_uses_archived_task_epoch() {
                 masked_payload_hash: [0x33; 32],
             },
         );
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -3583,6 +3806,7 @@ fn omission_v3_rejects_ambiguous_commitment_bindings() {
                 },
             );
         }
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -3664,6 +3888,7 @@ fn assert_completion_omission_semantics(version: u32) {
                 masked_payload_hash,
             },
         );
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -3916,6 +4141,7 @@ fn future_protocol_cannot_inherit_protocol_6_completion_semantics() {
                 masked_payload_hash,
             },
         );
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -3980,6 +4206,7 @@ fn withholding_slash_accumulates_per_timeout() {
             None
         ));
 
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -3988,12 +4215,14 @@ fn withholding_slash_accumulates_per_timeout() {
 
         // Two consecutive timeouts: 2% of the REMAINING bond each time.
         System::set_block_number(20);
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
         ));
         assert_eq!(aggregator_bond(AGG_A), 4_900);
         System::set_block_number(40);
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -4139,6 +4368,15 @@ fn m4_digest_layouts_match_python_golden_vectors() {
         "fa1744e74ccf1a28734a24536ff1a1e5de6d8a7dabf31b073fecadbdf8577224",
     );
 
+    // --- conflicting-proposal evidence digest (spec 45) ------------------
+    // blake2_256(FLCHAIN-AGG-CONFLICT-V1 ‖ round_ctx_hash ‖ alt_hash).
+    // Python twin: `flchain_fl.receipts.conflict_evidence_digest`.
+    let alt_hash = [0xABu8; 32];
+    assert_eq!(
+        hex_string(&Aggregation::conflict_evidence_digest(&worker32, &alt_hash)),
+        "130a5ae4abc3fa70baeace53451cee0d8e4ff4e54cc381460a9023ccc6dfc6ac",
+    );
+
     // Tie the pallet helper itself to the same layout for the mock u64
     // account type; production AccountId32 supplies the 32-byte worker field
     // exercised by the cross-language golden above.
@@ -4223,6 +4461,7 @@ const VSET: [u8; 32] = [0x77u8; 32];
 fn round_loss_median_flows_into_outcome_and_epoch_delta() {
     new_test_ext().execute_with(|| {
         let task = setup_v2_task();
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -4288,6 +4527,7 @@ fn round_loss_median_flows_into_outcome_and_epoch_delta() {
 fn round_loss_rejects_non_committee_duplicate_and_vset_mismatch() {
     new_test_ext().execute_with(|| {
         let task = setup_v2_task();
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -4321,6 +4561,7 @@ fn round_loss_rejects_non_committee_duplicate_and_vset_mismatch() {
 fn round_loss_window_is_attesting_or_finalized_only() {
     new_test_ext().execute_with(|| {
         let task = setup_v2_task();
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -4348,14 +4589,38 @@ fn round_loss_window_is_attesting_or_finalized_only() {
             Some((250, VSET))
         );
 
-        // Settled: the value was consumed by settlement — window closed.
+        // spec 45: a permissionless Settle no longer closes the window — a
+        // late committee report within LossReportWindowBlocks still lands
+        // (and still folds into the outcome the rewards path reads).
         assert_ok!(Aggregation::settle_round(
             RuntimeOrigin::signed(ANYONE),
             task,
             1
         ));
+        assert_ok!(Aggregation::report_round_loss(
+            RuntimeOrigin::signed(102),
+            task,
+            1,
+            400,
+            VSET
+        ));
+        // The second committee report landed post-settle and is folded into
+        // the outcome (lower median of {250, 400} = 250).
+        assert_eq!(Aggregation::round_loss_reports((task, 0, 1)).len(), 2);
+        assert_eq!(
+            Aggregation::round_outcomes((task, 0, 1))
+                .unwrap()
+                .loss_report,
+            Some((250, VSET))
+        );
+
+        // Past the window the report is refused even though the outcome is
+        // still on chain.
+        let outcome = Aggregation::round_outcomes((task, 0, 1)).unwrap();
+        let window = <<Test as crate::Config>::LossReportWindowBlocks as Get<u32>>::get();
+        System::set_block_number(outcome.finalized_at.unwrap() + u64::from(window) + 1);
         assert_noop!(
-            Aggregation::report_round_loss(RuntimeOrigin::signed(102), task, 1, 400, VSET),
+            Aggregation::report_round_loss(RuntimeOrigin::signed(103), task, 1, 900, VSET),
             crate::Error::<Test>::LossReportWindowClosed
         );
     });
@@ -4365,6 +4630,7 @@ fn round_loss_window_is_attesting_or_finalized_only() {
 fn round_loss_reports_cleared_on_new_attempt() {
     new_test_ext().execute_with(|| {
         let task = setup_v2_task();
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -4383,6 +4649,7 @@ fn round_loss_reports_cleared_on_new_attempt() {
         // stale reports (they bound attempt 1's proposed checkpoint).
         let deadline = Aggregation::rounds(task, 0).unwrap().phase_deadline;
         System::set_block_number(deadline + 1);
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -4412,6 +4679,7 @@ fn round_loss_reports_cleared_on_new_attempt() {
 fn seed_with_block_hash(now: u64, hash_at: u64, hash: [u8; 32]) -> [u8; 32] {
     new_test_ext().execute_with(|| {
         let task = setup_v2_task();
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -4460,6 +4728,7 @@ fn round_seed_binds_the_round_context() {
     let seed_attempt_1 = seed_with_block_hash(20, 17, [0x33u8; 32]);
     let seed_attempt_2 = new_test_ext().execute_with(|| {
         let task = setup_v2_task();
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -4467,6 +4736,7 @@ fn round_seed_binds_the_round_context() {
         // Time the first attempt out (PhaseTimeoutBlocks = 10) to open
         // attempt 2 with a rotated leader.
         System::set_block_number(12);
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -4536,6 +4806,7 @@ fn run_shard_round_to_attesting(task_id: u64, shard: u16) {
 fn legacy_calls_alias_shard_zero() {
     new_test_ext().execute_with(|| {
         let task = setup_v2_task();
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -4575,11 +4846,13 @@ fn fast_shard_cannot_run_a_round_ahead_of_the_epoch_barrier() {
     new_test_ext().execute_with(|| {
         let task = setup_v2_task_with_shards(2);
         let epoch0 = TaskRegistry::tasks(task).expect("task").epoch;
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round_shard(
             RuntimeOrigin::signed(ANYONE),
             task,
             0
         ));
+        ensure_legacy_commitment(task, 1);
         assert_ok!(Aggregation::crank_round_shard(
             RuntimeOrigin::signed(ANYONE),
             task,
@@ -4623,6 +4896,7 @@ fn fast_shard_cannot_run_a_round_ahead_of_the_epoch_barrier() {
         // Shard 0 may now open round 2 — and finalizing it ALONE must not
         // advance the epoch again, because shard 1 is still expected.
         assert!(!Aggregation::epoch_barrier_pending(task, 0));
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round_shard(
             RuntimeOrigin::signed(ANYONE),
             task,
@@ -4645,11 +4919,13 @@ fn parallel_shard_rounds_advance_epoch_only_at_the_barrier() {
     new_test_ext().execute_with(|| {
         let task = setup_v2_task_with_shards(2);
         let epoch0 = TaskRegistry::tasks(task).expect("task").epoch;
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round_shard(
             RuntimeOrigin::signed(ANYONE),
             task,
             0
         ));
+        ensure_legacy_commitment(task, 1);
         assert_ok!(Aggregation::crank_round_shard(
             RuntimeOrigin::signed(ANYONE),
             task,
@@ -4722,11 +4998,13 @@ fn parallel_shard_rounds_advance_epoch_only_at_the_barrier() {
 fn shard_rounds_have_independent_state_and_seeds() {
     new_test_ext().execute_with(|| {
         let task = setup_v2_task_with_shards(2);
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round_shard(
             RuntimeOrigin::signed(ANYONE),
             task,
             0
         ));
+        ensure_legacy_commitment(task, 1);
         assert_ok!(Aggregation::crank_round_shard(
             RuntimeOrigin::signed(ANYONE),
             task,
@@ -4792,11 +5070,28 @@ fn shard_rounds_scope_participants_to_their_shard() {
                 masked_payload_hash: [0u8; 32],
             },
         );
+        // spec 45: shard 0 may only open because SOMEONE committed for it.
+        // Commit a DIFFERENT worker's V2.1 commitment so worker 1 (whose
+        // V2.1 commitment is for shard 1) stays a non-participant there —
+        // and so shard 0's cohort still requires the openings path.
+        register_v2_commitment(
+            task,
+            epoch,
+            crate::V2CommitmentInfo {
+                worker: 2,
+                shard_index: 0,
+                update_root: [8u8; 32],
+                vector_len: Some(4),
+                payload_root: None,
+                masked_payload_hash: [0u8; 32],
+            },
+        );
         assert_ok!(Aggregation::crank_round_shard(
             RuntimeOrigin::signed(ANYONE),
             task,
             0
         ));
+        ensure_legacy_commitment(task, 1);
         assert_ok!(Aggregation::crank_round_shard(
             RuntimeOrigin::signed(ANYONE),
             task,
@@ -4825,9 +5120,10 @@ fn shard_rounds_scope_participants_to_their_shard() {
             ),
             crate::Error::<Test>::NotRoundParticipant,
         );
-        // … and shard 0 has no expected openers at all.
+        // … and shard 0's only committed worker never opened. Dropping it
+        // leaves no participant (it holds no opening, so the drop is legal).
         assert_noop!(
-            Aggregation::close_openings_shard(RuntimeOrigin::signed(leader0), task, 0, vec![]),
+            Aggregation::close_openings_shard(RuntimeOrigin::signed(leader0), task, 0, vec![2]),
             crate::Error::<Test>::NoOpeningParticipants,
         );
 
@@ -4881,11 +5177,13 @@ fn epoch_loss_delta_sums_across_shard_rounds() {
     new_test_ext().execute_with(|| {
         let task = setup_v2_task_with_shards(2);
         let epoch0 = TaskRegistry::tasks(task).expect("task").epoch;
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round_shard(
             RuntimeOrigin::signed(ANYONE),
             task,
             0
         ));
+        ensure_legacy_commitment(task, 1);
         assert_ok!(Aggregation::crank_round_shard(
             RuntimeOrigin::signed(ANYONE),
             task,
@@ -4954,11 +5252,13 @@ fn prune_removes_only_its_shard_entry_from_epoch_index() {
     new_test_ext().execute_with(|| {
         let task = setup_v2_task_with_shards(2);
         let epoch0 = TaskRegistry::tasks(task).expect("task").epoch;
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round_shard(
             RuntimeOrigin::signed(ANYONE),
             task,
             0
         ));
+        ensure_legacy_commitment(task, 1);
         assert_ok!(Aggregation::crank_round_shard(
             RuntimeOrigin::signed(ANYONE),
             task,
@@ -4997,6 +5297,7 @@ fn prune_removes_only_its_shard_entry_from_epoch_index() {
         // round must be open so round 1 is no longer current — advance past
         // the round cadence first).
         System::set_block_number(System::block_number() + 100);
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round_shard(
             RuntimeOrigin::signed(ANYONE),
             task,
@@ -5022,6 +5323,7 @@ fn prune_removes_only_its_shard_entry_from_epoch_index() {
         // Pruning the last shard entry keeps the key (empty list) so the
         // rewards settlement gate stays true (Codex P1).
         System::set_block_number(System::block_number() + 100);
+        ensure_legacy_commitment(task, 1);
         assert_ok!(Aggregation::crank_round_shard(
             RuntimeOrigin::signed(ANYONE),
             task,
@@ -5300,6 +5602,7 @@ fn legacy_sketch_reporter_is_live_leader_of_legacy_worker_shard() {
             &LEGACY_WORKER,
             &AGG_B
         ));
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task

@@ -1662,7 +1662,9 @@ class AggregatorClient:
         secure_round_id = (
             int(threshold_state["context_id"])
             if threshold_state is not None
-            else _secure_agg_round_id(task_id, epoch)
+            else _secure_agg_round_id(
+                task_id, epoch, _secure_agg_cohort_shard(shard_index)
+            )
         )
         masked = DHMaskingProtocol.mask_vector(
             [int(value) for value in quantized_values],
@@ -1831,7 +1833,9 @@ class AggregatorClient:
                 round_id = (
                     int(threshold_state["context_id"])
                     if threshold_state is not None
-                    else _secure_agg_round_id(task_id, epoch)
+                    else _secure_agg_round_id(
+                        task_id, epoch, _secure_agg_cohort_shard(shard_index)
+                    )
                 )
                 masked_norm = weighted_norm
                 openings: dict[str, bytes] = {}
@@ -2015,8 +2019,15 @@ class AggregatorClient:
                     signer=bytes(getattr(response, "receipt_signer", b"") or b"").hex(),
                 )
             )
-        except Exception:  # noqa: BLE001 - receipts must never fail a submit
-            pass
+        except Exception as exc:  # noqa: BLE001 - receipts must never fail a submit
+            # …but a silently dropped receipt is an unverifiable reward path:
+            # surface it in the ops log so the gap is diagnosable.
+            print(
+                json.dumps(
+                    {"event": "receipt_persist_failed", "error": str(exc)[:200]}
+                ),
+                flush=True,
+            )
 
     def _persist_completion_receipt(
         self,
@@ -2247,8 +2258,16 @@ class AggregatorClient:
                         ).hex(),
                     )
                 )
-            except Exception:  # noqa: BLE001 - receipts must never fail a submit
-                pass
+            except Exception as exc:  # noqa: BLE001 - receipts must never fail a submit
+                print(
+                    json.dumps(
+                        {
+                            "event": "receipt_persist_failed",
+                            "error": str(exc)[:200],
+                        }
+                    ),
+                    flush=True,
+                )
 
     def submit_v2_vector(
         self,
@@ -2577,6 +2596,7 @@ class AggregatorClient:
         epoch: int,
         dropped_worker_ids: list[str],
         vector_length: int,
+        shard_index: int,
     ) -> dict[str, Any]:
         """Reveal the signed mask streams applied vs each dropped peer.
 
@@ -2588,7 +2608,9 @@ class AggregatorClient:
         peer_keys = self.share_key(worker_id, epoch)
         private_key, public_key = self._ensure_dh_keypair(epoch, worker_id)
         private_bytes = DHMaskingProtocol.raw_private_bytes(private_key)
-        round_id = _secure_agg_round_id(task_id, epoch)
+        round_id = _secure_agg_round_id(
+            task_id, epoch, _secure_agg_cohort_shard(shard_index)
+        )
         responses: dict[str, Any] = {}
         for dropped_id in dropped_worker_ids:
             peer_public_key = peer_keys.get(dropped_id)
@@ -4307,9 +4329,13 @@ class FLWorker:
             if self._audit_opening_published(reveal):
                 continue
             # P2b: attach the transcript opening for the steps the CHAIN
-            # selected. Without it the committee has nothing to re-execute
-            # and must abstain: unavailable material is INCONCLUSIVE, never a
-            # fabricated PASS or an infrastructure-induced worker FAIL.
+            # selected. When that opening cannot be built the caller must
+            # NOT fall back to a DP-only envelope for a PoTT-bound audit:
+            # the verifier scores a bound-but-transcript-less reveal as
+            # MALFORMED — a hard finding that votes FAIL and slashes —
+            # while an absent reveal stays INCONCLUSIVE with committee
+            # abstention. Withholding the whole reveal is the strictly
+            # dominated-safe outcome for an honest worker here.
             transcript = self._pott_audit_reveal(key[2], key[3])
             reveal = self.audit_reveals[key]
             material = self._audit_reveal_material(reveal)
@@ -4337,6 +4363,25 @@ class FLWorker:
                     # production and is not advertised as remotely anchored.
                     v5 = False
                 else:
+                    if transcript is None and self._audit_is_pott_bound(
+                        key, context=context
+                    ):
+                        # A PoTT-bound audit answered without its transcript
+                        # is malformed evidence, not an inconclusive one.
+                        # Nothing may commit a digest and nothing may be
+                        # published; the audit resolves INCONCLUSIVE.
+                        print(
+                            json.dumps(
+                                {
+                                    "event": "pott_audit_reveal_withheld",
+                                    "epoch": key[2],
+                                    "shard_index": key[3],
+                                    "reason": "transcript_unavailable_for_bound_audit",
+                                }
+                            ),
+                            flush=True,
+                        )
+                        continue
                     if self._publish_chain_anchored_audit_reveal(
                         store, key, material, context
                     ):
@@ -4353,6 +4398,22 @@ class FLWorker:
             # has the V5 chain/spool/raw-store interfaces above; retaining the
             # old path keeps dependency-light unit and development clients
             # usable without pretending their reveal is remotely anchored.
+            if transcript is None and self._audit_is_pott_bound(key):
+                # Same strictly-dominated outcome as the v5 branch: the
+                # commitment advertised a transcript, so a reveal without it
+                # is MALFORMED evidence rather than an abstention.
+                print(
+                    json.dumps(
+                        {
+                            "event": "pott_audit_reveal_withheld",
+                            "epoch": key[2],
+                            "shard_index": key[3],
+                            "reason": "transcript_unavailable_for_bound_audit",
+                        }
+                    ),
+                    flush=True,
+                )
+                continue
             self._prepare_audit_disclosure(key, transcript)
             # Preparing the disclosure journal replaces the in-memory mapping,
             # so build the public material from the refreshed entry.
@@ -4375,6 +4436,70 @@ class FLWorker:
             published += 1
         self._prune_finished_audit_reveals(snapshot)
         return published
+
+    def _audit_is_pott_bound(
+        self,
+        key: tuple[str, int, int, int],
+        *,
+        context: Any = None,
+    ) -> bool:
+        """Whether this selected audit is bound to a claimed PoTT transcript.
+
+        A live v5 ``context`` exists only for a commitment that carries
+        ``transcript_meta`` and derives non-empty ``selected_steps``. Without
+        one, the authoritative answer is the commitment the worker actually
+        submitted: ``get_commitment_transcript_meta`` on chain clients, or a
+        ``transcript_meta`` field inside the ``list_commitments`` record on
+        local/in-memory doubles.
+
+        The distinction matters because the outcomes are asymmetric: a bound
+        audit answered by a transcript-less envelope is scored MALFORMED (a
+        hard finding that votes FAIL and slashes), while an absent reveal is
+        an inconclusive outcome the committee abstains on. An honest worker
+        therefore withholds the whole reveal when the binding exists but the
+        opening cannot be built.
+        """
+        if context is not None and getattr(context, "selected_steps", None):
+            return True
+        meta_reader = getattr(self.chain_client, "get_commitment_transcript_meta", None)
+        if callable(meta_reader):
+            try:
+                if meta_reader(key[1], key[0], key[2], key[3]) is not None:
+                    return True
+            except Exception:  # noqa: BLE001 - fall through to the record scan
+                pass
+        lister = getattr(self.chain_client, "list_commitments", None)
+        if not callable(lister):
+            return False
+        try:
+            commitments = lister(key[1])
+        except Exception:  # noqa: BLE001 - unknown; keep the local semantics
+            return False
+        try:
+            identity = _account_identity_bytes(key[0])
+        except ValueError:
+            return False
+        for raw in commitments or []:
+            try:
+                record = dict(raw)
+            except (TypeError, ValueError):
+                continue
+            if (
+                int(record.get("epoch", -1)) != int(key[2])
+                or int(record.get("shard_index", -1)) != int(key[3])
+            ):
+                continue
+            account = record.get("worker", record.get("worker_id", ""))
+            if str(account) != key[0]:
+                try:
+                    if _account_identity_bytes(account) != identity:
+                        continue
+                except ValueError:
+                    continue
+            meta = record.get("transcript_meta", record.get("transcriptMeta"))
+            if meta:
+                return True
+        return False
 
     @staticmethod
     def _audit_disclosure_records(transcript: dict[str, Any] | None) -> int | None:
@@ -4519,9 +4644,10 @@ class FLWorker:
         same indices, and deriving them locally from moving entropy would
         produce an opening for steps nobody asked about.
 
-        Failures are reported, not raised: the DP reveal can still be
-        published, but a verifier that cannot re-execute every selected step
-        must abstain and leave the audit INCONCLUSIVE.
+        Failures are reported, not raised. The caller decides what ``None``
+        means: for a PoTT-bound audit it withholds the ENTIRE reveal — a
+        transcript-less envelope is scored MALFORMED and votes FAIL, whereas
+        an absent reveal stays INCONCLUSIVE with committee abstention.
         """
         session = getattr(self, "pott_session", None)
         if session is None:
@@ -4996,6 +5122,34 @@ class FLWorker:
 
     # -- PoTT (P2a of docs/FLPOW_SECURITY.md) ---------------------------
 
+    def _audited_steps_per_round(self) -> int | None:
+        """The chain's ``AuditedStepsPerRound`` constant, when readable.
+
+        ``None`` means unknown — the early disclosure-budget check then
+        defers to the authoritative gate inside ``build_audit_reveal``. A
+        known value lets ``begin_round`` refuse a round that could never
+        open an audit before any training budget is spent.
+        """
+        client = self.chain_client
+        value = getattr(client, "audited_steps_per_round", None)
+        if value is None:
+            constant = getattr(client, "_constant", None)
+            if callable(constant):
+                try:
+                    value = constant("FlPow", "AuditedStepsPerRound", default=0)
+                except Exception:  # noqa: BLE001 - unknown defers the check
+                    return None
+        if callable(value):
+            try:
+                value = value()
+            except Exception:  # noqa: BLE001
+                return None
+        try:
+            count = int(value)
+        except (TypeError, ValueError):
+            return None
+        return count if count > 0 else None
+
     def _pott_begin(self, trainer: LocalTrainer, epoch: int) -> Any:
         """Attach the transcript recorder + PRF loader, if PoTT is active.
 
@@ -5005,7 +5159,15 @@ class FLWorker:
         that will not accept unauditable work runs with `RequireTranscript`
         and rejects the submission, which is the correct place for that
         decision.
+
+        The one exception is `AuditDisclosureBudgetExceeded`: a round whose
+        audited steps x batch size can never open within the T1 bound is
+        statically undefendable, so it is REFUSED, not degraded — degrading
+        would still burn training compute and DP budget on a contribution
+        that cannot answer its audit.
         """
+        from .pott_session import AuditDisclosureBudgetExceeded
+
         session = getattr(self, "pott_session", None)
         if session is None:
             return None
@@ -5017,7 +5179,10 @@ class FLWorker:
                 beacon=beacon,
                 num_steps=int(self.config.worker.local_steps),
                 dp_sigma=float(self.config.privacy.dp_sigma),
+                audited_steps_per_round=self._audited_steps_per_round(),
             )
+        except AuditDisclosureBudgetExceeded:
+            raise
         except Exception as exc:  # noqa: BLE001
             print(
                 json.dumps(
@@ -5957,13 +6122,34 @@ def build_sketch_opening(
     )
 
 
-def _secure_agg_round_id(task_id: int, epoch: int) -> int:
+def _secure_agg_round_id(task_id: int, epoch: int, shard_index: int) -> int:
+    # spec 45: bind the shard. The legacy pad derives from (worker, peer,
+    # round_id) — without the shard a worker multi-assigned to two cohorts
+    # in one epoch re-derives an identical pairwise pad in each, and the
+    # aggregator can subtract the two masked vectors to learn plaintext
+    # deltas. Domain bumped to v2 because every worker in a cohort must
+    # derive the same pad.
     digest = hashlib.sha256(
-        b"flchain-secagg-round-v1"
+        b"flchain-secagg-round-v2"
         + int(task_id).to_bytes(8, "big")
         + int(epoch).to_bytes(8, "big")
+        + int(shard_index).to_bytes(8, "big")
     ).digest()
     return int.from_bytes(digest[:8], "big")
+
+
+def _secure_agg_cohort_shard(shard_index: int) -> int:
+    """The shard component of the mask round id: the COHORT's shard.
+
+    Pairwise pads cancel only when every member of a masking cohort derives
+    the same round_id. When masking groups are shard-partitioned
+    (``FLCHAIN_SHARD_RANGES=1``, mirroring the aggregator's
+    ``_shard_partitioned``) the cohort IS the worker's own shard. Otherwise
+    the whole epoch masks together and the component must be the canonical
+    0 — mixing each worker's own shard in there would mint cross-shard pads
+    that never cancel.
+    """
+    return int(shard_index) if _env_flag("FLCHAIN_SHARD_RANGES") else 0
 
 
 def _threshold_put_part(out: bytearray, value: bytes) -> None:
@@ -6511,6 +6697,7 @@ def _submit_v2_data_plane(
             epoch=epoch,
             dropped_worker_ids=dropped_worker_ids,
             vector_length=len(v2_update["quantized_values"]),
+            shard_index=shard_index,
         )
     # A peer may upload chunks then vanish before opening. After the
     # opening deadline the aggregator adds them to `dropped`, and
@@ -6542,6 +6729,7 @@ def _submit_v2_data_plane(
                     epoch=epoch,
                     dropped_worker_ids=sorted(extra),
                     vector_length=len(v2_update["quantized_values"]),
+                    shard_index=shard_index,
                 )
                 known_dropped |= extra
                 saw_new_dropouts = True
@@ -7928,6 +8116,17 @@ def main() -> int:
             round_watchdog.arm(epoch=epoch)
 
             if aggregator_client is not None and registered_epoch != epoch:
+                # spec-46: a declared chain_pubkey must be proven with an
+                # sr25519 signature over the canonical registration binding.
+                # Only declare the identity when this backend can sign for
+                # it — the substrate client exposes `sign_audit_reveal`;
+                # the in-memory backend has no key, and its expected
+                # proof_worker is the worker_id-bytes fallback either way.
+                registration_pubkey = (
+                    chain_client.proof_worker_bytes(config.worker.worker_id)
+                    if callable(getattr(chain_client, "sign_audit_reveal", None))
+                    else b""
+                )
                 try:
                     registration = aggregator_client.register_worker(
                         config.worker.worker_id,
@@ -7935,9 +8134,7 @@ def main() -> int:
                         # Bind the aggregator's expected proof_worker to the same
                         # identity the on-chain commitment uses (sr25519 pubkey for
                         # the substrate backend, ascii worker_id for in-memory).
-                        chain_pubkey=chain_client.proof_worker_bytes(
-                            config.worker.worker_id
-                        ),
+                        chain_pubkey=registration_pubkey,
                         # Declare the shard this daemon resolved (on-chain
                         # assignment or SHARD_INDEX override) — the
                         # aggregator's registration-order assignment can
