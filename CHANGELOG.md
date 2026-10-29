@@ -37,6 +37,18 @@ Version tags use the `vX.Y.Z` format.
 
 ### Protocol
 
+- Runtime spec 49 / FL protocol 10 (unchanged), ADR 0060: V2 shards with a
+  qualifying assigned cohort can bootstrap finalized preparation authority
+  before commitment. Opening freezes unopened assigned siblings into the epoch
+  barrier; closing commits still needs verified work. Empty attempts never mint
+  a checkpoint/reward or slash a leader, completion cannot bootstrap new work,
+  and empty-epoch rescue atomically archives live empty rounds. No storage,
+  SCALE, call or receipt-domain change. Upgrade runtime and clients together.
+- Worker/verifier fingerprint declarations use canonical H256 hex accepted by
+  the actual Substrate SCALE codec, with shared Rust/Python golden coverage.
+  This client-source change invalidates old calibration fingerprints; rerun
+  fleet calibration after the final source/image/profile freeze.
+
 - Runtime spec 48 / FL protocol 10 (unchanged): closes the `num_samples`
   reward-inflation channel (ADR 0059). The field is the reward-side
   contribution weight, yet admission bounded it only by

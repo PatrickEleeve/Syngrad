@@ -45,6 +45,27 @@ pub use vrf::{
 /// carries no VSS integer commitment, range/mod proof or norm scalar.
 pub const VSS_IN_COMMITMENT: bool = false;
 
+/// Atomic cleanup of pre-commit aggregation authority before an empty epoch skip.
+pub trait EmptyEpochCleanup {
+    fn cleanup(
+        task_id: flchain_task_registry::TaskId,
+        epoch: u32,
+    ) -> frame_support::dispatch::DispatchResult;
+    fn weight() -> frame_support::weights::Weight;
+}
+
+impl EmptyEpochCleanup for () {
+    fn cleanup(
+        _: flchain_task_registry::TaskId,
+        _: u32,
+    ) -> frame_support::dispatch::DispatchResult {
+        Ok(())
+    }
+    fn weight() -> frame_support::weights::Weight {
+        frame_support::weights::Weight::zero()
+    }
+}
+
 /// Callback for downstream pallets (rewards) whenever FL-PoW produces an
 /// on-chain verified fact. This replaces the old flow where an off-chain
 /// operator mirrored these facts into the rewards pallet via Root extrinsics:
@@ -285,9 +306,10 @@ pub mod pallet {
 
     use super::{
         AuditCommitteeProvider, AuditExecutionPolicyData, AuditRequestOf, AuditResultOf,
-        AuditSelectionOf, FlPowObserver, GradientCommitmentOf, MAX_WORKER_STD_QUANTIZED,
-        NO_BASELINE_STD_SENTINEL, VerificationContext, VerificationError, WorkerRecord,
-        audit_submission_context_hash, derive_delayed_audit_output, evaluate, verify_commitment,
+        AuditSelectionOf, EmptyEpochCleanup, FlPowObserver, GradientCommitmentOf,
+        MAX_WORKER_STD_QUANTIZED, NO_BASELINE_STD_SENTINEL, VerificationContext, VerificationError,
+        WorkerRecord, audit_submission_context_hash, derive_delayed_audit_output, evaluate,
+        verify_commitment,
     };
     use crate::weights::WeightInfo;
 
@@ -295,6 +317,7 @@ pub mod pallet {
     pub trait Config:
         frame_system::Config<RuntimeEvent: From<Event<Self>>> + flchain_task_registry::Config
     {
+        type EmptyEpochCleanup: EmptyEpochCleanup;
         #[pallet::constant]
         type MaxVerifiedCommitmentsPerTask: Get<u32>;
 
@@ -2053,9 +2076,8 @@ pub mod pallet {
         /// that call requires at least one verified commitment in the
         /// current epoch; this one requires EXACTLY ZERO. The skip can
         /// therefore never bypass the commit → aggregate → settle loop of
-        /// an epoch that produced work — for V2 tasks in particular no
-        /// round can be live in the current epoch, since `open_round`
-        /// requires a verified-commitment shard. It is also safe for V1:
+        /// an epoch that produced work. Empty V2 bootstrap rounds are
+        /// closed atomically by the runtime cleanup hook. It is also safe for V1:
         /// the same emptiness check inverts `advance_task_epoch`'s gate.
         ///
         /// The grace window is the anti-churn bound: without it a crank
@@ -2065,7 +2087,7 @@ pub mod pallet {
         #[pallet::call_index(20)]
         #[pallet::weight(<T as Config>::WeightInfo::skip_empty_task_epoch(
             T::MaxVerifiedCommitmentsPerTask::get()
-        ))]
+        ).saturating_add(T::EmptyEpochCleanup::weight()))]
         #[frame_support::transactional]
         pub fn skip_empty_task_epoch(
             origin: OriginFor<T>,
@@ -2108,6 +2130,7 @@ pub mod pallet {
                 Error::<T>::EpochGraceNotElapsed
             );
             let skipped_epoch = task.epoch;
+            T::EmptyEpochCleanup::cleanup(task_id, skipped_epoch)?;
             let epoch = flchain_task_registry::Pallet::<T>::advance_task_epoch_unchecked(task_id)?;
             Self::deposit_event(Event::EmptyTaskEpochSkipped {
                 task_id,

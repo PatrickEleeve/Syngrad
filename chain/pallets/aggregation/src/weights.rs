@@ -68,8 +68,8 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 
     fn close_commits() -> Weight {
         T::DbWeight::get()
-            .reads_writes(3, 1)
-            .saturating_add(Weight::from_parts(20_000_000, 0))
+            .reads_writes(5, 1)
+            .saturating_add(Weight::from_parts(20_000_000, 64 * 1024))
     }
 
     fn finalize_seed() -> Weight {

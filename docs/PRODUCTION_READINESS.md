@@ -550,17 +550,19 @@ active run. Separate workspaces alone do not isolate RPC/gRPC/P2P services;
 overlapping runs can mutate the wrong chain, so their results are invalid
 acceptance evidence.
 
-The current source also has a V2 bootstrap dependency cycle: the runtime refuses
-to open a shard round without verified commitments (`ShardWithoutCommitments`),
-while workers wait for a finalized live round before training, and threshold
-payload preparation requires that round's receipt authority before commitment
-submission. The in-memory backend permits the initial empty crank, so its green
-tests do not establish real-chain bootstrap liveness. Empty-epoch rescue does
-not break this cycle. Resolve the startup protocol separately, preserving the
-per-shard barrier and finalized receipt authority; do not remove those gates
-merely to pass a smoke. Runtime-fingerprint declaration also needs live SCALE
-coverage: its current list-of-integers representation is rejected by the H256
-codec used for worker/verifier declarations.
+Spec 49 (ADR 0060) repairs the V2 bootstrap dependency cycle found in the spec-48
+smoke: workers needed finalized round authority before commitment, but the
+runtime required a commitment to open. A qualifying assigned cohort can now
+bootstrap preparation authority; verified work is still required to close
+commits, and unopened assigned siblings are frozen into the epoch barrier.
+Empty-epoch rescue atomically closes old live rounds instead of relabelling
+their authority. Runtime-fingerprint declarations now use canonical H256 hex,
+with shared Rust/actual-Python-SCALE golden coverage. These implementation and
+unit/runtime results do not establish exact-revision process-smoke liveness.
+The in-memory backend does not implement scheduler/cohort or cryptographic
+admission, so its green tests cannot establish those runtime gates. Current
+real-chain smoke remains required, followed separately by fleet calibration
+under the new source fingerprint and multi-host acceptance.
 
 The standard operator also drives the spec-46 empty-epoch rescue (ADR 0057).
 It checks one finalized task-level snapshot before normal V1/V2 progression;

@@ -787,6 +787,17 @@ to authoritative verified commitments; a live request missing its Aggregation
 snapshot remains undrained, and absent terminal status withholds instead of
 assigning worker fault.
 
+Spec 49 (ADR 0060) allows finalized V2 preparation authority before commitment
+only for Assigned shards with a distinct qualifying cohort (or verified work).
+Normal opens freeze all qualifying assigned and committed siblings before any
+round can finalize. `close_commits` still requires verified work; an empty
+bootstrap cannot propose, checkpoint, settle rewards or establish a finalized
+epoch. An empty timeout does not slash the leader. Grace-gated empty-epoch
+rescue closes old live empty rounds atomically with advancing the task epoch;
+recorded progress, completion or verified work prevents that rescue. Failure
+rolls the entire transaction back. Workers still wait for a new finalized live
+round; old archived authority is never reinterpreted under the next epoch.
+
 The observer unions admitted shards into the existing epoch barrier and never
 deletes a carry-forward sibling. Only the snapshotted pending shards may
 open/retry during shutdown; carry alone grants no new round right. If those

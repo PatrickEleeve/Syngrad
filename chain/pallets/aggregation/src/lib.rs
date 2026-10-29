@@ -1307,12 +1307,8 @@ pub mod pallet {
         /// The task is closing and this opening would not drain an already
         /// verified contribution or retry its current live round.
         TaskCompletionPending,
-        /// The shard holds no verified V2 commitment for the task's current
-        /// epoch. Such a round can never produce a participant set
-        /// (`close_openings` rejects an empty one on every attempt), so
-        /// opening it only burns rotated leaders to a `Closed` outcome —
-        /// and its [`EpochActiveShards`] registration would hold the epoch
-        /// barrier open forever (spec 45).
+        /// No verified current-epoch contribution. Bootstrap opening may
+        /// substitute a complete assigned cohort, but closing commits may not.
         ShardWithoutCommitments,
     }
 
@@ -1334,7 +1330,7 @@ pub mod pallet {
         /// use [`Call::crank_round_shard`] (same for every task-scoped call
         /// below and its `*_shard` twin — spec 21).
         #[pallet::call_index(0)]
-        #[pallet::weight(<T as Config>::WeightInfo::crank_round(T::MaxOpeningsClear::get()))]
+        #[pallet::weight(<T as Config>::WeightInfo::crank_round(T::MaxOpeningsClear::get()).saturating_add(Pallet::<T>::bootstrap_weight()))]
         pub fn crank_round(origin: OriginFor<T>, task_id: TaskId) -> DispatchResult {
             Self::do_crank_round(origin, task_id, 0)
         }
@@ -1649,7 +1645,7 @@ pub mod pallet {
 
         /// [`Call::crank_round`] for an explicit shard.
         #[pallet::call_index(14)]
-        #[pallet::weight(<T as Config>::WeightInfo::crank_round(T::MaxOpeningsClear::get()))]
+        #[pallet::weight(<T as Config>::WeightInfo::crank_round(T::MaxOpeningsClear::get()).saturating_add(Pallet::<T>::bootstrap_weight()))]
         pub fn crank_round_shard(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1946,10 +1942,11 @@ pub mod pallet {
                 let attempt_had_openings = RoundOpenings::<T>::iter_prefix((task_id, shard_index))
                     .next()
                     .is_some();
-                let openings_required = flchain_task_registry::Pallet::<T>::tasks(task_id)
+                let infos = flchain_task_registry::Pallet::<T>::tasks(task_id)
                     .map(|task| Self::shard_commitments(task_id, task.epoch, shard_index))
-                    .is_some_and(|infos| infos.iter().any(|info| info.vector_len.is_some()));
-                if attempt_had_openings || !openings_required {
+                    .unwrap_or_default();
+                let openings_required = infos.iter().any(|info| info.vector_len.is_some());
+                if attempt_had_openings || (!infos.is_empty() && !openings_required) {
                     Self::slash_leader(
                         task_id,
                         shard_index,
@@ -1994,6 +1991,13 @@ pub mod pallet {
         ) -> DispatchResult {
             let (_, mut state) =
                 Self::ensure_leader_in_phase(origin, task_id, shard_index, RoundPhase::Open)?;
+            let task = flchain_task_registry::Pallet::<T>::tasks(task_id)
+                .ok_or(Error::<T>::TaskNotFound)?;
+            ensure!(
+                T::CommitmentSource::verified_v2_commitment_shards(task_id, task.epoch)
+                    .contains(&shard_index),
+                Error::<T>::ShardWithoutCommitments
+            );
             Self::advance_phase(&mut state, RoundPhase::CommitClosed);
             let (round_id, attempt) = (state.round_id, state.attempt);
             Rounds::<T>::insert(task_id, shard_index, state);
@@ -3950,6 +3954,7 @@ pub mod pallet {
         /// registers the shard as ACTIVE for the task's current training
         /// epoch — the epoch barrier waits for every registered shard to
         /// finalize (spec 21).
+        #[frame_support::transactional]
         fn open_round(
             task_id: TaskId,
             shard_index: ShardIndex,
@@ -3975,16 +3980,18 @@ pub mod pallet {
                 Error::<T>::UnknownShard
             );
             Self::ensure_completion_round_may_open(&task, task_id, shard_index, round_id, attempt)?;
-            // A shard with zero verified commitments for this epoch can
-            // never produce a participant set: `submit_openings` requires a
-            // verified commitment and `close_openings` rejects an empty
-            // set, so every attempt times out into `Closed`. Registering
-            // such a shard in `EpochActiveShards` permanently wedges the
-            // all-shards epoch barrier (spec 45) — the shard must only
-            // become expected once it actually has something to aggregate.
+            let committed = T::CommitmentSource::verified_v2_commitment_shards(task_id, task.epoch);
+            let assignments = flchain_task_registry::Pallet::<T>::assignments_for(task_id);
+            let closing =
+                flchain_task_registry::Pallet::<T>::task_completion_request(task_id).is_some();
+            // Bootstrap authorizes threshold preparation, never an empty result.
             ensure!(
-                T::CommitmentSource::verified_v2_commitment_shards(task_id, task.epoch)
-                    .contains(&shard_index),
+                committed.contains(&shard_index)
+                    || (!closing
+                        && flchain_task_registry::Pallet::<T>::assignments_have_required_cohort(
+                            &assignments,
+                            shard_index
+                        )),
                 Error::<T>::ShardWithoutCommitments
             );
             let leader = Self::round_leader(task_id, shard_index, round_id, attempt)
@@ -3998,6 +4005,21 @@ pub mod pallet {
             // because the request may have arrived after this round opened.
             Self::freeze_completion_drain_shards(task_id, task.epoch)?;
             EpochActiveShards::<T>::try_mutate(task_id, task.epoch, |active| -> DispatchResult {
+                ensure!(
+                    u32::from(task.model.num_shards) <= T::MaxTaskShards::get(),
+                    Error::<T>::TooManyActiveShards
+                );
+                if !closing {
+                    for shard in 0..task.model.num_shards {
+                        if !Self::round_is_terminal_for_epoch(task_id, shard, task.epoch)
+                            && (committed.contains(&shard)
+                                || flchain_task_registry::Pallet::<T>::assignments_have_required_cohort(&assignments, shard))
+                            && !active.contains(&shard)
+                        {
+                            active.try_push(shard).map_err(|_| Error::<T>::TooManyActiveShards)?;
+                        }
+                    }
+                }
                 if !active.contains(&shard_index) {
                     active
                         .try_push(shard_index)
@@ -4187,7 +4209,18 @@ pub mod pallet {
                                 .iter()
                                 .all(|shard| progress.iter().any(|(done, _)| done == shard))
                             {
-                                Self::complete_epoch_barrier(task_id, epoch, &active, &progress)?;
+                                if progress.is_empty()
+                                    && T::CommitmentSource::verified_v2_commitment_shards(
+                                        task_id, epoch,
+                                    )
+                                    .is_empty()
+                                {
+                                    EpochActiveShards::<T>::remove(task_id, epoch);
+                                } else {
+                                    Self::complete_epoch_barrier(
+                                        task_id, epoch, &active, &progress,
+                                    )?;
+                                }
                             } else {
                                 EpochActiveShards::<T>::insert(task_id, epoch, active);
                             }
@@ -4203,6 +4236,109 @@ pub mod pallet {
                 });
                 Ok(())
             }
+        }
+
+        /// Retire all pre-commit authority before the grace-gated empty skip.
+        /// Called transactionally after FL-PoW's authoritative emptiness checks.
+        #[frame_support::transactional]
+        pub fn close_empty_epoch(task_id: TaskId, epoch: u32) -> DispatchResult {
+            let task = flchain_task_registry::Pallet::<T>::tasks(task_id)
+                .ok_or(Error::<T>::TaskNotFound)?;
+            ensure!(task.epoch == epoch, Error::<T>::EpochBarrierPending);
+            if task.verification_profile != VerificationProfile::V2Sketch {
+                return Ok(());
+            }
+            ensure!(
+                u32::from(task.model.num_shards) <= T::MaxTaskShards::get(),
+                Error::<T>::TooManyActiveShards
+            );
+            ensure!(
+                T::CommitmentSource::verified_v2_commitment_shards(task_id, epoch).is_empty(),
+                Error::<T>::ShardWithoutCommitments
+            );
+            ensure!(
+                EpochShardProgress::<T>::get(task_id, epoch).is_empty()
+                    && !FinalizedEpochRounds::<T>::contains_key(task_id, epoch),
+                Error::<T>::EpochBarrierPending
+            );
+            ensure!(
+                flchain_task_registry::Pallet::<T>::task_completion_request(task_id).is_none(),
+                Error::<T>::TaskCompletionPending
+            );
+            let now = frame_system::Pallet::<T>::block_number();
+            for shard_index in 0..task.model.num_shards {
+                let Some(mut state) =
+                    Rounds::<T>::get(task_id, shard_index).filter(|state| state.phase.is_live())
+                else {
+                    continue;
+                };
+                AttemptHistory::<T>::try_mutate(
+                    (task_id, shard_index, state.round_id),
+                    |history| {
+                        history
+                            .try_push(AttemptRecordOf::<T> {
+                                attempt: state.attempt,
+                                leader: state.leader.clone(),
+                                reached_phase: state.phase,
+                                final_phase: RoundPhase::Closed,
+                                opened_at: state.opened_at,
+                                closed_at: now,
+                            })
+                            .map_err(|_| Error::<T>::TooManyAttempts)
+                    },
+                )?;
+                RoundOutcomes::<T>::insert(
+                    (task_id, shard_index, state.round_id),
+                    RoundOutcomeOf::<T> {
+                        round_id: state.round_id,
+                        shard_index,
+                        attempt: state.attempt,
+                        leader: state.leader.clone(),
+                        phase: RoundPhase::Closed,
+                        proposal: None,
+                        finalized_at: None,
+                        settled_at: None,
+                        ended_at: now,
+                        task_epoch: Some(epoch),
+                        loss_report: None,
+                    },
+                );
+                state.phase = RoundPhase::Closed;
+                state.ended_at = Some(now);
+                Self::deposit_event(Event::RoundClosed {
+                    task_id,
+                    shard_index,
+                    round_id: state.round_id,
+                    attempts: state.attempt,
+                });
+                Rounds::<T>::insert(task_id, shard_index, state);
+            }
+            EpochActiveShards::<T>::remove(task_id, epoch);
+            EpochShardProgress::<T>::remove(task_id, epoch);
+            Ok(())
+        }
+
+        pub fn close_empty_epoch_weight() -> Weight {
+            let n = u64::from(T::MaxTaskShards::get());
+            T::DbWeight::get()
+                .reads_writes(5 + 2 * n, 2 + 3 * n)
+                .saturating_add(Weight::from_parts(
+                    30_000_000 + n * 2_000_000,
+                    16 * 1024 + n * 4096,
+                ))
+        }
+
+        /// Bounds assignment de-duplication and the per-shard terminal scan.
+        /// Conservative until target-hardware benchmarking (B1).
+        pub fn bootstrap_weight() -> Weight {
+            let n = u64::from(T::MaxTaskShards::get());
+            let a = u64::from(T::MaxAssignmentsPerTask::get());
+            T::DbWeight::get()
+                .reads(1 + 2 * n)
+                .saturating_add(Weight::from_parts(
+                    50_000 * (a * a + n * a) + n * 1_000_000,
+                    a * 128 + n * 4096,
+                ))
         }
 
         /// Snapshot every shard with a verified contribution in a closing

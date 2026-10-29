@@ -3,8 +3,30 @@
 Baseline snapshot for the production-testnet program (M0). **Every PR that
 changes an interface listed here must update this file in the same commit.**
 
-The current interface boundary is runtime `spec_version` 48 and
-`FL_PROTOCOL_VERSION` 10. Spec 48 caps the worker-reported
+The current interface boundary is runtime `spec_version` 49 and
+`FL_PROTOCOL_VERSION` 10. Spec 49 (ADR 0060) breaks the V2 round/commitment
+bootstrap cycle without bypassing the epoch barrier or finalized receipt
+authority. An Assigned shard may open with verified work or a distinct assigned
+cohort satisfying `MinWorkersPerShard`; ordinary opens freeze every qualifying
+assigned/committed shard before any can finalize. No verified contribution means
+no `close_commits`, proposal, checkpoint or reward. Empty bootstrap timeouts do
+not slash a leader, and completion cannot bootstrap new work. The existing
+grace-gated empty-epoch skip atomically closes live empty rounds and removes old
+barrier state; archived old-round authority never becomes next-epoch authority.
+Cleanup failure or epoch overflow rolls back the entire skip.
+
+No storage/SCALE layout, call index, receipt/signature/proof domain or protobuf
+change; `transaction_version` (2) and FL protocol are unchanged. No migration or
+reset is needed for this change itself. Existing deployment reset/drain rules
+still apply. Runtime and Python clients must upgrade together: the supported
+client window is exactly spec 49. Worker/verifier fingerprint declarations now
+encode `H256` as canonical `0x` hex, checked against a shared Rust/Python SCALE
+golden vector. Editing `chain_client.py` changes the locked runtime-source
+fingerprint: regenerate fleet calibration after source/image/profile freeze.
+The in-memory backend models declared shard membership, not scheduler/cohort,
+bond or cryptographic admission; its tests cannot replace runtime or live smoke.
+
+Spec 48 caps the worker-reported
 `num_samples` at admission (ADR 0059): the field is the reward-side
 contribution weight, yet it was bounded only by `MaxSamplesPerRound` and
 the dataset commitment's `n_records` — nothing tied it to actual training
@@ -27,7 +49,7 @@ event or wire-format change, so `transaction_version` (2) and
 `FL_PROTOCOL_VERSION` are unchanged and every existing error index is
 stable.
 
-Operator-only follow-up under the same spec-48 / protocol-10 boundary:
+Operator-only follow-up originally introduced under spec 48 / protocol 10:
 `scripts/auditor_settle_loop.py` now drives the existing FlPow call 20
 `skip_empty_task_epoch` once per task before normal V1/V2 progression. A single
 finalized snapshot preflights the on-chain gates; unknown state fails closed.

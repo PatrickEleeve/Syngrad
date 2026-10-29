@@ -64,9 +64,9 @@ def _commit(
     )
 
 
-def _setup(tmp_path):
+def _setup(tmp_path, *, num_shards=1):
     client = _CtxChain()
-    client.create_task(0, "aa" * 32)
+    client.create_task(0, "aa" * 32, num_shards=num_shards)
     client.bond_aggregator()
     anchor = _Anchor()
     store = LocalDirObjectStore(tmp_path)
@@ -133,9 +133,10 @@ def test_leader_closes_the_full_round_without_the_experiment_driver(tmp_path):
     transcript_bytes = store.get(
         f"da/task-0/round-{round_id}/attempt-{attempt}/transcript.json"
     )
-    assert proposal["transcript_root"] == hashlib.blake2b(
-        transcript_bytes, digest_size=32
-    ).digest()
+    assert (
+        proposal["transcript_root"]
+        == hashlib.blake2b(transcript_bytes, digest_size=32).digest()
+    )
     transcript_obj = _json.loads(transcript_bytes)
     assert transcript_obj["binding"] == "flchain-transcript-root-v1"
     assert transcript_obj["aggregator_transcript_hash"] == ("07" * 32)
@@ -143,9 +144,7 @@ def test_leader_closes_the_full_round_without_the_experiment_driver(tmp_path):
 
     # First round: the published checkpoint's round_delta IS the accumulated.
     checkpoint = RoundCheckpoint.from_json(
-        store.get(
-            f"da/task-0/round-{round_id}/attempt-{attempt}/checkpoint.json"
-        )
+        store.get(f"da/task-0/round-{round_id}/attempt-{attempt}/checkpoint.json")
     )
     assert checkpoint.accumulated_delta == [0.5, -0.25]
     assert checkpoint.round_delta == [0.5, -0.25]
@@ -399,7 +398,7 @@ def test_leader_and_verifier_close_a_round_on_a_nonzero_shard(tmp_path):
     # and checkpoint the shard verifier fetches and loss-evaluates.
     from flchain_fl.chain_client import ShardScopedChain
 
-    client, anchor, store, _leader = _setup(tmp_path)
+    client, anchor, store, _leader = _setup(tmp_path, num_shards=2)
     # The anchor advertises a shard-partitioned data plane with a 2-wide
     # slice: shard 1's window in the 4-long global vector is (2, 2).
     anchor.accumulated_delta = [0.5, -0.25, 0.75, 0.125]

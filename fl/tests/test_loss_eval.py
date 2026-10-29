@@ -201,9 +201,7 @@ def _lora_spec(base: str, *, seed: int = 7, num_samples: int = 32, **params):
 
 
 def test_lora_hash_pins_the_effective_adapter_config(tiny_base):
-    explicit = CheckpointLossEvaluator(
-        _lora_spec(tiny_base, lora_r=4, lora_alpha=8)
-    )
+    explicit = CheckpointLossEvaluator(_lora_spec(tiny_base, lora_r=4, lora_alpha=8))
     defaulted = CheckpointLossEvaluator(_lora_spec(tiny_base))
     # Defaults are merged into the hashed identity: explicit == defaulted.
     assert explicit.spec.hash() == defaulted.spec.hash()
@@ -281,6 +279,7 @@ def test_end_to_end_verifier_reports_real_loss(tmp_path):
     client.create_task(0, "aa" * 32)
     client.bond_aggregator()
     client.crank_round(0)
+    client.submit_commitment(0, {"epoch": client.get_task_epoch(0), "worker_id": "w1"})
     client.close_commits(0)
     client.finalize_seed(0)
     client.submit_openings(0, [{"value": 3}, {"value": -2}], worker_id="w1")
@@ -334,7 +333,10 @@ def test_end_to_end_verifier_reports_real_loss(tmp_path):
     )
 
     verifier = RoundVerifier(
-        client, 0, da_fetcher=DAFetcher(base_dir=str(tmp_path)), loss_evaluator=evaluator
+        client,
+        0,
+        da_fetcher=DAFetcher(base_dir=str(tmp_path)),
+        loss_evaluator=evaluator,
     )
     verdict = verifier.run_once()
     assert verdict.approve is True

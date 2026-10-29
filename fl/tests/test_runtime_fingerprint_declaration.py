@@ -7,6 +7,7 @@ declared it, so both daemons must declare at startup or refuse to start.
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -15,6 +16,7 @@ import pytest
 from flchain_fl.chain_client import (
     MAX_RUNTIME_FINGERPRINTS,
     InMemoryChainClient,
+    SubstrateRPCClient,
     normalize_runtime_fingerprints,
 )
 from flchain_fl.worker import (
@@ -30,6 +32,39 @@ sys.path.insert(0, str(ROOT))
 from scripts import verifier_loop  # noqa: E402
 
 TASK = 4
+
+
+@pytest.mark.parametrize(
+    "method", ["set_worker_runtime_fingerprints", "set_verifier_runtime_fingerprints"]
+)
+def test_runtime_fingerprint_declaration_uses_real_h256_scale_encoding(method):
+    from scalecodec.base import RuntimeConfigurationObject
+    from scalecodec.type_registry import load_type_registry_preset
+
+    golden = json.loads(
+        (ROOT / "fl/tests/vectors/runtime_fingerprints.json").read_text()
+    )
+    runtime = RuntimeConfigurationObject()
+    runtime.update_type_registry(load_type_registry_preset("core"))
+    calls = []
+
+    class Substrate:
+        def compose_call(self, **call):
+            assert call["call_module"] == "TaskRegistry"
+            assert call["call_function"] == method
+            encoded = runtime.create_scale_object("Vec<H256>").encode(
+                call["call_params"]["fingerprints"]
+            )
+            assert str(encoded) == "0x" + golden["scale_hex"]
+            calls.append(call)
+            return encoded
+
+    client = object.__new__(SubstrateRPCClient)
+    client._substrate = Substrate()
+    client._signer = object()
+    client._submit_call = lambda call, **kwargs: call
+    getattr(client, method)([bytes.fromhex(raw) for raw in golden["fingerprints"]])
+    assert len(calls) == 1
 
 
 def _trainer():
@@ -112,7 +147,9 @@ def _declare_verifier(chain, scales=(16,)):
 
 def test_unpooled_verifier_declares_nothing():
     chain = InMemoryChainClient()
-    assert _declare_verifier(chain)["event"] == "runtime_fingerprints_not_pooled_verifier"
+    assert (
+        _declare_verifier(chain)["event"] == "runtime_fingerprints_not_pooled_verifier"
+    )
     assert not chain.__dict__.get("verifier_runtime_fingerprints")
 
 

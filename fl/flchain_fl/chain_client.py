@@ -200,6 +200,7 @@ class TaskRecord:
     model_hash: str
     submissions: list[dict[str, Any]] = field(default_factory=list)
     epoch: int = 1
+    num_shards: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -304,9 +305,7 @@ class AuditRevealContext:
             )
         if not isinstance(self.audit_policy, AuditExecutionPolicy):
             raise TypeError("audit_policy must be an AuditExecutionPolicy")
-        object.__setattr__(
-            self, "protocol_version", _AUDIT_REVEAL_FL_PROTOCOL_VERSION
-        )
+        object.__setattr__(self, "protocol_version", _AUDIT_REVEAL_FL_PROTOCOL_VERSION)
         object.__setattr__(self, "task_id", int(self.task_id))
         object.__setattr__(self, "epoch", int(self.epoch))
         object.__setattr__(self, "shard_index", int(self.shard_index))
@@ -470,10 +469,18 @@ class InMemoryChainClient:
         *,
         task_profile: str = "HorizontalAdapterFL",
         params_id: bytes | str | None = None,
+        num_shards: int = 1,
         **_: Any,
     ) -> None:
+        if (
+            isinstance(num_shards, bool)
+            or not isinstance(num_shards, int)
+            or num_shards < 1
+        ):
+            raise ValueError("num_shards must be a positive integer")
         self.tasks.setdefault(
-            task_id, TaskRecord(task_id=task_id, model_hash=model_hash)
+            task_id,
+            TaskRecord(task_id=task_id, model_hash=model_hash, num_shards=num_shards),
         )
         self.task_params_ids.setdefault(
             int(task_id),
@@ -943,6 +950,25 @@ class InMemoryChainClient:
             for record in self.list_commitments(task_id)
         ):
             raise ValueError(f"task {task_id} epoch {current} is not empty")
+        barrier_key = (int(task_id), current)
+        if (
+            self.epoch_shard_progress.get(barrier_key)
+            or barrier_key in self.finalized_epoch_rounds
+        ):
+            raise ValueError("epoch barrier has recorded progress")
+        for shard_index in range(task.num_shards):
+            state = self.rounds.get((int(task_id), shard_index))
+            if state is None or state["phase"] not in _LIVE_ROUND_PHASES:
+                continue
+            state["phase"] = "Closed"
+            self.round_outcomes[(int(task_id), shard_index, int(state["round_id"]))] = {
+                **state,
+                "shard_index": shard_index,
+                "task_epoch": current,
+            }
+        self.epoch_active_shards.pop(barrier_key, None)
+        self.epoch_shard_progress.pop(barrier_key, None)
+        self._epoch_shard_rounds.pop(barrier_key, None)
         task.epoch += 1
         return "skipped"
 
@@ -1010,6 +1036,8 @@ class InMemoryChainClient:
         key = (int(task_id), int(shard_index))
         state = self.rounds.get(key)
         task = self._require_task(task_id)
+        if not 0 <= int(shard_index) < task.num_shards:
+            raise ValueError("unknown shard")
         if state is None:
             round_id = 1
         elif state["phase"] in _LIVE_ROUND_PHASES:
@@ -1023,11 +1051,23 @@ class InMemoryChainClient:
                 )
             round_id = int(state["round_id"]) + 1
         self.attestation_votes.pop(key, None)
-        # Register this shard as ACTIVE for the current task epoch — the
-        # epoch barrier waits for every active shard to finalize.
-        self.epoch_active_shards.setdefault((int(task_id), task.epoch), set()).add(
-            int(shard_index)
-        )
+        # This backend has no scheduler/bond/proof admission. Declared model
+        # shards model assigned membership; runtime tests must establish cohort
+        # eligibility. Freeze unopened siblings too, as the real barrier does.
+        active = self.epoch_active_shards.setdefault((int(task_id), task.epoch), set())
+        for shard in range(task.num_shards):
+            sibling = self.rounds.get((int(task_id), shard))
+            outcome = (
+                self.round_outcomes.get((int(task_id), shard, int(sibling["round_id"])))
+                if sibling
+                else None
+            )
+            if (
+                outcome is None
+                or outcome.get("task_epoch") != task.epoch
+                or shard == int(shard_index)
+            ):
+                active.add(shard)
         self.rounds[key] = {
             "round_id": round_id,
             "attempt": 1,
@@ -1040,6 +1080,13 @@ class InMemoryChainClient:
 
     def close_commits(self, task_id: int, *, shard_index: int = 0) -> str:
         state = self._round_in_phase(task_id, "Open", shard_index=shard_index)
+        epoch = self._require_task(task_id).epoch
+        if not any(
+            int(record.get("epoch", -1)) == epoch
+            and int(record.get("shard_index", 0)) == int(shard_index)
+            for record in self.list_commitments(task_id)
+        ):
+            raise ValueError("ShardWithoutCommitments")
         state["phase"] = "CommitClosed"
         return "commits_closed"
 
@@ -1854,11 +1901,14 @@ class SubstrateRPCClient:
     #: Spec 48 caps ``num_samples`` at ``num_leaves * MaxBatchSizePerStep``
     #: (256) whenever the commitment carries the PoTT binding (ADR 0059) —
     #: admission semantics change only, no storage/SCALE/call change.
-    MIN_SUPPORTED_SPEC_VERSION = 48
+    #: Spec 49 bootstraps finalized V2 preparation from an assigned cohort
+    #: and atomically retires empty rounds on epoch rescue (ADR 0060).
+    #: Runtime and clients must upgrade together; FL protocol remains 10.
+    MIN_SUPPORTED_SPEC_VERSION = 49
     #: Newer runtimes may change DP-policy bounds or commitment semantics.
     #: Refuse unknown versions until this client has been reviewed against
     #: their capability manifest.
-    MAX_SUPPORTED_SPEC_VERSION = 48
+    MAX_SUPPORTED_SPEC_VERSION = 49
 
     def _check_runtime_capability(self) -> None:
         mode = normalize_deployment_mode(os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local"))
@@ -2281,7 +2331,8 @@ class SubstrateRPCClient:
             call_function="set_worker_runtime_fingerprints",
             call_params={
                 "fingerprints": [
-                    list(raw) for raw in normalize_runtime_fingerprints(fingerprints)
+                    "0x" + raw.hex()
+                    for raw in normalize_runtime_fingerprints(fingerprints)
                 ],
             },
         )
@@ -2299,7 +2350,8 @@ class SubstrateRPCClient:
             call_function="set_verifier_runtime_fingerprints",
             call_params={
                 "fingerprints": [
-                    list(raw) for raw in normalize_runtime_fingerprints(fingerprints)
+                    "0x" + raw.hex()
+                    for raw in normalize_runtime_fingerprints(fingerprints)
                 ],
             },
         )
@@ -3779,7 +3831,9 @@ class SubstrateRPCClient:
         if context is None:
             return None
         commitment = _find_audit_reveal_commitment(
-            self.list_commitments(int(task_id), block_hash=context.finalized_block_hash),
+            self.list_commitments(
+                int(task_id), block_hash=context.finalized_block_hash
+            ),
             worker=worker,
             worker_account=context.worker_account,
             epoch=int(epoch),
