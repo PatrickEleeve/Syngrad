@@ -1585,7 +1585,10 @@ pub mod pallet {
             WorkerRuntimeFingerprints::<T>::remove(&who);
 
             let delay = UnbondingDelay::<T>::get();
-            if delay.is_zero() {
+            // A zero delay releases instantly only when nothing can still
+            // slash the bond; otherwise park it for `claim_unbonded_worker`.
+            let liable = <T::WorkerUnbondGuard as super::WorkerUnbondGuard<T::AccountId>>::has_outstanding_liability(&who);
+            if delay.is_zero() && !liable {
                 let reserved = <T::Currency as frame_support::traits::NamedReservableCurrency<
                     T::AccountId,
                 >>::reserved_balance_named(&WORKER_RESERVE_ID, &who);

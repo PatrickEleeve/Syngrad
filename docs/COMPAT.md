@@ -28,7 +28,9 @@ Spec 49 also closes worker unbond-before-slash for audits that outlive
 `UnbondingDelay`: task-registry call 11 `claim_unbonded_worker` consults a
 new runtime `WorkerUnbondGuard` and fails with the appended error
 `WorkerLiabilityOutstanding` while `FlPow::OpenAuditWorkByWorker` or
-`Rewards::UnsettledEpochsByWorker` is non-zero. These are two new
+`Rewards::UnsettledEpochsByWorker` is non-zero; with a zero `UnbondingDelay`
+(dev chains), `deregister_worker` parks a liable worker's bond as a pending
+unbond instead of releasing it instantly. These are two new
 per-worker counter maps (no existing storage/SCALE layout or call index
 changes; existing error indices are stable). Upgrading a live spec-48 chain
 must first drain open audits and unsettled reward epochs, or reset the

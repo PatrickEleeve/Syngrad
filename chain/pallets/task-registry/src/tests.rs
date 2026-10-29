@@ -3061,3 +3061,32 @@ fn worker_unbond_claim_waits_for_outstanding_liability() {
         assert_eq!(named_worker_reserve(1), 0);
     });
 }
+
+#[test]
+fn zero_delay_deregister_parks_bond_while_liability_outstanding() {
+    new_test_ext().execute_with(|| {
+        frame_system::Pallet::<Test>::set_block_number(10);
+        crate::UnbondingDelay::<Test>::put(0u64);
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            80,
+            5_000,
+            9_000,
+            2
+        ));
+        let bond = named_worker_reserve(1);
+        WORKER_LIABILITY.with(|value| value.set(true));
+        assert_ok!(TaskRegistry::deregister_worker(RuntimeOrigin::signed(1)));
+        assert_eq!(named_worker_reserve(1), bond);
+        assert_eq!(crate::PendingWorkerUnbonds::<Test>::get(1), Some(10));
+        assert_noop!(
+            TaskRegistry::claim_unbonded_worker(RuntimeOrigin::signed(1)),
+            crate::Error::<Test>::WorkerLiabilityOutstanding
+        );
+        WORKER_LIABILITY.with(|value| value.set(false));
+        assert_ok!(TaskRegistry::claim_unbonded_worker(RuntimeOrigin::signed(
+            1
+        )));
+        assert_eq!(named_worker_reserve(1), 0);
+    });
+}
