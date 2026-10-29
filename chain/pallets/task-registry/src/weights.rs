@@ -142,8 +142,9 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
     }
 
     fn claim_unbonded_worker() -> Weight {
+        // +2 reads: the cross-pallet worker-liability guard.
         T::DbWeight::get()
-            .reads_writes(2, 2)
+            .reads_writes(4, 2)
             .saturating_add(Weight::from_parts(BASE_REF_TIME, 0))
     }
 

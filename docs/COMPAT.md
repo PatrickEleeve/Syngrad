@@ -15,14 +15,26 @@ grace-gated empty-epoch skip atomically closes live empty rounds and removes old
 barrier state; archived old-round authority never becomes next-epoch authority.
 Cleanup failure or epoch overflow rolls back the entire skip.
 
-No storage/SCALE layout, call index, receipt/signature/proof domain or protobuf
-change; `transaction_version` (2) and FL protocol are unchanged. No migration or
-reset is needed for this change itself. Existing deployment reset/drain rules
+No existing storage/SCALE layout, call index, receipt/signature/proof domain or
+protobuf change; `transaction_version` (2) and FL protocol are unchanged. The
+bootstrap change itself needs no migration or reset (see the unbond guard
+note below for its drain requirement). Existing deployment reset/drain rules
 still apply. Runtime and Python clients must upgrade together: the supported
 client window is exactly spec 49. Worker/verifier fingerprint declarations now
 encode `H256` as canonical `0x` hex, checked against a shared Rust/Python SCALE
 golden vector. Editing `chain_client.py` changes the locked runtime-source
 fingerprint: regenerate fleet calibration after source/image/profile freeze.
+Spec 49 also closes worker unbond-before-slash for audits that outlive
+`UnbondingDelay`: task-registry call 11 `claim_unbonded_worker` consults a
+new runtime `WorkerUnbondGuard` and fails with the appended error
+`WorkerLiabilityOutstanding` while `FlPow::OpenAuditWorkByWorker` or
+`Rewards::UnsettledEpochsByWorker` is non-zero. These are two new
+per-worker counter maps (no existing storage/SCALE layout or call index
+changes; existing error indices are stable). Upgrading a live spec-48 chain
+must first drain open audits and unsettled reward epochs, or reset the
+testnet, because pre-upgrade work is not counted. `complete_epoch_barrier`
+now propagates a failed task-epoch advance instead of ignoring it.
+
 The in-memory backend models declared shard membership, not scheduler/cohort,
 bond or cryptographic admission; its tests cannot replace runtime or live smoke.
 

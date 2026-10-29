@@ -57,7 +57,15 @@ Re-registration/re-bonding cancels a pending unbond without
 double-reserving. Dev chains keep delay 0 (instant, pre-spec-20
 behaviour); the production genesis patch sets 201,600 blocks (~7 days)
 and `scripts/check_prod_spec.py` rejects production specs without a
-positive delay. The delay must stay ≥ the audit-resolution horizon.
+positive delay. Because an audit has no hard resolution deadline (a
+short verifier pool leaves it pending and escrowed), spec 49 also gates
+`claim_unbonded_worker` on the runtime `WorkerUnbondGuard`: the claim
+fails with `WorkerLiabilityOutstanding` while the worker has any delayed
+selection or scheduled/provisional/challenged audit
+(`FlPow::OpenAuditWorkByWorker`) or any unsettled epoch contribution
+(`Rewards::UnsettledEpochsByWorker`). The bond can therefore no longer
+leave before an audit-failure or sketch slash is applied, regardless of
+how long resolution takes.
 
 ### A3. Multi-party RSA parameter generation
 **Status: no longer required (spec 44, ADR 0055).** The RSA group only served

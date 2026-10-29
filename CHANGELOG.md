@@ -27,6 +27,16 @@ Version tags use the `vX.Y.Z` format.
 
 ### Security
 
+- Spec 49: a worker can no longer release its bond while an audit or reward
+  settlement that may slash it is outstanding. `claim_unbonded_worker` fails
+  with `WorkerLiabilityOutstanding` until `FlPow::OpenAuditWorkByWorker` and
+  `Rewards::UnsettledEpochsByWorker` are zero; previously an audit left
+  pending past `UnbondingDelay` (e.g. by a short verifier pool) let the
+  worker unbond and escape the later audit-failure slash. Upgrading a live
+  spec-48 chain requires draining open audits/settlements or a reset.
+- Aggregation `complete_epoch_barrier` propagates a failed task-epoch advance
+  instead of discarding it.
+
 - Aggregator `Register` now requires a 32-byte `chain_pubkey` to carry an
   sr25519 `registration_signature` over the worker_id, epoch, key and declared
   shard, and keeps a worker_id bound to its chain identity across retained

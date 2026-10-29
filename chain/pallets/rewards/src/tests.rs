@@ -55,6 +55,7 @@ impl pallet_task_registry::Config for Test {
     type EpochProvider = ConstU32<0>;
     type TaskEpochObserver = ();
     type TaskCompletionGuard = ();
+    type WorkerUnbondGuard = TestWorkerUnbondGuard;
     type TaskRuntimeFingerprint = ();
     type TaskCompletionObserver = ();
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
@@ -182,6 +183,14 @@ impl crate::AuditFinalityProvider<u64> for TestAuditFinality {
     fn has_unresolved(epoch: u32, worker: &u64) -> bool {
         AUDIT_FINALITY_QUERIES.with(|count| count.set(count.get().saturating_add(1)));
         FlPow::has_unresolved_audit_work(epoch, worker)
+    }
+}
+
+/// Mirrors the runtime worker-unbond guard over real FL-PoW and rewards state.
+pub struct TestWorkerUnbondGuard;
+impl flchain_task_registry::WorkerUnbondGuard<u64> for TestWorkerUnbondGuard {
+    fn has_outstanding_liability(worker: &u64) -> bool {
+        FlPow::has_open_audit_work(worker) || Rewards::has_unsettled_contributions(worker)
     }
 }
 
@@ -3078,4 +3087,82 @@ fn neutral_alignment_reproduces_the_pre_s5_weighting() {
         crate::quality_factor_bps(&doubled, MAX_LOSS_DELTA),
         with_alignment
     );
+}
+
+#[test]
+fn worker_bond_stays_slashable_until_contribution_and_audit_resolve() {
+    use flchain_task_registry::WORKER_RESERVE_ID;
+    use frame_support::traits::NamedReservableCurrency;
+    new_test_ext().execute_with(|| {
+        System::set_block_number(10);
+        flchain_task_registry::UnbondingDelay::<Test>::put(10u64);
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(7),
+            48,
+            2_500,
+            9_500,
+            3
+        ));
+        let task = create_funded_task(1_000);
+        note_commitment(task, 1, 7, 0, 256, 90, false);
+        assert!(Rewards::has_unsettled_contributions(&7));
+        // State left by FL-PoW's delayed-selection queue (covered in fl-pow).
+        flchain_fl_pow::PendingSelectionsByEpochWorker::<Test>::insert(1, 7, 1);
+        flchain_fl_pow::OpenAuditWorkByWorker::<Test>::insert(7, 1);
+        assert!(FlPow::has_open_audit_work(&7));
+
+        assert_ok!(TaskRegistry::deregister_worker(RuntimeOrigin::signed(7)));
+        System::set_block_number(System::block_number() + 11);
+        assert_noop!(
+            TaskRegistry::claim_unbonded_worker(RuntimeOrigin::signed(7)),
+            flchain_task_registry::Error::<Test>::WorkerLiabilityOutstanding
+        );
+        assert!(Balances::reserved_balance_named(&WORKER_RESERVE_ID, &7) > 0);
+
+        // Settlement waits for the open audit, so neither gate is bypassed.
+        let _ = Rewards::settle_epoch_rewards_batch(RuntimeOrigin::signed(99), 1, 8);
+        assert!(Rewards::has_unsettled_contributions(&7));
+        assert_noop!(
+            TaskRegistry::claim_unbonded_worker(RuntimeOrigin::signed(7)),
+            flchain_task_registry::Error::<Test>::WorkerLiabilityOutstanding
+        );
+    });
+}
+
+#[test]
+fn worker_unbond_claim_succeeds_after_settlement() {
+    use flchain_task_registry::WORKER_RESERVE_ID;
+    use frame_support::traits::NamedReservableCurrency;
+    new_test_ext().execute_with(|| {
+        System::set_block_number(10);
+        flchain_task_registry::UnbondingDelay::<Test>::put(10u64);
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(7),
+            48,
+            2_500,
+            9_500,
+            3
+        ));
+        let task = create_funded_task(1_000);
+        for (worker, shard) in [(7, 0), (8, 1), (9, 2)] {
+            note_commitment(task, 1, worker, shard, 256, 90, false);
+        }
+        assert_ok!(TaskRegistry::deregister_worker(RuntimeOrigin::signed(7)));
+        System::set_block_number(System::block_number() + 11);
+        assert_noop!(
+            TaskRegistry::claim_unbonded_worker(RuntimeOrigin::signed(7)),
+            flchain_task_registry::Error::<Test>::WorkerLiabilityOutstanding
+        );
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::signed(99),
+            1,
+            8,
+        ));
+        assert!(!Rewards::has_unsettled_contributions(&7));
+        assert_eq!(Rewards::unsettled_epochs_by_worker(8), 0);
+        assert_ok!(TaskRegistry::claim_unbonded_worker(RuntimeOrigin::signed(
+            7
+        )));
+        assert_eq!(Balances::reserved_balance_named(&WORKER_RESERVE_ID, &7), 0);
+    });
 }

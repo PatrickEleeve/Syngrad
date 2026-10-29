@@ -265,7 +265,9 @@ struck-through because the RESIDUALS under each are the part that still
 5. ~~Worker unbond-before-slash~~ — closed at A2 (spec 20):
    `UnbondingDelay` keeps the named reserve slashable after the worker
    leaves service, and production genesis must set it positive
-   (`check_prod_spec.py`).
+   (`check_prod_spec.py`). Spec 49 closes the remaining gap where an audit
+   or settlement outlived the delay: `claim_unbonded_worker` also requires
+   no open audit work and no unsettled epoch contribution for the worker.
 6. ~~Demo RSA params on dev chains reaching production specs~~ — closed at M7
    (spec 16): ceremony-transcript binding enforced by
    `validate_public_params_payload` when `AllowDemoParams=false`, plus the

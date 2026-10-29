@@ -510,6 +510,15 @@ impl pallet_task_registry::TaskCompletionGuard for RuntimeTaskCompletionGuard {
     }
 }
 
+/// A worker bond stays reserved while any audit or reward settlement that
+/// can still slash it is outstanding, regardless of `UnbondingDelay`.
+pub struct RuntimeWorkerUnbondGuard;
+impl pallet_task_registry::WorkerUnbondGuard<AccountId> for RuntimeWorkerUnbondGuard {
+    fn has_outstanding_liability(worker: &AccountId) -> bool {
+        FlPow::has_open_audit_work(worker) || Rewards::has_unsettled_contributions(worker)
+    }
+}
+
 /// Transactional lifecycle bridge for the bounded aggregation drain. The
 /// request hook freezes all pre-request shard work before the completion
 /// request becomes externally visible; the completion hook reclaims the
@@ -542,6 +551,7 @@ impl pallet_task_registry::Config for Runtime {
     type EpochProvider = DposEpochProvider;
     type TaskEpochObserver = FlPow;
     type TaskCompletionGuard = RuntimeTaskCompletionGuard;
+    type WorkerUnbondGuard = RuntimeWorkerUnbondGuard;
     type TaskRuntimeFingerprint = FlPow;
     type TaskCompletionObserver = RuntimeTaskCompletionObserver;
     type InitialWorkerReliabilityBps = ConstU16<5_000>;

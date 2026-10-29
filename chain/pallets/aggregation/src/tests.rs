@@ -62,6 +62,7 @@ impl pallet_task_registry::Config for Test {
     type EpochProvider = ConstU32<0>;
     type TaskEpochObserver = ();
     type TaskCompletionGuard = ();
+    type WorkerUnbondGuard = ();
     type TaskRuntimeFingerprint = ();
     type TaskCompletionObserver = MockTaskCompletionObserver;
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
@@ -5901,5 +5902,48 @@ fn legacy_sketch_reporter_is_live_leader_of_legacy_worker_shard() {
             &LEGACY_WORKER,
             &leader
         ));
+    });
+}
+
+#[test]
+fn failed_epoch_advance_rolls_back_barrier_completion() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        let epoch = TaskRegistry::tasks(task).expect("task").epoch;
+        ensure_legacy_commitment(task, 0);
+        assert_ok!(Aggregation::crank_round(
+            RuntimeOrigin::signed(ANYONE),
+            task
+        ));
+        let leader = current_leader(task);
+        assert_ok!(Aggregation::close_commits(
+            RuntimeOrigin::signed(leader),
+            task
+        ));
+        assert_ok!(Aggregation::finalize_seed(
+            RuntimeOrigin::signed(leader),
+            task
+        ));
+        assert_ok!(Aggregation::propose_aggregate(
+            RuntimeOrigin::signed(leader),
+            task,
+            [1u8; 32],
+            [2u8; 32],
+            [3u8; 32],
+            b"bafy-checkpoint".to_vec(),
+            [4u8; 32],
+        ));
+        // Force `advance_task_epoch_unchecked` to fail at the barrier.
+        pallet_task_registry::Tasks::<Test>::mutate(task, |maybe| {
+            maybe.as_mut().expect("task").status = pallet_task_registry::TaskStatus::Pending;
+        });
+        assert!(Aggregation::finalize_unattested(RuntimeOrigin::signed(ANYONE), task).is_err());
+        assert!(Aggregation::finalized_epoch_rounds(task, epoch).is_none());
+        assert!(Aggregation::canonical_checkpoint(task, 0).is_none());
+        assert_eq!(
+            Aggregation::rounds(task, 0).expect("state").phase,
+            RoundPhase::Attesting
+        );
+        assert_eq!(TaskRegistry::tasks(task).expect("task").epoch, epoch);
     });
 }

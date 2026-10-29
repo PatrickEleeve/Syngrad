@@ -740,6 +740,10 @@ best-effort and remains a residual.
   `unbond_verifier` now ALWAYS parks the bond in
   `PendingVerifierUnbonds` and keeps `VerifierBonds` until the claim,
   regardless of the configured delay.
+* **A long-pending audit formerly let a worker escape its slash by unbonding.**
+  Spec 49 gates `claim_unbonded_worker` on `WorkerUnbondGuard`: the bond stays
+  reserved while `OpenAuditWorkByWorker` or `UnsettledEpochsByWorker` is
+  non-zero, so audit resolution may exceed `UnbondingDelay` safely.
 * **A fresh production chain would otherwise have a 0% audit rate.** The
   implemented one-way latch consults the active-DPoS fallback only until seven
   eligible bonded verifiers remain after excluding the audited worker, then

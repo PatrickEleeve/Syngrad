@@ -697,6 +697,15 @@ pub mod pallet {
     pub type UnresolvedAuditsByEpochWorker<T: Config> =
         StorageDoubleMap<_, Blake2_128Concat, u32, Blake2_128Concat, T::AccountId, u32, ValueQuery>;
 
+    /// Per-worker total of [`PendingSelectionsByEpochWorker`] plus
+    /// [`UnresolvedAuditsByEpochWorker`] across all epochs. Task-registry's
+    /// worker-unbond guard reads it so a bond cannot be released while any
+    /// audit that may still slash it is open.
+    #[pallet::storage]
+    #[pallet::getter(fn open_audit_work_by_worker)]
+    pub type OpenAuditWorkByWorker<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, u32, ValueQuery>;
+
     /// Committee votes on a pending audit, keyed by
     /// (task, worker, epoch, shard). Each entry is (voter, passed, score_bps).
     #[pallet::storage]
@@ -3237,6 +3246,7 @@ pub mod pallet {
                 let remaining = maybe_count.unwrap_or_default().saturating_sub(1);
                 *maybe_count = (remaining > 0).then_some(remaining);
             });
+            Self::release_open_audit_work(worker);
             Ok(())
         }
 
@@ -3447,6 +3457,7 @@ pub mod pallet {
             PendingSelectionsByEpochWorker::<T>::mutate(epoch, &worker, |count| {
                 *count = count.saturating_add(1);
             });
+            Self::note_open_audit_work(&worker);
             Ok(())
         }
 
@@ -3467,6 +3478,26 @@ pub mod pallet {
                 let remaining = count.saturating_sub(1);
                 *maybe_count = (remaining > 0).then_some(remaining);
             });
+            Self::release_open_audit_work(worker);
+        }
+
+        fn note_open_audit_work(worker: &T::AccountId) {
+            OpenAuditWorkByWorker::<T>::mutate(worker, |count| {
+                *count = count.saturating_add(1);
+            });
+        }
+
+        fn release_open_audit_work(worker: &T::AccountId) {
+            OpenAuditWorkByWorker::<T>::mutate_exists(worker, |maybe_count| {
+                let remaining = maybe_count.unwrap_or_default().saturating_sub(1);
+                *maybe_count = (remaining > 0).then_some(remaining);
+            });
+        }
+
+        /// O(1) worker-unbond gate: any delayed selection or scheduled /
+        /// provisional / challenged audit in any epoch.
+        pub fn has_open_audit_work(worker: &T::AccountId) -> bool {
+            OpenAuditWorkByWorker::<T>::get(worker) > 0
         }
 
         /// O(1) reward-settlement gate. Both an unresolved delayed draw and a
@@ -3931,6 +3962,7 @@ pub mod pallet {
                 UnresolvedAuditsByEpochWorker::<T>::mutate(epoch, worker, |count| {
                     *count = count.saturating_add(1);
                 });
+                Self::note_open_audit_work(worker);
                 // Snapshot only after the bounded queue accepted the audit.
                 // A full queue must not leave an orphan policy snapshot that
                 // makes an unscheduled audit look live to sidecars.

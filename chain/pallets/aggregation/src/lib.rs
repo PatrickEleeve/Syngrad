@@ -3910,7 +3910,7 @@ pub mod pallet {
             }
             EpochActiveShards::<T>::remove(task_id, epoch);
             EpochShardProgress::<T>::remove(task_id, epoch);
-            let _ = flchain_task_registry::Pallet::<T>::advance_task_epoch_unchecked(task_id);
+            flchain_task_registry::Pallet::<T>::advance_task_epoch_unchecked(task_id)?;
             // Seed the next epoch only once the advance is known — re-read
             // rather than assuming epoch + 1.
             if let Some(next) = flchain_task_registry::Pallet::<T>::tasks(task_id)

@@ -75,6 +75,7 @@ impl flchain_task_registry::Config for Test {
     type EpochProvider = ConstU32<0>;
     type TaskEpochObserver = ();
     type TaskCompletionGuard = ();
+    type WorkerUnbondGuard = ();
     type TaskRuntimeFingerprint = FlPow;
     type TaskCompletionObserver = ();
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
@@ -473,6 +474,8 @@ fn delayed_selection_counter_is_released_exactly_at_resolution() {
         assert_eq!(FlPow::pending_selections_by_task(0), 2);
         assert!(crate::PendingSelectionsByTask::<Test>::contains_key(0));
         assert!(FlPow::has_unresolved_audit_work(9, &77));
+        assert!(FlPow::has_open_audit_work(&77));
+        assert!(FlPow::has_open_audit_work(&78));
         assert!(FlPow::has_unresolved_task_work(0));
         assert!(!FlPow::has_unresolved_task_work(1));
 
@@ -3149,6 +3152,7 @@ fn a_short_quorum_closes_inconclusive_and_slashes_non_revealers() {
         assert!(FlPow::audit_reveal_digest(key).is_none());
         assert_eq!(FlPow::unresolved_audits_by_epoch_worker(1, 8), 0);
         assert!(!FlPow::has_unresolved_audit_work(1, &8));
+        assert!(!FlPow::has_open_audit_work(&8));
         assert!(FlPow::audit_results(0).is_empty());
         assert!(!System::events().iter().any(|record| matches!(
             record.event,

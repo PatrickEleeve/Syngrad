@@ -68,6 +68,11 @@ commitments, finalized-authority pacing, and real SCALE declaration encoding.
 Process smoke must run against this exact runtime; unit/in-memory successes
 do not establish real-chain or fleet acceptance.
 
+Spec 49 also carries an unrelated slashing fix found in review: worker bond
+release (`claim_unbonded_worker`) is gated on the runtime `WorkerUnbondGuard`
+(no open FL-PoW audit work, no unsettled reward epoch), because audit
+resolution has no hard deadline and could otherwise outlive `UnbondingDelay`.
+
 ## Rejected alternatives
 
 - Removing worker finality gating or inventing a receipt authority: breaks

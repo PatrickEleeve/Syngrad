@@ -664,6 +664,14 @@ pub mod pallet {
         OptionQuery,
     >;
 
+    /// Number of epochs with a live [`EpochContributions`] entry per worker.
+    /// Settlement may still slash the worker bond for these, so
+    /// task-registry's worker-unbond guard keeps the bond reserved.
+    #[pallet::storage]
+    #[pallet::getter(fn unsettled_epochs_by_worker)]
+    pub type UnsettledEpochsByWorker<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, u32, ValueQuery>;
+
     /// Last contribution key inspected by bounded reward settlement for an
     /// epoch.
     ///
@@ -1803,6 +1811,11 @@ pub mod pallet {
                     *maybe_score = Some(score);
                 });
             }
+            if !EpochContributions::<T>::contains_key(epoch, &worker) {
+                UnsettledEpochsByWorker::<T>::mutate(&worker, |count| {
+                    *count = count.saturating_add(1);
+                });
+            }
             EpochContributions::<T>::mutate(epoch, &worker, |maybe_score| {
                 let mut score = maybe_score.take().unwrap_or(ContributionScore {
                     account: worker.clone(),
@@ -1860,6 +1873,11 @@ pub mod pallet {
             tasks
         }
 
+        /// O(1) worker-unbond gate: an epoch contribution awaiting settlement.
+        pub fn has_unsettled_contributions(worker: &T::AccountId) -> bool {
+            UnsettledEpochsByWorker::<T>::get(worker) > 0
+        }
+
         pub(crate) fn remove_epoch_worker_state(epoch: u32, account: &T::AccountId) {
             for task_id in Self::indexed_epoch_worker_tasks(epoch, account) {
                 EpochAuditFailures::<T>::remove((task_id, epoch, account.clone()));
@@ -1876,7 +1894,12 @@ pub mod pallet {
             EpochWorkerTasksOverflow::<T>::remove(epoch, account);
             EpochAuditFailedTasks::<T>::remove(epoch, account);
             EpochAuditFailedTasksOverflow::<T>::remove(epoch, account);
-            EpochContributions::<T>::remove(epoch, account);
+            if EpochContributions::<T>::take(epoch, account).is_some() {
+                UnsettledEpochsByWorker::<T>::mutate_exists(account, |maybe_count| {
+                    let remaining = maybe_count.unwrap_or_default().saturating_sub(1);
+                    *maybe_count = (remaining > 0).then_some(remaining);
+                });
+            }
             EpochWorkerCommitments::<T>::remove(epoch, account);
             // Idempotency markers survive so late audit verdicts cannot stack
             // slashes for an already-settled `(task, epoch, worker)`.
