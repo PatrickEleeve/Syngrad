@@ -537,8 +537,18 @@ payload-root-bound protocol-6 completion receipt whose sr25519 signature
 verifies; the `smoke-logs-*` artifacts are retained until 2027-01-04.
 Re-record this evidence when the runtime spec or FL protocol changes.
 
-**Remaining:** re-record the full matrix against the current runtime/FL
-protocol before release, then complete B2. The recorded green matrix is one CI
+**Recorded (2026-10-29 UTC):** the runtime-spec-49 / FL-protocol-10 matrix is
+green on functional commit
+[`bc4a901`](https://github.com/PatrickEleeve/FLChain/commit/bc4a90187628598ff91373546517f87e5f79393c).
+[Run 40795747831](https://github.com/PatrickEleeve/FLChain/actions/runs/40795747831)
+passed default, streaming, two-shard/six-worker shard-ranges, and in-memory
+e2e. The real-chain variants finalized every shard, advanced the task to epoch
+2, recorded loss reports, and verified each worker's signed protocol-6
+completion receipt. This repairs the spec-48 startup failure without bypassing
+the shard barrier or worker finality gates.
+
+**Remaining:** re-record the matrix for a changed release candidate, then
+complete B2. The recorded green matrix is one CI
 host: it closes functional regression coverage only for its revision, not
 fleet or operator-independence evidence. CI infrastructure failures and
 incomplete runs establish neither PASS nor a source-code regression.
@@ -557,12 +567,13 @@ bootstrap preparation authority; verified work is still required to close
 commits, and unopened assigned siblings are frozen into the epoch barrier.
 Empty-epoch rescue atomically closes old live rounds instead of relabelling
 their authority. Runtime-fingerprint declarations now use canonical H256 hex,
-with shared Rust/actual-Python-SCALE golden coverage. These implementation and
-unit/runtime results do not establish exact-revision process-smoke liveness.
+with shared Rust/actual-Python-SCALE golden coverage. Unit/runtime tests cover
+negative admission, empty attempts and atomic rollback; the separate process
+evidence above establishes live bootstrap only for its recorded revision.
 The in-memory backend does not implement scheduler/cohort or cryptographic
-admission, so its green tests cannot establish those runtime gates. Current
-real-chain smoke remains required, followed separately by fleet calibration
-under the new source fingerprint and multi-host acceptance.
+admission, so its green tests cannot establish those runtime gates. Fleet
+calibration under the new source fingerprint and multi-host acceptance remain
+separate requirements.
 
 The standard operator also drives the spec-46 empty-epoch rescue (ADR 0057).
 It checks one finalized task-level snapshot before normal V1/V2 progression;

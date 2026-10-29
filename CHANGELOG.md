@@ -21,8 +21,9 @@ Version tags use the `vX.Y.Z` format.
   including the RequireTranscript first-epoch case. It preflights all gates at
   one finalized block, runs once per task rather than per shard, and bounds
   retries with `OPERATOR_EMPTY_EPOCH_RETRY_BLOCKS` (default 20). Unknown state
-  does not authorize a skip; runtime gates remain authoritative. No runtime or
-  FL protocol bump, reset, or calibration fingerprint change is needed.
+  does not authorize a skip; runtime gates remain authoritative. This operator-loop
+  change alone needs no runtime/protocol bump or calibration fingerprint change;
+  the spec-49 bootstrap/client changes below have their own upgrade boundary.
 
 ### Security
 
