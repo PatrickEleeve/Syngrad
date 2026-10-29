@@ -16,7 +16,10 @@ next round after the cadence interval), plus the `finalize_unattested` dev
 bridge and `settle_round` bookkeeping. Per-shard rounds (phase 5): the
 V2 driver runs once per shard in ``OPERATOR_SHARDS`` (comma separated,
 default the legacy shard 0). V1 tasks keep the legacy fl-pow
-`advance_task_epoch` crank.
+`advance_task_epoch` crank. Before either profile's normal driver, a task-level
+crank rescues entirely empty epochs after the on-chain grace period (spec 46).
+``OPERATOR_EMPTY_EPOCH_RETRY_BLOCKS`` (default 20) bounds retries, including
+ambiguous submissions; all eligibility reads use one finalized snapshot.
 
 Set ``OPERATOR_UNATTESTED_FINALIZE=0`` whenever verifier sidecars run —
 the dev bridge would otherwise race the attestation committee and finalize
@@ -84,6 +87,7 @@ AUDIT_COMMITTEE_RETRY_BLOCKS = int(os.getenv("AUDIT_COMMITTEE_RETRY_BLOCKS", "50
 SETTLE_BATCHES_PER_TICK = int(os.getenv("OPERATOR_SETTLE_BATCHES_PER_TICK", "2"))
 MATURE_BATCHES_PER_TICK = int(os.getenv("OPERATOR_MATURE_BATCHES_PER_TICK", "2"))
 MATURE_ITEMS_PER_BATCH = int(os.getenv("OPERATOR_MATURE_ITEMS_PER_BATCH", "32"))
+EMPTY_EPOCH_RETRY_BLOCKS = int(os.getenv("OPERATOR_EMPTY_EPOCH_RETRY_BLOCKS", "20"))
 AUDIT_CLEANUP_STATE = os.getenv(
     "OPERATOR_AUDIT_CLEANUP_STATE",
     "/var/lib/flchain-ops/audit-reveal-cleanup.json"
@@ -809,6 +813,100 @@ def discover_settlement_frontier(
     return cursor
 
 
+class EmptyEpochCrank:
+    """Preflight the signed empty-epoch rescue once per task, not per shard."""
+
+    def __init__(self, chain, *, task_id: int, retry_blocks: int) -> None:
+        if retry_blocks < 1:
+            raise ValueError("OPERATOR_EMPTY_EPOCH_RETRY_BLOCKS must be >= 1")
+        self.chain = chain
+        self.task_id = task_id
+        self.retry_blocks = retry_blocks
+        self._last_attempt: tuple[int, int, int] | None = None
+
+    @staticmethod
+    def _uint(value, field: str) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ConnectionError(f"empty-epoch snapshot has invalid {field}")
+        return value
+
+    def run_once(self) -> bool:
+        head = self.chain._get_finalized_head_hash()
+
+        def query(pallet, storage, params=None):
+            return self.chain._query_value(pallet, storage, params, block_hash=head)
+
+        task = query("TaskRegistry", "Tasks", [self.task_id])
+        if task is None:
+            return False
+        if not isinstance(task, dict):
+            raise ConnectionError("empty-epoch snapshot has an invalid task")
+        status = task.get("status")
+        if status != "Assigned" and status != {"Assigned": None}:
+            return False
+        epoch = self._uint(task.get("epoch"), "epoch")
+        started = query("TaskRegistry", "TaskEpochStartedAt", [self.task_id])
+        if started is None:
+            return False
+        started = self._uint(started, "epoch start")
+        block = self._uint(query("System", "Number"), "block number")
+        grace = self._uint(
+            self.chain._constant(
+                "FlPow",
+                "EmptyEpochGraceBlocks",
+                default=0,
+                required=True,
+                block_hash=head,
+            ),
+            "grace period",
+        )
+        if grace < 1 or started > block:
+            raise ConnectionError("empty-epoch snapshot has an invalid grace window")
+        if block < started + grace:
+            return False
+        if self._last_attempt is not None:
+            last_epoch, last_start, last_block = self._last_attempt
+            if (epoch, started) == (last_epoch, last_start):
+                if block < last_block + self.retry_blocks:
+                    return False
+        if query("TaskRegistry", "TaskCompletionRequests", [self.task_id]) is not None:
+            return False
+        commitments = query("FlPow", "VerifiedCommitments", [self.task_id])
+        if not isinstance(commitments, list):
+            raise ConnectionError("empty-epoch snapshot has invalid commitments")
+        for record in commitments:
+            if not isinstance(record, dict):
+                raise ConnectionError("empty-epoch snapshot has an invalid commitment")
+            if self._uint(record.get("epoch"), "commitment epoch") == epoch:
+                return False
+
+        # Record before submission: an RPC timeout is not proof of non-inclusion.
+        self._last_attempt = epoch, started, block
+        try:
+            self.chain.skip_empty_task_epoch(self.task_id)
+        except Exception as exc:
+            # A competing worker/operator or a completion request may have
+            # changed best-head state since the finalized preflight.
+            if any(
+                marker in str(exc)
+                for marker in (
+                    "EpochNotEmpty",
+                    "EpochGraceNotElapsed",
+                    "EpochStartUnknown",
+                    "TaskCompletionPending",
+                    "TaskNotAssigned",
+                    "TaskNotFound",
+                )
+            ):
+                return False
+            raise
+        print(
+            f"empty-epoch rescue: task={self.task_id} snapshot_epoch={epoch}",
+            flush=True,
+        )
+        return True
+
+
 class RewardMaturityCrank:
     """Bounded, state-aware driver for the permissionless maturity call.
 
@@ -896,6 +994,8 @@ def main() -> None:
         raise RuntimeError("OPERATOR_MATURE_BATCHES_PER_TICK must be >= 1")
     if MATURE_ITEMS_PER_BATCH < 1:
         raise RuntimeError("OPERATOR_MATURE_ITEMS_PER_BATCH must be >= 1")
+    if EMPTY_EPOCH_RETRY_BLOCKS < 1:
+        raise RuntimeError("OPERATOR_EMPTY_EPOCH_RETRY_BLOCKS must be >= 1")
     validate_audit_transport_config(
         deployment_mode=DEPLOYMENT_MODE,
         reveal_directory=REVEAL_DIRECTORY,
@@ -912,6 +1012,9 @@ def main() -> None:
         chain,
         max_batches=MATURE_BATCHES_PER_TICK,
         max_items=MATURE_ITEMS_PER_BATCH,
+    )
+    empty_epoch_crank = EmptyEpochCrank(
+        chain, task_id=TASK_ID, retry_blocks=EMPTY_EPOCH_RETRY_BLOCKS
     )
     if RESOLVE_AUDITS and REVEAL_BACKEND == "s3":
         raise RuntimeError(
@@ -978,6 +1081,11 @@ def main() -> None:
                 except Exception as exc:  # noqa: BLE001 - retention window
                     if "RetentionNotElapsed" not in str(exc):
                         traceback.print_exc()
+
+            try:
+                empty_epoch_crank.run_once()
+            except Exception:
+                traceback.print_exc()
 
             # 0b. Drive round/epoch progress, split by verification profile
             # (spec 11):
@@ -1207,6 +1315,7 @@ def main() -> None:
                 janitor_store = new_janitor_store
                 driver = new_driver
                 maturity_crank = new_maturity_crank
+                empty_epoch_crank.chain = new_chain
                 print("rpc client reconnected", flush=True)
             except Exception:
                 traceback.print_exc()

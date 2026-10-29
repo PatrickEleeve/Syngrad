@@ -9,7 +9,7 @@ training step. This document specifies both tracks and their interaction.
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
 | Capability | Value |
 |---|---:|
-| Runtime `spec_version` | `48` |
+| Runtime `spec_version` | `49` |
 | FL protocol version | `10` |
 | Consensus | `aura, grandpa` |
 | Validator source | `dpos-session` |
@@ -54,7 +54,7 @@ training step. This document specifies both tracks and their interaction.
 | Protobuf package | `flchain.v1` |
 | Protobuf `protocol_version` fields | `18` |
 | Protobuf `protocol_version` read defaults | `0` |
-| Python min supported runtime spec | `48` |
+| Python min supported runtime spec | `49` |
 | PoTT required in production | `True` |
 | Payload root required in production | `True` |
 | Default audit policy configured in production | `True` |

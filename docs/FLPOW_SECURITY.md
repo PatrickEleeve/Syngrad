@@ -740,6 +740,10 @@ best-effort and remains a residual.
   `unbond_verifier` now ALWAYS parks the bond in
   `PendingVerifierUnbonds` and keeps `VerifierBonds` until the claim,
   regardless of the configured delay.
+* **A long-pending audit formerly let a worker escape its slash by unbonding.**
+  Spec 49 gates `claim_unbonded_worker` on `WorkerUnbondGuard`: the bond stays
+  reserved while `OpenAuditWorkByWorker` or `UnsettledEpochsByWorker` is
+  non-zero, so audit resolution may exceed `UnbondingDelay` safely.
 * **A fresh production chain would otherwise have a 0% audit rate.** The
   implemented one-way latch consults the active-DPoS fallback only until seven
   eligible bonded verifiers remain after excluding the audited worker, then
@@ -786,6 +790,17 @@ and successful completion removes it. Missing compact index state falls back
 to authoritative verified commitments; a live request missing its Aggregation
 snapshot remains undrained, and absent terminal status withholds instead of
 assigning worker fault.
+
+Spec 49 (ADR 0060) allows finalized V2 preparation authority before commitment
+only for Assigned shards with a distinct qualifying cohort (or verified work).
+Normal opens freeze all qualifying assigned and committed siblings before any
+round can finalize. `close_commits` still requires verified work; an empty
+bootstrap cannot propose, checkpoint, settle rewards or establish a finalized
+epoch. An empty timeout does not slash the leader. Grace-gated empty-epoch
+rescue closes old live empty rounds atomically with advancing the task epoch;
+recorded progress, completion or verified work prevents that rescue. Failure
+rolls the entire transaction back. Workers still wait for a new finalized live
+round; old archived authority is never reinterpreted under the next epoch.
 
 The observer unions admitted shards into the existing epoch barrier and never
 deletes a carry-forward sibling. Only the snapshotted pending shards may

@@ -6,7 +6,36 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Operations
+
+- Calibration gzip artifacts are decompressed in bounded chunks instead of
+  requesting an allocation at the full 8 GiB artifact cap, which could raise
+  `MemoryError` even for a tiny valid bundle on a small VM. Compressed and
+  expanded size limits and artifact hash/format checks remain unchanged.
+- Live smoke serializes the fixed-port matrix on the shared self-hosted WSL
+  machine, and serializes workflow runs across refs. Separate runner agents
+  and workspaces do not isolate localhost services; overlapping variants
+  could register workers or assign tasks on another variant's chain.
+- The standard operator now automatically rescues entirely empty task epochs
+  through the existing permissionless `skip_empty_task_epoch` call (spec 46),
+  including the RequireTranscript first-epoch case. It preflights all gates at
+  one finalized block, runs once per task rather than per shard, and bounds
+  retries with `OPERATOR_EMPTY_EPOCH_RETRY_BLOCKS` (default 20). Unknown state
+  does not authorize a skip; runtime gates remain authoritative. This operator-loop
+  change alone needs no runtime/protocol bump or calibration fingerprint change;
+  the spec-49 bootstrap/client changes below have their own upgrade boundary.
+
 ### Security
+
+- Spec 49: a worker can no longer release its bond while an audit or reward
+  settlement that may slash it is outstanding. `claim_unbonded_worker` fails
+  with `WorkerLiabilityOutstanding` until `FlPow::OpenAuditWorkByWorker` and
+  `Rewards::UnsettledEpochsByWorker` are zero; previously an audit left
+  pending past `UnbondingDelay` (e.g. by a short verifier pool) let the
+  worker unbond and escape the later audit-failure slash. Upgrading a live
+  spec-48 chain requires draining open audits/settlements or a reset.
+- Aggregation `complete_epoch_barrier` propagates a failed task-epoch advance
+  instead of discarding it.
 
 - Aggregator `Register` now requires a 32-byte `chain_pubkey` to carry an
   sr25519 `registration_signature` over the worker_id, epoch, key and declared
@@ -18,6 +47,18 @@ Version tags use the `vX.Y.Z` format.
   together (`WorkerRegisterRequest` field 6, see `docs/COMPAT.md`).
 
 ### Protocol
+
+- Runtime spec 49 / FL protocol 10 (unchanged), ADR 0060: V2 shards with a
+  qualifying assigned cohort can bootstrap finalized preparation authority
+  before commitment. Opening freezes unopened assigned siblings into the epoch
+  barrier; closing commits still needs verified work. Empty attempts never mint
+  a checkpoint/reward or slash a leader, completion cannot bootstrap new work,
+  and empty-epoch rescue atomically archives live empty rounds. No storage,
+  SCALE, call or receipt-domain change. Upgrade runtime and clients together.
+- Worker/verifier fingerprint declarations use canonical H256 hex accepted by
+  the actual Substrate SCALE codec, with shared Rust/Python golden coverage.
+  This client-source change invalidates old calibration fingerprints; rerun
+  fleet calibration after the final source/image/profile freeze.
 
 - Runtime spec 48 / FL protocol 10 (unchanged): closes the `num_samples`
   reward-inflation channel (ADR 0059). The field is the reward-side

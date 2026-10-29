@@ -77,6 +77,20 @@ impl TaskCompletionGuard for () {
     }
 }
 
+/// Runtime-owned view over a worker's outstanding slashable liabilities
+/// (unresolved audits and unsettled reward epochs) in other FL pallets. A
+/// worker bond stays reserved while either can still produce a slash, so an
+/// audit that outlives `UnbondingDelay` cannot be escaped by unbonding.
+pub trait WorkerUnbondGuard<AccountId> {
+    fn has_outstanding_liability(worker: &AccountId) -> bool;
+}
+
+impl<AccountId> WorkerUnbondGuard<AccountId> for () {
+    fn has_outstanding_liability(_worker: &AccountId) -> bool {
+        false
+    }
+}
+
 /// ADR 0050: most runtime fingerprints one worker or verifier may declare.
 /// One fingerprint covers one (model, batch, clip, scale, platform) replay
 /// configuration, so a machine serving a few configurations needs a few.
@@ -223,6 +237,10 @@ pub mod pallet {
         /// Cross-pallet proof that an announced task shutdown has no live
         /// aggregation, audit-selection/audit, or pre-settlement reward work.
         type TaskCompletionGuard: super::TaskCompletionGuard;
+
+        /// Blocks worker bond release while an audit or reward settlement
+        /// that can still slash the bond is outstanding.
+        type WorkerUnbondGuard: super::WorkerUnbondGuard<Self::AccountId>;
 
         /// Snapshots and later removes cross-pallet completion-drain state.
         type TaskCompletionObserver: super::TaskCompletionObserver;
@@ -976,6 +994,9 @@ pub mod pallet {
         /// epoch-0 task could never settle — the task's escrow and reward
         /// pool would lock forever.
         InvalidEpoch,
+        /// The worker still has an unresolved audit or an unsettled reward
+        /// epoch that may slash its bond; retry once those resolve.
+        WorkerLiabilityOutstanding,
     }
 
     #[pallet::call]
@@ -1564,7 +1585,10 @@ pub mod pallet {
             WorkerRuntimeFingerprints::<T>::remove(&who);
 
             let delay = UnbondingDelay::<T>::get();
-            if delay.is_zero() {
+            // A zero delay releases instantly only when nothing can still
+            // slash the bond; otherwise park it for `claim_unbonded_worker`.
+            let liable = <T::WorkerUnbondGuard as super::WorkerUnbondGuard<T::AccountId>>::has_outstanding_liability(&who);
+            if delay.is_zero() && !liable {
                 let reserved = <T::Currency as frame_support::traits::NamedReservableCurrency<
                     T::AccountId,
                 >>::reserved_balance_named(&WORKER_RESERVE_ID, &who);
@@ -1594,6 +1618,10 @@ pub mod pallet {
             ensure!(
                 frame_system::Pallet::<T>::block_number() >= release_at,
                 Error::<T>::UnbondingDelayActive
+            );
+            ensure!(
+                !<T::WorkerUnbondGuard as super::WorkerUnbondGuard<T::AccountId>>::has_outstanding_liability(&who),
+                Error::<T>::WorkerLiabilityOutstanding
             );
             PendingWorkerUnbonds::<T>::remove(&who);
             let reserved = <T::Currency as frame_support::traits::NamedReservableCurrency<

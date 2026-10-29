@@ -14,6 +14,9 @@ TASK = 7
 def _client(*, bonded: bool = True) -> InMemoryChainClient:
     client = InMemoryChainClient()
     client.create_task(TASK, "ab" * 32)
+    client.submit_commitment(
+        TASK, {"epoch": 1, "shard_index": 0, "worker_id": "worker"}
+    )
     if bonded:
         client.bond_aggregator()
     return client
@@ -170,19 +173,28 @@ def test_report_round_loss_median_window_and_dedup():
     client.finalize_seed(TASK)
     _propose(client)
 
-    assert client.report_round_loss(TASK, 1, 500, b"\x77" * 32, reporter="v1") == "reported"
+    assert (
+        client.report_round_loss(TASK, 1, 500, b"\x77" * 32, reporter="v1")
+        == "reported"
+    )
     with pytest.raises(ValueError, match="duplicate"):
         client.report_round_loss(TASK, 1, 100, b"\x77" * 32, reporter="v1")
     with pytest.raises(ValueError, match="validation set"):
         client.report_round_loss(TASK, 1, 100, b"\x11" * 32, reporter="v2")
-    assert client.report_round_loss(TASK, 1, 300, b"\x77" * 32, reporter="v2") == "reported"
+    assert (
+        client.report_round_loss(TASK, 1, 300, b"\x77" * 32, reporter="v2")
+        == "reported"
+    )
 
     # Finalize folds the median (lower median of [300, 500] = 300).
     client.finalize_unattested(TASK)
     assert client.round_outcomes[(TASK, 0, 1)]["loss_report"] == (300, b"\x77" * 32)
 
     # Post-finalize report recomputes the median: [300, 500, 900] -> 500.
-    assert client.report_round_loss(TASK, 1, 900, b"\x77" * 32, reporter="v3") == "reported"
+    assert (
+        client.report_round_loss(TASK, 1, 900, b"\x77" * 32, reporter="v3")
+        == "reported"
+    )
     assert client.round_outcomes[(TASK, 0, 1)]["loss_report"] == (500, b"\x77" * 32)
 
     # Settled closes the window (settlement consumed the value).
@@ -199,6 +211,14 @@ def _drive_shard_to_attesting(client, task, shard):
     from flchain_fl.sketch import aggregate_sketch_hash, wrap_i128
 
     client.crank_round(task, shard_index=shard)
+    client.submit_commitment(
+        task,
+        {
+            "epoch": client.get_task_epoch(task),
+            "shard_index": shard,
+            "worker_id": f"w{shard}",
+        },
+    )
     client.close_commits(task, shard_index=shard)
     client.finalize_seed(task, shard_index=shard)
     client.submit_openings(
@@ -220,15 +240,14 @@ def test_parallel_shard_rounds_advance_epoch_only_at_the_barrier():
     from flchain_fl.chain_client import InMemoryChainClient
 
     client = InMemoryChainClient()
-    client.create_task(3, "ab" * 32)
+    client.create_task(3, "ab" * 32, num_shards=2)
     client.bond_aggregator()
     epoch_before = client.get_task_epoch(3)
 
-    # Both shards' rounds run CONCURRENTLY with independent state machines.
+    # Freeze unopened siblings before even the fastest shard finalizes.
     _drive_shard_to_attesting(client, 3, 0)
-    _drive_shard_to_attesting(client, 3, 1)
     assert client.get_round(3, shard_index=0)["phase"] == "Attesting"
-    assert client.get_round(3, shard_index=1)["phase"] == "Attesting"
+    assert client.get_round(3, shard_index=1) is None
 
     # Shard 0 finalizes first: NO epoch advance (shard 1 still open) —
     # the all-shards barrier of docs/PER_SHARD_ROUNDS.md.
@@ -242,6 +261,7 @@ def test_parallel_shard_rounds_advance_epoch_only_at_the_barrier():
     assert client.get_canonical_checkpoint(3, shard_index=1) is None
 
     # Shard 1 finalizes: the barrier clears and the epoch advances ONCE.
+    _drive_shard_to_attesting(client, 3, 1)
     client.finalize_unattested(3, shard_index=1)
     assert client.get_task_epoch(3) == epoch_before + 1
     assert client.round_outcomes[(3, 0, 1)]["phase"] == "Finalized"
@@ -270,7 +290,7 @@ def test_shard_rounds_have_independent_attestation_and_context():
     from flchain_fl.chain_client import InMemoryChainClient
 
     client = InMemoryChainClient()
-    client.create_task(5, "ef" * 32)
+    client.create_task(5, "ef" * 32, num_shards=3)
     client.bond_aggregator()
     _drive_shard_to_attesting(client, 5, 0)
     _drive_shard_to_attesting(client, 5, 2)

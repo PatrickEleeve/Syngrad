@@ -162,7 +162,10 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // batch exceeds it can never be revealed). No meta, no new check.
     // New appended error `NumSamplesExceedsStepBudget` and one new
     // `#[pallet::constant]`; no storage, SCALE, call or wire change.
-    spec_version: 48,
+    // 49: ADR 0060 permits cohort-qualified V2 bootstrap, freezes assigned
+    // shard expectations, and atomically closes empty rounds on epoch rescue.
+    // No storage/SCALE/call or receipt domain change; FL protocol stays 10.
+    spec_version: 49,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 2,
@@ -507,6 +510,15 @@ impl pallet_task_registry::TaskCompletionGuard for RuntimeTaskCompletionGuard {
     }
 }
 
+/// A worker bond stays reserved while any audit or reward settlement that
+/// can still slash it is outstanding, regardless of `UnbondingDelay`.
+pub struct RuntimeWorkerUnbondGuard;
+impl pallet_task_registry::WorkerUnbondGuard<AccountId> for RuntimeWorkerUnbondGuard {
+    fn has_outstanding_liability(worker: &AccountId) -> bool {
+        FlPow::has_open_audit_work(worker) || Rewards::has_unsettled_contributions(worker)
+    }
+}
+
 /// Transactional lifecycle bridge for the bounded aggregation drain. The
 /// request hook freezes all pre-request shard work before the completion
 /// request becomes externally visible; the completion hook reclaims the
@@ -539,6 +551,7 @@ impl pallet_task_registry::Config for Runtime {
     type EpochProvider = DposEpochProvider;
     type TaskEpochObserver = FlPow;
     type TaskCompletionGuard = RuntimeTaskCompletionGuard;
+    type WorkerUnbondGuard = RuntimeWorkerUnbondGuard;
     type TaskRuntimeFingerprint = FlPow;
     type TaskCompletionObserver = RuntimeTaskCompletionObserver;
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
@@ -771,7 +784,19 @@ impl pallet_fl_pow::AuditCommitteeProvider<AccountId> for DposAuditCommittee {
     }
 }
 
+pub struct AggregationEmptyEpochCleanup;
+impl pallet_fl_pow::EmptyEpochCleanup for AggregationEmptyEpochCleanup {
+    fn cleanup(task_id: u64, epoch: u32) -> frame_support::dispatch::DispatchResult {
+        Aggregation::close_empty_epoch(task_id, epoch)
+    }
+
+    fn weight() -> frame_support::weights::Weight {
+        Aggregation::close_empty_epoch_weight()
+    }
+}
+
 impl pallet_fl_pow::Config for Runtime {
+    type EmptyEpochCleanup = AggregationEmptyEpochCleanup;
     type MaxVerifiedCommitmentsPerTask = ConstU32<64>;
     type MinTrainSteps = ConstU32<50>;
     type MaxTrainSteps = ConstU32<500>;
@@ -1169,7 +1194,7 @@ pub fn new_test_ext() -> sp_io::TestExternalities {
 mod tests {
     use frame_support::{
         assert_noop, assert_ok,
-        traits::{Currency, ExistenceRequirement},
+        traits::{Currency, ExistenceRequirement, Get},
     };
 
     use super::{
@@ -1821,10 +1846,29 @@ mod tests {
                 ),
                 flchain_fl_pow::Error::<Runtime>::DatasetCommitmentMissing,
             );
-            // And with zero verified V2 commitments, `open_round` cannot
-            // mint a participant set — spec 45's fail-closed gate.
+            // Spec 49: the assigned cohort can obtain finalized preparation
+            // authority, but zero verified work cannot close commits.
+            let assignments = flchain_task_registry::TaskAssignments::<Runtime>::get(0);
+            for cohort in [assignments[..2].to_vec(), vec![assignments[0].clone(); 3]] {
+                flchain_task_registry::TaskAssignments::<Runtime>::insert(
+                    0,
+                    BoundedVec::try_from(cohort).unwrap(),
+                );
+                assert_noop!(
+                    Aggregation::crank_round(RuntimeOrigin::signed(account(42)), 0),
+                    flchain_aggregation::Error::<Runtime>::ShardWithoutCommitments
+                );
+                assert!(Aggregation::rounds(0, 0).is_none());
+                assert!(Aggregation::epoch_active_shards(0, 1).is_empty());
+            }
+            flchain_task_registry::TaskAssignments::<Runtime>::insert(0, assignments);
+            assert_ok!(Aggregation::crank_round(
+                RuntimeOrigin::signed(account(42)),
+                0
+            ));
+            let bootstrap = Aggregation::rounds(0, 0).unwrap();
             assert_noop!(
-                Aggregation::crank_round(RuntimeOrigin::signed(account(42)), 0),
+                Aggregation::close_commits(RuntimeOrigin::signed(bootstrap.leader), 0),
                 flchain_aggregation::Error::<Runtime>::ShardWithoutCommitments,
             );
 
@@ -1835,11 +1879,51 @@ mod tests {
                 flchain_fl_pow::Error::<Runtime>::EpochGraceNotElapsed,
             );
             System::set_block_number(101);
+            let state = Aggregation::rounds(0, 0).unwrap();
+            let attempt_limit: u32 =
+                <Runtime as flchain_aggregation::Config>::MaxAttemptsPerRound::get();
+            let record = flchain_aggregation::AttemptRecordData {
+                attempt: state.attempt,
+                leader: state.leader,
+                reached_phase: state.phase,
+                final_phase: flchain_aggregation::RoundPhase::TimedOut,
+                opened_at: state.opened_at,
+                closed_at: 101,
+            };
+            flchain_aggregation::AttemptHistory::<Runtime>::insert(
+                (0, 0, state.round_id),
+                BoundedVec::try_from(vec![record; attempt_limit as usize]).unwrap(),
+            );
+            assert_noop!(
+                FlPow::skip_empty_task_epoch(RuntimeOrigin::signed(account(42)), 0),
+                flchain_aggregation::Error::<Runtime>::TooManyAttempts
+            );
+            flchain_aggregation::AttemptHistory::<Runtime>::remove((0, 0, state.round_id));
+            flchain_task_registry::Tasks::<Runtime>::mutate(0, |task| {
+                task.as_mut().unwrap().epoch = u32::MAX
+            });
+            assert_noop!(
+                FlPow::skip_empty_task_epoch(RuntimeOrigin::signed(account(42)), 0),
+                flchain_task_registry::Error::<Runtime>::EpochOverflow
+            );
+            flchain_task_registry::Tasks::<Runtime>::mutate(0, |task| {
+                task.as_mut().unwrap().epoch = 1
+            });
             assert_ok!(FlPow::skip_empty_task_epoch(
                 RuntimeOrigin::signed(account(42)),
                 0
             ));
             assert_eq!(TaskRegistry::tasks(0).expect("task").epoch, 2);
+            assert_eq!(
+                Aggregation::rounds(0, 0).unwrap().phase,
+                flchain_aggregation::RoundPhase::Closed
+            );
+            assert_eq!(
+                Aggregation::round_outcomes((0, 0, 1)).unwrap().task_epoch,
+                Some(1)
+            );
+            assert!(!Aggregation::is_epoch_round_finalized(0, 1));
+            assert!(Aggregation::canonical_checkpoint(0, 0).is_none());
             assert_eq!(
                 flchain_task_registry::TaskEpochStartedAt::<Runtime>::get(0),
                 Some(101u64)
@@ -1857,7 +1941,7 @@ mod tests {
             // a normal verified V2 commitment, the shard index reports shard
             // 0, and the aggregation cadence can open a real round — the
             // task is unbricked without bypassing the epoch barrier.
-            System::set_block_number(102);
+            System::set_block_number(111);
             assert_ok!(FlPow::submit_commitment(
                 RuntimeOrigin::signed(workers[0].clone()),
                 build_commitment(2),
@@ -1868,6 +1952,7 @@ mod tests {
                 0
             ));
             assert!(Aggregation::rounds(0, 0).is_some());
+            assert_eq!(Aggregation::rounds(0, 0).unwrap().round_id, 2);
         });
     }
 }

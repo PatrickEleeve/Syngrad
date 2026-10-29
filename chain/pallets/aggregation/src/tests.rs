@@ -62,6 +62,7 @@ impl pallet_task_registry::Config for Test {
     type EpochProvider = ConstU32<0>;
     type TaskEpochObserver = ();
     type TaskCompletionGuard = ();
+    type WorkerUnbondGuard = ();
     type TaskRuntimeFingerprint = ();
     type TaskCompletionObserver = MockTaskCompletionObserver;
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
@@ -1085,13 +1086,12 @@ fn exhausted_attempts_close_the_round_and_cadence_continues() {
 }
 
 #[test]
-fn crank_rejects_shard_without_verified_commitments() {
-    // spec 45 regression: a crank-provided shard id that passes the bounds
-    // check but holds no verified commitment must never enter
-    // EpochActiveShards — its round can never produce a participant set,
-    // and its registration would hold the epoch barrier open forever.
+fn crank_rejects_empty_shard_without_assigned_cohort() {
     new_test_ext().execute_with(|| {
         let task = setup_v2_task_with_shards(2);
+        pallet_task_registry::TaskAssignments::<Test>::mutate(task, |assignments| {
+            assignments.retain(|assignment| assignment.shard_index != 1);
+        });
         ensure_legacy_commitment(task, 0);
         assert_noop!(
             Aggregation::crank_round_shard(RuntimeOrigin::signed(ANYONE), task, 1),
@@ -1107,6 +1107,234 @@ fn crank_rejects_shard_without_verified_commitments() {
         assert!(active.contains(&0));
         assert!(!active.contains(&1));
         assert!(Aggregation::rounds(task, 1).is_none());
+    });
+}
+
+#[test]
+fn bootstrap_freezes_unopened_sibling_and_cannot_close_without_commitment() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task_with_shards(2);
+        let epoch = TaskRegistry::tasks(task).unwrap().epoch;
+        assert_ok!(Aggregation::crank_round_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            0
+        ));
+        assert!(Aggregation::rounds(task, 1).is_none());
+        assert_eq!(
+            Aggregation::epoch_active_shards(task, epoch).into_inner(),
+            vec![0, 1]
+        );
+        assert_noop!(
+            Aggregation::close_commits(RuntimeOrigin::signed(current_leader(task)), task),
+            crate::Error::<Test>::ShardWithoutCommitments
+        );
+        assert_eq!(
+            Aggregation::rounds(task, 0).unwrap().phase,
+            RoundPhase::Open
+        );
+        run_round_to_finalized(task);
+        assert_eq!(TaskRegistry::tasks(task).unwrap().epoch, epoch);
+        assert!(Aggregation::epoch_barrier_pending(task, 0));
+        assert_ok!(Aggregation::crank_round_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            1
+        ));
+        run_shard_round_to_attesting(task, 1);
+        assert_ok!(Aggregation::finalize_unattested_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            1
+        ));
+        assert_eq!(TaskRegistry::tasks(task).unwrap().epoch, epoch + 1);
+        clear_mock_commitments();
+        System::set_block_number(100);
+        assert_ok!(Aggregation::crank_round_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            0
+        ));
+        assert_eq!(Aggregation::rounds(task, 0).unwrap().round_id, 2);
+        assert_eq!(
+            Aggregation::epoch_active_shards(task, epoch + 1).to_vec(),
+            vec![0, 1]
+        );
+        assert_noop!(
+            Aggregation::close_commits(RuntimeOrigin::signed(current_leader(task)), task),
+            crate::Error::<Test>::ShardWithoutCommitments
+        );
+    });
+}
+
+#[test]
+fn empty_bootstrap_timeout_never_slashes_or_finalizes_an_epoch() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        let epoch = TaskRegistry::tasks(task).unwrap().epoch;
+        let bonds = (
+            TaskRegistry::aggregator_bonds(AGG_A),
+            TaskRegistry::aggregator_bonds(AGG_B),
+        );
+        assert_ok!(Aggregation::crank_round(
+            RuntimeOrigin::signed(ANYONE),
+            task
+        ));
+        for _ in 0..3 {
+            let state = Aggregation::rounds(task, 0).unwrap();
+            System::set_block_number(state.phase_deadline + 1);
+            assert_ok!(Aggregation::crank_round(
+                RuntimeOrigin::signed(ANYONE),
+                task
+            ));
+        }
+        assert_eq!(
+            Aggregation::rounds(task, 0).unwrap().phase,
+            RoundPhase::Closed
+        );
+        assert_eq!(
+            bonds,
+            (
+                TaskRegistry::aggregator_bonds(AGG_A),
+                TaskRegistry::aggregator_bonds(AGG_B)
+            )
+        );
+        assert_eq!(TaskRegistry::tasks(task).unwrap().epoch, epoch);
+        assert!(!Aggregation::is_epoch_round_finalized(task, epoch));
+        assert!(Aggregation::canonical_checkpoint(task, 0).is_none());
+    });
+}
+
+#[test]
+fn empty_epoch_cleanup_archives_authority_without_checkpoint_or_epoch_change() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task_with_shards(2);
+        let epoch = TaskRegistry::tasks(task).unwrap().epoch;
+        for shard in 0..2 {
+            assert_ok!(Aggregation::crank_round_shard(
+                RuntimeOrigin::signed(ANYONE),
+                task,
+                shard
+            ));
+        }
+        assert_ok!(Aggregation::close_empty_epoch(task, epoch));
+        for shard in 0..2 {
+            assert_eq!(
+                Aggregation::rounds(task, shard).unwrap().phase,
+                RoundPhase::Closed
+            );
+            assert_eq!(
+                Aggregation::round_outcomes((task, shard, 1))
+                    .unwrap()
+                    .task_epoch,
+                Some(epoch)
+            );
+            assert!(Aggregation::canonical_checkpoint(task, shard).is_none());
+        }
+        assert!(Aggregation::epoch_active_shards(task, epoch).is_empty());
+        assert_eq!(TaskRegistry::tasks(task).unwrap().epoch, epoch);
+        assert!(!Aggregation::is_epoch_round_finalized(task, epoch));
+    });
+}
+
+#[test]
+fn empty_epoch_cleanup_refuses_work_progress_and_completion() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        let epoch = TaskRegistry::tasks(task).unwrap().epoch;
+        assert_ok!(Aggregation::crank_round(
+            RuntimeOrigin::signed(ANYONE),
+            task
+        ));
+        crate::EpochShardProgress::<Test>::insert(
+            task,
+            epoch,
+            BoundedVec::try_from(vec![(0, 1)]).unwrap(),
+        );
+        assert_noop!(
+            Aggregation::close_empty_epoch(task, epoch),
+            crate::Error::<Test>::EpochBarrierPending
+        );
+        crate::EpochShardProgress::<Test>::remove(task, epoch);
+        ensure_legacy_commitment(task, 0);
+        assert_noop!(
+            Aggregation::close_empty_epoch(task, epoch),
+            crate::Error::<Test>::ShardWithoutCommitments
+        );
+        clear_mock_commitments();
+        assert_ok!(TaskRegistry::request_task_completion(
+            RuntimeOrigin::signed(CREATOR),
+            task
+        ));
+        assert_noop!(
+            Aggregation::close_empty_epoch(task, epoch),
+            crate::Error::<Test>::TaskCompletionPending
+        );
+    });
+}
+
+#[test]
+fn empty_bootstrap_drains_on_completion_without_retry_or_worker_fault() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        let epoch = TaskRegistry::tasks(task).unwrap().epoch;
+        assert_ok!(Aggregation::crank_round(
+            RuntimeOrigin::signed(ANYONE),
+            task
+        ));
+        assert_ok!(TaskRegistry::request_task_completion(
+            RuntimeOrigin::signed(CREATOR),
+            task
+        ));
+        assert!(Aggregation::has_completion_work(task, epoch));
+        System::set_block_number(Aggregation::rounds(task, 0).unwrap().phase_deadline + 1);
+        assert_ok!(Aggregation::crank_round(
+            RuntimeOrigin::signed(ANYONE),
+            task
+        ));
+        let state = Aggregation::rounds(task, 0).unwrap();
+        assert_eq!(state.phase, RoundPhase::Closed);
+        assert_eq!(state.attempt, 1);
+        assert!(!Aggregation::has_completion_work(task, epoch));
+        assert!(!Aggregation::is_epoch_round_finalized(task, epoch));
+        assert!(!Aggregation::is_epoch_round_terminal_failure(task, epoch));
+    });
+}
+
+#[test]
+fn empty_cleanup_failure_rolls_back_prior_shard_closure() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task_with_shards(2);
+        let epoch = TaskRegistry::tasks(task).unwrap().epoch;
+        for shard in 0..2 {
+            assert_ok!(Aggregation::crank_round_shard(
+                RuntimeOrigin::signed(ANYONE),
+                task,
+                shard
+            ));
+        }
+        let state = Aggregation::rounds(task, 1).unwrap();
+        let record = crate::AttemptRecordData {
+            attempt: 1,
+            leader: state.leader,
+            reached_phase: RoundPhase::Open,
+            final_phase: RoundPhase::TimedOut,
+            opened_at: state.opened_at,
+            closed_at: 1,
+        };
+        crate::AttemptHistory::<Test>::insert(
+            (task, 1, 1),
+            BoundedVec::try_from(vec![record; 3]).unwrap(),
+        );
+        assert_noop!(
+            Aggregation::close_empty_epoch(task, epoch),
+            crate::Error::<Test>::TooManyAttempts
+        );
+        assert_eq!(
+            Aggregation::rounds(task, 0).unwrap().phase,
+            RoundPhase::Open
+        );
+        assert!(Aggregation::round_outcomes((task, 0, 1)).is_none());
     });
 }
 
@@ -1477,14 +1705,18 @@ fn completion_request_after_live_round_freezes_unopened_committed_sibling() {
         ensure_legacy_commitment(task, 1);
 
         // Shard 0 was already live while normal cadence still admitted work;
-        // shard 1 had a verified contribution but no round yet.
+        // shard 1 had a verified contribution but no round yet. Bootstrap
+        // freezes its expectation before the creator requests completion.
         ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round_shard(
             RuntimeOrigin::signed(ANYONE),
             task,
             0
         ));
-        assert_eq!(Aggregation::epoch_active_shards(task, 1).to_vec(), vec![0]);
+        assert_eq!(
+            Aggregation::epoch_active_shards(task, 1).to_vec(),
+            vec![0, 1]
+        );
 
         assert_ok!(TaskRegistry::request_task_completion(
             RuntimeOrigin::signed(CREATOR),
@@ -2175,6 +2407,25 @@ fn hex_bytes(hex: &str) -> Vec<u8> {
     (0..hex.len() / 2)
         .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
         .collect()
+}
+
+#[test]
+fn runtime_fingerprint_scale_vector_matches_python_codec() {
+    use codec::Encode;
+    let golden: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../fl/tests/vectors/runtime_fingerprints.json"
+    ))
+    .unwrap();
+    let fingerprints: Vec<[u8; 32]> = golden["fingerprints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|raw| hex32(raw.as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        fingerprints.encode(),
+        hex_bytes(golden["scale_hex"].as_str().unwrap())
+    );
 }
 
 /// Cross-language golden vectors: fixed inputs checked into
@@ -5651,5 +5902,48 @@ fn legacy_sketch_reporter_is_live_leader_of_legacy_worker_shard() {
             &LEGACY_WORKER,
             &leader
         ));
+    });
+}
+
+#[test]
+fn failed_epoch_advance_rolls_back_barrier_completion() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        let epoch = TaskRegistry::tasks(task).expect("task").epoch;
+        ensure_legacy_commitment(task, 0);
+        assert_ok!(Aggregation::crank_round(
+            RuntimeOrigin::signed(ANYONE),
+            task
+        ));
+        let leader = current_leader(task);
+        assert_ok!(Aggregation::close_commits(
+            RuntimeOrigin::signed(leader),
+            task
+        ));
+        assert_ok!(Aggregation::finalize_seed(
+            RuntimeOrigin::signed(leader),
+            task
+        ));
+        assert_ok!(Aggregation::propose_aggregate(
+            RuntimeOrigin::signed(leader),
+            task,
+            [1u8; 32],
+            [2u8; 32],
+            [3u8; 32],
+            b"bafy-checkpoint".to_vec(),
+            [4u8; 32],
+        ));
+        // Force `advance_task_epoch_unchecked` to fail at the barrier.
+        pallet_task_registry::Tasks::<Test>::mutate(task, |maybe| {
+            maybe.as_mut().expect("task").status = pallet_task_registry::TaskStatus::Pending;
+        });
+        assert!(Aggregation::finalize_unattested(RuntimeOrigin::signed(ANYONE), task).is_err());
+        assert!(Aggregation::finalized_epoch_rounds(task, epoch).is_none());
+        assert!(Aggregation::canonical_checkpoint(task, 0).is_none());
+        assert_eq!(
+            Aggregation::rounds(task, 0).expect("state").phase,
+            RoundPhase::Attesting
+        );
+        assert_eq!(TaskRegistry::tasks(task).expect("task").epoch, epoch);
     });
 }

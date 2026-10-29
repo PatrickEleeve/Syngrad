@@ -1583,12 +1583,8 @@ def test_audit_reveal_context_feeds_the_real_v5_encoder():
     context = client.get_audit_reveal_context(*scope)
     canonical = audit_reveal_v5.canonical_audit_reveal_v5_context(context)
     assert canonical["num_leaves"] == 8
-    assert canonical["selected_steps"] == list(
-        derive_audit_steps(b"b" * 32, 8, 3)
-    )
-    assert canonical["audit_key"] == audit_key(
-        7, context.worker_account, 9, 2
-    ).hex()
+    assert canonical["selected_steps"] == list(derive_audit_steps(b"b" * 32, 8, 3))
+    assert canonical["audit_key"] == audit_key(7, context.worker_account, 9, 2).hex()
 
     from flchain_fl.settlement import AuditReveal
 
@@ -1766,12 +1762,10 @@ def test_rpc_audit_reveal_digest_read_is_finalized_and_commit_shape_is_strict():
         client.commit_audit_reveal_digest(7, "5Worker", 9, 2, b"short")
 
 
-def test_chain_client_requires_runtime_spec_48():
-    # Spec 48 caps `num_samples` at `num_leaves * MaxBatchSizePerStep`
-    # (256) whenever the commitment carries the PoTT binding (ADR 0059) —
-    # admission semantics change, no wire/layout change.
-    assert SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION == 48
-    assert SubstrateRPCClient.MAX_SUPPORTED_SPEC_VERSION == 48
+def test_chain_client_requires_runtime_spec_49():
+    # ADR 0060 changes bootstrap admission and empty-round lifecycle, not layout.
+    assert SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION == 49
+    assert SubstrateRPCClient.MAX_SUPPORTED_SPEC_VERSION == 49
 
 
 def test_skip_empty_task_epoch_composes_flpow_call_20():
@@ -1820,9 +1814,9 @@ def test_in_memory_skip_empty_task_epoch_gates_on_current_epoch_commitments():
 @pytest.mark.parametrize(
     ("spec_version", "error"),
     [
-        (47, "older than"),
-        (48, None),
-        (49, "newer than"),
+        (48, "older than"),
+        (49, None),
+        (50, "newer than"),
     ],
 )
 def test_runtime_capability_enforces_exact_supported_window(
@@ -2476,3 +2470,18 @@ def test_inclusion_wait_retries_transient_rpc_scan_failure():
         "0xabc", previous_head="h0", timeout=0.1, interval=0
     )
     assert attempts == 2
+
+
+def test_in_memory_bootstrap_demo_state_uses_configured_shard_count():
+    client = InMemoryChainClient()
+    client.bootstrap_demo_state(
+        task_id=1,
+        model_hash="0x" + "11" * 32,
+        crt_primes=(59, 61, 67, 71),
+        worker_id="worker-a",
+    )
+    assert client.tasks[1].num_shards == 4
+    client.aggregator_bonded = True
+    client.crank_round(1, shard_index=3)
+    with pytest.raises(ValueError, match="unknown shard"):
+        client.crank_round(1, shard_index=4)

@@ -25,6 +25,27 @@ from flchain_fl.worker import _finalized_round_wait_reason
 WORKER = "in-memory-worker"
 
 
+def test_empty_epoch_rescue_revokes_bootstrap_until_new_finalized_open():
+    client = InMemoryChainClient()
+    client.create_task(0, "aa" * 32, num_shards=2)
+    client.bond_aggregator()
+    for shard in range(2):
+        client.crank_round(0, shard_index=shard)
+        assert _finalized_round_wait_reason(client, 0, shard, 1) is None
+        with pytest.raises(ValueError, match="ShardWithoutCommitments"):
+            client.close_commits(0, shard_index=shard)
+    client.skip_empty_task_epoch(0)
+    assert not client.finalized_epoch_rounds
+    for shard in range(2):
+        assert client.get_round(0, shard_index=shard)["phase"] == "Closed"
+        assert _finalized_round_wait_reason(client, 0, shard, 2) is not None
+        assert client.round_outcomes[(0, shard, 1)]["task_epoch"] == 1
+        assert client.get_canonical_checkpoint(0, shard_index=shard) is None
+        client.crank_round(0, shard_index=shard)
+        assert client.get_round(0, shard_index=shard)["round_id"] == 2
+        assert _finalized_round_wait_reason(client, 0, shard, 2) is None
+
+
 class _Anchor:
     def get_round_anchor(self, task_id: int, epoch: int):
         return {"ready": True, "transcript_hash": b"\x07" * 32}

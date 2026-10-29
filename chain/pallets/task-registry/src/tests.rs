@@ -37,6 +37,18 @@ fn set_runtime_requirement(requirement: crate::TaskRuntimeRequirement) {
     RUNTIME_REQUIREMENT.with(|value| *value.borrow_mut() = requirement);
 }
 
+thread_local! {
+    pub static WORKER_LIABILITY: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+pub struct MockUnbondGuard;
+
+impl crate::WorkerUnbondGuard<u64> for MockUnbondGuard {
+    fn has_outstanding_liability(_worker: &u64) -> bool {
+        WORKER_LIABILITY.with(|value| value.get())
+    }
+}
+
 pub struct MockCompletionGuard;
 
 impl crate::TaskCompletionGuard for MockCompletionGuard {
@@ -104,6 +116,7 @@ impl crate::Config for Test {
     type EpochProvider = ConstU32<0>;
     type TaskEpochObserver = ();
     type TaskCompletionGuard = MockCompletionGuard;
+    type WorkerUnbondGuard = MockUnbondGuard;
     type TaskRuntimeFingerprint = MockRuntimeFingerprint;
     type TaskCompletionObserver = MockCompletionObserver;
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
@@ -3017,5 +3030,63 @@ fn adr0050_verifier_fingerprints_require_pool_membership_and_clear_on_unbond() {
             ),
             crate::Error::<Test>::NotBondedVerifier
         );
+    });
+}
+
+#[test]
+fn worker_unbond_claim_waits_for_outstanding_liability() {
+    new_test_ext().execute_with(|| {
+        frame_system::Pallet::<Test>::set_block_number(10);
+        crate::UnbondingDelay::<Test>::put(100u64);
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            80,
+            5_000,
+            9_000,
+            2
+        ));
+        let bond = named_worker_reserve(1);
+        assert_ok!(TaskRegistry::deregister_worker(RuntimeOrigin::signed(1)));
+        frame_system::Pallet::<Test>::set_block_number(110);
+        WORKER_LIABILITY.with(|value| value.set(true));
+        assert_noop!(
+            TaskRegistry::claim_unbonded_worker(RuntimeOrigin::signed(1)),
+            crate::Error::<Test>::WorkerLiabilityOutstanding
+        );
+        assert_eq!(named_worker_reserve(1), bond);
+        WORKER_LIABILITY.with(|value| value.set(false));
+        assert_ok!(TaskRegistry::claim_unbonded_worker(RuntimeOrigin::signed(
+            1
+        )));
+        assert_eq!(named_worker_reserve(1), 0);
+    });
+}
+
+#[test]
+fn zero_delay_deregister_parks_bond_while_liability_outstanding() {
+    new_test_ext().execute_with(|| {
+        frame_system::Pallet::<Test>::set_block_number(10);
+        crate::UnbondingDelay::<Test>::put(0u64);
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            80,
+            5_000,
+            9_000,
+            2
+        ));
+        let bond = named_worker_reserve(1);
+        WORKER_LIABILITY.with(|value| value.set(true));
+        assert_ok!(TaskRegistry::deregister_worker(RuntimeOrigin::signed(1)));
+        assert_eq!(named_worker_reserve(1), bond);
+        assert_eq!(crate::PendingWorkerUnbonds::<Test>::get(1), Some(10));
+        assert_noop!(
+            TaskRegistry::claim_unbonded_worker(RuntimeOrigin::signed(1)),
+            crate::Error::<Test>::WorkerLiabilityOutstanding
+        );
+        WORKER_LIABILITY.with(|value| value.set(false));
+        assert_ok!(TaskRegistry::claim_unbonded_worker(RuntimeOrigin::signed(
+            1
+        )));
+        assert_eq!(named_worker_reserve(1), 0);
     });
 }

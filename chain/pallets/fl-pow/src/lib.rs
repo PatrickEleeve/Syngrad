@@ -45,6 +45,27 @@ pub use vrf::{
 /// carries no VSS integer commitment, range/mod proof or norm scalar.
 pub const VSS_IN_COMMITMENT: bool = false;
 
+/// Atomic cleanup of pre-commit aggregation authority before an empty epoch skip.
+pub trait EmptyEpochCleanup {
+    fn cleanup(
+        task_id: flchain_task_registry::TaskId,
+        epoch: u32,
+    ) -> frame_support::dispatch::DispatchResult;
+    fn weight() -> frame_support::weights::Weight;
+}
+
+impl EmptyEpochCleanup for () {
+    fn cleanup(
+        _: flchain_task_registry::TaskId,
+        _: u32,
+    ) -> frame_support::dispatch::DispatchResult {
+        Ok(())
+    }
+    fn weight() -> frame_support::weights::Weight {
+        frame_support::weights::Weight::zero()
+    }
+}
+
 /// Callback for downstream pallets (rewards) whenever FL-PoW produces an
 /// on-chain verified fact. This replaces the old flow where an off-chain
 /// operator mirrored these facts into the rewards pallet via Root extrinsics:
@@ -285,9 +306,10 @@ pub mod pallet {
 
     use super::{
         AuditCommitteeProvider, AuditExecutionPolicyData, AuditRequestOf, AuditResultOf,
-        AuditSelectionOf, FlPowObserver, GradientCommitmentOf, MAX_WORKER_STD_QUANTIZED,
-        NO_BASELINE_STD_SENTINEL, VerificationContext, VerificationError, WorkerRecord,
-        audit_submission_context_hash, derive_delayed_audit_output, evaluate, verify_commitment,
+        AuditSelectionOf, EmptyEpochCleanup, FlPowObserver, GradientCommitmentOf,
+        MAX_WORKER_STD_QUANTIZED, NO_BASELINE_STD_SENTINEL, VerificationContext, VerificationError,
+        WorkerRecord, audit_submission_context_hash, derive_delayed_audit_output, evaluate,
+        verify_commitment,
     };
     use crate::weights::WeightInfo;
 
@@ -295,6 +317,7 @@ pub mod pallet {
     pub trait Config:
         frame_system::Config<RuntimeEvent: From<Event<Self>>> + flchain_task_registry::Config
     {
+        type EmptyEpochCleanup: EmptyEpochCleanup;
         #[pallet::constant]
         type MaxVerifiedCommitmentsPerTask: Get<u32>;
 
@@ -673,6 +696,15 @@ pub mod pallet {
     #[pallet::getter(fn unresolved_audits_by_epoch_worker)]
     pub type UnresolvedAuditsByEpochWorker<T: Config> =
         StorageDoubleMap<_, Blake2_128Concat, u32, Blake2_128Concat, T::AccountId, u32, ValueQuery>;
+
+    /// Per-worker total of [`PendingSelectionsByEpochWorker`] plus
+    /// [`UnresolvedAuditsByEpochWorker`] across all epochs. Task-registry's
+    /// worker-unbond guard reads it so a bond cannot be released while any
+    /// audit that may still slash it is open.
+    #[pallet::storage]
+    #[pallet::getter(fn open_audit_work_by_worker)]
+    pub type OpenAuditWorkByWorker<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, u32, ValueQuery>;
 
     /// Committee votes on a pending audit, keyed by
     /// (task, worker, epoch, shard). Each entry is (voter, passed, score_bps).
@@ -2053,9 +2085,8 @@ pub mod pallet {
         /// that call requires at least one verified commitment in the
         /// current epoch; this one requires EXACTLY ZERO. The skip can
         /// therefore never bypass the commit → aggregate → settle loop of
-        /// an epoch that produced work — for V2 tasks in particular no
-        /// round can be live in the current epoch, since `open_round`
-        /// requires a verified-commitment shard. It is also safe for V1:
+        /// an epoch that produced work. Empty V2 bootstrap rounds are
+        /// closed atomically by the runtime cleanup hook. It is also safe for V1:
         /// the same emptiness check inverts `advance_task_epoch`'s gate.
         ///
         /// The grace window is the anti-churn bound: without it a crank
@@ -2065,7 +2096,7 @@ pub mod pallet {
         #[pallet::call_index(20)]
         #[pallet::weight(<T as Config>::WeightInfo::skip_empty_task_epoch(
             T::MaxVerifiedCommitmentsPerTask::get()
-        ))]
+        ).saturating_add(T::EmptyEpochCleanup::weight()))]
         #[frame_support::transactional]
         pub fn skip_empty_task_epoch(
             origin: OriginFor<T>,
@@ -2108,6 +2139,7 @@ pub mod pallet {
                 Error::<T>::EpochGraceNotElapsed
             );
             let skipped_epoch = task.epoch;
+            T::EmptyEpochCleanup::cleanup(task_id, skipped_epoch)?;
             let epoch = flchain_task_registry::Pallet::<T>::advance_task_epoch_unchecked(task_id)?;
             Self::deposit_event(Event::EmptyTaskEpochSkipped {
                 task_id,
@@ -3214,6 +3246,7 @@ pub mod pallet {
                 let remaining = maybe_count.unwrap_or_default().saturating_sub(1);
                 *maybe_count = (remaining > 0).then_some(remaining);
             });
+            Self::release_open_audit_work(worker);
             Ok(())
         }
 
@@ -3424,6 +3457,7 @@ pub mod pallet {
             PendingSelectionsByEpochWorker::<T>::mutate(epoch, &worker, |count| {
                 *count = count.saturating_add(1);
             });
+            Self::note_open_audit_work(&worker);
             Ok(())
         }
 
@@ -3444,6 +3478,26 @@ pub mod pallet {
                 let remaining = count.saturating_sub(1);
                 *maybe_count = (remaining > 0).then_some(remaining);
             });
+            Self::release_open_audit_work(worker);
+        }
+
+        fn note_open_audit_work(worker: &T::AccountId) {
+            OpenAuditWorkByWorker::<T>::mutate(worker, |count| {
+                *count = count.saturating_add(1);
+            });
+        }
+
+        fn release_open_audit_work(worker: &T::AccountId) {
+            OpenAuditWorkByWorker::<T>::mutate_exists(worker, |maybe_count| {
+                let remaining = maybe_count.unwrap_or_default().saturating_sub(1);
+                *maybe_count = (remaining > 0).then_some(remaining);
+            });
+        }
+
+        /// O(1) worker-unbond gate: any delayed selection or scheduled /
+        /// provisional / challenged audit in any epoch.
+        pub fn has_open_audit_work(worker: &T::AccountId) -> bool {
+            OpenAuditWorkByWorker::<T>::get(worker) > 0
         }
 
         /// O(1) reward-settlement gate. Both an unresolved delayed draw and a
@@ -3908,6 +3962,7 @@ pub mod pallet {
                 UnresolvedAuditsByEpochWorker::<T>::mutate(epoch, worker, |count| {
                     *count = count.saturating_add(1);
                 });
+                Self::note_open_audit_work(worker);
                 // Snapshot only after the bounded queue accepted the audit.
                 // A full queue must not leave an orphan policy snapshot that
                 // makes an unscheduled audit look live to sidecars.

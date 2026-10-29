@@ -29,8 +29,10 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Several runner agents share one WSL host. The harness binds fixed local
+  # ports, so runs on different refs must not overlap either.
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -56,6 +58,8 @@ jobs:
 
   three-daemon-smoke:
     strategy:
+      # Distinct workspaces do not isolate localhost RPC/gRPC/P2P ports.
+      max-parallel: 1
       fail-fast: false
       matrix:
         include:

@@ -16,6 +16,9 @@ def _drive_to_openings_verified(client: InMemoryChainClient, task_id: int = 0):
     client.create_task(task_id, "aa" * 32)
     client.bond_aggregator()
     client.crank_round(task_id)
+    client.submit_commitment(
+        task_id, {"epoch": client.get_task_epoch(task_id), "worker_id": "w1"}
+    )
     client.close_commits(task_id)
     client.finalize_seed(task_id)
     client.submit_openings(task_id, [{"value": 3}, {"value": -2}], worker_id="w1")
@@ -99,6 +102,7 @@ def test_verifier_abstains_when_nothing_is_checkable():
     client.create_task(0, "aa" * 32)
     client.bond_aggregator()
     client.crank_round(0)
+    client.submit_commitment(0, {"epoch": client.get_task_epoch(0), "worker_id": "w1"})
     client.close_commits(0)
     client.finalize_seed(0)
     _propose(client, 0, b"\x03" * 32)
@@ -359,7 +363,9 @@ def test_verifier_da_payload_corruption_rejects(tmp_path):
     round_id, attempt = int(state["round_id"]), int(state["attempt"])
     manifest = _publish_da(tmp_path, 0, round_id, attempt)
     # Corrupt the stored transcript AFTER the manifest was built.
-    transcript_path = tmp_path / entry_key(0, round_id, attempt, "transcript", "transcript.json")
+    transcript_path = tmp_path / entry_key(
+        0, round_id, attempt, "transcript", "transcript.json"
+    )
     transcript_path.write_bytes(b'{"transcript":"tampered"}')
     client.propose_aggregate(
         0,
@@ -587,7 +593,10 @@ def test_verifier_reports_loss_from_v2_da_checkpoint(tmp_path):
     )
     evaluator = _RecordingEvaluator()
     verifier = RoundVerifier(
-        client, 0, da_fetcher=DAFetcher(base_dir=str(tmp_path)), loss_evaluator=evaluator
+        client,
+        0,
+        da_fetcher=DAFetcher(base_dir=str(tmp_path)),
+        loss_evaluator=evaluator,
     )
     verdict = verifier.run_once()
     assert verdict.approve is True
@@ -817,7 +826,10 @@ def test_verifier_eval_skips_v1_metadata_checkpoint(tmp_path):
     )
     evaluator = _RecordingEvaluator()
     verifier = RoundVerifier(
-        client, 0, da_fetcher=DAFetcher(base_dir=str(tmp_path)), loss_evaluator=evaluator
+        client,
+        0,
+        da_fetcher=DAFetcher(base_dir=str(tmp_path)),
+        loss_evaluator=evaluator,
     )
     verdict = verifier.run_once()
     assert verdict.approve is True  # the vote is unaffected

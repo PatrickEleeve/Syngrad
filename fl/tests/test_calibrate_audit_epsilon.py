@@ -389,6 +389,45 @@ def test_bad_artifact_size_environment_fails_cleanly(tmp_path, monkeypatch):
         cal.read_json_artifact(artifact)
 
 
+def test_gzip_artifact_reads_are_chunked_even_with_default_large_cap(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "bundle.json.gz"
+    cal.write_json_artifact(path, {"safe": True}, private=True)
+    monkeypatch.delenv("FLCHAIN_CALIBRATION_MAX_ARTIFACT_BYTES", raising=False)
+    original_read = cal.gzip.GzipFile.read
+    reads = []
+
+    def bounded_read(stream, size=-1):
+        assert 0 < size <= 64 * 1024
+        reads.append(size)
+        return original_read(stream, size)
+
+    monkeypatch.setattr(cal.gzip.GzipFile, "read", bounded_read)
+    assert cal.read_json_artifact(path) == {"safe": True}
+    assert reads
+
+
+@pytest.mark.parametrize("expanded_size", [127, 128, 129])
+def test_gzip_artifact_keeps_exact_expanded_size_limit(
+    tmp_path, monkeypatch, expanded_size
+):
+    path = tmp_path / "bundle.json.gz"
+    value = {
+        "value": "x" * (expanded_size - len(cal.canonical_json_bytes({"value": ""})))
+    }
+    raw = cal.canonical_json_bytes(value)
+    assert len(raw) == expanded_size
+    path.write_bytes(cal.gzip.compress(raw))
+    assert path.stat().st_size < 128
+    monkeypatch.setenv("FLCHAIN_CALIBRATION_MAX_ARTIFACT_BYTES", "128")
+    if expanded_size > 128:
+        with pytest.raises(cal.ArtifactError, match="expands beyond"):
+            cal.read_json_artifact(path)
+    else:
+        assert cal.read_json_artifact(path) == value
+
+
 def test_private_artifact_is_atomic_0600_and_refuses_overwrite(tmp_path):
     path = tmp_path / "bundle.json.gz"
     cal.write_json_artifact(path, {"safe": True}, private=True)
