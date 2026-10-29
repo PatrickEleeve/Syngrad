@@ -508,9 +508,11 @@ class InMemoryChainClient:
         task_id: int,
         model_hash: str,
         vrf_public_key: bytes | None = None,
+        crt_primes: tuple[int, ...] | list[int] | None = None,
         **_: Any,
     ) -> None:
-        self.create_task(task_id, model_hash)
+        num_shards = len(tuple(crt_primes)) if crt_primes is not None else 1
+        self.create_task(task_id, model_hash, num_shards=num_shards)
         if vrf_public_key is not None:
             worker = str(_.get("worker_id") or "")
             existing = self.vrf_public_keys.get(worker)

@@ -2470,3 +2470,18 @@ def test_inclusion_wait_retries_transient_rpc_scan_failure():
         "0xabc", previous_head="h0", timeout=0.1, interval=0
     )
     assert attempts == 2
+
+
+def test_in_memory_bootstrap_demo_state_uses_configured_shard_count():
+    client = InMemoryChainClient()
+    client.bootstrap_demo_state(
+        task_id=1,
+        model_hash="0x" + "11" * 32,
+        crt_primes=(59, 61, 67, 71),
+        worker_id="worker-a",
+    )
+    assert client.tasks[1].num_shards == 4
+    client.aggregator_bonded = True
+    client.crank_round(1, shard_index=3)
+    with pytest.raises(ValueError, match="unknown shard"):
+        client.crank_round(1, shard_index=4)
