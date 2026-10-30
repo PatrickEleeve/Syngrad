@@ -16,6 +16,14 @@ Version tags use the `vX.Y.Z` format.
   machine, and serializes workflow runs across refs. Separate runner agents
   and workspaces do not isolate localhost services; overlapping variants
   could register workers or assign tasks on another variant's chain.
+- `three_daemon_smoke.sh` now asserts the spec-46 empty-epoch recovery as an
+  explicit acceptance gate in every variant: the dev-chain task's first
+  epoch is empty by construction (dataset commitments take effect at
+  `task.epoch+1`), so finalized history must contain an
+  `EmptyTaskEpochSkipped` event covering `skipped_epoch == 1`, or — when
+  block events are unreadable on the node — the finalized task-epoch
+  advance stands in as the state invariant no other dispatch can produce
+  for a V2 task.
 - The standard operator now automatically rescues entirely empty task epochs
   through the existing permissionless `skip_empty_task_epoch` call (spec 46),
   including the RequireTranscript first-epoch case. It preflights all gates at

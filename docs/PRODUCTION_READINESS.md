@@ -587,9 +587,16 @@ The standard operator also drives the spec-46 empty-epoch rescue (ADR 0057).
 It checks one finalized task-level snapshot before normal V1/V2 progression;
 the grace window, zero-work gate and completion-drain exclusion remain
 authoritative on chain. Unit/operator-loop tests cover those gates, dispatch
-races and restart/reconnect behavior. Live RequireTranscript first-epoch
-recovery still needs explicit process-level acceptance; an ordinary smoke
-without that starting state does not prove it.
+races and restart/reconnect behavior. Process-level acceptance for the
+RequireTranscript first-epoch recovery now runs inside every
+`three_daemon_smoke.sh` variant: the dev chain starts each task at epoch 1
+and worker dataset commitments only take effect at `task.epoch+1`, so the
+first epoch is empty by construction and the smoke's round criteria are
+unreachable unless the spec-46 skip fired. The smoke then scans finalized
+history for `EmptyTaskEpochSkipped` covering `skipped_epoch == 1`, failing
+if the epoch advanced without that event (when block events are unreadable
+the epoch-advance state invariant — unreachable by any other dispatch for a
+V2 task — is the accepted evidence).
 
 ## C. Launch-shape dependent
 

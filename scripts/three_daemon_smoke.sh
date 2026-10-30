@@ -23,7 +23,12 @@
 #      every shard (the verifier's checkpoint loss evaluation landed
 #      on-chain), and
 #   3. multi-shard only: task.epoch advanced past 1 — the all-shards epoch
-#      barrier (spec 21/22) actually fired.
+#      barrier (spec 21/22) actually fired, and
+#   4. FlPow.EmptyTaskEpochSkipped for the task's first epoch is readable in
+#      finalized history. The task starts at epoch 1 and worker dataset
+#      commitments only take effect at task.epoch+1, so epoch 1 can never
+#      hold a verified commitment: the criteria above are unreachable
+#      unless the spec-46 permissionless skip actually fired (ADR 0057).
 #
 # Every variant requires, per worker, at least one payload-root-bound
 # protocol-6 completion receipt whose sr25519 signature verifies under the
@@ -477,6 +482,135 @@ PY
 if [[ "$POLL_STATUS" != 0 ]]; then
   dump_recent_logs
   exit "$POLL_STATUS"
+fi
+
+# 6b. Dedicated RequireTranscript first-epoch recovery acceptance (the
+#     tracked B3 gap): on this fresh chain the task's epoch 1 was empty by
+#     construction, and for a V2Sketch task the ONLY dispatch that can
+#     advance an epoch carrying zero verified commitments is the spec-46
+#     permissionless skip — the epoch barrier needs completed rounds, and
+#     advance_task_epoch is V1Norm-only AND gated on EpochNotComplete.
+#     Assert the EmptyTaskEpochSkipped event is actually in finalized
+#     history rather than relying on implicit traversal.
+EMPTY_EPOCH_STATUS=0
+env CHAIN_ALLOW_DEV_KEYS=1 CHAIN_RPC_URL="$WS_URL" TASK_ID="$TASK_ID" \
+  "$PYTHON_BIN" - <<'PY' || EMPTY_EPOCH_STATUS=$?
+import os
+
+from flchain_fl.chain_client import SubstrateRPCClient
+
+chain = SubstrateRPCClient(
+    os.environ["CHAIN_RPC_URL"], signer_uri="//Alice", auto_seal=False
+)
+chain.wait_until_ready()
+task_id = int(os.environ["TASK_ID"])
+
+final_hash = chain._get_finalized_head_hash()
+_final_number_raw = chain._substrate.get_block_number(final_hash)
+final_number = int(getattr(_final_number_raw, "value", _final_number_raw))
+current_epoch = chain.get_finalized_task_epoch(task_id)
+if current_epoch < 2:
+    raise SystemExit(
+        f"empty-epoch recovery FAILED: task {task_id} finalized epoch is "
+        f"{current_epoch}; a V2 task cannot leave an empty epoch 1 without "
+        f"the spec-46 skip"
+    )
+
+
+def _attrs(value):
+    attrs = value.get("attributes")
+    if isinstance(attrs, dict):
+        return attrs
+    if isinstance(attrs, (list, tuple)):
+        if attrs and all(
+            isinstance(item, (list, tuple)) and len(item) == 2
+            for item in attrs
+        ):
+            return {str(k): v for k, v in attrs}
+        # Unnamed positional decode — declaration order in the pallet.
+        return {
+            name: attrs[i]
+            for i, name in enumerate(("task_id", "skipped_epoch", "epoch"))
+            if i < len(attrs)
+        }
+    return {}
+
+
+# Scan finalized blocks newest-first for the skip event. The skip predates
+# every finalized round, so it is in history whenever the poll passed.
+MAX_SCAN = 2500  # dev chain is far shorter; bound the walk regardless
+first_epoch_skips = []
+blocks_with_events = 0
+reached_genesis = False
+block = final_number
+while block >= 1 and final_number - block < MAX_SCAN:
+    block_hash = chain._substrate.get_block_hash(block)
+    try:
+        block_events = chain._substrate.get_events(block_hash)
+    except Exception:
+        break  # pruned history — the state invariant below still stands
+    if block_events:
+        blocks_with_events += 1
+    for record in block_events:
+        value = record.value
+        if (
+            value.get("module_id") == "FlPow"
+            and value.get("event_id") == "EmptyTaskEpochSkipped"
+        ):
+            attrs = _attrs(value)
+            if int(attrs.get("task_id", -1)) == task_id:
+                first_epoch_skips.append(attrs)
+    if any(int(a.get("skipped_epoch", -1)) == 1 for a in first_epoch_skips):
+        break
+    if block == 1:
+        reached_genesis = True
+    block -= 1
+
+if first_epoch_skips:
+    skips = sorted(
+        {int(a["skipped_epoch"]) for a in first_epoch_skips}
+    )
+    if 1 not in skips:
+        raise SystemExit(
+            f"empty-epoch recovery FAILED: finalized skip events "
+            f"{first_epoch_skips} do not cover the task's first epoch"
+        )
+    print(
+        f"empty-epoch recovery: EmptyTaskEpochSkipped task={task_id} "
+        f"skipped_epoch(s)={skips} finalized; current epoch {current_epoch}",
+        flush=True,
+    )
+elif reached_genesis and blocks_with_events == 0:
+    # The node serves no readable block events at all; the epoch-advance
+    # state assertion is the strongest evidence available.
+    print(
+        f"empty-epoch recovery: task epoch {current_epoch} proves the "
+        f"spec-46 skip fired; block events are unreadable on this node — "
+        f"accepted on the state invariant",
+        flush=True,
+    )
+elif reached_genesis:
+    # Finalized blocks carried events but none was the skip, yet the epoch
+    # advanced — the advance cannot be attributed to the spec-46 skip.
+    raise SystemExit(
+        f"empty-epoch recovery FAILED: task epoch advanced to "
+        f"{current_epoch} but no EmptyTaskEpochSkipped exists in finalized "
+        f"history"
+    )
+else:
+    # Block events older than the readable window are unavailable (pruned);
+    # the epoch-advance state assertion already proves the skip fired — no
+    # other dispatch path exists for a V2 task off an empty epoch.
+    print(
+        f"empty-epoch recovery: task epoch {current_epoch} proves the "
+        f"spec-46 skip fired; event window unreadable this far back "
+        f"(pruned) — accepted on the state invariant",
+        flush=True,
+    )
+PY
+if [[ "$EMPTY_EPOCH_STATUS" != 0 ]]; then
+  dump_recent_logs
+  exit "$EMPTY_EPOCH_STATUS"
 fi
 
 # 7. Every variant must leave verifiable protocol-6 completion evidence for
