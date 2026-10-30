@@ -587,18 +587,15 @@ The standard operator also drives the spec-46 empty-epoch rescue (ADR 0057).
 It checks one finalized task-level snapshot before normal V1/V2 progression;
 the grace window, zero-work gate and completion-drain exclusion remain
 authoritative on chain. Unit/operator-loop tests cover those gates, dispatch
-races and restart/reconnect behavior. Process-level acceptance for the
-RequireTranscript first-epoch recovery now runs as the `empty-epoch`
-`three_daemon_smoke.sh` variant: workers are registered and the task is
-Assigned, but no worker daemon ever runs, so the first epoch stays
-provably empty and the poll waits for a finalized
-`EmptyTaskEpochSkipped` covering `skipped_epoch == 1` (when the node
-serves no historical block events, the finalized epoch advance —
-unreachable by any other dispatch for a V2 task — is the accepted state
-invariant). The happy-path variants do NOT traverse the rescue path:
-V2 bootstrap admits first-epoch commitments through a qualifying cohort
-(ADR 0060), so a passing default/streaming/shard-ranges run proves
-nothing about the crank.
+races and restart/reconnect behavior. The `empty-epoch` smoke variant
+exercises generic zero-work recovery on the dev chain: no worker daemon
+runs, and a finalized epoch-1 baseline is captured before the grace
+deadline. Acceptance requires the finalized skip event, the 1-to-2 state
+transition after the deadline, zero verified contributions and no
+checkpoint; unreadable evidence fails. The dev genesis has
+`RequireTranscript=false`, so the dedicated `RequireTranscript=true`
+first-epoch admission/recovery acceptance remains OPEN. Ordinary
+successful round variants also do not establish that gate.
 
 ## C. Launch-shape dependent
 
