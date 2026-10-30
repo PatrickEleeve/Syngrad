@@ -23,12 +23,18 @@
 #      every shard (the verifier's checkpoint loss evaluation landed
 #      on-chain), and
 #   3. multi-shard only: task.epoch advanced past 1 — the all-shards epoch
-#      barrier (spec 21/22) actually fired, and
-#   4. FlPow.EmptyTaskEpochSkipped for the task's first epoch is readable in
-#      finalized history. The task starts at epoch 1 and worker dataset
-#      commitments only take effect at task.epoch+1, so epoch 1 can never
-#      hold a verified commitment: the criteria above are unreachable
-#      unless the spec-46 permissionless skip actually fired (ADR 0057).
+#      barrier (spec 21/22) actually fired.
+#
+# SMOKE_EMPTY_EPOCH=1 replaces the round pipeline with the dedicated
+# spec-46 recovery acceptance: workers are registered and the task is
+# Assigned, but no worker daemon ever runs, so epoch 1 produces zero
+# verified commitments. The operator daemon's crank must fire the
+# permissionless skip once the grace window elapses — the variant asserts
+# the EmptyTaskEpochSkipped event and the finalized epoch advance. The
+# happy-path variants do NOT traverse that path: V2 bootstrap admits
+# first-epoch commitments through a qualifying cohort (ADR 0060), so a
+# passing default/streaming/shard-ranges run proves nothing about the
+# rescue crank.
 #
 # Every variant requires, per worker, at least one payload-root-bound
 # protocol-6 completion receipt whose sr25519 signature verifies under the
@@ -52,6 +58,7 @@ AGGREGATOR_URL="${AGGREGATOR_URL:-127.0.0.1:8080}"
 TASK_ID="${TASK_ID:-0}"
 TIMEOUT_SECONDS="${SMOKE_TIMEOUT_SECONDS:-420}"
 STREAMING="${SMOKE_STREAMING:-0}"
+EMPTY_EPOCH="${SMOKE_EMPTY_EPOCH:-0}"
 SMOKE_MODEL="${SMOKE_MODEL:-demo-v2}"
 export WORKER_MODEL="$SMOKE_MODEL"
 export MODEL_HASH="$SMOKE_MODEL"
@@ -335,24 +342,28 @@ print(
 )
 PY
 
-# 5. The three role daemons + threshold worker cohort(s).
-start_daemon leader \
-  CHAIN_RPC_URL="$WS_URL" CHAIN_SIGNER_URI=//Bob CHAIN_SUDO_URI= \
-  CHAIN_ALLOW_DEV_KEYS=1 \
-  TASK_ID="$TASK_ID" AGGREGATOR_URL="$AGGREGATOR_URL" \
-  LEADER_CHECKPOINT_MODEL="$SMOKE_MODEL" \
-  LEADER_SHARDS="$SMOKE_SHARDS" \
-  FLCHAIN_OBJECT_STORE=local FLCHAIN_DA_DIR="$DA_DIR" \
-  LEADER_INTERVAL_SECONDS=3 LEADER_OPENINGS_GRACE_SECONDS=30 \
-  "$PYTHON_BIN" "$ROOT_DIR/scripts/leader_loop.py"
+# 5. The three role daemons + threshold worker cohort(s). The empty-epoch
+#    variant starts ONLY the operator: its crank is the component under
+#    test, and no worker may ever produce a commitment.
+if [[ "$EMPTY_EPOCH" != "1" ]]; then
+  start_daemon leader \
+    CHAIN_RPC_URL="$WS_URL" CHAIN_SIGNER_URI=//Bob CHAIN_SUDO_URI= \
+    CHAIN_ALLOW_DEV_KEYS=1 \
+    TASK_ID="$TASK_ID" AGGREGATOR_URL="$AGGREGATOR_URL" \
+    LEADER_CHECKPOINT_MODEL="$SMOKE_MODEL" \
+    LEADER_SHARDS="$SMOKE_SHARDS" \
+    FLCHAIN_OBJECT_STORE=local FLCHAIN_DA_DIR="$DA_DIR" \
+    LEADER_INTERVAL_SECONDS=3 LEADER_OPENINGS_GRACE_SECONDS=30 \
+    "$PYTHON_BIN" "$ROOT_DIR/scripts/leader_loop.py"
 
-start_daemon verifier \
-  CHAIN_RPC_URL="$WS_URL" CHAIN_SIGNER_URI=//Alice CHAIN_SUDO_URI= \
-  CHAIN_ALLOW_DEV_KEYS=1 \
-  TASK_ID="$TASK_ID" VERIFIER_INTERVAL_SECONDS=3 \
-  VERIFIER_SHARDS="$SMOKE_SHARDS" \
-  VERIFIER_DA_DIR="$DA_DIR" VERIFIER_EVAL_MODEL="$SMOKE_MODEL" \
-  "$PYTHON_BIN" "$ROOT_DIR/scripts/verifier_loop.py"
+  start_daemon verifier \
+    CHAIN_RPC_URL="$WS_URL" CHAIN_SIGNER_URI=//Alice CHAIN_SUDO_URI= \
+    CHAIN_ALLOW_DEV_KEYS=1 \
+    TASK_ID="$TASK_ID" VERIFIER_INTERVAL_SECONDS=3 \
+    VERIFIER_SHARDS="$SMOKE_SHARDS" \
+    VERIFIER_DA_DIR="$DA_DIR" VERIFIER_EVAL_MODEL="$SMOKE_MODEL" \
+    "$PYTHON_BIN" "$ROOT_DIR/scripts/verifier_loop.py"
+fi
 
 start_daemon operator \
   CHAIN_RPC_URL="$WS_URL" CHAIN_SIGNER_URI=//Three OPERATOR_SIGNER_URI=//Three \
@@ -362,6 +373,7 @@ start_daemon operator \
   OPERATOR_RESOLVE_AUDITS=0 \
   "$PYTHON_BIN" "$ROOT_DIR/scripts/auditor_settle_loop.py"
 
+if [[ "$EMPTY_EPOCH" != "1" ]]; then
 # DP_TARGET_EPSILON=1000 (dev-only): the fl-pow adaptive difficulty
 # (CurrentDifficultyK, genesis 50) overrides both LOCAL_STEPS and the task
 # min-steps, and 50 steps at the default sigma 0.8 projects epsilon ~167
@@ -396,10 +408,128 @@ for ((i = 1; i <= WORKERS; i++)); do
     MAX_ROUNDS=0 ROUND_INTERVAL_SECONDS=3 \
     "$PYTHON_BIN" -m flchain_fl.worker
 done
+fi
 
 # 6. Poll the chain for the success criteria (per shard; the multi-shard
 #    mode additionally requires the all-shards epoch barrier to have fired).
+#    The empty-epoch variant instead waits for the spec-46 rescue: the
+#    task's epoch 1 must advance only via a finalized
+#    EmptyTaskEpochSkipped — the evidence the acceptance was written for.
 POLL_STATUS=0
+if [[ "$EMPTY_EPOCH" == "1" ]]; then
+env CHAIN_ALLOW_DEV_KEYS=1 CHAIN_RPC_URL="$WS_URL" TASK_ID="$TASK_ID" \
+  SMOKE_TIMEOUT_SECONDS="$TIMEOUT_SECONDS" "$PYTHON_BIN" - <<'PY' || POLL_STATUS=$?
+import os
+import time
+
+from flchain_fl.chain_client import SubstrateRPCClient
+
+chain = SubstrateRPCClient(
+    os.environ["CHAIN_RPC_URL"], signer_uri="//Alice", auto_seal=False
+)
+chain.wait_until_ready()
+task_id = int(os.environ["TASK_ID"])
+deadline = time.time() + float(os.environ["SMOKE_TIMEOUT_SECONDS"])
+
+
+def _attrs(value):
+    attrs = value.get("attributes")
+    if isinstance(attrs, dict):
+        return attrs
+    if isinstance(attrs, (list, tuple)):
+        if attrs and all(
+            isinstance(item, (list, tuple)) and len(item) == 2
+            for item in attrs
+        ):
+            return {str(k): v for k, v in attrs}
+        # Unnamed positional decode — declaration order in the pallet.
+        return {
+            name: attrs[i]
+            for i, name in enumerate(("task_id", "skipped_epoch", "epoch"))
+            if i < len(attrs)
+        }
+    return {}
+
+
+def _first_epoch_skip(final_number: int):
+    """Scan finalized blocks newest-first for EmptyTaskEpochSkipped.
+
+    Returns (skips, fully_scanned): skips holds every matching event found;
+    fully_scanned is True only when the walk reached genesis, meaning "no
+    skip found" is conclusive rather than a window limitation.
+    """
+    skips = []
+    block = final_number
+    # The dev chain is far shorter than this bound; the loop also stops the
+    # first time it finds an epoch-1 skip or history becomes unreadable.
+    while block >= 1 and final_number - block < 2500:
+        block_hash = chain._substrate.get_block_hash(block)
+        try:
+            events = chain._substrate.get_events(block_hash)
+        except Exception:
+            break  # pruned history — older blocks are unreadable
+        for record in events:
+            value = record.value
+            if (
+                value.get("module_id") == "FlPow"
+                and value.get("event_id") == "EmptyTaskEpochSkipped"
+            ):
+                attrs = _attrs(value)
+                if int(attrs.get("task_id", -1)) == task_id:
+                    skips.append(attrs)
+        if any(int(a.get("skipped_epoch", -1)) == 1 for a in skips):
+            break
+        block -= 1
+    return skips, block < 1
+
+
+while time.time() < deadline:
+    try:
+        epoch = chain.get_finalized_task_epoch(task_id)
+    except Exception:
+        time.sleep(3)
+        continue
+    if epoch < 2:
+        time.sleep(3)
+        continue
+    # A V2 task cannot leave a zero-commitment epoch by any other dispatch:
+    # the barrier needs finished rounds and advance_task_epoch is V1-only.
+    # Still, recover the event so the run leaves direct evidence of WHICH
+    # rescue fired — the state advance alone is already proof enough when
+    # this node serves no historical block events.
+    final_hash = chain._get_finalized_head_hash()
+    raw = chain._substrate.get_block_number(final_hash)
+    skips, fully_scanned = _first_epoch_skip(
+        int(getattr(raw, "value", raw))
+    )
+    epoch1 = [a for a in skips if int(a.get("skipped_epoch", -1)) == 1]
+    if epoch1:
+        print(
+            f'{{"smoke": "PASS", "variant": "empty-epoch", '
+            f'"task_epoch": {epoch}, "skipped_epochs": '
+            f'{sorted(int(a["skipped_epoch"]) for a in skips)}}}',
+            flush=True,
+        )
+        raise SystemExit(0)
+    if fully_scanned:
+        raise SystemExit(
+            f"empty-epoch smoke FAILED: task epoch advanced to {epoch} "
+            f"but finalized history carries no epoch-1 "
+            f"EmptyTaskEpochSkipped (found: {skips})"
+        )
+    print(
+        f'{{"smoke": "PASS", "variant": "empty-epoch", '
+        f'"task_epoch": {epoch}, "evidence": "state-invariant '
+        f'(block events unreadable)"}}',
+        flush=True,
+    )
+    raise SystemExit(0)
+raise SystemExit(
+    "empty-epoch smoke FAILED: the task's empty first epoch was never "
+    "rescued — the spec-46 permissionless skip did not fire in time"
+)
+PY
+else
 env CHAIN_ALLOW_DEV_KEYS=1 CHAIN_RPC_URL="$WS_URL" TASK_ID="$TASK_ID" \
   SMOKE_SHARDS="$SMOKE_SHARDS" \
   SMOKE_TIMEOUT_SECONDS="$TIMEOUT_SECONDS" "$PYTHON_BIN" - <<'PY' || POLL_STATUS=$?
@@ -479,138 +609,15 @@ raise SystemExit(
     "with a loss report in time"
 )
 PY
+fi
 if [[ "$POLL_STATUS" != 0 ]]; then
   dump_recent_logs
   exit "$POLL_STATUS"
 fi
 
-# 6b. Dedicated RequireTranscript first-epoch recovery acceptance (the
-#     tracked B3 gap): on this fresh chain the task's epoch 1 was empty by
-#     construction, and for a V2Sketch task the ONLY dispatch that can
-#     advance an epoch carrying zero verified commitments is the spec-46
-#     permissionless skip — the epoch barrier needs completed rounds, and
-#     advance_task_epoch is V1Norm-only AND gated on EpochNotComplete.
-#     Assert the EmptyTaskEpochSkipped event is actually in finalized
-#     history rather than relying on implicit traversal.
-EMPTY_EPOCH_STATUS=0
-env CHAIN_ALLOW_DEV_KEYS=1 CHAIN_RPC_URL="$WS_URL" TASK_ID="$TASK_ID" \
-  "$PYTHON_BIN" - <<'PY' || EMPTY_EPOCH_STATUS=$?
-import os
-
-from flchain_fl.chain_client import SubstrateRPCClient
-
-chain = SubstrateRPCClient(
-    os.environ["CHAIN_RPC_URL"], signer_uri="//Alice", auto_seal=False
-)
-chain.wait_until_ready()
-task_id = int(os.environ["TASK_ID"])
-
-final_hash = chain._get_finalized_head_hash()
-_final_number_raw = chain._substrate.get_block_number(final_hash)
-final_number = int(getattr(_final_number_raw, "value", _final_number_raw))
-current_epoch = chain.get_finalized_task_epoch(task_id)
-if current_epoch < 2:
-    raise SystemExit(
-        f"empty-epoch recovery FAILED: task {task_id} finalized epoch is "
-        f"{current_epoch}; a V2 task cannot leave an empty epoch 1 without "
-        f"the spec-46 skip"
-    )
-
-
-def _attrs(value):
-    attrs = value.get("attributes")
-    if isinstance(attrs, dict):
-        return attrs
-    if isinstance(attrs, (list, tuple)):
-        if attrs and all(
-            isinstance(item, (list, tuple)) and len(item) == 2
-            for item in attrs
-        ):
-            return {str(k): v for k, v in attrs}
-        # Unnamed positional decode — declaration order in the pallet.
-        return {
-            name: attrs[i]
-            for i, name in enumerate(("task_id", "skipped_epoch", "epoch"))
-            if i < len(attrs)
-        }
-    return {}
-
-
-# Scan finalized blocks newest-first for the skip event. The skip predates
-# every finalized round, so it is in history whenever the poll passed.
-MAX_SCAN = 2500  # dev chain is far shorter; bound the walk regardless
-first_epoch_skips = []
-blocks_with_events = 0
-reached_genesis = False
-block = final_number
-while block >= 1 and final_number - block < MAX_SCAN:
-    block_hash = chain._substrate.get_block_hash(block)
-    try:
-        block_events = chain._substrate.get_events(block_hash)
-    except Exception:
-        break  # pruned history — the state invariant below still stands
-    if block_events:
-        blocks_with_events += 1
-    for record in block_events:
-        value = record.value
-        if (
-            value.get("module_id") == "FlPow"
-            and value.get("event_id") == "EmptyTaskEpochSkipped"
-        ):
-            attrs = _attrs(value)
-            if int(attrs.get("task_id", -1)) == task_id:
-                first_epoch_skips.append(attrs)
-    if any(int(a.get("skipped_epoch", -1)) == 1 for a in first_epoch_skips):
-        break
-    if block == 1:
-        reached_genesis = True
-    block -= 1
-
-if first_epoch_skips:
-    skips = sorted(
-        {int(a["skipped_epoch"]) for a in first_epoch_skips}
-    )
-    if 1 not in skips:
-        raise SystemExit(
-            f"empty-epoch recovery FAILED: finalized skip events "
-            f"{first_epoch_skips} do not cover the task's first epoch"
-        )
-    print(
-        f"empty-epoch recovery: EmptyTaskEpochSkipped task={task_id} "
-        f"skipped_epoch(s)={skips} finalized; current epoch {current_epoch}",
-        flush=True,
-    )
-elif reached_genesis and blocks_with_events == 0:
-    # The node serves no readable block events at all; the epoch-advance
-    # state assertion is the strongest evidence available.
-    print(
-        f"empty-epoch recovery: task epoch {current_epoch} proves the "
-        f"spec-46 skip fired; block events are unreadable on this node — "
-        f"accepted on the state invariant",
-        flush=True,
-    )
-elif reached_genesis:
-    # Finalized blocks carried events but none was the skip, yet the epoch
-    # advanced — the advance cannot be attributed to the spec-46 skip.
-    raise SystemExit(
-        f"empty-epoch recovery FAILED: task epoch advanced to "
-        f"{current_epoch} but no EmptyTaskEpochSkipped exists in finalized "
-        f"history"
-    )
-else:
-    # Block events older than the readable window are unavailable (pruned);
-    # the epoch-advance state assertion already proves the skip fired — no
-    # other dispatch path exists for a V2 task off an empty epoch.
-    print(
-        f"empty-epoch recovery: task epoch {current_epoch} proves the "
-        f"spec-46 skip fired; event window unreadable this far back "
-        f"(pruned) — accepted on the state invariant",
-        flush=True,
-    )
-PY
-if [[ "$EMPTY_EPOCH_STATUS" != 0 ]]; then
-  dump_recent_logs
-  exit "$EMPTY_EPOCH_STATUS"
+if [[ "$EMPTY_EPOCH" == "1" ]]; then
+  echo "empty-epoch smoke PASSED (logs in $LOG_DIR; 'bash scripts/three_daemon_smoke.sh down' to stop)"
+  exit 0
 fi
 
 # 7. Every variant must leave verifiable protocol-6 completion evidence for

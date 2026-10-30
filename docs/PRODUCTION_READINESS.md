@@ -588,15 +588,17 @@ It checks one finalized task-level snapshot before normal V1/V2 progression;
 the grace window, zero-work gate and completion-drain exclusion remain
 authoritative on chain. Unit/operator-loop tests cover those gates, dispatch
 races and restart/reconnect behavior. Process-level acceptance for the
-RequireTranscript first-epoch recovery now runs inside every
-`three_daemon_smoke.sh` variant: the dev chain starts each task at epoch 1
-and worker dataset commitments only take effect at `task.epoch+1`, so the
-first epoch is empty by construction and the smoke's round criteria are
-unreachable unless the spec-46 skip fired. The smoke then scans finalized
-history for `EmptyTaskEpochSkipped` covering `skipped_epoch == 1`, failing
-if the epoch advanced without that event (when block events are unreadable
-the epoch-advance state invariant — unreachable by any other dispatch for a
-V2 task — is the accepted evidence).
+RequireTranscript first-epoch recovery now runs as the `empty-epoch`
+`three_daemon_smoke.sh` variant: workers are registered and the task is
+Assigned, but no worker daemon ever runs, so the first epoch stays
+provably empty and the poll waits for a finalized
+`EmptyTaskEpochSkipped` covering `skipped_epoch == 1` (when the node
+serves no historical block events, the finalized epoch advance —
+unreachable by any other dispatch for a V2 task — is the accepted state
+invariant). The happy-path variants do NOT traverse the rescue path:
+V2 bootstrap admits first-epoch commitments through a qualifying cohort
+(ADR 0060), so a passing default/streaming/shard-ranges run proves
+nothing about the crank.
 
 ## C. Launch-shape dependent
 
