@@ -81,3 +81,24 @@ def worker_registration_digest(request: Any) -> bytes:
     else:
         out.append(0)
     return hashlib.sha256(bytes(out)).digest()
+
+
+VECTOR_PREPARE_DOMAIN = b"FLCHAIN-VECTOR-PREPARE-V1\x00"
+
+
+def vector_prepare_digest(request: Any, genesis_hash: bytes) -> bytes:
+    """Bind all cohort-freezing parameters to the worker and chain namespace."""
+    if len(genesis_hash) != 32:
+        raise ValueError("genesis_hash must be 32 bytes")
+    out = bytearray(VECTOR_PREPARE_DOMAIN + genesis_hash)
+    out.extend((11).to_bytes(4, "big"))
+    worker_id = str(request.worker_id).encode("utf-8")
+    out.extend(len(worker_id).to_bytes(8, "big"))
+    out.extend(worker_id)
+    for name in ("task_id", "epoch", "shard_index", "vector_length", "total_chunks", "protocol_version"):
+        out.extend(int(getattr(request, name)).to_bytes(8, "big"))
+    key = bytes(request.dh_public_key)
+    if len(key) != 32:
+        raise ValueError("dh_public_key must be 32 bytes")
+    out.extend(key)
+    return hashlib.sha256(out).digest()

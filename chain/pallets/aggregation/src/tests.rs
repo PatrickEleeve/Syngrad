@@ -63,6 +63,7 @@ impl pallet_task_registry::Config for Test {
     type TaskEpochObserver = ();
     type TaskCompletionGuard = ();
     type WorkerUnbondGuard = ();
+    type VerifierUnbondGuard = ();
     type TaskRuntimeFingerprint = ();
     type TaskCompletionObserver = MockTaskCompletionObserver;
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
@@ -5945,5 +5946,40 @@ fn failed_epoch_advance_rolls_back_barrier_completion() {
             RoundPhase::Attesting
         );
         assert_eq!(TaskRegistry::tasks(task).expect("task").epoch, epoch);
+    });
+}
+
+#[test]
+fn security_production_rejects_zero_da_commitment() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        ensure_legacy_commitment(task, 0);
+        assert_ok!(Aggregation::crank_round(
+            RuntimeOrigin::signed(ANYONE),
+            task
+        ));
+        let leader = current_leader(task);
+        assert_ok!(Aggregation::close_commits(
+            RuntimeOrigin::signed(leader),
+            task
+        ));
+        assert_ok!(Aggregation::finalize_seed(
+            RuntimeOrigin::signed(leader),
+            task
+        ));
+        crate::AllowUnattested::<Test>::put(false);
+        assert_noop!(
+            Aggregation::propose_aggregate(
+                RuntimeOrigin::signed(leader),
+                task,
+                [1; 32],
+                [2; 32],
+                [3; 32],
+                b"cid".to_vec(),
+                [0; 32],
+            ),
+            crate::Error::<Test>::DataAvailabilityCommitmentRequired
+        );
+        assert!(Aggregation::rounds(task, 0).unwrap().proposal.is_none());
     });
 }

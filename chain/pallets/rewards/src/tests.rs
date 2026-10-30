@@ -56,6 +56,7 @@ impl pallet_task_registry::Config for Test {
     type TaskEpochObserver = ();
     type TaskCompletionGuard = ();
     type WorkerUnbondGuard = TestWorkerUnbondGuard;
+    type VerifierUnbondGuard = ();
     type TaskRuntimeFingerprint = ();
     type TaskCompletionObserver = ();
     type InitialWorkerReliabilityBps = ConstU16<5_000>;

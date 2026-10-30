@@ -76,6 +76,7 @@ impl flchain_task_registry::Config for Test {
     type TaskEpochObserver = ();
     type TaskCompletionGuard = ();
     type WorkerUnbondGuard = ();
+    type VerifierUnbondGuard = TestVerifierUnbondGuard;
     type TaskRuntimeFingerprint = FlPow;
     type TaskCompletionObserver = ();
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
@@ -3263,6 +3264,15 @@ fn a_base_quorum_is_provisional_until_call_15_finalizes_it() {
             RuntimeEvent::FlPow(crate::Event::AuditResolved { .. })
         )));
 
+        let exiting = committee[0];
+        assert!(FlPow::has_open_verifier_liability(&exiting));
+        assert_ok!(TaskRegistry::unbond_verifier(RuntimeOrigin::signed(
+            exiting
+        )));
+        assert_noop!(
+            TaskRegistry::claim_unbonded_verifier(RuntimeOrigin::signed(exiting)),
+            flchain_task_registry::Error::<Test>::VerifierLiabilityOutstanding
+        );
         System::set_block_number(70);
         assert_noop!(
             FlPow::prune_settled_audit_votes(RuntimeOrigin::signed(999), 0, WORKER, 1, 0),
@@ -3275,6 +3285,10 @@ fn a_base_quorum_is_provisional_until_call_15_finalizes_it() {
             WORKER,
             1,
             0
+        ));
+        assert!(!FlPow::has_open_verifier_liability(&exiting));
+        assert_ok!(TaskRegistry::claim_unbonded_verifier(
+            RuntimeOrigin::signed(exiting)
         ));
         assert!(FlPow::pending_audits(0).is_empty());
         assert_eq!(FlPow::unresolved_audits_by_epoch_worker(1, WORKER), 0);
@@ -4455,6 +4469,11 @@ fn inconclusive_challenges_rotate_once_then_finalize_the_base_verdict() {
         assert!(FlPow::audit_results(0).is_empty());
         assert!(FlPow::open_audit_challenges(0).is_empty());
 
+        assert!(FlPow::has_open_verifier_liability(&first_challenger));
+        for member in &first_committee {
+            assert_eq!(crate::OpenVerifierLiabilities::<Test>::get(member), 1);
+        }
+
         // The retry keeps the base beacon fixed but mixes the retained
         // attempt counter into the draw, so it does not simply summon the
         // same unavailable committee again.
@@ -4491,6 +4510,12 @@ fn inconclusive_challenges_rotate_once_then_finalize_the_base_verdict() {
             TaskRegistry::verifier_bonds(original).expect("bonded"),
             original_before
         );
+
+        assert!(!FlPow::has_open_verifier_liability(&first_challenger));
+        assert!(!FlPow::has_open_verifier_liability(&second_challenger));
+        for member in first_committee.iter().chain(second_committee.iter()) {
+            assert!(!FlPow::has_open_verifier_liability(member));
+        }
 
         // The bounded retry budget guarantees termination by applying the
         // retained base provisional result exactly once.
@@ -4821,5 +4846,81 @@ fn adr0050_assignment_pins_the_policy_and_filters_workers() {
                 .all(|assignment| assignment.worker_id == 2)
         );
         assert_eq!(TaskRegistry::task_assignments(1).len(), 2);
+    });
+}
+
+pub struct TestVerifierUnbondGuard;
+impl flchain_task_registry::VerifierUnbondGuard<u64> for TestVerifierUnbondGuard {
+    fn has_outstanding_liability(who: &u64) -> bool {
+        FlPow::has_open_verifier_liability(who)
+    }
+}
+
+#[test]
+fn security_underbonded_worker_cannot_submit_new_work() {
+    new_test_ext().execute_with(|| {
+        let pair = test_vrf_keypair();
+        setup_worker1_v1_task(&pair);
+        TaskRegistry::slash_worker_bond(&1, 5_000);
+        let commitment = worker1_shard0_commitment(&pair);
+        assert_noop!(
+            FlPow::submit_commitment(RuntimeOrigin::signed(1), commitment),
+            crate::Error::<Test>::WorkerBondInsufficient,
+        );
+    });
+}
+
+#[test]
+fn security_verifier_exit_waits_for_all_audits_after_delay() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        let verifiers = bond_verifiers(3);
+        for worker in [8u64, 9u64] {
+            assert!(FlPow::schedule_audit(0, &worker, 1, 0, 0, 1));
+            let key = crate::audit_key(0, &worker, 1, 0);
+            crate::AuditBeacons::<Test>::insert(key, ([0x32; 32], 50));
+            assert!(FlPow::draw_audit_committee(0, &worker, 1, 0));
+            assert_ok!(FlPow::commit_audit_reveal(
+                RuntimeOrigin::signed(worker),
+                0,
+                worker,
+                1,
+                0,
+                [0x81; 32],
+            ));
+        }
+        let verifier = verifiers[0];
+        assert_eq!(crate::OpenVerifierLiabilities::<Test>::get(verifier), 2);
+        assert_ok!(TaskRegistry::unbond_verifier(RuntimeOrigin::signed(
+            verifier
+        )));
+        System::set_block_number(500);
+        assert_noop!(
+            TaskRegistry::claim_unbonded_verifier(RuntimeOrigin::signed(verifier)),
+            flchain_task_registry::Error::<Test>::VerifierLiabilityOutstanding
+        );
+        assert_ok!(FlPow::close_audit_vote(
+            RuntimeOrigin::signed(1),
+            0,
+            8,
+            1,
+            0
+        ));
+        assert_eq!(crate::OpenVerifierLiabilities::<Test>::get(verifier), 1);
+        assert_noop!(
+            TaskRegistry::claim_unbonded_verifier(RuntimeOrigin::signed(verifier)),
+            flchain_task_registry::Error::<Test>::VerifierLiabilityOutstanding
+        );
+        assert_ok!(FlPow::close_audit_vote(
+            RuntimeOrigin::signed(1),
+            0,
+            9,
+            1,
+            0
+        ));
+        assert!(!FlPow::has_open_verifier_liability(&verifier));
+        assert_ok!(TaskRegistry::claim_unbonded_verifier(
+            RuntimeOrigin::signed(verifier)
+        ));
     });
 }

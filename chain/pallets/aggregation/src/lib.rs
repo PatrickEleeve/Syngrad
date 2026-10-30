@@ -1310,6 +1310,7 @@ pub mod pallet {
         /// No verified current-epoch contribution. Bootstrap opening may
         /// substitute a complete assigned cohort, but closing commits may not.
         ShardWithoutCommitments,
+        DataAvailabilityCommitmentRequired,
     }
 
     #[pallet::call]
@@ -2138,6 +2139,10 @@ pub mod pallet {
             // proposal hash. This is an explicit trust boundary; the
             // on-chain validation here is limited to a length floor and the
             // `MaxCheckpointCidLen` cap below.
+            ensure!(
+                AllowUnattested::<T>::get() || da_manifest_hash != [0; 32],
+                Error::<T>::DataAvailabilityCommitmentRequired
+            );
             ensure!(!checkpoint_cid.is_empty(), Error::<T>::CheckpointCidEmpty);
             let cid: CidOf<T> = checkpoint_cid
                 .try_into()
@@ -3772,6 +3777,10 @@ pub mod pallet {
         ) -> DispatchResult {
             let now = <frame_system::Pallet<T>>::block_number();
             let proposal = state.proposal.clone().ok_or(Error::<T>::PhaseMismatch)?;
+            ensure!(
+                AllowUnattested::<T>::get() || proposal.da_manifest_hash != [0; 32],
+                Error::<T>::DataAvailabilityCommitmentRequired
+            );
 
             // The training epoch this round aggregated: task.epoch BEFORE any
             // epoch advance below. Recorded so rewards settlement can gate

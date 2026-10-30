@@ -1164,7 +1164,7 @@ def test_exclusion_poll_failure_marks_verdict_unknown():
     assert service._round_exclusion[(5, 0)] == (False, set())
 
 
-def test_threshold_setup_bootstraps_nonzero_task_receipt_polling(monkeypatch):
+def test_unauthenticated_threshold_setup_cannot_bootstrap_receipt_polling(monkeypatch):
     from flchain_fl.proto import worker_pb2
 
     class _Signer:
@@ -1198,7 +1198,7 @@ def test_threshold_setup_bootstraps_nonzero_task_receipt_polling(monkeypatch):
     with pytest.raises(_ShareKeyAbort) as exc_info:
         service.PrepareThresholdUnmask(request, _FakeContext())
     assert exc_info.value.code == grpc.StatusCode.UNAVAILABLE
-    assert service.receipt_context_tasks() == {77}
+    assert service.receipt_context_tasks() == set()
 
 
 def test_masking_peers_scoped_to_shard_group(monkeypatch):

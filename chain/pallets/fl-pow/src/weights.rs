@@ -61,7 +61,7 @@ pub trait WeightInfo {
 /// `DbWeight`-derived conservative weights.
 pub struct SubstrateWeight<T>(PhantomData<T>);
 
-impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
+impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
     fn update_worker_record() -> Weight {
         T::DbWeight::get().reads_writes(1, 1)
     }
@@ -80,6 +80,8 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
                 SUBMIT_VERIFY_REF_TIME,
                 SUBMIT_PROOF_SIZE,
             ))
+            // Spec 50: reserve eligibility and bounded verifier liability accounting.
+            .saturating_add(T::DbWeight::get().reads(1))
     }
 
     fn register_vrf_key() -> Weight {
@@ -129,6 +131,12 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
                 8u64.saturating_mul(1024)
                     .saturating_add(n.saturating_add(q).saturating_mul(64)),
             ))
+            // Spec 50: reserve eligibility and bounded verifier liability accounting.
+            .saturating_add(
+                T::DbWeight::get()
+                    .reads_writes(257 + 4 * n, 129)
+                    .saturating_add(Weight::from_parts(50_000_000, 128 * 4096 + n * 4096)),
+            )
     }
 
     fn close_audit(votes: u32) -> Weight {
@@ -148,6 +156,12 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
                 8u64.saturating_mul(1024)
                     .saturating_add(n.saturating_mul(256)),
             ))
+            // Spec 50: reserve eligibility and bounded verifier liability accounting.
+            .saturating_add(
+                T::DbWeight::get()
+                    .reads_writes(131, 131)
+                    .saturating_add(Weight::from_parts(50_000_000, 128 * 4096)),
+            )
     }
 
     fn close_audit_challenge(votes: u32, open_challenges: u32) -> Weight {
@@ -170,6 +184,12 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
                     .saturating_add(n.saturating_mul(512))
                     .saturating_add(q.saturating_mul(64)),
             ))
+            // Spec 50: reserve eligibility and bounded verifier liability accounting.
+            .saturating_add(
+                T::DbWeight::get()
+                    .reads_writes(131, 131)
+                    .saturating_add(Weight::from_parts(50_000_000, 128 * 4096)),
+            )
     }
 
     fn finalize_settled_audit() -> Weight {
@@ -179,6 +199,12 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
         T::DbWeight::get()
             .reads_writes(32, 33)
             .saturating_add(Weight::from_parts(250_000_000, 24 * 1024))
+            // Spec 50: reserve eligibility and bounded verifier liability accounting.
+            .saturating_add(
+                T::DbWeight::get()
+                    .reads_writes(131, 131)
+                    .saturating_add(Weight::from_parts(50_000_000, 128 * 4096)),
+            )
     }
 
     fn commit_audit_challenge_vote() -> Weight {
@@ -209,6 +235,12 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
                 8u64.saturating_mul(1024)
                     .saturating_add(n.saturating_mul(64)),
             ))
+            // Spec 50: reserve eligibility and bounded verifier liability accounting.
+            .saturating_add(
+                T::DbWeight::get()
+                    .reads_writes(257 + 4 * n, 129)
+                    .saturating_add(Weight::from_parts(50_000_000, 128 * 4096 + n * 4096)),
+            )
     }
 
     fn commit_audit_reveal() -> Weight {
@@ -281,6 +313,27 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
                 n.saturating_mul(100_000_000),
                 n.saturating_mul(16 * 1024),
             ))
+            // Spec 50: reserve eligibility and bounded verifier liability accounting.
+            .saturating_add(
+                T::DbWeight::get()
+                    .reads_writes(
+                        n.saturating_mul(
+                            257 + 4 * u64::from(
+                                <T as flchain_task_registry::Config>::MaxVerifiers::get(),
+                            ),
+                        ),
+                        n.saturating_mul(129),
+                    )
+                    .saturating_add(Weight::from_parts(
+                        n.saturating_mul(50_000_000),
+                        n.saturating_mul(
+                            128 * 4096
+                                + u64::from(
+                                    <T as flchain_task_registry::Config>::MaxVerifiers::get(),
+                                ) * 4096,
+                        ),
+                    )),
+            )
     }
 }
 

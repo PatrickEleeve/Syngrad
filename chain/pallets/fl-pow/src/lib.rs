@@ -1483,6 +1483,7 @@ pub mod pallet {
         /// the audit's reveal budget already implies. A worker can no longer
         /// claim `n_records` samples while training tiny batches.
         NumSamplesExceedsStepBudget,
+        WorkerBondInsufficient,
     }
 
     #[pallet::genesis_config]
@@ -1536,6 +1537,21 @@ pub mod pallet {
             }
         }
     }
+
+    /// Union of parties still liable for this base audit, including both
+    /// challenge attempts. 7 + 2 * (14 + 1) = 37 in the runtime; bounded at 128.
+    #[pallet::storage]
+    pub type AuditLiableVerifiers<T: Config> = StorageMap<
+        _,
+        Blake2_128Concat,
+        [u8; 32],
+        BoundedVec<T::AccountId, frame_support::traits::ConstU32<128>>,
+        ValueQuery,
+    >;
+
+    #[pallet::storage]
+    pub type OpenVerifierLiabilities<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, u32, ValueQuery>;
 
     #[pallet::hooks]
     impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
@@ -1636,6 +1652,10 @@ pub mod pallet {
             ensure!(
                 flchain_task_registry::WorkerCapabilities::<T>::contains_key(&who),
                 Error::<T>::WorkerNotRegistered
+            );
+            ensure!(
+                flchain_task_registry::Pallet::<T>::worker_bond_is_sufficient(&who),
+                Error::<T>::WorkerBondInsufficient
             );
             // A production-style chain enables the on-chain DP budget.  Such
             // submissions must use the spec-16 policy-bound attestation; if
@@ -2302,7 +2322,10 @@ pub mod pallet {
         ) -> DispatchResult {
             let challenger = ensure_signed(origin)?;
             ensure!(
-                flchain_task_registry::VerifierBonds::<T>::contains_key(&challenger),
+                flchain_task_registry::Pallet::<T>::verifier_bond_is_sufficient(&challenger)
+                    && !flchain_task_registry::PendingVerifierUnbonds::<T>::contains_key(
+                        &challenger
+                    ),
                 Error::<T>::NotBondedVerifier
             );
             let key = super::audit_key(task_id, &worker, epoch, shard_index);
@@ -3221,9 +3244,34 @@ pub mod pallet {
             Ok(())
         }
 
-        /// Remove exactly one scheduled audit and release its reward escrow
-        /// counter. Scheduling deduplicates the same coordinates, so finding
-        /// more than one would already be corrupt state.
+        /// Whether an account can still be slashed by any unresolved audit.
+        pub fn has_open_verifier_liability(who: &T::AccountId) -> bool {
+            OpenVerifierLiabilities::<T>::get(who) > 0
+        }
+
+        // Stage the complete bounded union before any write. Retain original
+        // voters and all challengers until the single terminal audit result.
+        fn retain_verifier_liabilities(key: [u8; 32], parties: &[T::AccountId]) -> bool {
+            let mut retained = AuditLiableVerifiers::<T>::get(key);
+            let mut added = Vec::new();
+            for party in parties {
+                if !retained.contains(party) {
+                    if retained.try_push(party.clone()).is_err()
+                        || OpenVerifierLiabilities::<T>::get(party) == u32::MAX
+                    {
+                        return false;
+                    }
+                    added.push(party.clone());
+                }
+            }
+            AuditLiableVerifiers::<T>::insert(key, retained);
+            for party in added {
+                OpenVerifierLiabilities::<T>::mutate(party, |count| *count += 1);
+            }
+            true
+        }
+
+        /// Release worker escrow and verifier duties only at terminal settlement.
         fn remove_pending_audit(
             task_id: flchain_task_registry::TaskId,
             worker: &T::AccountId,
@@ -3247,6 +3295,12 @@ pub mod pallet {
                 *maybe_count = (remaining > 0).then_some(remaining);
             });
             Self::release_open_audit_work(worker);
+            let key = super::audit_key(task_id, worker, epoch, shard_index);
+            for party in AuditLiableVerifiers::<T>::take(key) {
+                OpenVerifierLiabilities::<T>::mutate_exists(party, |count| {
+                    *count = count.and_then(|n| n.checked_sub(1)).filter(|n| *n > 0);
+                });
+            }
             Ok(())
         }
 
@@ -3766,6 +3820,11 @@ pub mod pallet {
             if members.is_empty() {
                 return false;
             }
+            let mut liable = members.to_vec();
+            liable.push(challenger.clone());
+            if !Self::retain_verifier_liabilities(audit, &liable) {
+                return false;
+            }
             AuditCommittees::<T>::insert(challenge, members);
             Self::open_audit_vote_window(challenge);
             true
@@ -3906,6 +3965,9 @@ pub mod pallet {
                 return false;
             }
 
+            if !Self::retain_verifier_liabilities(key, &members) {
+                return false;
+            }
             let size = members.len() as u32;
             AuditCommittees::<T>::insert(key, members);
             Self::open_audit_vote_window(key);

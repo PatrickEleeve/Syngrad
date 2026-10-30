@@ -2,6 +2,13 @@
 
 import json
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def explicit_local_verifier_mode(monkeypatch):
+    monkeypatch.setenv("FLCHAIN_DEPLOYMENT_MODE", "local")
+
 from flchain_fl.chain_client import InMemoryChainClient
 from flchain_fl.ops_report import OpsReportWriter
 from flchain_fl.sketch import aggregate_sketch_hash, wrap_i128
@@ -917,3 +924,78 @@ def test_verifier_eval_failure_never_blocks_the_vote(tmp_path):
     assert verdict.approve is True
     assert client.get_round(0)["phase"] == "Finalized"
     assert client.round_loss_reports == {}
+
+
+def test_security_production_without_da_abstains(monkeypatch):
+    monkeypatch.setenv("FLCHAIN_DEPLOYMENT_MODE", "production")
+    client = InMemoryChainClient()
+    sketch = _drive_to_openings_verified(client)
+    _propose(client, 0, sketch)
+    verifier = RoundVerifier(client, 0)
+    verifier._da_fetcher = None
+    assert verifier.run_once().approve is None
+    assert client.get_round(0)["phase"] == "Attesting"
+
+
+def test_security_zero_da_hash_with_configured_store_abstains(tmp_path):
+    from flchain_fl.verifier import DAFetcher
+    client = InMemoryChainClient()
+    sketch = _drive_to_openings_verified(client)
+    client.propose_aggregate(
+        0, participant_root=participant_root_from_accounts(["w1"]),
+        transcript_root=bytes(32), aggregate_sketch_hash=sketch,
+        checkpoint_cid=b"unpublished", da_manifest_hash=bytes(32),
+    )
+    verifier = RoundVerifier(client, 0, da_fetcher=DAFetcher(base_dir=str(tmp_path)))
+    assert verifier.run_once().approve is None
+    assert client.get_round(0)["phase"] == "Attesting"
+
+
+def test_security_da_checkpoint_must_match_proposal_cid(tmp_path):
+    from flchain_fl.verifier import DAFetcher
+    client = InMemoryChainClient()
+    sketch = _drive_to_openings_verified(client)
+    state = client.get_round(0)
+    manifest = _publish_da(tmp_path, 0, state["round_id"], state["attempt"])
+    client.propose_aggregate(
+        0, participant_root=participant_root_from_accounts(["w1"]),
+        transcript_root=bytes(32), aggregate_sketch_hash=sketch,
+        checkpoint_cid=b"different-cid", da_manifest_hash=manifest.manifest_hash(),
+    )
+    verdict = RoundVerifier(client, 0, da_fetcher=DAFetcher(base_dir=str(tmp_path))).check_round()
+    assert verdict.dimensions["da"] == "mismatch"
+    assert verdict.approve is False
+
+
+def test_security_verifier_defaults_to_required_da(monkeypatch):
+    monkeypatch.delenv("FLCHAIN_DEPLOYMENT_MODE", raising=False)
+    client = InMemoryChainClient()
+    sketch = _drive_to_openings_verified(client)
+    _propose(client, 0, sketch)
+    verifier = RoundVerifier(client, 0)
+    verifier._da_fetcher = None
+    assert verifier.run_once().approve is None
+
+
+def test_security_manifest_without_checkpoint_is_not_available(tmp_path):
+    from flchain_fl.da_manifest import build_round_manifest
+    from flchain_fl.verifier import DAFetcher
+    client = InMemoryChainClient()
+    sketch = _drive_to_openings_verified(client)
+    state = client.get_round(0)
+    manifest, objects = build_round_manifest(
+        task_id=0, round_id=state["round_id"], attempt=state["attempt"], epoch=1,
+        transcript_bytes=b"{}", checkpoint_bytes=None, checkpoint_cid=None, replicas=[],
+    )
+    for key, payload in objects.items():
+        path = tmp_path / key
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(payload)
+    client.propose_aggregate(
+        0, participant_root=participant_root_from_accounts(["w1"]),
+        transcript_root=bytes(32), aggregate_sketch_hash=sketch,
+        checkpoint_cid=b"missing", da_manifest_hash=manifest.manifest_hash(),
+    )
+    verdict = RoundVerifier(client, 0, da_fetcher=DAFetcher(base_dir=str(tmp_path))).check_round()
+    assert verdict.dimensions["da"] == "mismatch"
+    assert verdict.approve is False

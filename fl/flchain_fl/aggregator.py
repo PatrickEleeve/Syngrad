@@ -32,6 +32,7 @@ from ._encoding import (
 )
 from ._encoding import (
     worker_registration_digest as _worker_registration_digest,
+    vector_prepare_digest as _vector_prepare_digest,
 )
 from .ipfs_client import IPFSClient, LocalFileStorage
 from .model_sharding import ModelShard, shard_for_index
@@ -779,6 +780,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         )
         # Tasks seen in registrations — the refresher's poll set.
         self._receipt_context_tasks: set[int] = set()
+        self._receipt_bootstrap_seen: dict[int, float] = {}
         self._max_chunks_per_worker = max(1, int(max_chunks_per_worker))
         self._max_chunk_bytes = max(1, int(max_chunk_bytes))
         self._chain_reader = chain_reader
@@ -1657,7 +1659,8 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         *,
         shard_index: int = 0,
         task_epoch: int | None = None,
-    ) -> None:
+        require_tracked: bool = False,
+    ) -> bool:
         """Bind future receipts for ``(task_id, shard_index)`` to the
         on-chain aggregation round attempt (called by the operator/
         experiment loop when the chain round opens; per-shard rounds bind
@@ -1676,6 +1679,10 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         ):
             raise ValueError("task_epoch must be a canonical u32")
         with self._lock:
+            if require_tracked:
+                self._prune_receipt_bootstrap_locked()
+                if int(task_id) not in self._receipt_context_tasks:
+                    return False
             key = (task_id, shard_index)
             new_ctx = (round_id, attempt, task_epoch)
             previous = self._receipt_context.get(key)
@@ -1691,11 +1698,31 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             if previous != new_ctx:
                 self._round_exclusion[key] = (False, set())
                 self._round_exclusion_unscored.discard(key)
+            return True
+
+    def _prune_receipt_bootstrap_locked(self) -> None:
+        now = time.monotonic()
+        protected = {int(key[0]) for key in self._prepared_vector_cohorts}
+        protected.update(int(key[0]) for key in self._threshold_setup_by_round)
+        protected.update(int(key[0]) for key in self._threshold_context_by_round)
+        protected.update(int(key[0]) for key in self._threshold_context_by_contribution)
+        for task_id, seen in list(self._receipt_bootstrap_seen.items()):
+            if task_id in protected:
+                self._receipt_bootstrap_seen.pop(task_id, None)
+            elif now - seen >= 300:
+                self._receipt_context_tasks.discard(task_id)
+                self._receipt_bootstrap_seen.pop(task_id, None)
+                # A task no longer polled cannot retain finalized authority.
+                for key in [key for key in self._receipt_context if key[0] == task_id]:
+                    self._receipt_context.pop(key, None)
+                    self._round_exclusion.pop(key, None)
+                    self._round_exclusion_unscored.discard(key)
 
     def receipt_context_tasks(self) -> set[int]:
         """Task ids this server has seen registrations for — the set the
         chain-backed receipt-context refresher polls."""
         with self._lock:
+            self._prune_receipt_bootstrap_locked()
             return {int(task_id) for task_id in self._receipt_context_tasks}
 
     def invalidate_receipt_context(
@@ -5331,6 +5358,33 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 "dh_public_key must be exactly 32 bytes",
             )
 
+        with self._lock:
+            self._ensure_round_not_settled_locked(request.task_id, request.epoch, context)
+            record = self._workers_by_epoch.get(int(request.epoch), {}).get(request.worker_id)
+            if record is None:
+                context.abort(grpc.StatusCode.PERMISSION_DENIED, "worker is not registered")
+            account = bytes(record.chain_pubkey or b"")
+        if len(account) == 32:
+            metadata = dict(context.invocation_metadata())
+            genesis = bytes(metadata.get("flchain-vector-prepare-genesis-bin", b""))
+            signature = bytes(metadata.get("flchain-vector-prepare-signature-bin", b""))
+            if len(genesis) != 32 or len(signature) != 64:
+                context.abort(grpc.StatusCode.PERMISSION_DENIED, "signed vector preparation is required")
+            reader = getattr(self._chain_reader, "get_genesis_hash", None)
+            if callable(reader):
+                try:
+                    expected_genesis = bytes(reader())
+                except Exception:
+                    context.abort(grpc.StatusCode.UNAVAILABLE, "genesis lookup failed")
+                if not hmac.compare_digest(genesis, expected_genesis):
+                    context.abort(grpc.StatusCode.PERMISSION_DENIED, "vector preparation chain mismatch")
+            elif self._require_payload_commitment:
+                context.abort(grpc.StatusCode.UNAVAILABLE, "genesis resolver unavailable")
+            if not _verify_sr25519_binding(account, _vector_prepare_digest(request, genesis), signature):
+                context.abort(grpc.StatusCode.PERMISSION_DENIED, "vector preparation signature invalid")
+        elif account or self._require_payload_commitment:
+            context.abort(grpc.StatusCode.PERMISSION_DENIED, "registered chain identity required")
+
         # Scheduler storage is immutable after assignment. Query outside the
         # service lock so a slow/unavailable node cannot stall all data-plane
         # RPCs. ``None`` is allowed only for explicit local/in-memory tests.
@@ -5365,6 +5419,12 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 "authoritative chain assignment resolver is unavailable",
             )
 
+        if self._require_payload_commitment and expected_accounts is None:
+            context.abort(
+                grpc.StatusCode.UNAVAILABLE,
+                "authoritative shard assignment is unknown",
+            )
+
         with self._lock:
             self._ensure_round_not_settled_locked(
                 request.task_id, request.epoch, context
@@ -5377,6 +5437,8 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                     grpc.StatusCode.FAILED_PRECONDITION,
                     "worker is not registered for epoch",
                 )
+            if bytes(worker_record.chain_pubkey or b"") != account:
+                context.abort(grpc.StatusCode.PERMISSION_DENIED, "worker identity changed during preparation")
             expected_shard = self._expected_shard_for(worker_record)
             if int(request.shard_index) != int(expected_shard):
                 context.abort(
@@ -5922,16 +5984,6 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                     grpc.StatusCode.INVALID_ARGUMENT,
                     f"{name} must be exactly 32 bytes",
                 )
-        # Registration is task-agnostic, so threshold setup is the first RPC
-        # that can bootstrap the finalized receipt-context poll set. Add it
-        # before checking the cache; the first request may return UNAVAILABLE
-        # while the refresher catches up, but cannot deadlock forever.
-        with self._lock:
-            self._ensure_round_not_settled_locked(
-                request.task_id, request.epoch, context
-            )
-            self._receipt_context_tasks.add(int(request.task_id))
-
         # Query the assignment and genesis namespace outside the service lock.
         expected_accounts: set[bytes] | None = None
         expected_genesis: bytes | None = None
@@ -5991,7 +6043,6 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             self._ensure_round_not_settled_locked(
                 request.task_id, request.epoch, context
             )
-            self._prepare_epoch_locked(request.epoch, context)
             workers = self._workers_by_epoch.get(int(request.epoch), {})
             record = workers.get(request.worker_id)
             if record is None:
@@ -6005,6 +6056,25 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                     grpc.StatusCode.INVALID_ARGUMENT,
                     f"threshold setup shard_index mismatch: expected {expected_shard}",
                 )
+            chain_pubkey = bytes(record.chain_pubkey or b"")
+            if expected_accounts is not None and (
+                not chain_pubkey or _account_key(chain_pubkey) not in expected_accounts
+            ):
+                context.abort(grpc.StatusCode.PERMISSION_DENIED, "worker is not assigned to task shard")
+            if len(chain_pubkey) == 32:
+                if not _verify_sr25519_binding(
+                    chain_pubkey, _threshold_key_binding_digest(request), bytes(request.key_binding_signature)
+                ):
+                    context.abort(grpc.StatusCode.PERMISSION_DENIED, "threshold key bundle signature is invalid")
+            elif chain_pubkey or self._require_payload_commitment:
+                context.abort(grpc.StatusCode.PERMISSION_DENIED, "registered chain identity required")
+            self._prepare_epoch_locked(request.epoch, context)
+            # Only authenticated assignees may bootstrap finalized-context polling.
+            self._prune_receipt_bootstrap_locked()
+            if int(request.task_id) not in self._receipt_context_tasks and len(self._receipt_context_tasks) >= 1024:
+                context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, "receipt context task limit reached")
+            self._receipt_bootstrap_seen[int(request.task_id)] = time.monotonic()
+            self._receipt_context_tasks.add(int(request.task_id))
             receipt_context = self._require_current_receipt_context_locked(
                 request.task_id,
                 request.shard_index,
@@ -9134,13 +9204,15 @@ class ReceiptContextRefresher:
                         flush=True,
                     )
                     continue
-                self._server.set_receipt_context(
+                if not self._server.set_receipt_context(
                     int(task_id),
                     round_id,
                     attempt,
                     shard_index=int(shard),
                     task_epoch=task_epoch,
-                )
+                    require_tracked=True,
+                ):
+                    continue
                 self._refresh_exclusion(int(task_id), int(shard), state)
                 updated += 1
         try:

@@ -23,7 +23,7 @@ try:
 except ImportError:  # pragma: no cover - exercised when the wheel is not installed
     _rust_privacy = None
 
-from ._encoding import worker_registration_digest
+from ._encoding import worker_registration_digest, vector_prepare_digest
 from .audit_reveal_state import (
     DISCLOSURE_BASE_AUDITS_FIELD,
     DISCLOSURE_BASE_RECORDS_FIELD,
@@ -465,6 +465,7 @@ class AggregatorClient:
         self._session_retention_epochs = max(1, session_retention_epochs)
         self._sleep = time.sleep
         self._chain_client = chain_client
+        self._registration_signers: dict[str, Any] = {}
         production = (
             normalize_deployment_mode(os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local"))
             == "production"
@@ -634,6 +635,8 @@ class AggregatorClient:
                 **self._rpc_call_kwargs(),
             ),
         )
+        if registration_signer is not None:
+            self._registration_signers[worker_id] = registration_signer
         if self._secure_agg_protocol == "dh" and not self._threshold_unmask_enabled:
             self.share_key(worker_id, epoch)
         return response
@@ -1631,7 +1634,7 @@ class AggregatorClient:
             response = self._call_with_retry(
                 "prepare_vector_upload",
                 lambda request=request: self._stub.PrepareVectorUpload(
-                    request, **self._rpc_call_kwargs()
+                    request, **self._vector_prepare_kwargs(request)
                 ),
             )
             if response.ready:
@@ -2334,20 +2337,17 @@ class AggregatorClient:
                 raise RuntimeError(
                     "prepared payload belongs to another threshold contribution context"
                 )
+            prepare_request = worker_pb2.VectorPrepareRequest(
+                worker_id=worker_id, task_id=int(task_id), epoch=int(epoch),
+                shard_index=int(shard_index),
+                dh_public_key=bytes(threshold_state["mask_public"]),
+                vector_length=vector_length, total_chunks=len(chunks),
+                protocol_version=protocol_version,
+            )
             prepare_response = self._call_with_retry(
                 "prepare_vector_upload",
                 lambda: self._stub.PrepareVectorUpload(
-                    worker_pb2.VectorPrepareRequest(
-                        worker_id=worker_id,
-                        task_id=int(task_id),
-                        epoch=int(epoch),
-                        shard_index=int(shard_index),
-                        dh_public_key=bytes(threshold_state["mask_public"]),
-                        vector_length=vector_length,
-                        total_chunks=len(chunks),
-                        protocol_version=protocol_version,
-                    ),
-                    **self._rpc_call_kwargs(),
+                    prepare_request, **self._vector_prepare_kwargs(prepare_request)
                 ),
             )
             if not prepare_response.ready:
@@ -3144,6 +3144,22 @@ class AggregatorClient:
         except Exception:
             return False
         return code in self._RETRYABLE_GRPC_CODES
+
+    def _vector_prepare_kwargs(self, request) -> dict[str, Any]:
+        kwargs = self._rpc_call_kwargs()
+        signer = self._registration_signers.get(request.worker_id) or getattr(
+            self._chain_client, "sign_audit_reveal", None
+        )
+        if callable(signer):
+            genesis_reader = getattr(self._chain_client, "get_genesis_hash", None)
+            genesis = bytes(genesis_reader()) if callable(genesis_reader) else bytes(32)
+            metadata = list(kwargs.get("metadata", ()))
+            metadata.extend([
+                ("flchain-vector-prepare-genesis-bin", genesis),
+                ("flchain-vector-prepare-signature-bin", bytes(signer(vector_prepare_digest(request, genesis)))),
+            ])
+            kwargs["metadata"] = metadata
+        return kwargs
 
     def _rpc_call_kwargs(self) -> dict[str, Any]:
         kwargs: dict[str, Any] = {"timeout": self._rpc_timeout_seconds}

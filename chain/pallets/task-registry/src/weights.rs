@@ -58,6 +58,7 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
         T::DbWeight::get()
             .reads_writes(3, 3)
             .saturating_add(Weight::from_parts(BASE_REF_TIME, 0))
+            .saturating_add(T::DbWeight::get().reads_writes(4, 2))
     }
 
     fn set_worker_active() -> Weight {
@@ -140,6 +141,7 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
         T::DbWeight::get()
             .reads_writes(4, 3)
             .saturating_add(Weight::from_parts(BASE_REF_TIME, 0))
+            .saturating_add(T::DbWeight::get().reads_writes(1, 1))
     }
 
     fn claim_unbonded_worker() -> Weight {
@@ -165,6 +167,7 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
         T::DbWeight::get()
             .reads_writes(2, 2)
             .saturating_add(Weight::from_parts(BASE_REF_TIME, 0))
+            .saturating_add(T::DbWeight::get().reads_writes(3, 3))
     }
 
     fn unbond_verifier() -> Weight {
@@ -177,6 +180,7 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
         T::DbWeight::get()
             .reads_writes(2, 2)
             .saturating_add(Weight::from_parts(BASE_REF_TIME, 0))
+            .saturating_add(T::DbWeight::get().reads_writes(1, 0))
     }
 
     fn commit_task_dataset() -> Weight {
