@@ -25,6 +25,16 @@
 #   3. multi-shard only: task.epoch advanced past 1 — the all-shards epoch
 #      barrier (spec 21/22) actually fired.
 #
+# SMOKE_EMPTY_EPOCH=1 replaces the round pipeline with the dedicated
+# spec-46 recovery acceptance: workers are registered and the task is
+# Assigned, but no worker daemon ever runs, so epoch 1 produces zero
+# verified commitments. The operator daemon's crank must fire the
+# permissionless skip once the grace window elapses — the variant asserts
+# the EmptyTaskEpochSkipped event and the finalized epoch advance.
+# The ordinary variants use permissive dev genesis (RequireTranscript=false)
+# and may complete epoch 1 normally; they do not prove recovery. This variant
+# tests generic zero-work recovery, not the RequireTranscript admission gate.
+#
 # Every variant requires, per worker, at least one payload-root-bound
 # protocol-6 completion receipt whose sr25519 signature verifies under the
 # bonded aggregator/leader key. SMOKE_STREAMING=1 additionally requires the
@@ -47,6 +57,7 @@ AGGREGATOR_URL="${AGGREGATOR_URL:-127.0.0.1:8080}"
 TASK_ID="${TASK_ID:-0}"
 TIMEOUT_SECONDS="${SMOKE_TIMEOUT_SECONDS:-420}"
 STREAMING="${SMOKE_STREAMING:-0}"
+EMPTY_EPOCH="${SMOKE_EMPTY_EPOCH:-0}"
 SMOKE_MODEL="${SMOKE_MODEL:-demo-v2}"
 export WORKER_MODEL="$SMOKE_MODEL"
 export MODEL_HASH="$SMOKE_MODEL"
@@ -188,7 +199,10 @@ SIGNER_LIST=$(IFS=,; echo "${ACTIVE_SIGNERS[*]}")
 env CHAIN_ALLOW_DEV_KEYS=1 CHAIN_RPC_URL="$WS_URL" TASK_ID="$TASK_ID" \
   SMOKE_WORKER_SIGNERS="$SIGNER_LIST" SMOKE_NUM_SHARDS="$NUM_SHARDS" \
   SMOKE_SHARD_RANGES="${SMOKE_SHARD_RANGES:-0}" SMOKE_MODEL="$SMOKE_MODEL" \
+  SMOKE_EMPTY_EPOCH="$EMPTY_EPOCH" \
+  SMOKE_EVIDENCE_FILE="$LOG_DIR/empty-epoch-baseline.json" \
   "$PYTHON_BIN" - <<'PY'
+import json
 import math
 import os
 import time
@@ -328,26 +342,62 @@ print(
         "sketch_dim": sketch_dim,
     }
 )
+
+if os.environ["SMOKE_EMPTY_EPOCH"] == "1":
+    head = controller._get_finalized_head_hash()
+    def query(module, name, params=None):
+        return controller._query_value(module, name, params, block_hash=head)
+    initial_task = query("TaskRegistry", "Tasks", [task_id])
+    started = query("TaskRegistry", "TaskEpochStartedAt", [task_id])
+    number = query("System", "Number")
+    grace = controller._constant("FlPow", "EmptyEpochGraceBlocks", default=0,
+                                 required=True, block_hash=head)
+    transcript = query("FlPow", "RequireTranscript")
+    if not isinstance(initial_task, dict) or initial_task.get("epoch") != 1:
+        raise SystemExit("empty-epoch setup requires a fresh epoch-1 task")
+    if initial_task.get("status") not in ("Assigned", {"Assigned": None}):
+        raise SystemExit("empty-epoch setup requires an Assigned task")
+    if any(type(value) is not int for value in (started, number, grace)):
+        raise SystemExit("empty-epoch setup has malformed block metadata")
+    if not (0 <= started <= number < started + grace) or grace < 1:
+        raise SystemExit("empty-epoch setup must finish before the grace deadline")
+    if type(transcript) is not bool:
+        raise SystemExit("empty-epoch setup cannot read RequireTranscript")
+    if query("FlPow", "VerifiedCommitments", [task_id]) != []:
+        raise SystemExit("empty-epoch setup already has verified work")
+    if query("TaskRegistry", "TaskCompletionRequests", [task_id]) is not None:
+        raise SystemExit("empty-epoch setup has a completion request")
+    if query("Aggregation", "CanonicalCheckpoint", [task_id, 0]) is not None:
+        raise SystemExit("empty-epoch setup already has a checkpoint")
+    baseline = dict(task_id=task_id, epoch=1, block_hash=head, block_number=number,
+                    started_at=started, grace_blocks=grace, require_transcript=transcript)
+    with open(os.environ["SMOKE_EVIDENCE_FILE"], "w", encoding="utf-8") as output:
+        json.dump(baseline, output, sort_keys=True)
+    print({"empty_epoch_baseline": baseline}, flush=True)
 PY
 
-# 5. The three role daemons + threshold worker cohort(s).
-start_daemon leader \
-  CHAIN_RPC_URL="$WS_URL" CHAIN_SIGNER_URI=//Bob CHAIN_SUDO_URI= \
-  CHAIN_ALLOW_DEV_KEYS=1 \
-  TASK_ID="$TASK_ID" AGGREGATOR_URL="$AGGREGATOR_URL" \
-  LEADER_CHECKPOINT_MODEL="$SMOKE_MODEL" \
-  LEADER_SHARDS="$SMOKE_SHARDS" \
-  FLCHAIN_OBJECT_STORE=local FLCHAIN_DA_DIR="$DA_DIR" \
-  LEADER_INTERVAL_SECONDS=3 LEADER_OPENINGS_GRACE_SECONDS=30 \
-  "$PYTHON_BIN" "$ROOT_DIR/scripts/leader_loop.py"
+# 5. The three role daemons + threshold worker cohort(s). The empty-epoch
+#    variant starts ONLY the operator: its crank is the component under
+#    test, and no worker may ever produce a commitment.
+if [[ "$EMPTY_EPOCH" != "1" ]]; then
+  start_daemon leader \
+    CHAIN_RPC_URL="$WS_URL" CHAIN_SIGNER_URI=//Bob CHAIN_SUDO_URI= \
+    CHAIN_ALLOW_DEV_KEYS=1 \
+    TASK_ID="$TASK_ID" AGGREGATOR_URL="$AGGREGATOR_URL" \
+    LEADER_CHECKPOINT_MODEL="$SMOKE_MODEL" \
+    LEADER_SHARDS="$SMOKE_SHARDS" \
+    FLCHAIN_OBJECT_STORE=local FLCHAIN_DA_DIR="$DA_DIR" \
+    LEADER_INTERVAL_SECONDS=3 LEADER_OPENINGS_GRACE_SECONDS=30 \
+    "$PYTHON_BIN" "$ROOT_DIR/scripts/leader_loop.py"
 
-start_daemon verifier \
-  CHAIN_RPC_URL="$WS_URL" CHAIN_SIGNER_URI=//Alice CHAIN_SUDO_URI= \
-  CHAIN_ALLOW_DEV_KEYS=1 \
-  TASK_ID="$TASK_ID" VERIFIER_INTERVAL_SECONDS=3 \
-  VERIFIER_SHARDS="$SMOKE_SHARDS" \
-  VERIFIER_DA_DIR="$DA_DIR" VERIFIER_EVAL_MODEL="$SMOKE_MODEL" \
-  "$PYTHON_BIN" "$ROOT_DIR/scripts/verifier_loop.py"
+  start_daemon verifier \
+    CHAIN_RPC_URL="$WS_URL" CHAIN_SIGNER_URI=//Alice CHAIN_SUDO_URI= \
+    CHAIN_ALLOW_DEV_KEYS=1 \
+    TASK_ID="$TASK_ID" VERIFIER_INTERVAL_SECONDS=3 \
+    VERIFIER_SHARDS="$SMOKE_SHARDS" \
+    VERIFIER_DA_DIR="$DA_DIR" VERIFIER_EVAL_MODEL="$SMOKE_MODEL" \
+    "$PYTHON_BIN" "$ROOT_DIR/scripts/verifier_loop.py"
+fi
 
 start_daemon operator \
   CHAIN_RPC_URL="$WS_URL" CHAIN_SIGNER_URI=//Three OPERATOR_SIGNER_URI=//Three \
@@ -357,6 +407,7 @@ start_daemon operator \
   OPERATOR_RESOLVE_AUDITS=0 \
   "$PYTHON_BIN" "$ROOT_DIR/scripts/auditor_settle_loop.py"
 
+if [[ "$EMPTY_EPOCH" != "1" ]]; then
 # DP_TARGET_EPSILON=1000 (dev-only): the fl-pow adaptive difficulty
 # (CurrentDifficultyK, genesis 50) overrides both LOCAL_STEPS and the task
 # min-steps, and 50 steps at the default sigma 0.8 projects epsilon ~167
@@ -391,10 +442,105 @@ for ((i = 1; i <= WORKERS; i++)); do
     MAX_ROUNDS=0 ROUND_INTERVAL_SECONDS=3 \
     "$PYTHON_BIN" -m flchain_fl.worker
 done
+fi
 
 # 6. Poll the chain for the success criteria (per shard; the multi-shard
 #    mode additionally requires the all-shards epoch barrier to have fired).
+#    The empty-epoch variant instead waits for the spec-46 rescue: the
+#    task's epoch 1 must advance only via a finalized
+#    EmptyTaskEpochSkipped — the evidence the acceptance was written for.
 POLL_STATUS=0
+if [[ "$EMPTY_EPOCH" == "1" ]]; then
+env CHAIN_ALLOW_DEV_KEYS=1 CHAIN_RPC_URL="$WS_URL" TASK_ID="$TASK_ID" \
+  SMOKE_TIMEOUT_SECONDS="$TIMEOUT_SECONDS" \
+  SMOKE_EVIDENCE_FILE="$LOG_DIR/empty-epoch-baseline.json" \
+  "$PYTHON_BIN" - <<'PY' || POLL_STATUS=$?
+import json
+import os
+import time
+from flchain_fl.chain_client import SubstrateRPCClient
+
+chain = SubstrateRPCClient(os.environ["CHAIN_RPC_URL"], signer_uri="//Alice", auto_seal=False)
+chain.wait_until_ready()
+task_id = int(os.environ["TASK_ID"])
+with open(os.environ["SMOKE_EVIDENCE_FILE"], encoding="utf-8") as source:
+    baseline = json.load(source)
+if baseline["task_id"] != task_id or baseline["epoch"] != 1:
+    raise SystemExit("empty-epoch baseline belongs to another task/epoch")
+deadline = time.monotonic() + float(os.environ["SMOKE_TIMEOUT_SECONDS"])
+next_block = baseline["block_number"] + 1
+
+def query_at(head, module, name, params=None):
+    return chain._query_value(module, name, params, block_hash=head)
+
+def empty_state(head):
+    if query_at(head, "FlPow", "VerifiedCommitments", [task_id]) != []:
+        raise SystemExit("empty-epoch evidence contains verified work")
+    if query_at(head, "Aggregation", "CanonicalCheckpoint", [task_id, 0]) is not None:
+        raise SystemExit("empty-epoch evidence contains a checkpoint")
+
+while time.monotonic() < deadline:
+    head = chain._get_finalized_head_hash()
+    number = query_at(head, "System", "Number")
+    if type(number) is not int or number < next_block - 1:
+        raise SystemExit("empty-epoch finalized block number is malformed or regressed")
+    task = query_at(head, "TaskRegistry", "Tasks", [task_id])
+    if not isinstance(task, dict) or type(task.get("epoch")) is not int:
+        raise SystemExit("empty-epoch finalized task is unavailable or malformed")
+    empty_state(head)
+    while next_block <= number:
+        if time.monotonic() >= deadline:
+            raise SystemExit("empty-epoch evidence scan timed out")
+        block_hash = chain._substrate.get_block_hash(next_block)
+        if not block_hash:
+            raise SystemExit("empty-epoch finalized block hash is unavailable")
+        # RPC/decoding errors must fail the job, never authorize PASS.
+        events = chain._substrate.get_events(block_hash)
+        if not isinstance(events, list):
+            raise SystemExit("empty-epoch finalized events are malformed")
+        for record in events:
+            value = record.value
+            if not isinstance(value, dict):
+                raise SystemExit("empty-epoch event record is malformed")
+            if (value.get("module_id"), value.get("event_id")) != ("FlPow", "EmptyTaskEpochSkipped"):
+                continue
+            attrs = value.get("attributes")
+            if isinstance(attrs, (list, tuple)) and len(attrs) == 3:
+                attrs = dict(zip(("task_id", "skipped_epoch", "epoch"), attrs))
+            if not isinstance(attrs, dict) or any(type(attrs.get(key)) is not int for key in ("task_id", "skipped_epoch", "epoch")):
+                raise SystemExit("empty-epoch skip event attributes are malformed")
+            if attrs["task_id"] != task_id:
+                continue
+            if (attrs["skipped_epoch"], attrs["epoch"]) != (1, 2):
+                raise SystemExit("empty-epoch skip event has the wrong transition")
+            if next_block < baseline["started_at"] + baseline["grace_blocks"]:
+                raise SystemExit("empty-epoch skip occurred before its grace deadline")
+            before_hash = chain._substrate.get_block_hash(next_block - 1)
+            if not before_hash:
+                raise SystemExit("empty-epoch pre-skip block is unavailable")
+            before = query_at(before_hash, "TaskRegistry", "Tasks", [task_id])
+            after = query_at(block_hash, "TaskRegistry", "Tasks", [task_id])
+            if not isinstance(before, dict) or before.get("epoch") != 1:
+                raise SystemExit("empty-epoch pre-skip task was not in epoch 1")
+            if not isinstance(after, dict) or after.get("epoch") != 2 or task["epoch"] < 2:
+                raise SystemExit("empty-epoch skip is not reflected in finalized state")
+            if query_at(before_hash, "TaskRegistry", "TaskEpochStartedAt", [task_id]) != baseline["started_at"]:
+                raise SystemExit("empty-epoch initial grace window changed")
+            empty_state(before_hash)
+            empty_state(block_hash)
+            print(json.dumps(dict(smoke="PASS", variant="empty-epoch", task_id=task_id,
+                                  skipped_epoch=1, epoch=2, skip_block=next_block,
+                                  skip_block_hash=block_hash, finalized_head=head,
+                                  grace_blocks=baseline["grace_blocks"],
+                                  require_transcript=baseline["require_transcript"])), flush=True)
+            raise SystemExit(0)
+        next_block += 1
+    if task["epoch"] != 1:
+        raise SystemExit("empty-epoch task advanced without a matching finalized skip event")
+    time.sleep(3)
+raise SystemExit("empty-epoch smoke FAILED: no finalized epoch-1 skip before timeout")
+PY
+else
 env CHAIN_ALLOW_DEV_KEYS=1 CHAIN_RPC_URL="$WS_URL" TASK_ID="$TASK_ID" \
   SMOKE_SHARDS="$SMOKE_SHARDS" \
   SMOKE_TIMEOUT_SECONDS="$TIMEOUT_SECONDS" "$PYTHON_BIN" - <<'PY' || POLL_STATUS=$?
@@ -474,9 +620,15 @@ raise SystemExit(
     "with a loss report in time"
 )
 PY
+fi
 if [[ "$POLL_STATUS" != 0 ]]; then
   dump_recent_logs
   exit "$POLL_STATUS"
+fi
+
+if [[ "$EMPTY_EPOCH" == "1" ]]; then
+  echo "empty-epoch smoke PASSED (logs in $LOG_DIR; 'bash scripts/three_daemon_smoke.sh down' to stop)"
+  exit 0
 fi
 
 # 7. Every variant must leave verifiable protocol-6 completion evidence for

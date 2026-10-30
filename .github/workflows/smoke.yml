@@ -78,6 +78,17 @@ jobs:
             shard_ranges: "1"
             num_shards: "2"
             workers: "6"
+          # Dedicated spec-46 recovery acceptance: workers register and the
+          # task is Assigned, but no worker daemon runs, so the first epoch
+          # stays provably empty and the operator crank must fire the
+          # permissionless skip. The happy-path variants do not traverse
+          # that path (V2 bootstrap admits first-epoch commitments).
+          - variant: empty-epoch
+            streaming: "0"
+            shard_ranges: "0"
+            num_shards: "1"
+            workers: "3"
+            empty_epoch: "1"
     name: Three-daemon smoke (${{ matrix.variant }})
     runs-on: [self-hosted, patrick-wsl]
     timeout-minutes: 120
@@ -147,6 +158,7 @@ jobs:
           SMOKE_SHARD_RANGES: ${{ matrix.shard_ranges }}
           SMOKE_NUM_SHARDS: ${{ matrix.num_shards }}
           SMOKE_WORKERS: ${{ matrix.workers }}
+          SMOKE_EMPTY_EPOCH: ${{ matrix.empty_epoch }}
         run: |
           # CI deliberately exercises the checked-out Python sources while
           # reusing the release node built above. Production/runtime helpers
