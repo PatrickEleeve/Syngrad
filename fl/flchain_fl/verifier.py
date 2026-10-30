@@ -51,6 +51,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .config import normalize_deployment_mode
 from .ops_report import OpsReportWriter
 from .sketch import aggregate_sketch_hash, wrap_i128
 
@@ -202,6 +203,9 @@ class RoundVerifier:
             from .chain_client import ShardScopedChain
 
             chain = ShardScopedChain(chain, int(shard_index))
+        self._require_da = normalize_deployment_mode(
+            os.getenv("FLCHAIN_DEPLOYMENT_MODE", "production")
+        ) != "local"
         self._shard_index = int(shard_index)
         self._chain = chain
         # Lazily-read task shard count (spec-23 window check).
@@ -289,8 +293,13 @@ class RoundVerifier:
         # A manifest that lists NOTHING is not a published round: an empty
         # entries list satisfied every per-entry check vacuously and scored
         # the da dimension "ok" with no data available at all.
-        if manifest.entry("transcript") is None:
+        if manifest.entry("transcript") is None or manifest.entry("checkpoint") is None:
             self._record_da_availability(True)
+            return "mismatch", transcript_status
+        checkpoint_cid = proposal.get("checkpoint_cid", "")
+        if isinstance(checkpoint_cid, bytes):
+            checkpoint_cid = checkpoint_cid.decode("utf-8", errors="replace")
+        if str(manifest.entry("checkpoint").cid) != str(checkpoint_cid):
             return "mismatch", transcript_status
         for entry in manifest.entries:
             if entry.kind != "transcript":
@@ -487,12 +496,11 @@ class RoundVerifier:
             approve: bool | None = None  # abstain
         else:
             approve = all(value == "ok" for value in verified)
-        # Unverifiable DA with a configured independent store: the verifier
+        # Production (the default) and any configured independent store:
         # must not attest to what it cannot fetch — abstain and log.
         if (
-            self._da_fetcher is not None
+            (self._da_fetcher is not None or self._require_da)
             and dimensions["da"] == "unverified"
-            and _as_bytes32(proposal.get("da_manifest_hash")) != b"\x00" * 32
             and approve is True
         ):
             approve = None

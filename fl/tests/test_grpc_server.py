@@ -118,8 +118,7 @@ def _prepare_v4_chunks(
     )
     if prepare:
         _, public_key = client._ensure_dh_keypair(epoch)
-        response = client._stub.PrepareVectorUpload(
-            worker_pb2.VectorPrepareRequest(
+        request = worker_pb2.VectorPrepareRequest(
                 worker_id=worker_id,
                 task_id=task_id,
                 epoch=epoch,
@@ -129,7 +128,7 @@ def _prepare_v4_chunks(
                 total_chunks=len(exact_chunks),
                 protocol_version=PAYLOAD_PROTOCOL_VERSION,
             )
-        )
+        response = client._stub.PrepareVectorUpload(request, **client._vector_prepare_kwargs(request))
         assert response.ready is True, response.message
     return exact_chunks, vector_length, manifest
 

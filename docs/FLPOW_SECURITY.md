@@ -1,5 +1,12 @@
 # FL-PoW Security Analysis and Remediation Design
 
+Spec 50 / FL protocol 11 security admission and outstanding-liability rules are
+specified in [ADR 0061](adr/0061-security-admission-and-liability.md): production
+DA fails closed, cohort preparation is signed by the worker, slashed reserves
+must be replenished for new work, reliability survives exits, and verifier
+withdrawals wait for all audit/challenge obligations. The upgrade requires a
+drained chain or reset; source changes are not live acceptance evidence.
+
 **Local research finding (2026-09-10):** the source-pinned CPU campaign at
 `aeb4faa` reproduced an auditor-side trajectory-binding gap: a malicious worker
 can rebuild a valid Merkle tree containing a locally correct spliced step, and

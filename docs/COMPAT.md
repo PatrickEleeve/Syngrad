@@ -3,7 +3,28 @@
 Baseline snapshot for the production-testnet program (M0). **Every PR that
 changes an interface listed here must update this file in the same commit.**
 
-The current interface boundary is runtime `spec_version` 49 and
+The current interface boundary is runtime `spec_version` 50 and
+`FL_PROTOCOL_VERSION` 11 (ADR 0061). Python clients support exactly spec 50.
+Production proposals/finalization require nonzero DA commitments; production
+verifiers abstain without verified DA. Vector preparation now requires a
+registered worker's sr25519 signature in binary gRPC metadata, binding genesis
+and all cohort parameters. Existing payload/threshold/receipt subprotocol
+versions remain unchanged; no protobuf field or call index changed.
+
+New maps: TaskRegistry `WorkerReliability`, FlPow `AuditLiableVerifiers` and
+`OpenVerifierLiabilities`. New errors are appended. Registration preserves EMA
+and replenishes bonds; verifier bonding is now idempotent and replenishes
+shortfalls. New commitments and audit selection require actual minimum reserves.
+Verifier unbond claims wait for terminal audit settlement, including challenges.
+**Drain all audits, provisional verdicts, challenges, delayed selections,
+reward duties and live aggregation attempts before upgrade, or reset the
+testnet.** No backfill migration for outstanding liabilities is supplied.
+Upgrade all daemons together and regenerate fleet fingerprints after freeze.
+See [ADR 0061](adr/0061-security-admission-and-liability.md) for exact signing
+bytes, local-mode scope, storage initialization and pending validation.
+
+Historical spec-49 boundary and changes follow. The interface boundary was
+runtime `spec_version` 49 and
 `FL_PROTOCOL_VERSION` 10. Spec 49 (ADR 0060) breaks the V2 round/commitment
 bootstrap cycle without bypassing the epoch barrier or finalized receipt
 authority. An Assigned shard may open with verified work or a distinct assigned
@@ -20,7 +41,7 @@ protobuf change; `transaction_version` (2) and FL protocol are unchanged. The
 bootstrap change itself needs no migration or reset (see the unbond guard
 note below for its drain requirement). Existing deployment reset/drain rules
 still apply. Runtime and Python clients must upgrade together: the supported
-client window is exactly spec 49. Worker/verifier fingerprint declarations now
+client window was exactly spec 49. Worker/verifier fingerprint declarations now
 encode `H256` as canonical `0x` hex, checked against a shared Rust/Python SCALE
 golden vector. Editing `chain_client.py` changes the locked runtime-source
 fingerprint: regenerate fleet calibration after source/image/profile freeze.

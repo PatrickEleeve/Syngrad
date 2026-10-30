@@ -91,6 +91,18 @@ impl<AccountId> WorkerUnbondGuard<AccountId> for () {
     }
 }
 
+/// Runtime-owned verifier liability gate. Counts live and provisional votes,
+/// including challenge obligations, until terminal audit settlement.
+pub trait VerifierUnbondGuard<AccountId> {
+    fn has_outstanding_liability(verifier: &AccountId) -> bool;
+}
+
+impl<AccountId> VerifierUnbondGuard<AccountId> for () {
+    fn has_outstanding_liability(_verifier: &AccountId) -> bool {
+        false
+    }
+}
+
 /// ADR 0050: most runtime fingerprints one worker or verifier may declare.
 /// One fingerprint covers one (model, batch, clip, scale, platform) replay
 /// configuration, so a machine serving a few configurations needs a few.
@@ -241,6 +253,7 @@ pub mod pallet {
         /// Blocks worker bond release while an audit or reward settlement
         /// that can still slash the bond is outstanding.
         type WorkerUnbondGuard: super::WorkerUnbondGuard<Self::AccountId>;
+        type VerifierUnbondGuard: super::VerifierUnbondGuard<Self::AccountId>;
 
         /// Snapshots and later removes cross-pallet completion-drain state.
         type TaskCompletionObserver: super::TaskCompletionObserver;
@@ -377,6 +390,12 @@ pub mod pallet {
     const ACTIVE_TASK_MIGRATE_LIMIT: u32 = 64;
     #[cfg(test)]
     const ACTIVE_TASK_MIGRATE_LIMIT: u32 = 2;
+
+    /// Persistent audit reliability, independent of active registration.
+    /// Existing capabilities supply the initial value on a drained upgrade.
+    #[pallet::storage]
+    pub type WorkerReliability<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, u16, OptionQuery>;
 
     #[pallet::hooks]
     impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
@@ -997,6 +1016,7 @@ pub mod pallet {
         /// The worker still has an unresolved audit or an unsettled reward
         /// epoch that may slash its bond; retry once those resolve.
         WorkerLiabilityOutstanding,
+        VerifierLiabilityOutstanding,
     }
 
     #[pallet::call]
@@ -1028,26 +1048,17 @@ pub mod pallet {
             ensure!(_reliability_bps <= 10_000, Error::<T>::InvalidReliability);
             ensure!(max_concurrent_shards > 0, Error::<T>::InvalidShardCapacity);
 
-            // Reserve the registration bond (idempotent: only on first
-            // registration, when no capabilities record exists yet). A
-            // re-registration during a pending unbond CANCELS the unbond —
-            // the reserve never left, so only a shortfall (post-slash) is
-            // topped up.
-            if !WorkerCapabilities::<T>::contains_key(&who) {
-                let pending = PendingWorkerUnbonds::<T>::take(&who).is_some();
-                let held = <T::Currency as frame_support::traits::NamedReservableCurrency<
-                    T::AccountId,
-                >>::reserved_balance_named(&WORKER_RESERVE_ID, &who);
-                let target = T::MinWorkerBond::get();
-                if held < target {
-                    <T::Currency as frame_support::traits::NamedReservableCurrency<T::AccountId>>::reserve_named(
-                        &WORKER_RESERVE_ID,
-                        &who,
-                        target.saturating_sub(held),
-                    )
-                    .map_err(|_| Error::<T>::InsufficientBond)?;
-                }
-                let _ = pending; // cancelled above; nothing else to restore
+            // Every registration/update replenishes slashable backing.
+            // Cancelling a pending exit never clears outstanding liabilities.
+            PendingWorkerUnbonds::<T>::remove(&who);
+            let held = <T::Currency as frame_support::traits::NamedReservableCurrency<
+                T::AccountId,
+            >>::reserved_balance_named(&WORKER_RESERVE_ID, &who);
+            let target = T::MinWorkerBond::get();
+            if held < target {
+                <T::Currency as frame_support::traits::NamedReservableCurrency<T::AccountId>>::reserve_named(
+                    &WORKER_RESERVE_ID, &who, target.saturating_sub(held),
+                ).map_err(|_| Error::<T>::InsufficientBond)?;
             }
 
             ActiveWorkers::<T>::try_mutate(|workers| -> DispatchResult {
@@ -1059,7 +1070,10 @@ pub mod pallet {
                 Ok(())
             })?;
 
-            let reliability_bps = T::InitialWorkerReliabilityBps::get().min(10_000);
+            let reliability_bps = WorkerReliability::<T>::get(&who)
+                .or_else(|| WorkerCapabilities::<T>::get(&who).map(|c| c.reliability_bps))
+                .unwrap_or_else(|| T::InitialWorkerReliabilityBps::get().min(10_000));
+            WorkerReliability::<T>::insert(&who, reliability_bps);
             WorkerCapabilities::<T>::insert(
                 &who,
                 super::WorkerCapabilityData {
@@ -1581,6 +1595,9 @@ pub mod pallet {
                     workers.remove(index);
                 }
             });
+            if let Some(capability) = WorkerCapabilities::<T>::get(&who) {
+                WorkerReliability::<T>::insert(&who, capability.reliability_bps);
+            }
             WorkerCapabilities::<T>::remove(&who);
             WorkerRuntimeFingerprints::<T>::remove(&who);
 
@@ -1728,11 +1745,7 @@ pub mod pallet {
         pub fn bond_verifier(origin: OriginFor<T>) -> DispatchResult {
             let who = ensure_signed(origin)?;
             // A verifier waiting out its unbond may re-bond, cancelling it.
-            let rebonding = PendingVerifierUnbonds::<T>::take(&who).is_some();
-            ensure!(
-                rebonding || !VerifierBonds::<T>::contains_key(&who),
-                Error::<T>::VerifierAlreadyBonded
-            );
+            PendingVerifierUnbonds::<T>::remove(&who);
 
             let bond = T::MinVerifierBond::get();
             let held = <T::Currency as frame_support::traits::NamedReservableCurrency<
@@ -1809,6 +1822,10 @@ pub mod pallet {
             ensure!(
                 frame_system::Pallet::<T>::block_number() >= release_at,
                 Error::<T>::UnbondingDelayActive
+            );
+            ensure!(
+                !<T::VerifierUnbondGuard as super::VerifierUnbondGuard<T::AccountId>>::has_outstanding_liability(&who),
+                Error::<T>::VerifierLiabilityOutstanding
             );
             PendingVerifierUnbonds::<T>::remove(&who);
             VerifierBonds::<T>::remove(&who);
@@ -2375,12 +2392,15 @@ pub mod pallet {
         /// verdicts (pass -> 10_000, fail -> 0, weight 1/8) makes it a real
         /// signal without letting a single verdict dominate.
         pub fn note_worker_audit(who: &T::AccountId, passed: bool) {
+            let current = WorkerReliability::<T>::get(who)
+                .or_else(|| WorkerCapabilities::<T>::get(who).map(|c| c.reliability_bps))
+                .unwrap_or_else(|| T::InitialWorkerReliabilityBps::get().min(10_000));
+            let target: u32 = if passed { 10_000 } else { 0 };
+            let updated = ((u32::from(current) * 7 + target) / 8).min(10_000) as u16;
+            WorkerReliability::<T>::insert(who, updated);
             WorkerCapabilities::<T>::mutate(who, |maybe| {
                 if let Some(capability) = maybe {
-                    let target: u32 = if passed { 10_000 } else { 0 };
-                    let current = capability.reliability_bps as u32;
-                    let updated = (current.saturating_mul(7).saturating_add(target)) / 8;
-                    capability.reliability_bps = updated.min(10_000) as u16;
+                    capability.reliability_bps = updated;
                 }
             });
         }
@@ -2464,7 +2484,22 @@ pub mod pallet {
         /// ADR 0050: whether `who` is a pooled verifier that declared
         /// `fingerprint`. fl-pow uses this to filter audit committees.
         pub fn verifier_declares_fingerprint(who: &T::AccountId, fingerprint: &[u8; 32]) -> bool {
-            VerifierRuntimeFingerprints::<T>::get(who).contains(fingerprint)
+            Self::verifier_bond_is_sufficient(who)
+                && !PendingVerifierUnbonds::<T>::contains_key(who)
+                && VerifierRuntimeFingerprints::<T>::get(who).contains(fingerprint)
+        }
+
+        pub fn worker_bond_is_sufficient(who: &T::AccountId) -> bool {
+            <T::Currency as frame_support::traits::NamedReservableCurrency<T::AccountId>>::reserved_balance_named(
+                &WORKER_RESERVE_ID, who,
+            ) >= T::MinWorkerBond::get()
+        }
+
+        pub fn verifier_bond_is_sufficient(who: &T::AccountId) -> bool {
+            VerifierBonds::<T>::contains_key(who)
+                && <T::Currency as frame_support::traits::NamedReservableCurrency<T::AccountId>>::reserved_balance_named(
+                    &VERIFIER_RESERVE_ID, who,
+                ) >= T::MinVerifierBond::get()
         }
 
         fn validate_runtime_fingerprints(

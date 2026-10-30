@@ -165,7 +165,8 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // 49: ADR 0060 permits cohort-qualified V2 bootstrap, freezes assigned
     // shard expectations, and atomically closes empty rounds on epoch rescue.
     // No storage/SCALE/call or receipt domain change; FL protocol stays 10.
-    spec_version: 49,
+    // 50: DA admission, reserve/reliability gates and verifier liabilities (ADR 0061).
+    spec_version: 50,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 2,
@@ -224,7 +225,9 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
 /// the shard (ADR 0056). A v9 verifier verifying the raw hash would accept
 /// replayed receipt signatures as equivocation proof, so v9 and v10 peers
 /// must refuse each other on the evidence plane.
-pub const FL_PROTOCOL_VERSION: u32 = 10;
+/// Protocol 11 adds genesis-bound worker signatures to vector preparation
+/// (ADR 0061). Payload, threshold and receipt subprotocols stay at version 8.
+pub const FL_PROTOCOL_VERSION: u32 = 11;
 
 /// A one-block post-settlement boundary keeps reward settlement and maturity
 /// independently observable. Audit/challenge finality is enforced before
@@ -519,6 +522,13 @@ impl pallet_task_registry::WorkerUnbondGuard<AccountId> for RuntimeWorkerUnbondG
     }
 }
 
+pub struct RuntimeVerifierUnbondGuard;
+impl pallet_task_registry::VerifierUnbondGuard<AccountId> for RuntimeVerifierUnbondGuard {
+    fn has_outstanding_liability(verifier: &AccountId) -> bool {
+        FlPow::has_open_verifier_liability(verifier)
+    }
+}
+
 /// Transactional lifecycle bridge for the bounded aggregation drain. The
 /// request hook freezes all pre-request shard work before the completion
 /// request becomes externally visible; the completion hook reclaims the
@@ -552,6 +562,7 @@ impl pallet_task_registry::Config for Runtime {
     type TaskEpochObserver = FlPow;
     type TaskCompletionGuard = RuntimeTaskCompletionGuard;
     type WorkerUnbondGuard = RuntimeWorkerUnbondGuard;
+    type VerifierUnbondGuard = RuntimeVerifierUnbondGuard;
     type TaskRuntimeFingerprint = FlPow;
     type TaskCompletionObserver = RuntimeTaskCompletionObserver;
     type InitialWorkerReliabilityBps = ConstU16<5_000>;

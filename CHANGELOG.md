@@ -34,6 +34,17 @@ Version tags use the `vX.Y.Z` format.
 
 ### Security
 
+- Spec 50 / FL protocol 11: require production DA commitments and abstain when
+  DA cannot be verified; bind manifest checkpoint CID to the proposal.
+- Require actual worker/verifier minimum reserves for new work; allow bond
+  replenishment and retain worker reliability across registration changes.
+- Retain verifier/challenger liabilities until terminal audit settlement;
+  unbond timers alone no longer release liable reserves. Live upgrades require
+  a full drain or testnet reset (ADR 0061).
+- Authenticate vector preparation with a genesis-bound worker signature and
+  authenticate threshold setup before bounded, expiring bootstrap polling.
+- Regression tests added but not executed; compilation/live acceptance pending.
+
 - Spec 49: a worker can no longer release its bond while an audit or reward
   settlement that may slash it is outstanding. `claim_unbonded_worker` fails
   with `WorkerLiabilityOutstanding` until `FlPow::OpenAuditWorkByWorker` and

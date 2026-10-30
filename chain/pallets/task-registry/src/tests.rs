@@ -117,6 +117,7 @@ impl crate::Config for Test {
     type TaskEpochObserver = ();
     type TaskCompletionGuard = MockCompletionGuard;
     type WorkerUnbondGuard = MockUnbondGuard;
+    type VerifierUnbondGuard = ();
     type TaskRuntimeFingerprint = MockRuntimeFingerprint;
     type TaskCompletionObserver = MockCompletionObserver;
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
@@ -2441,10 +2442,8 @@ fn verifier_registry_is_independent_of_block_producers() {
     new_test_ext().execute_with(|| {
         const VERIFIER: u64 = 43;
         assert_ok!(TaskRegistry::bond_verifier(RuntimeOrigin::signed(VERIFIER)));
-        assert_noop!(
-            TaskRegistry::bond_verifier(RuntimeOrigin::signed(VERIFIER)),
-            crate::Error::<Test>::VerifierAlreadyBonded
-        );
+        // Replenishment is idempotent when the reserve is already full.
+        assert_ok!(TaskRegistry::bond_verifier(RuntimeOrigin::signed(VERIFIER)));
         assert_ok!(TaskRegistry::unbond_verifier(RuntimeOrigin::signed(
             VERIFIER
         )));
@@ -3088,5 +3087,57 @@ fn zero_delay_deregister_parks_bond_while_liability_outstanding() {
             1
         )));
         assert_eq!(named_worker_reserve(1), 0);
+    });
+}
+
+#[test]
+fn security_reregister_preserves_reliability_and_restores_slashed_bond() {
+    new_test_ext().execute_with(|| {
+        register_single_shard_worker(1);
+        TaskRegistry::note_worker_audit(&1, false);
+        let penalized = crate::WorkerReliability::<Test>::get(1).unwrap();
+        TaskRegistry::slash_worker_bond(&1, 5_000);
+        assert!(!TaskRegistry::worker_bond_is_sufficient(&1));
+        register_single_shard_worker(1);
+        assert!(TaskRegistry::worker_bond_is_sufficient(&1));
+        assert_eq!(
+            crate::WorkerCapabilities::<Test>::get(1)
+                .unwrap()
+                .reliability_bps,
+            penalized
+        );
+        assert_ok!(TaskRegistry::deregister_worker(RuntimeOrigin::signed(1)));
+        // A late audit is retained even while capabilities are absent.
+        TaskRegistry::note_worker_audit(&1, false);
+        let after_exit = crate::WorkerReliability::<Test>::get(1).unwrap();
+        assert!(after_exit < penalized);
+        register_single_shard_worker(1);
+        assert_eq!(
+            crate::WorkerCapabilities::<Test>::get(1)
+                .unwrap()
+                .reliability_bps,
+            after_exit
+        );
+    });
+}
+
+#[test]
+fn security_underbonded_verifier_is_ineligible_until_replenished() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(TaskRegistry::bond_verifier(RuntimeOrigin::signed(1)));
+        assert_ok!(TaskRegistry::set_verifier_runtime_fingerprints(
+            RuntimeOrigin::signed(1),
+            fingerprints(&[FINGERPRINT_A]),
+        ));
+        TaskRegistry::slash_verifier_bond(&1, 5_000);
+        assert!(!TaskRegistry::verifier_declares_fingerprint(
+            &1,
+            &FINGERPRINT_A
+        ));
+        assert_ok!(TaskRegistry::bond_verifier(RuntimeOrigin::signed(1)));
+        assert!(TaskRegistry::verifier_declares_fingerprint(
+            &1,
+            &FINGERPRINT_A
+        ));
     });
 }
