@@ -5967,7 +5967,7 @@ fn security_production_rejects_zero_da_commitment() {
             RuntimeOrigin::signed(leader),
             task
         ));
-        crate::AllowUnattestedFinalize::<Test>::put(false);
+        crate::AllowUnattested::<Test>::put(false);
         assert_noop!(
             Aggregation::propose_aggregate(
                 RuntimeOrigin::signed(leader),

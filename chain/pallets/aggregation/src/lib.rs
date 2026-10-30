@@ -2140,7 +2140,7 @@ pub mod pallet {
             // on-chain validation here is limited to a length floor and the
             // `MaxCheckpointCidLen` cap below.
             ensure!(
-                AllowUnattestedFinalize::<T>::get() || da_manifest_hash != [0; 32],
+                AllowUnattested::<T>::get() || da_manifest_hash != [0; 32],
                 Error::<T>::DataAvailabilityCommitmentRequired
             );
             ensure!(!checkpoint_cid.is_empty(), Error::<T>::CheckpointCidEmpty);
@@ -3778,7 +3778,7 @@ pub mod pallet {
             let now = <frame_system::Pallet<T>>::block_number();
             let proposal = state.proposal.clone().ok_or(Error::<T>::PhaseMismatch)?;
             ensure!(
-                AllowUnattestedFinalize::<T>::get() || proposal.da_manifest_hash != [0; 32],
+                AllowUnattested::<T>::get() || proposal.da_manifest_hash != [0; 32],
                 Error::<T>::DataAvailabilityCommitmentRequired
             );
 
