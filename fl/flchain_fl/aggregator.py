@@ -5359,6 +5359,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             )
 
         with self._lock:
+            self._ensure_round_not_settled_locked(request.task_id, request.epoch, context)
             record = self._workers_by_epoch.get(int(request.epoch), {}).get(request.worker_id)
             if record is None:
                 context.abort(grpc.StatusCode.PERMISSION_DENIED, "worker is not registered")

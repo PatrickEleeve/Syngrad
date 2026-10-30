@@ -1814,9 +1814,9 @@ def test_in_memory_skip_empty_task_epoch_gates_on_current_epoch_commitments():
 @pytest.mark.parametrize(
     ("spec_version", "error"),
     [
-        (48, "older than"),
-        (49, None),
-        (50, "newer than"),
+        (49, "older than"),
+        (50, None),
+        (51, "newer than"),
     ],
 )
 def test_runtime_capability_enforces_exact_supported_window(

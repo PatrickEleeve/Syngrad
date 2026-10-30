@@ -1039,7 +1039,10 @@ def test_production_threshold_setup_without_receipt_context_is_unavailable(
     monkeypatch, tmp_path
 ):
     genesis_hash = hashlib.sha256(b"production-genesis").digest()
-    accounts = (b"a" * 32, b"b" * 32, b"c" * 32)
+    from flchain_fl.aggregator import _threshold_key_binding_digest
+    substrate = pytest.importorskip("substrateinterface")
+    account = substrate.Keypair.create_from_uri("//Alice")
+    accounts = (bytes(account.public_key), b"b" * 32, b"c" * 32)
 
     class ChainReader:
         def get_task_shard_workers(self, task_id, shard_index):
@@ -1090,6 +1093,7 @@ def test_production_threshold_setup_without_receipt_context_is_unavailable(
         attempt=2,
     )
 
+    request.key_binding_signature = bytes(account.sign(_threshold_key_binding_digest(request)))
     with pytest.raises(_RpcAbort) as unavailable:
         service.PrepareThresholdUnmask(request, _DirectContext())
 

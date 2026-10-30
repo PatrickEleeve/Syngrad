@@ -60,8 +60,7 @@ def _v4_batch(
     )
     if prepare:
         _, public_key = client._ensure_dh_keypair(epoch)
-        prepared = client._stub.PrepareVectorUpload(
-            worker_pb2.VectorPrepareRequest(
+        request = worker_pb2.VectorPrepareRequest(
                 worker_id=worker_id,
                 task_id=task_id,
                 epoch=epoch,
@@ -71,7 +70,7 @@ def _v4_batch(
                 total_chunks=len(exact_chunks),
                 protocol_version=PAYLOAD_PROTOCOL_VERSION,
             )
-        )
+        prepared = client._stub.PrepareVectorUpload(request, **client._vector_prepare_kwargs(request))
         assert prepared.ready is True, prepared.message
     return {
         "worker_id": worker_id,

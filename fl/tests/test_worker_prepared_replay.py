@@ -193,6 +193,8 @@ class _OpeningChain:
 
 def _replay_client(recovered, *, context_id: int):
     client = object.__new__(AggregatorClient)
+    client._registration_signers = {}
+    client._chain_client = None
     client._secure_agg_protocol = "dh"
     client._threshold_unmask_enabled = True
     client._receipt_store = None

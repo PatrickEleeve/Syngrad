@@ -242,8 +242,8 @@ def _health_check(worker_stub, chain: InMemoryChainClient, tag: str) -> None:
     chain.task_assignments[task_id] = [
         {"worker_id": chain_key, "shard_index": shard_index}
     ]
-    prepared = worker_stub.PrepareVectorUpload(
-        worker_pb2.VectorPrepareRequest(
+    from flchain_fl._encoding import vector_prepare_digest
+    request = worker_pb2.VectorPrepareRequest(
             worker_id=worker_id,
             task_id=task_id,
             epoch=max_epoch,
@@ -253,7 +253,11 @@ def _health_check(worker_stub, chain: InMemoryChainClient, tag: str) -> None:
             total_chunks=1,
             protocol_version=PAYLOAD_PROTOCOL_VERSION,
         )
-    )
+    genesis = bytes(chain.get_genesis_hash())
+    prepared = worker_stub.PrepareVectorUpload(request, metadata=[
+        ("flchain-vector-prepare-genesis-bin", genesis),
+        ("flchain-vector-prepare-signature-bin", bytes(account.sign(vector_prepare_digest(request, genesis)))),
+    ])
     assert prepared.ready is True, f"{tag}: {prepared.message}"
     if chain.get_vector_commitment(task_id, chain_key, max_epoch, shard_index) is None:
         chain.submit_commitment(
