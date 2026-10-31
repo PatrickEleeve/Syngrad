@@ -1180,9 +1180,10 @@ class ConfiguredRemoteBase(ConfiguredOCIPort):
                 ).fetchone()
                 if not tracked:
                     super()._track_artifact(binding, identifier)
-        super()._close_artifacts(binding)
+        if super()._close_artifacts(binding) is False:
+            return False
         if not self._related_checkpoint_rights_closed(binding):
-            return
+            return False
         for row in v1:
             try:
                 for obligation in self._obligations(binding):
@@ -1227,6 +1228,7 @@ class ConfiguredRemoteBase(ConfiguredOCIPort):
                 close_checkpoint_manifest_obligation(
                     self.artifacts, index, row[0], obligation, now=int(self.clock())
                 )
+        return True
 
     def maintenance(self):
         if self.artifacts.db.execute(

@@ -1,4 +1,11 @@
-# PR #133 second review corrections
+# PR #133 second review corrections (historical `b8b2d79`)
+
+This records the preceding source snapshot. A subsequent review found a global
+idempotency-key race across logical tasks and a crash window after committed
+terminal authorization drain. The normal live run below did not inject that
+cleanup interruption. Both remote CI jobs subsequently failed their native
+Torch preflight before pytest; these local passing counts are not remote CI
+results or acceptance evidence for the later crash-recovery correction.
 
 This follows the review of `e3c7ec8`. The first correction's results remain in
 [the historical report](compute-pr133-review-validation.md); its manually

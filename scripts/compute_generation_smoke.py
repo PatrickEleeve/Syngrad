@@ -5,6 +5,9 @@ Uses the actual API handler, PostgreSQL, finalized chain state and Docker CPU
 execution. Two providers share one physical host; no remote/GPU qualification
 is claimed. Only artifact deletion advances a simulated retention clock, after
 actual finalized payment has closed all obligations. Never uses Sudo.
+Optional --crash-after-drain interrupts after the durable drain transaction and
+reconstructs the service from PostgreSQL/journal state under a new owner after
+actual lease expiry. This is explicit in-process reconstruction, not an OS kill.
 """
 
 from dataclasses import asdict, replace
@@ -24,6 +27,11 @@ from compute_cluster_smoke import FinalizingTransport, IMAGE, ZERO, h
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--allow-dev-keys", action="store_true")
+    parser.add_argument(
+        "--crash-after-drain",
+        action="store_true",
+        help="reconstruct the service after committed terminal drain, before resource release",
+    )
     parser.add_argument("--url", default="ws://127.0.0.1:9944")
     parser.add_argument("--dsn", required=True)
     parser.add_argument("--root", type=Path, required=True)
@@ -120,6 +128,8 @@ def main():
             "compute/service.py",
             "compute/control.py",
             "compute/postgres_schema.sql",
+            "compute/inventory.py",
+            "compute/admission.py",
         )
     }
     report["harness_sha256"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
@@ -225,8 +235,9 @@ def main():
         schema = "generation_smoke_" + run
         with psycopg.connect(args.dsn, autocommit=True) as db:
             db.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+        control_dsn = make_conninfo(args.dsn, options=f"-c search_path={schema}")
         control = PostgreSQLControlPlane(
-            make_conninfo(args.dsn, options=f"-c search_path={schema}"),
+            control_dsn,
             authorization_reader=reader,
             clock=lambda: int(time.time()),
         )
@@ -386,34 +397,106 @@ def main():
                     raise ConnectionError("smoke first provider unavailable")
                 return super().execute(job_id, unit_id, attempt, lease_until)
 
-        port = NoOutputFirstGeneration(
-            control,
-            substrate=transport,
-            artifacts=artifacts,
-            backend=backend,
-            bindings=bindings,
-            inventory=inventory,
-            admission=admission,
-            provider_signers={
-                chain_unit_id(tenant, public_job, logical, i + 1): workers[i]
-                for i in range(2)
-            },
-            beneficiary_signers={
-                chain_unit_id(tenant, public_job, logical, i + 1): providers[i]
-                for i in range(2)
-            },
-            relayer=relayer,
-            verifier=verifier,
-            service_capacity=capacities,
-            api_journal_db=root / "api.sqlite",
-        )
+        def make_port():
+            return NoOutputFirstGeneration(
+                control,
+                substrate=transport,
+                artifacts=artifacts,
+                backend=backend,
+                bindings=bindings,
+                inventory=inventory,
+                admission=admission,
+                provider_signers={
+                    chain_unit_id(tenant, public_job, logical, i + 1): workers[i]
+                    for i in range(2)
+                },
+                beneficiary_signers={
+                    chain_unit_id(tenant, public_job, logical, i + 1): providers[i]
+                    for i in range(2)
+                },
+                relayer=relayer,
+                verifier=verifier,
+                service_capacity=capacities,
+                api_journal_db=root / "api.sqlite",
+            )
+
+        port = make_port()
         loop = WorkerLoop(
-            control, port, owner=owner, coordinator_ttl=900, attempt_ttl=5
+            control,
+            port,
+            owner=owner,
+            coordinator_ttl=60 if args.crash_after_drain else 900,
+            attempt_ttl=5,
         )
-        # Keep this exact loop and port alive across both generations. The first
-        # provider is unavailable; actual finalized block expiry triggers refund.
+
+        class CommittedDrainInterruption(BaseException):
+            pass
+
+        if args.crash_after_drain:
+            original_drain = control.drain_unit
+
+            def interrupt_after_drain(*args_, **kwargs):
+                original_drain(*args_, **kwargs)
+                assert control._unit(job_id, logical)["auth"] is None
+                released = control.db.execute(
+                    "SELECT released FROM resource_leases WHERE reservation_id=?",
+                    (first.reservation_id,),
+                ).fetchone()[0]
+                slots = control.db.execute(
+                    "SELECT COUNT(*) FROM service_slots WHERE reservation_id=?",
+                    (first.reservation_id,),
+                ).fetchone()[0]
+                assert released == 0 and slots > 0
+                report["cleanup_interruption"] = {
+                    "boundary": "after committed drain, before inventory/service/artifact release",
+                    "auth_cleared": True,
+                    "resource_released_before_restart": released,
+                    "service_slots_before_restart": slots,
+                    "restart_kind": "in-process service reconstruction with persistent PostgreSQL/journal, not OS process kill",
+                }
+                save()
+                raise CommittedDrainInterruption()
+
+            control.drain_unit = interrupt_after_drain
+        # Without fault injection this exact loop spans both generations. With
+        # injection, reconstruct the service and let durable cleanup recover first.
         while True:
-            loop.run_once()
+            try:
+                loop.run_once()
+            except CommittedDrainInterruption:
+                lease_until = control.db.execute(
+                    "SELECT expires FROM coordinator WHERE id=1"
+                ).fetchone()[0]
+                port.close()
+                control.close()
+                journal.close()
+                bindings.clear()
+                control = PostgreSQLControlPlane(
+                    control_dsn,
+                    authorization_reader=reader,
+                    clock=lambda: int(time.time()),
+                )
+                journal = IdempotencyJournal(root / "api.sqlite")
+                admission = FinalizedAdmissionCache(
+                    control,
+                    rpc,
+                    binding_reader=bindings.__getitem__,
+                    clock=lambda: int(time.time()),
+                    max_age=60,
+                )
+                inventory = DurableInventory(control, admission_reader=admission)
+                owner = "generation-smoke-restarted"
+                port = make_port()
+                loop = WorkerLoop(
+                    control, port, owner=owner, coordinator_ttl=900, attempt_ttl=5
+                )
+                # A new process identity cannot bypass the previous real lease.
+                while int(time.time()) <= lease_until:
+                    time.sleep(0.5)
+                report["cleanup_interruption"][
+                    "new_owner_after_actual_lease_expiry"
+                ] = True
+                continue
             queue = control.db.execute(
                 "SELECT * FROM workflow_queue WHERE job_id=? AND unit_id=?",
                 (job_id, logical),
@@ -428,8 +511,25 @@ def main():
         assert expired["units"][first.chain_unit_id]["state"] == "Refunded"
         assert expired["ledger"]["available"] == price
         assert control._unit(job_id, logical)["auth"] is None
+        if args.crash_after_drain:
+            assert "cleanup_interruption" in report
+            released = control.db.execute(
+                "SELECT released FROM resource_leases WHERE reservation_id=?",
+                (first.reservation_id,),
+            ).fetchone()[0]
+            slots = control.db.execute(
+                "SELECT COUNT(*) FROM service_slots WHERE reservation_id=?",
+                (first.reservation_id,),
+            ).fetchone()[0]
+            assert released == 1 and slots == 0
+            report["cleanup_interruption"].update(
+                resource_released_after_restart=released,
+                service_slots_after_restart=slots,
+                queue_after_restart="settled",
+            )
         report["resident_worker"] = {
-            "same_loop_and_port": True,
+            "same_loop_and_port": not args.crash_after_drain,
+            "same_recovered_loop_for_rebooking": bool(args.crash_after_drain),
             "manual_prepare_or_authorize": False,
             "first_fault": "injected provider infrastructure unavailability before output",
             "first_queue_phase": queue["phase"],

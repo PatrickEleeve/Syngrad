@@ -21,7 +21,7 @@ flchain-ops-health = "flchain_fl.storage_health:main"
 
 [project.optional-dependencies]
 compute = ["psycopg[binary]>=3.2,<4"]
-torch = ["torch==2.10.0"]
+torch = ["torch==2.10.0", "numpy==2.3.5"]
 flower = ["flwr>=1.27,<1.28"]
 substrate = ["substrate-interface>=1.0"]
 ipfs = ["ipfshttpclient>=0.8.0a2,<0.9"]
@@ -46,6 +46,7 @@ all = [
     "hypothesis>=6.0",
     "ipfshttpclient>=0.8.0a2,<0.9",
     "opacus>=1.5,<1.6",
+    "numpy==2.3.5",
     "peft>=0.10",
     "pytest>=8.3",
     "substrate-interface>=1.0",

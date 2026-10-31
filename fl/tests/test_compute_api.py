@@ -345,3 +345,42 @@ def test_admission_registration_failure_rolls_back_contract_request_and_event(se
     journal.db.execute('DROP TRIGGER fail_admission')
     assert api.handle('POST','/v1/quotes/accept',{'authorization':'a'},body)[0]==202
     assert len(chain.calls)==before+1
+
+
+def test_legacy_pending_accept_without_registry_never_broadcasts(setup):
+    api,control,chain,journal,_=setup
+    submit(api)
+    body={'job_id':'job','quote_id':'q','client_request_id':'legacy-pending'}
+    payload=json.dumps(body,sort_keys=True,separators=(',',':'))
+    import hashlib
+    journal.db.execute('INSERT INTO api_requests VALUES(?,?,?,?,NULL,?)',('tenant','/v1/quotes/accept','legacy-pending',hashlib.sha256(payload.encode()).hexdigest(),payload))
+    before=len(chain.calls)
+    assert api.handle('POST','/v1/quotes/accept',{'authorization':'a'},body)[0]==409
+    assert len(chain.calls)==before
+
+
+@pytest.mark.parametrize("same_payload",[False,True])
+def test_registration_rechecks_global_payload_and_releases_only_owned_claim(setup,same_payload):
+    api,control,chain,journal,_=setup
+    submit(api)
+    body={'job_id':'job','quote_id':'q','client_request_id':'global'}
+    original_job=api._job
+    lookups=[]
+    winner={'chain_unit_id':'existing-winner'}
+    import hashlib
+    fingerprint=hashlib.sha256(json.dumps(body,sort_keys=True,separators=(',',':')).encode()).hexdigest() if same_payload else 'another-fingerprint'
+    def interleaved_job(*args):
+        result=original_job(*args)
+        lookups.append(True)
+        if len(lookups)==2:
+            journal.db.execute('INSERT INTO api_requests VALUES(?,?,?,?,?,?)',('tenant','/v1/quotes/accept','global',fingerprint,json.dumps(winner),'{}'))
+        return result
+    api._job=interleaved_job
+    before=len(chain.calls)
+    response=api.handle('POST','/v1/quotes/accept',{'authorization':'a'},body)
+    assert response[0]==(202 if same_payload else 409)
+    if same_payload:assert response[1]==winner
+    assert len(chain.calls)==before
+    assert journal.contracts('tenant','job')==[]
+    assert journal.db.execute('SELECT phase FROM api_admission_claims').fetchone()==('rejected',)
+    assert json.loads(journal.db.execute("SELECT response FROM api_requests WHERE key='global'").fetchone()[0])==winner

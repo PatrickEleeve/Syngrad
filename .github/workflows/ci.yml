@@ -113,14 +113,26 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Create isolated python test environment
+        run: |
+          flchain_ci_venv="$(mktemp -d "$RUNNER_TEMP/flchain-python-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-XXXXXX")"
+          python -m venv "$flchain_ci_venv"
+          echo "$flchain_ci_venv/bin" >> "$GITHUB_PATH"
+          echo "FLCHAIN_CI_PYTHON=$flchain_ci_venv/bin/python" >> "$GITHUB_ENV"
+
       - name: Install dependencies
         # The general suite owns the authenticated Substrate reveal tests.
         # The real authenticated two-node test requires Torch in this exact
         # interpreter, including its sanitized rank subprocess environment.
         run: |
-          python -m pip install -e ".[dev,substrate]"
-          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.10.0
-          python -m flchain_fl.compute_distributed preflight-native
+          python -m pip install --no-user -e ".[dev,substrate]" numpy==2.3.5
+          python -m pip install --no-user --index-url https://download.pytorch.org/whl/cpu torch==2.10.0
+          mkdir -p test-results
+          if ! python -m flchain_fl.compute_distributed preflight-native > test-results/native-preflight.json 2> test-results/native-preflight.stderr; then
+            cat test-results/native-preflight.stderr
+            exit 1
+          fi
+          cat test-results/native-preflight.json
 
       # F-class only (unused imports/variables, broken f-strings): E-class
       # module-level-import placement is intentionally violated by the
@@ -128,7 +140,7 @@ jobs:
       # proto stubs are excluded.
       - name: ruff (F-class lint)
         run: |
-          pip install ruff
+          python -m pip install --no-user ruff
           ruff check --select F --exclude flchain_fl/proto . ../scripts ../simulation
 
       - name: Validate checked-in production genesis policy
@@ -162,6 +174,8 @@ jobs:
           path: |
             fl/test-results/python.xml
             fl/test-results/compute-gang/
+            fl/test-results/native-preflight.json
+            fl/test-results/native-preflight.stderr
           if-no-files-found: ignore
           retention-days: 7
 
@@ -262,18 +276,30 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Create isolated privacy test environment
+        run: |
+          flchain_ci_venv="$(mktemp -d "$RUNNER_TEMP/flchain-privacy-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-XXXXXX")"
+          python -m venv "$flchain_ci_venv"
+          echo "$flchain_ci_venv/bin" >> "$GITHUB_PATH"
+          echo "FLCHAIN_CI_PYTHON=$flchain_ci_venv/bin/python" >> "$GITHUB_ENV"
+
       - name: Build and install flchain_privacy wheel
         run: |
-          pip install maturin
-          maturin build -m privacy/python/Cargo.toml --release -o dist/
-          pip install --force-reinstall --no-deps dist/flchain_privacy_python-*.whl
+          python -m pip install --no-user maturin
+          maturin build -m privacy/python/Cargo.toml --release -o dist/ --interpreter "$FLCHAIN_CI_PYTHON"
+          python -m pip install --no-user --force-reinstall --no-deps dist/flchain_privacy_python-*.whl
 
       - name: Install FL package
         # substrate: Rust-backed e2e tests register with signed sr25519 keys.
         run: |
-          python -m pip install -e "fl[dev,substrate]"
-          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.10.0
-          python -m flchain_fl.compute_distributed preflight-native
+          python -m pip install --no-user -e "fl[dev,substrate]" numpy==2.3.5
+          python -m pip install --no-user --index-url https://download.pytorch.org/whl/cpu torch==2.10.0
+          mkdir -p fl/test-results
+          if ! python -m flchain_fl.compute_distributed preflight-native > fl/test-results/native-preflight.json 2> fl/test-results/native-preflight.stderr; then
+            cat fl/test-results/native-preflight.stderr
+            exit 1
+          fi
+          cat fl/test-results/native-preflight.json
 
       - name: pytest (PyO3 bindings + Rust-backed privacy path)
         env:
@@ -295,6 +321,8 @@ jobs:
           path: |
             fl/test-results/privacy.xml
             fl/test-results/compute-gang/
+            fl/test-results/native-preflight.json
+            fl/test-results/native-preflight.stderr
           if-no-files-found: ignore
           retention-days: 7
 

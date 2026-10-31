@@ -29,6 +29,7 @@ def test_receipt_reconciles_finalized_exact_intent_without_resubmission():
     receipt = ComputeReceipt.from_dict(vector()["receipt"])
     port = object.__new__(ConfiguredOCIPort)
     port._binding = lambda job, unit: port.units[(job, unit)]
+    port._settlement_binding = port._binding
     sends = []
     unit = {"receipt_hash": receipt.receipt_id}
     port.relayer = SimpleNamespace(
@@ -65,7 +66,10 @@ def test_timeout_states_request_financial_finalization_without_execution(
 ):
     port = object.__new__(ConfiguredOCIPort)
     port._binding = lambda job, unit: port.units[(job, unit)]
-    binding = SimpleNamespace(chain_unit_id="0x" + "aa" * 32, reservation_id="old-reservation")
+    port._settlement_binding = port._binding
+    binding = SimpleNamespace(
+        chain_unit_id="0x" + "aa" * 32, reservation_id="old-reservation"
+    )
     port.units = {("job", "unit"): binding}
     unit = {
         "state": state,
@@ -79,7 +83,9 @@ def test_timeout_states_request_financial_finalization_without_execution(
         }
     )
     port.substrate = SimpleNamespace(get_block_number=lambda _: 101)
-    port._write_once = lambda j, u, a, send, **scope: writes.append((j, u, a, scope["reservation_id"]))
+    port._write_once = lambda j, u, a, send, **scope: writes.append(
+        (j, u, a, scope["reservation_id"])
+    )
     assert port.reconcile_settlement("job", "unit") is False
     assert writes == [("job", "unit", "finalize", "old-reservation")]
 
@@ -91,6 +97,7 @@ def test_unsupported_image_or_policy_never_requests_admission():
     ]:
         port = object.__new__(ConfiguredOCIPort)
         port._binding = lambda job, unit: port.units[(job, unit)]
+        port._settlement_binding = port._binding
         spec = SimpleNamespace(
             image_digest=image,
             verification_policy_id=policy,
@@ -107,6 +114,7 @@ def test_unsupported_image_or_policy_never_requests_admission():
 def test_non_compute_services_cannot_execute_or_earn_fixture_attestation(service):
     port = object.__new__(ConfiguredOCIPort)
     port._binding = lambda job, unit: port.units[(job, unit)]
+    port._settlement_binding = port._binding
     spec = SimpleNamespace(
         image_digest="sha256:" + APPROVED_IMAGE.split("sha256:")[1],
         verification_policy_id="sum-v0-v1",
@@ -147,6 +155,7 @@ def test_cleanup_cursor_does_not_starve_later_expired_evidence(tmp_path):
 
     port = object.__new__(ConfiguredOCIPort)
     port._binding = lambda job, unit: port.units[(job, unit)]
+    port._settlement_binding = port._binding
     port.control, port.artifacts, port.clock = (
         control,
         SimpleNamespace(cleanup=cleanup),
@@ -181,20 +190,27 @@ def test_lost_submission_response_preserves_durable_backoff(tmp_path):
 
     port = object.__new__(ConfiguredOCIPort)
     port._binding = lambda job, unit: port.units[(job, unit)]
+    port._settlement_binding = port._binding
     port.control, port.clock = control, lambda: now[0]
     port.set_context("owner", epoch)
     with pytest.raises(TimeoutError):
-        port._write_once("job", "unit", "receipt", lost, reservation_id="old-reservation")
+        port._write_once(
+            "job", "unit", "receipt", lost, reservation_id="old-reservation"
+        )
     # A new port instance reconstructs the same pending outward write.
     replacement = object.__new__(ConfiguredOCIPort)
     replacement.control, replacement.clock = control, lambda: now[0]
     replacement.set_context("owner", epoch)
     now[0] = 159
-    replacement._write_once("job", "unit", "receipt", lost, reservation_id="old-reservation")
+    replacement._write_once(
+        "job", "unit", "receipt", lost, reservation_id="old-reservation"
+    )
     assert len(calls) == 1
     now[0] = 160
     with pytest.raises(TimeoutError):
-        replacement._write_once("job", "unit", "receipt", lost, reservation_id="old-reservation")
+        replacement._write_once(
+            "job", "unit", "receipt", lost, reservation_id="old-reservation"
+        )
     assert len(calls) == 2
     control.close()
 
@@ -232,6 +248,7 @@ def test_expired_inventory_is_reprobed_then_reused(tmp_path, monkeypatch):
     )
     port = object.__new__(ConfiguredOCIPort)
     port._binding = lambda job, unit: port.units[(job, unit)]
+    port._settlement_binding = port._binding
     port.units = {("job", "unit"): binding}
     port.bindings = {"r": binding}
     port.control = control
@@ -288,6 +305,7 @@ def test_expired_inventory_is_reprobed_then_reused(tmp_path, monkeypatch):
 def test_missing_finality_cannot_close_artifact_obligations():
     port = object.__new__(ConfiguredOCIPort)
     port._binding = lambda job, unit: port.units[(job, unit)]
+    port._settlement_binding = port._binding
     calls = []
     port.substrate = SimpleNamespace(
         get_chain_finalised_head=lambda: None, query=lambda *a, **k: calls.append(k)

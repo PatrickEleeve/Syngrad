@@ -230,7 +230,196 @@ class ConfiguredOCIPort:
         self.bindings[reservation] = binding
         return binding
 
+    def _binding_for_scope(self, job, unit, reservation, generation):
+        binding = self.bindings.get(reservation)
+        if binding is None:
+            row = self.control.db.execute(
+                "SELECT payload,fingerprint FROM service_terminal_cleanups WHERE reservation_id=? AND generation=?",
+                (reservation, generation),
+            ).fetchone()
+            if row:
+                if hashlib.sha256(row[0].encode()).hexdigest() != row[1]:
+                    raise Conflict("terminal cleanup binding integrity failure")
+                value = json.loads(row[0])
+                value["spec"] = JobSpec.from_dict(value["spec"])
+                binding = AuthorizationBinding(**value)
+                self.bindings[reservation] = binding
+            else:
+                row = self.control.db.execute(
+                    "SELECT payload FROM service_admissions WHERE job_id=? AND unit_id=? AND reservation_id=? AND generation=?",
+                    (job, unit, reservation, generation),
+                ).fetchone()
+                if row:
+                    binding = self._remember_admission_binding(json.loads(row[0]))
+        if binding is None or (
+            binding.spec.job_id,
+            binding.unit_id,
+            binding.reservation_id,
+            binding.generation,
+        ) != (job, unit, reservation, generation):
+            raise Conflict("exact terminal workflow binding unavailable")
+        return binding
+
+    def _settlement_binding(self, job, unit):
+        # Financial reconciliation follows the captured durable workflow scope,
+        # never the latest/live selector used to admit new execution.
+        row = (
+            self.control.db.execute(
+                "SELECT 1 FROM information_schema.tables WHERE table_schema=current_schema() AND table_name='workflow_queue'"
+            ).fetchone()
+            if hasattr(self.control.db, "conn")
+            else self.control.db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflow_queue'"
+            ).fetchone()
+        )
+        if row:
+            queue = self.control.db.execute(
+                "SELECT reservation_id,generation FROM workflow_queue WHERE job_id=? AND unit_id=?",
+                (job, unit),
+            ).fetchone()
+            if queue and queue[0] is not None and queue[1] is not None:
+                return self._binding_for_scope(job, unit, queue[0], queue[1])
+        current = self.control._unit(job, unit)
+        if current["auth"]:
+            auth = json.loads(current["auth"])
+            return self._binding_for_scope(
+                job, unit, auth["reservation_id"], auth["generation"]
+            )
+        pending = list(
+            self.control.db.execute(
+                "SELECT reservation_id,generation FROM service_terminal_cleanups WHERE job_id=? AND unit_id=? AND state='pending' LIMIT 2",
+                (job, unit),
+            )
+        )
+        if len(pending) == 1:
+            return self._binding_for_scope(job, unit, pending[0][0], pending[0][1])
+        return self._binding(job, unit)
+
+    def _record_terminal_cleanup(self, binding):
+        payload = json.dumps(asdict(binding), sort_keys=True, separators=(",", ":"))
+        fingerprint = hashlib.sha256(payload.encode()).hexdigest()
+        with self.control._tx():
+            self.control._fence(self._owner, self._epoch)
+            old = self.control.db.execute(
+                "SELECT fingerprint FROM service_terminal_cleanups WHERE reservation_id=? AND generation=?",
+                (binding.reservation_id, binding.generation),
+            ).fetchone()
+            if old and old[0] != fingerprint:
+                raise Conflict("immutable terminal cleanup binding changed")
+            self.control.db.execute(
+                "INSERT INTO service_terminal_cleanups(reservation_id,generation,job_id,unit_id,payload,fingerprint) VALUES(?,?,?,?,?,?) ON CONFLICT(reservation_id,generation) DO NOTHING",
+                (
+                    binding.reservation_id,
+                    binding.generation,
+                    binding.spec.job_id,
+                    binding.unit_id,
+                    payload,
+                    fingerprint,
+                ),
+            )
+
+    def _finish_terminal_cleanup(self, binding):
+        # The durable intent is an identity, not proof. Recheck all native
+        # financial rights at a fresh finalized head on every recovery attempt.
+        auth = self.control.authorization_reader(binding.reservation_id)
+        auth.require_fresh(self.clock(), self.control.max_finality_age)
+        if (
+            (
+                auth.reservation_id,
+                auth.generation,
+                auth.job_id,
+                auth.unit_id,
+                auth.job_spec_hash,
+                auth.quote_hash,
+            )
+            != (
+                binding.reservation_id,
+                binding.generation,
+                binding.spec.job_id,
+                binding.unit_id,
+                binding.spec.spec_hash,
+                binding.quote_hash,
+            )
+            or not auth.terminal
+            or auth.pending_payment
+            or auth.accepts_receipts
+            or not auth.payment_rights_extinguished
+        ):
+            raise Conflict("terminal cleanup retains or mismatches finalized rights")
+        with self.control._tx():
+            self.control._fence(self._owner, self._epoch)
+            self.control._observe_finality(auth)
+            current = self.control._unit(binding.spec.job_id, binding.unit_id)
+        if current["auth"]:
+            active = json.loads(current["auth"])
+            if (active["reservation_id"], active["generation"]) == (
+                binding.reservation_id,
+                binding.generation,
+            ):
+                self.control.drain_unit(
+                    self._owner,
+                    self._epoch,
+                    binding.spec.job_id,
+                    binding.unit_id,
+                    expected_reservation_id=binding.reservation_id,
+                    expected_generation=binding.generation,
+                )
+        lease = self.control.db.execute(
+            "SELECT released FROM resource_leases WHERE reservation_id=?",
+            (binding.reservation_id,),
+        ).fetchone()
+        if lease and not lease[0]:
+            self.inventory.release_gang(
+                self._owner, self._epoch, binding.reservation_id
+            )
+        self.admission.release_terminal(binding.reservation_id)
+        closed = self._close_artifacts(binding)
+        if closed is not False:
+            with self.control._tx():
+                self.control._fence(self._owner, self._epoch)
+                self.control.db.execute(
+                    "UPDATE service_terminal_cleanups SET state='done',last_error=NULL WHERE reservation_id=? AND generation=?",
+                    (binding.reservation_id, binding.generation),
+                )
+        return True  # Financial closure may precede related evidence duties.
+
+    def poll_terminal_cleanups(self, owner, epoch, limit=32):
+        self.set_context(owner, epoch)
+        records = list(
+            self.control.db.execute(
+                "SELECT * FROM service_terminal_cleanups WHERE state='pending' ORDER BY visits,reservation_id LIMIT ?",
+                (limit,),
+            )
+        )
+        for record in records:
+            with self.control._tx():
+                self.control._fence(owner, epoch)
+                self.control.db.execute(
+                    "UPDATE service_terminal_cleanups SET visits=visits+1 WHERE reservation_id=? AND generation=?",
+                    (record["reservation_id"], record["generation"]),
+                )
+            try:
+                binding = self._binding_for_scope(
+                    record["job_id"],
+                    record["unit_id"],
+                    record["reservation_id"],
+                    record["generation"],
+                )
+                self._finish_terminal_cleanup(binding)
+            except Exception as exc:
+                with self.control._tx():
+                    self.control._fence(owner, epoch)
+                    self.control.db.execute(
+                        "UPDATE service_terminal_cleanups SET last_error=? WHERE reservation_id=? AND generation=?",
+                        (
+                            type(exc).__name__,
+                            record["reservation_id"],
+                            record["generation"],
+                        ),
+                    )
+
     def poll_admissions(self, owner, epoch, limit=32):
+        self.poll_terminal_cleanups(owner, epoch, limit)
         source = getattr(self, "admission_source", None)
         if source is not None:
             try:
@@ -308,9 +497,15 @@ class ConfiguredOCIPort:
                     if current["output"] is not None:
                         raise Conflict("fixed output prevents rebooking")
                     if current["auth"]:
-                        self.control.drain_unit(
-                            owner, epoch, binding.spec.job_id, binding.unit_id
+                        old = json.loads(current["auth"])
+                        prior = self._binding_for_scope(
+                            binding.spec.job_id,
+                            binding.unit_id,
+                            old["reservation_id"],
+                            old["generation"],
                         )
+                        self._record_terminal_cleanup(prior)
+                        self._finish_terminal_cleanup(prior)
                     selected = self._binding(binding.spec.job_id, binding.unit_id)
                     if selected.reservation_id != binding.reservation_id:
                         raise Conflict(
@@ -509,7 +704,7 @@ class ConfiguredOCIPort:
                 block_hash=block,
             ).value
             if not related or related["state"] not in ("Paid", "Refunded"):
-                return
+                return False
         with self.control._tx():
             self.control._fence(self._owner, self._epoch)
             self.control.db.execute(
@@ -530,6 +725,7 @@ class ConfiguredOCIPort:
                 "UPDATE service_artifacts SET closed=1 WHERE reservation_id=?",
                 (binding.reservation_id,),
             )
+        return True
 
     def maintenance(self):
         with self.control._tx():
@@ -848,7 +1044,7 @@ class ConfiguredOCIPort:
             )
 
     def reconcile_settlement(self, job_id, unit_id):
-        binding = self._binding(job_id, unit_id)
+        binding = self._settlement_binding(job_id, unit_id)
         snapshot = self.relayer.snapshot(job_id, [binding.chain_unit_id])
         unit = snapshot["units"][hex32(binding.chain_unit_id)]
         state = unit["state"]
@@ -915,17 +1111,8 @@ class ConfiguredOCIPort:
         elif state in ("Paid", "Refunded"):
             if self._owner is None:
                 raise PermissionError("active worker-loop fencing context required")
-            self.control.drain_unit(self._owner, self._epoch, job_id, unit_id)
-            if self.control.db.execute(
-                "SELECT 1 FROM resource_leases WHERE reservation_id=?",
-                (binding.reservation_id,),
-            ).fetchone():
-                self.inventory.release_gang(
-                    self._owner, self._epoch, binding.reservation_id
-                )
-            self.admission.release_terminal(binding.reservation_id)
-            self._close_artifacts(binding)
-            return True
+            self._record_terminal_cleanup(binding)
+            return self._finish_terminal_cleanup(binding)
         return False
 
 

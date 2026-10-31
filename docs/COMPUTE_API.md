@@ -264,3 +264,16 @@ The event is a candidate notification, never execution authorization. Trusted
 Workers still require independent finalized contract/provider verification,
 resource admission and current fencing before authorization. No event, HTTP
 202 response or transaction hash proves finality or authorizes payment.
+
+The idempotency identity is `(tenant, route, client_request_id)`, independent
+of the job or logical unit. `api_request_claims` acquires this global identity
+and the logical-unit claim in the same SQLite write transaction. A different
+payload using that key is rejected before validation or reserve, including
+across API processes, jobs and units. Registration rechecks both ownership and
+the original request fingerprint; completion checks ownership and fingerprint
+and writes only a still-empty response. An already completed response is
+returned unchanged. A rejected registration releases only its own checking
+claims, never another handler's claims. Exact checking retries fence an older
+validator; retries after a broadcast reconcile without revoking the in-flight
+sender. Legacy pending requests without a matching local contract remain
+reconciliation-only and cannot trigger a fresh reserve.

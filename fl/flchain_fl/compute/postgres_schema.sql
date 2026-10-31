@@ -22,3 +22,6 @@ CREATE TABLE IF NOT EXISTS workflow_queue(job_id TEXT NOT NULL,unit_id TEXT NOT 
 
 CREATE TABLE IF NOT EXISTS service_admissions(event_id TEXT PRIMARY KEY,job_id TEXT NOT NULL,unit_id TEXT NOT NULL,reservation_id TEXT NOT NULL,generation BIGINT NOT NULL,payload TEXT NOT NULL,fingerprint TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'pending',visits BIGINT NOT NULL DEFAULT 0,last_error TEXT,UNIQUE(job_id,unit_id,reservation_id,generation));
 CREATE INDEX IF NOT EXISTS service_admissions_scope ON service_admissions(job_id,unit_id,generation);
+
+CREATE TABLE IF NOT EXISTS service_terminal_cleanups(reservation_id TEXT NOT NULL,generation BIGINT NOT NULL,job_id TEXT NOT NULL,unit_id TEXT NOT NULL,payload TEXT NOT NULL,fingerprint TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'pending',visits BIGINT NOT NULL DEFAULT 0,last_error TEXT,PRIMARY KEY(reservation_id,generation));
+CREATE INDEX IF NOT EXISTS service_terminal_cleanup_pending ON service_terminal_cleanups(state,visits,reservation_id);

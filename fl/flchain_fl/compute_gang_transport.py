@@ -444,7 +444,9 @@ class NativeDevelopmentRankRuntime:
             raise PermissionError("native development ranks are loopback CPU only")
         config = approval.manifest.params
         environment = native_rank_environment(
-            rank_environment(approval, config), dependency_paths=self.dependency_paths
+            rank_environment(approval, config),
+            dependency_paths=self.dependency_paths,
+            python_executable=self.python_executable,
         )
         try:
             remaining = (

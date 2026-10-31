@@ -139,6 +139,14 @@ Retain its volume, the control database and signer/service journals across resta
 An admission callback alone cannot recover a crash after the API commits and
 before the control database receives the adopted binding.
 
+The API protects both the global `(tenant, route, client_request_id)` identity
+and logical tenant/job/unit adoption across processes. They are different scopes:
+a request ID cannot be reused for a different job/unit payload. Global and logical
+claims are acquired atomically; registration and completion recheck ownership,
+and a completed response cannot be overwritten. Exact retries of unknown
+broadcasts, including legacy pending journal entries, reconcile only. Do not
+remove request claims or change request IDs as a way to retry an uncertain send.
+
 The API protects adoption of each logical tenant/job/unit across processes. New
 generations must strictly exceed the adopted maximum, all different registered
 contracts must have finalized terminal rights, and a different control
@@ -164,10 +172,45 @@ one; it never reuses an older receipt or execution result. Operators must not
 manually call `prepare()` to make an accepted replacement visible, or delete the
 old `settled` row as a recovery workaround. See ADR0067.
 
+### Recover terminal cleanup after authorization drain
+
+`service_terminal_cleanups` stores the exact reservation/generation and an
+immutable full binding snapshot before `drain_unit()` can commit. A restart can
+therefore finish cleanup when authorization is already empty and no contract is
+live. Settlement recovery uses the recorded workflow scope; new-work preparation
+continues to require a unique finalized live binding. Never select the largest
+generation as a cleanup fallback.
+
+The service polls pending cleanup intents before new admissions. Every attempt
+rechecks fresh finalized extinguished rights and the coordinator fence, then
+idempotently drains only matching authorization, releases that reservation's
+resource lease and validation-service slots, and closes its artifact duties. A
+new generation's authorization, running resource claim and queue are separate
+scopes. Replaying an old cleanup intent must not replace them. Legacy recovery
+needs exact queue/admission ownership; missing or ambiguous identity requires
+reconciliation rather than guessed cleanup.
+
+Intent `pending` persists across release failures and related evidence duties;
+`done` means evidence cleanup completed. A financial queue may reach `settled`
+while related artifact duties still keep its cleanup intent pending. Visits
+commit before external RPC, errors record only their class, and one failed
+cleanup does not stop other pending scopes. Do not delete intents or service
+slots to clear capacity. Restore dependencies and let the same recovery path
+retry. Independent obligations, artifact retention and safety grace still apply.
+
+The earlier `b8b2d79` normal readmission record establishes neither this
+crash-after-drain path nor recovery between release steps. Inspect the dedicated
+cleanup recovery evidence separately; a successful normal rebooking is not a
+substitute.
+
+### Native rank installation and runtime diagnostics
+
 Native development gang ranks additionally preflight dependencies using the
 same absolute interpreter and restricted environment as the actual rank command.
-Install CPU Torch in that interpreter, or configure reviewed absolute dependency
-roots explicitly. Parent-process imports, user-site packages and ambient
+Install CPU Torch 2.10.0 and NumPy 2.3.5 in that interpreter, or configure
+reviewed absolute dependency roots explicitly. NumPy is required by distributed
+object gathering and checkpoint serialization; preflight exercises the actual
+Torch-to-NumPy byte conversion as well as imports. Parent-process imports, user-site packages and ambient
 `PYTHONPATH` are not dependency acceptance evidence. Preflight checks Torch,
 the distributed backend and reviewed workload code origins; dependency failures
 remain infrastructure failures. Run
@@ -176,6 +219,16 @@ interpreter to diagnose installation before service startup; per-attempt checks
 and their remaining-lease deadline still apply. Inspect `native-python.json` or
 the bounded `agent.log` diagnostic, not only the parent pytest import. OCI
 execution continues to use image-contained dependencies, not host import roots.
+For the current native interpreter, the environment builder derives a loader
+path only from an already-loaded libpython inside its verified base-installation
+`lib` subtree. Do not add arbitrary `LD_LIBRARY_PATH` or `LD_PRELOAD` values as a
+recovery workaround; they are excluded. A separately selected Python executable
+must have its own working loader installation. Bounded diagnostics now record
+parent/child executable, prefixes, import path, Torch module specification and
+mapped libpython before Torch import, so failure preserves evidence that a
+success-only report could not provide. A local shared-Python causal fixture does
+not establish a remote CI root cause or CI success. Inspect the actual failed
+process diagnostics before attributing a failure to a runtime-library mismatch.
 Static rendezvous binds authenticated nodes to
 fixed ranks so arrival order cannot change the checkpoint collector or ownership
 of rank-local RNG/sampler state. This is not GPU or cross-host qualification.
@@ -194,6 +247,8 @@ SELECT job_id, unit_id, execution, artifact, verification, settlement,
 SELECT id, event, delivered FROM outbox ORDER BY id;
 SELECT event_id, job_id, unit_id, reservation_id, generation, state,
        visits, last_error FROM service_admissions ORDER BY job_id, unit_id, generation;
+SELECT reservation_id, generation, job_id, unit_id, state, visits, last_error
+FROM service_terminal_cleanups ORDER BY visits, reservation_id;
 SELECT reservation_id, job_id, unit_id, expires, released FROM resource_leases;
 SELECT reservation_id, account, role, expires FROM service_slots;
 ```

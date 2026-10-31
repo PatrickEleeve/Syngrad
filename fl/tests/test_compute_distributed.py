@@ -390,12 +390,18 @@ def isolated_native_python(tmp_path):
     package = dependencies / "torch" / "distributed"
     package.mkdir(parents=True)
     (dependencies / "torch/__init__.py").write_text(
-        "__version__ = 'test-import-only'\n"
+        "__version__ = 'test-import-only'\nuint8 = 'test-uint8'\n"
+        "class Tensor:\n"
+        "    def __init__(self, values): self.values = values\n"
+        "    def numpy(self): return self\n"
+        "    def tobytes(self): return bytes(self.values)\n"
+        "def tensor(values, dtype=None): return Tensor(values)\n"
     )
     (package / "__init__.py").write_text(
         "def is_available(): return True\ndef is_gloo_available(): return True\n"
     )
-    (package / "run.py").write_text("# Import-only fake; never used for training.\n")
+    (package / "run.py").write_text("# Contract fake; never used for training.\n")
+    (dependencies / "numpy.py").write_text("__version__ = 'test-import-only'\n")
     return str(installation / "bin/python"), dependencies
 
 
@@ -426,8 +432,16 @@ def test_native_rank_detects_parent_pythonpath_only_torch(
     assert child["PYTHONNOUSERSITE"] == "1"
     assert str(dependencies) not in child["PYTHONPATH"]
     assert "PYTHONUSERBASE" not in child and "FLCHAIN_PARENT_SECRET_TEST" not in child
-    with pytest.raises(NativeRankDependencyError, match="No module named 'torch'"):
+    with pytest.raises(
+        NativeRankDependencyError, match="No module named 'torch'"
+    ) as failure:
         preflight_native_rank(child, python_executable=python)
+    diagnostic = json.loads(str(failure.value).split("interpreter_diagnostics=", 1)[1])
+    assert diagnostic["child"]["executable"] == python
+    assert diagnostic["child"]["torch_spec_origin"] is None
+    assert diagnostic["child"]["prefix"] and diagnostic["child"]["base_prefix"]
+    assert isinstance(diagnostic["child"]["sys_path"], list)
+    assert "FLCHAIN_PARENT_SECRET_TEST" not in str(failure.value)
 
 
 def test_native_rank_explicit_operator_dependencies_and_code_origins(
@@ -598,3 +612,235 @@ def test_static_rendezvous_timeout_never_exceeds_lease_or_configuration():
     assert static_rendezvous_timeout(2, 200, 100) == 2
     with pytest.raises(PermissionError, match="expired"):
         static_rendezvous_timeout(30, 100.9, 100)
+
+
+def test_native_loader_allowlist_rejects_ambient_paths(tmp_path, monkeypatch):
+    import flchain_fl.compute_distributed as distributed
+
+    base = tmp_path / "trusted-python"
+    library = base / "lib/libpython-test.so"
+    library.parent.mkdir(parents=True)
+    library.write_bytes(b"trusted fixture")
+    monkeypatch.setattr(sys, "base_prefix", str(base))
+    monkeypatch.setattr(sys, "base_exec_prefix", str(base))
+    monkeypatch.setattr(
+        distributed, "_loaded_python_libraries", lambda: (str(library),)
+    )
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/untrusted/ambient")
+    monkeypatch.setenv("LD_PRELOAD", "/untrusted/preload.so")
+    environment = distributed.native_rank_environment(
+        {
+            "LD_LIBRARY_PATH": "/untrusted/descriptor",
+            "LD_PRELOAD": "/untrusted/descriptor.so",
+        }
+    )
+    assert environment["LD_LIBRARY_PATH"] == str(library.parent)
+    assert "LD_PRELOAD" not in environment
+    other = tmp_path / "other-python"
+    other.write_bytes(b"other binary")
+    assert not distributed.native_python_runtime_library_dirs(str(other))
+    outside = tmp_path / "outside/libpython-test.so"
+    monkeypatch.setattr(
+        distributed, "_loaded_python_libraries", lambda: (str(outside),)
+    )
+    with pytest.raises(distributed.NativeRankDependencyError, match="outside"):
+        distributed.native_rank_environment()
+
+
+def test_native_shared_library_prefix_is_preserved(tmp_path):
+    """Real shared CPython + real CPU Torch; not a simulated import package.
+
+    A private libpython copy gets an equal-length compiled prefix replacement.
+    The launcher defaults to the original library; LD_LIBRARY_PATH selects the
+    toolchain copy. This recreates two same-ABI runtimes choosing different
+    prefixes for the *same executable*, without changing any system install.
+    """
+    import secrets
+    import shutil
+    import sysconfig
+    import torch
+
+    if sys.platform != "linux" or shutil.which("cc") is None:
+        pytest.skip("shared CPython loader qualification needs Linux and C compiler")
+    name = sysconfig.get_config_var("INSTSONAME")
+    candidates = [
+        Path(sys.base_prefix) / "lib" / str(name),
+        Path(str(sysconfig.get_config_var("LIBDIR"))) / str(name),
+    ]
+    library = next((path for path in candidates if path.is_file()), None)
+    compiled = str(sysconfig.get_config_var("prefix"))
+    if library is None or not 8 <= len(compiled) <= 128:
+        pytest.skip("installed shared CPython library/prefix unavailable")
+    raw = library.read_bytes()
+    if compiled.encode() + b"\0" not in raw:
+        pytest.skip("CPython library does not expose fixture compiled-prefix landmark")
+    # Atomic creation prevents overwriting any unrelated /tmp path.
+    while True:
+        prefix = Path("/tmp") / secrets.token_hex(len(compiled))[0 : len(compiled) - 5]
+        try:
+            prefix.mkdir(mode=0o700)
+            break
+        except FileExistsError:
+            continue
+    try:
+        libs = prefix / "lib"
+        stdlib = libs / f"python{sys.version_info.major}.{sys.version_info.minor}"
+        stdlib.mkdir(parents=True)
+        (libs / name).write_bytes(
+            raw.replace(compiled.encode() + b"\0", str(prefix).encode() + b"\0")
+        )
+        for entry in Path(sysconfig.get_path("stdlib")).iterdir():
+            if entry.name != "site-packages":
+                (stdlib / entry.name).symlink_to(
+                    entry, target_is_directory=entry.is_dir()
+                )
+        site = stdlib / "site-packages"
+        site.mkdir()
+        for entry in Path(torch.__file__).resolve().parent.parent.iterdir():
+            (site / entry.name).symlink_to(entry, target_is_directory=entry.is_dir())
+        (site / "_flchain_loader_probe.py").write_text(
+            "VALUE = 'private toolchain site'\n"
+        )
+        source = tmp_path / "launcher.c"
+        source.write_text(
+            "extern int Py_BytesMain(int, char **); int main(int argc, char **argv) { return Py_BytesMain(argc, argv); }\n"
+        )
+        executable = tmp_path / "bin/python"
+        executable.parent.mkdir()
+        subprocess.run(
+            [
+                "cc",
+                str(source),
+                "-L" + str(library.parent),
+                "-l:" + name,
+                "-Wl,-rpath," + str(library.parent),
+                "-o",
+                str(executable),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        script = r"""
+import json, os, subprocess, sys
+import torch
+from flchain_fl.compute_distributed import native_rank_environment, native_interpreter_diagnostics, preflight_native_rank
+parent = native_interpreter_diagnostics()
+environment = native_rank_environment()
+old_environment = dict(environment)
+old_environment.pop('LD_LIBRARY_PATH', None)
+probe = "import json;from flchain_fl.compute_distributed import native_interpreter_diagnostics;print(json.dumps(native_interpreter_diagnostics()))"
+old = subprocess.run([sys.executable, '-c', probe], env=old_environment, capture_output=True, text=True, check=True)
+fixed = preflight_native_rank(environment)
+print(json.dumps({'parent': parent, 'old_child': json.loads(old.stdout), 'fixed_child': fixed, 'selected_library_dirs': environment.get('LD_LIBRARY_PATH'), 'torch_version': torch.__version__}))
+"""
+        environment = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+            "LD_LIBRARY_PATH": str(libs),
+            "PYTHONNOUSERSITE": "1",
+            "OMP_NUM_THREADS": "1",
+            "OPENBLAS_NUM_THREADS": "1",
+            "MKL_NUM_THREADS": "1",
+        }
+        completed = subprocess.run(
+            [str(executable), "-c", script],
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=45,
+            check=True,
+        )
+        report = json.loads(completed.stdout)
+        report["fixture"] = {
+            "original_library": str(library),
+            "original_library_sha256": hashlib.sha256(raw).hexdigest(),
+            "compiled_prefix": compiled,
+            "selected_fixture_prefix": str(prefix),
+            "library_copy_only": True,
+        }
+        assert report["parent"]["prefix"] == str(prefix)
+        assert report["old_child"]["prefix"] != str(prefix)
+        assert report["fixed_child"]["prefix"] == str(prefix)
+        assert report["fixed_child"]["torch_version"] == str(torch.__version__)
+        assert report["selected_library_dirs"] == str(libs)
+        assert report["fixed_child"]["interpreter_diagnostics"]["child"][
+            "loaded_libpython"
+        ] == [str(libs / name)]
+        diagnostics = Path(
+            os.environ.get("FLCHAIN_GANG_DIAGNOSTICS_DIR", "test-results/compute-gang")
+        )
+        diagnostics.mkdir(parents=True, exist_ok=True)
+        (diagnostics / "shared-python-runtime-prefix.json").write_text(
+            json.dumps(report, sort_keys=True, indent=2)
+        )
+    finally:
+        shutil.rmtree(prefix)
+
+
+def test_native_rank_requires_numpy_for_checkpoint_bytes(isolated_native_python):
+    from flchain_fl.compute_distributed import (
+        NativeRankDependencyError,
+        native_rank_environment,
+        preflight_native_rank,
+    )
+
+    python, dependencies = isolated_native_python
+    (dependencies / "numpy.py").unlink()
+    with pytest.raises(
+        NativeRankDependencyError, match="No module named 'numpy'"
+    ) as failure:
+        preflight_native_rank(
+            native_rank_environment(dependency_paths=(dependencies,)),
+            python_executable=python,
+        )
+    diagnostic = json.loads(str(failure.value).split("interpreter_diagnostics=", 1)[1])
+    assert diagnostic["child"]["torch_spec_origin"]
+    assert diagnostic["child"]["numpy_spec_origin"] is None
+
+
+def test_native_rank_rejects_broken_numpy_tensor_bridge(isolated_native_python):
+    from flchain_fl.compute_distributed import (
+        NativeRankDependencyError,
+        native_rank_environment,
+        preflight_native_rank,
+    )
+
+    python, dependencies = isolated_native_python
+    with (dependencies / "torch/__init__.py").open("a") as stream:
+        stream.write(
+            "def tensor(values, dtype=None): raise RuntimeError('NumPy ABI bridge unavailable')\n"
+        )
+    with pytest.raises(NativeRankDependencyError, match="NumPy ABI bridge unavailable"):
+        preflight_native_rank(
+            native_rank_environment(dependency_paths=(dependencies,)),
+            python_executable=python,
+        )
+
+
+def test_real_torch_preflight_rejects_missing_numpy(isolated_native_python, tmp_path):
+    """A fresh interpreter sees real Torch and its deps, but no NumPy install."""
+    import torch
+    from flchain_fl.compute_distributed import (
+        NativeRankDependencyError,
+        native_rank_environment,
+        preflight_native_rank,
+    )
+
+    python, _ = isolated_native_python
+    dependencies = tmp_path / "real-torch-without-numpy"
+    dependencies.mkdir()
+    for entry in Path(torch.__file__).resolve().parent.parent.iterdir():
+        if not entry.name.startswith("numpy"):
+            (dependencies / entry.name).symlink_to(
+                entry, target_is_directory=entry.is_dir()
+            )
+    with pytest.raises(
+        NativeRankDependencyError, match="No module named 'numpy'"
+    ) as failure:
+        preflight_native_rank(
+            native_rank_environment(dependency_paths=(dependencies,)),
+            python_executable=python,
+        )
+    diagnostic = json.loads(str(failure.value).split("interpreter_diagnostics=", 1)[1])
+    assert diagnostic["child"]["torch_spec_origin"]
+    assert diagnostic["child"]["numpy_spec_origin"] is None

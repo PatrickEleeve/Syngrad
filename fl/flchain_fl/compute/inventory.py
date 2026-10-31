@@ -435,8 +435,13 @@ class DurableInventory:
             if lease is None:
                 raise KeyError(reservation_id)
             unit = self.control._unit(lease["job_id"], lease["unit_id"])
+            active = json.loads(unit["auth"]) if unit["auth"] else None
+            # A newer generation's execution cannot own or block this old
+            # reservation lease. Its independent lease remains untouched.
+            same_scope = active is None or active["reservation_id"] == reservation_id
             if (
-                unit["execution"] == "running"
+                same_scope
+                and unit["execution"] == "running"
                 and unit["lease_until"] > self.control.clock()
             ):
                 raise Conflict(

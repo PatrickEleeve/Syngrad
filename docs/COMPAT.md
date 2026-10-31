@@ -136,6 +136,36 @@ dispatch indices. They do not constitute another
 interface bump, production activation, GPU qualification or CI success claim.
 See ADR0067 for the cross-database recovery contract and validation boundaries.
 
+### PR #133 request identity and cleanup recovery (ADR 0068)
+
+The API journal adds `api_request_claims` for the global
+`(tenant, route, client_request_id)` identity. Acquisition is atomic with the
+logical tenant/job/unit claim, so a different job or unit cannot bypass a request
+fingerprint conflict. Registration and completion recheck global ownership;
+completed responses are immutable. Exact unknown-broadcast and legacy pending
+requests remain reconciliation-only, even without a new claim registry. These
+are local journal corrections within spec51/FL12, not a Rust interface change.
+
+Terminal cleanup adds `service_terminal_cleanups`, keyed by exact reservation
+and generation, with an immutable binding/specification snapshot. Intent commits
+before authorization drains; recovery rechecks fresh finalized extinguished
+rights and idempotently releases that scope's resources, service slots and
+artifact duties. Execution still requires a unique live contract. Settlement
+recovery uses persistent exact scope rather than guessing the highest generation
+when authorization is empty. Pending evidence duties remain recoverable even
+after the financial queue settles; old cleanup cannot alter a newer binding.
+Legacy recovery requires exact queue/admission ownership or fails closed.
+
+Native execution derives only verified, already-loaded libpython directories
+within the selected current interpreter's base installation for its loader path;
+it does not copy ambient `LD_LIBRARY_PATH` or `LD_PRELOAD`. Alternate interpreter
+binaries require their own loader installation. Import-free bounded parent/child
+diagnostics precede Torch import, so prefix/import-path differences remain
+observable on failure. Torch workloads explicitly include NumPy 2.3.5 and native
+preflight exercises the real Torch-to-NumPy byte bridge required by checkpoint
+serialization. CI installs into fresh per-job virtual environments. This preserves
+the restricted import boundary and makes no assertion that a particular remote CI failure has been diagnosed or passed.
+
 The same unreleased source bundle adds remote worker JSON v1 and the separate
 `FLCHAIN_COMPUTE_ARTIFACT_GRANT_V1` HMAC domain. Native receipt/quote encodings,
 existing JobSpec v1 canonical bytes, runtime storage and call indices are

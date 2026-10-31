@@ -1,0 +1,449 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="2" skipped="0" tests="4" time="16.524" timestamp="2026-10-31T20:45:27.022020+00:00" hostname="e3c1088d9ea2"><testcase classname="tests.test_compute_gang_transport" name="test_actual_authenticated_two_node_training_and_bounded_checkpoint_transfer" time="8.657"><failure message="flchain_fl.compute_distributed.GangFailure: rank/node failed; no checkpoint completion">cluster = {'inputs': PosixPath('/tmp/pytest-of-agent/pytest-328/test_actual_authenticated_two_0/inputs'), 'config': {'workload':...addresses=()), 'transport': &lt;flchain_fl.compute_gang_transport.HTTPSIslandGangTransport object at 0x7f2315178ec0&gt;, ...}
+tmp_path = PosixPath('/tmp/pytest-of-agent/pytest-328/test_actual_authenticated_two_0')
+
+    def test_actual_authenticated_two_node_training_and_bounded_checkpoint_transfer(
+        cluster, tmp_path
+    ):
+        c = cluster
+&gt;       result = run_distributed(
+            c["config"],
+            c["inputs"],
+            tmp_path / "remote",
+            c["policy"],
+            transport=c["transport"],
+        )
+
+fl/tests/test_compute_gang_transport.py:255:
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+config = {'dataset': {'name': 'data.txt', 'sha256': '227fc08c9309a763be72e1e645fe1953fcccfdc2c5e2ca865a68fc8051ef5e0c'}, 'devic...'parallelism': 'ddp', 'ranks_per_node': 1, ...}, 'model': {'context': 4, 'heads': 2, 'layers': 1, 'seed': 7, ...}, ...}
+input_dir = PosixPath('/tmp/pytest-of-agent/pytest-328/test_actual_authenticated_two_0/inputs')
+output_dir = PosixPath('/tmp/pytest-of-agent/pytest-328/test_actual_authenticated_two_0/remote')
+policy = IslandTrainingPolicy(island_id='island', node_ids=('node-a', 'node-b'), node_islands=('island', 'island'), gang_id='qu...ndwidth_mbps=1000.0, node_gpu_devices=(), docker_network_driver='bridge', docker_network_id='', node_data_addresses=())
+transport = &lt;flchain_fl.compute_gang_transport.HTTPSIslandGangTransport object at 0x7f2315178ec0&gt;
+clock = &lt;built-in function time&gt;, session_store = None
+
+    def run_distributed(
+        config,
+        input_dir,
+        output_dir,
+        policy: IslandTrainingPolicy,
+        *,
+        transport: GangTransport | None = None,
+        clock=time.time,
+        session_store=None,
+    ):
+        """Supervise every node agent and atomically commit only a complete gang.
+
+        Local agents are real independent torchrun processes with exact node ranks.
+        A remote transport must authenticate node IDs, confine commands/network and
+        collect rank-zero staging bytes; no generic SSH transport is included.
+        """
+        import torch
+        from .compute_workloads import _bound_file
+
+        config = validate_distributed_params(config)
+        group = config["distributed"]
+        policy.validate(nodes=group["nodes"], now=int(clock()))
+        rank_binding = policy.rank_bindings(config)
+        root = Path(input_dir).resolve(strict=True)
+        output = Path(output_dir)
+        if output.is_symlink():
+            raise ValueError("checkpoint output cannot be a symlink")
+        output.mkdir(parents=True, exist_ok=True)
+        output = output.resolve()
+        if output == root or root in output.parents or output in root.parents:
+            raise ValueError("training input/output must be disjoint")
+        if (output / "checkpoint").exists() or (output / "result.json").exists():
+            raise ValueError("immutable distributed output already exists")
+        _bound_file(root, config["dataset"])
+        if "resume" in config:
+            path = bound_checkpoint(root, config["resume"])
+            _load_complete(path, _expected_identity(config, policy, transport))
+        if (
+            group["parallelism"] == "fsdp"
+            and isinstance(transport or LocalGangTransport(), LocalGangTransport)
+            and (not torch.cuda.is_available() or group["backend"] != "nccl")
+        ):
+            raise RuntimeError("FSDP requires actual CUDA/NCCL; no CPU acceptance")
+        transport = transport or LocalGangTransport()
+        if isinstance(transport, LocalGangTransport) and policy.network_scope != "loopback":
+            raise PermissionError(
+                "local test transport only uses reviewed loopback endpoints"
+            )
+        session = uuid.uuid4().hex
+        stage = output / (".candidate-" + session)
+        stage.mkdir(mode=0o700)
+        (stage / "config.json").write_bytes(_canonical(config))
+        control_dir = output / ".control"
+        control_dir.mkdir(mode=0o700, exist_ok=True)
+        journal = session_store or GangSessionStore(control_dir / "gang.sqlite")
+        previous = journal.db.execute(
+            "SELECT expires,state FROM training_sessions WHERE gang=?", (policy.gang_id,)
+        ).fetchone()
+        if previous and previous[1] == "running" and previous[0] &lt;= int(clock()):
+            journal.recover_expired(policy.gang_id, transport, now=int(clock()))
+        generation = journal.acquire(policy, session)
+        handles = []
+        confirmed = False
+        deadline = min(
+            time.monotonic() + group["timeout_seconds"],
+            time.monotonic() + policy.gang_expires_at - clock(),
+        )
+        try:
+            bind = getattr(transport, "bind_session", None)
+            if bind is not None:
+                bind(session, generation, policy, config)
+            for node_rank, node in enumerate(policy.node_ids):
+                journal.fence(policy, session, generation, int(clock()))
+                command = [
+                    sys.executable,
+                    "-m",
+                    "torch.distributed.run",
+                    "--nnodes",
+                    str(group["nodes"]),
+                    "--nproc_per_node",
+                    str(group["ranks_per_node"]),
+                    "--node_rank",
+                    str(node_rank),
+                    "--local_addr",
+                    policy.rendezvous_address
+                    if policy.network_scope == "loopback"
+                    else policy.node_data_addresses[node_rank],
+                    "--rdzv_backend",
+                    "static",
+                    "--rdzv_endpoint",
+                    rendezvous_endpoint(policy),
+                    "--rdzv_id",
+                    session,
+                    "--rdzv_conf",
+                    f"timeout={static_rendezvous_timeout(group['timeout_seconds'], policy.gang_expires_at, clock())}",
+                    "--max_restarts",
+                    "0",
+                    "--monitor_interval",
+                    "0.1",
+                    "--module",
+                    "flchain_fl.compute_distributed",
+                    "rank",
+                    "--config",
+                    str(stage / "config.json"),
+                    "--input",
+                    str(root),
+                    "--stage",
+                    str(stage),
+                    "--session",
+                    session,
+                ]
+                environment = {
+                    "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+                    "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+                    "OMP_NUM_THREADS": "1",
+                    "OPENBLAS_NUM_THREADS": "1",
+                    "MKL_NUM_THREADS": "1",
+                    "NUMEXPR_NUM_THREADS": "1",
+                    "VECLIB_MAXIMUM_THREADS": "1",
+                    "GLOO_SOCKET_IFNAME": policy.interface,
+                    "NCCL_SOCKET_IFNAME": policy.interface,
+                    "NCCL_IB_DISABLE": "1",
+                    "TORCH_NCCL_ASYNC_ERROR_HANDLING": "1",
+                    "PYTHONUNBUFFERED": "1",
+                    "FLCHAIN_DISTRIBUTED_RANK_BINDING": _canonical(rank_binding).decode(),
+                }
+                environment = native_rank_environment(environment)
+                for name in (
+                    "FLCHAIN_DISTRIBUTED_IMPLEMENTATION",
+                    "FLCHAIN_DISTRIBUTED_IMAGE",
+                    "FLCHAIN_EXECUTOR_ENVIRONMENT_DIGEST",
+                    "FLCHAIN_EXECUTOR_COMPATIBILITY_DIGEST",
+                ):
+                    if name in os.environ:
+                        environment[name] = os.environ[name]
+                if config.get("device", "cpu") == "cuda":
+                    # OCI already exposes exactly the assigned node GPUs. No host
+                    # UUID/index substitution and no implicit CPU fallback occurs.
+                    assigned = policy.node_gpu_devices[node_rank]
+                    if isinstance(transport, LocalGangTransport):
+                        visible = tuple(
+                            os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")
+                        )
+                        if not set(assigned) &lt;= set(visible):
+                            raise PermissionError(
+                                "node UUID partition exceeds leased CUDA visibility"
+                            )
+                    environment["CUDA_VISIBLE_DEVICES"] = ",".join(assigned)
+                if isinstance(transport, LocalGangTransport):
+                    report = preflight_native_rank(
+                        environment,
+                        backend=group["backend"],
+                        timeout=deadline - time.monotonic(),
+                    )
+                    (stage / f"node-{node_rank}-python.json").write_text(
+                        json.dumps(report, sort_keys=True)
+                    )
+                journal.fence(policy, session, generation, int(clock()))
+                if time.monotonic() &gt;= deadline:
+                    raise TimeoutError(
+                        "distributed gang deadline reached during dependency preflight"
+                    )
+                checker = getattr(transport, "check_fence", None)
+                if checker is not None:
+                    checker()
+                prepare = getattr(transport, "prepare_launch", None)
+                intent = (
+                    prepare(node, command, environment, stage / f"node-{node_rank}.log")
+                    if prepare is not None
+                    else None
+                )
+                journal.launch_intent(session, node, intent)
+                handle = transport.start(
+                    node, command, environment, stage / f"node-{node_rank}.log"
+                )
+                handles.append(handle)
+                journal.record_agent(session, node, handle)
+            while True:
+                failures = [
+                    getattr(handle, "failure_code", lambda: None)() for handle in handles
+                ]
+                if any(code is not None for code in failures):
+                    raise GangFailure("rank/node failed; stop proof still required")
+                statuses = [handle.poll() for handle in handles]
+                for node, handle in zip(policy.node_ids, handles):
+                    journal.record_agent(session, node, handle)
+                if any(code is not None and code != 0 for code in statuses):
+&gt;                   raise GangFailure("rank/node failed; no checkpoint completion")
+E                   flchain_fl.compute_distributed.GangFailure: rank/node failed; no checkpoint completion
+
+fl/flchain_fl/compute_distributed.py:1549: GangFailure</failure></testcase><testcase classname="tests.test_compute_gang_transport" name="test_wire_rejects_commands_identity_or_rank_partition_mutation" time="0.508" /><testcase classname="tests.test_compute_gang_transport" name="test_rank_environment_bounds_cpu_library_concurrency" time="0.507" /><testcase classname="tests.test_compute_gang_transport" name="test_authenticated_static_ranks_allow_node_one_to_start_first" time="6.678"><failure message="flchain_fl.compute_distributed.GangFailure: rank/node failed; no checkpoint completion">cluster = {'inputs': PosixPath('/tmp/pytest-of-agent/pytest-328/test_authenticated_static_rank0/inputs'), 'config': {'workload':...addresses=()), 'transport': &lt;flchain_fl.compute_gang_transport.HTTPSIslandGangTransport object at 0x7f22f2c4fbf0&gt;, ...}
+tmp_path = PosixPath('/tmp/pytest-of-agent/pytest-328/test_authenticated_static_rank0')
+monkeypatch = &lt;_pytest.monkeypatch.MonkeyPatch object at 0x7f22f2ca5be0&gt;
+
+    def test_authenticated_static_ranks_allow_node_one_to_start_first(
+        cluster, tmp_path, monkeypatch
+    ):
+        from flchain_fl.compute_distributed import LocalGangTransport
+
+        c = cluster
+        started = threading.Event()
+        original = LocalGangTransport.start
+        order = []
+
+        def start(transport, node_id, command, environment, log_path):
+            assert command[command.index("--rdzv_backend") + 1] == "static"
+            if node_id == c["policy"].node_ids[0]:
+                assert started.wait(10), "node one must reach torchrun first"
+            handle = original(transport, node_id, command, environment, log_path)
+            order.append(node_id)
+            if node_id == c["policy"].node_ids[1]:
+                started.set()
+            return handle
+
+        monkeypatch.setattr(LocalGangTransport, "start", start)
+&gt;       result = run_distributed(
+            c["config"],
+            c["inputs"],
+            tmp_path / "reversed",
+            c["policy"],
+            transport=c["transport"],
+        )
+
+fl/tests/test_compute_gang_transport.py:397:
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+config = {'dataset': {'name': 'data.txt', 'sha256': '227fc08c9309a763be72e1e645fe1953fcccfdc2c5e2ca865a68fc8051ef5e0c'}, 'devic...'parallelism': 'ddp', 'ranks_per_node': 1, ...}, 'model': {'context': 4, 'heads': 2, 'layers': 1, 'seed': 7, ...}, ...}
+input_dir = PosixPath('/tmp/pytest-of-agent/pytest-328/test_authenticated_static_rank0/inputs')
+output_dir = PosixPath('/tmp/pytest-of-agent/pytest-328/test_authenticated_static_rank0/reversed')
+policy = IslandTrainingPolicy(island_id='island', node_ids=('node-a', 'node-b'), node_islands=('island', 'island'), gang_id='qu...ndwidth_mbps=1000.0, node_gpu_devices=(), docker_network_driver='bridge', docker_network_id='', node_data_addresses=())
+transport = &lt;flchain_fl.compute_gang_transport.HTTPSIslandGangTransport object at 0x7f22f2c4fbf0&gt;
+clock = &lt;built-in function time&gt;, session_store = None
+
+    def run_distributed(
+        config,
+        input_dir,
+        output_dir,
+        policy: IslandTrainingPolicy,
+        *,
+        transport: GangTransport | None = None,
+        clock=time.time,
+        session_store=None,
+    ):
+        """Supervise every node agent and atomically commit only a complete gang.
+
+        Local agents are real independent torchrun processes with exact node ranks.
+        A remote transport must authenticate node IDs, confine commands/network and
+        collect rank-zero staging bytes; no generic SSH transport is included.
+        """
+        import torch
+        from .compute_workloads import _bound_file
+
+        config = validate_distributed_params(config)
+        group = config["distributed"]
+        policy.validate(nodes=group["nodes"], now=int(clock()))
+        rank_binding = policy.rank_bindings(config)
+        root = Path(input_dir).resolve(strict=True)
+        output = Path(output_dir)
+        if output.is_symlink():
+            raise ValueError("checkpoint output cannot be a symlink")
+        output.mkdir(parents=True, exist_ok=True)
+        output = output.resolve()
+        if output == root or root in output.parents or output in root.parents:
+            raise ValueError("training input/output must be disjoint")
+        if (output / "checkpoint").exists() or (output / "result.json").exists():
+            raise ValueError("immutable distributed output already exists")
+        _bound_file(root, config["dataset"])
+        if "resume" in config:
+            path = bound_checkpoint(root, config["resume"])
+            _load_complete(path, _expected_identity(config, policy, transport))
+        if (
+            group["parallelism"] == "fsdp"
+            and isinstance(transport or LocalGangTransport(), LocalGangTransport)
+            and (not torch.cuda.is_available() or group["backend"] != "nccl")
+        ):
+            raise RuntimeError("FSDP requires actual CUDA/NCCL; no CPU acceptance")
+        transport = transport or LocalGangTransport()
+        if isinstance(transport, LocalGangTransport) and policy.network_scope != "loopback":
+            raise PermissionError(
+                "local test transport only uses reviewed loopback endpoints"
+            )
+        session = uuid.uuid4().hex
+        stage = output / (".candidate-" + session)
+        stage.mkdir(mode=0o700)
+        (stage / "config.json").write_bytes(_canonical(config))
+        control_dir = output / ".control"
+        control_dir.mkdir(mode=0o700, exist_ok=True)
+        journal = session_store or GangSessionStore(control_dir / "gang.sqlite")
+        previous = journal.db.execute(
+            "SELECT expires,state FROM training_sessions WHERE gang=?", (policy.gang_id,)
+        ).fetchone()
+        if previous and previous[1] == "running" and previous[0] &lt;= int(clock()):
+            journal.recover_expired(policy.gang_id, transport, now=int(clock()))
+        generation = journal.acquire(policy, session)
+        handles = []
+        confirmed = False
+        deadline = min(
+            time.monotonic() + group["timeout_seconds"],
+            time.monotonic() + policy.gang_expires_at - clock(),
+        )
+        try:
+            bind = getattr(transport, "bind_session", None)
+            if bind is not None:
+                bind(session, generation, policy, config)
+            for node_rank, node in enumerate(policy.node_ids):
+                journal.fence(policy, session, generation, int(clock()))
+                command = [
+                    sys.executable,
+                    "-m",
+                    "torch.distributed.run",
+                    "--nnodes",
+                    str(group["nodes"]),
+                    "--nproc_per_node",
+                    str(group["ranks_per_node"]),
+                    "--node_rank",
+                    str(node_rank),
+                    "--local_addr",
+                    policy.rendezvous_address
+                    if policy.network_scope == "loopback"
+                    else policy.node_data_addresses[node_rank],
+                    "--rdzv_backend",
+                    "static",
+                    "--rdzv_endpoint",
+                    rendezvous_endpoint(policy),
+                    "--rdzv_id",
+                    session,
+                    "--rdzv_conf",
+                    f"timeout={static_rendezvous_timeout(group['timeout_seconds'], policy.gang_expires_at, clock())}",
+                    "--max_restarts",
+                    "0",
+                    "--monitor_interval",
+                    "0.1",
+                    "--module",
+                    "flchain_fl.compute_distributed",
+                    "rank",
+                    "--config",
+                    str(stage / "config.json"),
+                    "--input",
+                    str(root),
+                    "--stage",
+                    str(stage),
+                    "--session",
+                    session,
+                ]
+                environment = {
+                    "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+                    "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+                    "OMP_NUM_THREADS": "1",
+                    "OPENBLAS_NUM_THREADS": "1",
+                    "MKL_NUM_THREADS": "1",
+                    "NUMEXPR_NUM_THREADS": "1",
+                    "VECLIB_MAXIMUM_THREADS": "1",
+                    "GLOO_SOCKET_IFNAME": policy.interface,
+                    "NCCL_SOCKET_IFNAME": policy.interface,
+                    "NCCL_IB_DISABLE": "1",
+                    "TORCH_NCCL_ASYNC_ERROR_HANDLING": "1",
+                    "PYTHONUNBUFFERED": "1",
+                    "FLCHAIN_DISTRIBUTED_RANK_BINDING": _canonical(rank_binding).decode(),
+                }
+                environment = native_rank_environment(environment)
+                for name in (
+                    "FLCHAIN_DISTRIBUTED_IMPLEMENTATION",
+                    "FLCHAIN_DISTRIBUTED_IMAGE",
+                    "FLCHAIN_EXECUTOR_ENVIRONMENT_DIGEST",
+                    "FLCHAIN_EXECUTOR_COMPATIBILITY_DIGEST",
+                ):
+                    if name in os.environ:
+                        environment[name] = os.environ[name]
+                if config.get("device", "cpu") == "cuda":
+                    # OCI already exposes exactly the assigned node GPUs. No host
+                    # UUID/index substitution and no implicit CPU fallback occurs.
+                    assigned = policy.node_gpu_devices[node_rank]
+                    if isinstance(transport, LocalGangTransport):
+                        visible = tuple(
+                            os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")
+                        )
+                        if not set(assigned) &lt;= set(visible):
+                            raise PermissionError(
+                                "node UUID partition exceeds leased CUDA visibility"
+                            )
+                    environment["CUDA_VISIBLE_DEVICES"] = ",".join(assigned)
+                if isinstance(transport, LocalGangTransport):
+                    report = preflight_native_rank(
+                        environment,
+                        backend=group["backend"],
+                        timeout=deadline - time.monotonic(),
+                    )
+                    (stage / f"node-{node_rank}-python.json").write_text(
+                        json.dumps(report, sort_keys=True)
+                    )
+                journal.fence(policy, session, generation, int(clock()))
+                if time.monotonic() &gt;= deadline:
+                    raise TimeoutError(
+                        "distributed gang deadline reached during dependency preflight"
+                    )
+                checker = getattr(transport, "check_fence", None)
+                if checker is not None:
+                    checker()
+                prepare = getattr(transport, "prepare_launch", None)
+                intent = (
+                    prepare(node, command, environment, stage / f"node-{node_rank}.log")
+                    if prepare is not None
+                    else None
+                )
+                journal.launch_intent(session, node, intent)
+                handle = transport.start(
+                    node, command, environment, stage / f"node-{node_rank}.log"
+                )
+                handles.append(handle)
+                journal.record_agent(session, node, handle)
+            while True:
+                failures = [
+                    getattr(handle, "failure_code", lambda: None)() for handle in handles
+                ]
+                if any(code is not None for code in failures):
+                    raise GangFailure("rank/node failed; stop proof still required")
+                statuses = [handle.poll() for handle in handles]
+                for node, handle in zip(policy.node_ids, handles):
+                    journal.record_agent(session, node, handle)
+                if any(code is not None and code != 0 for code in statuses):
+&gt;                   raise GangFailure("rank/node failed; no checkpoint completion")
+E                   flchain_fl.compute_distributed.GangFailure: rank/node failed; no checkpoint completion
+
+fl/flchain_fl/compute_distributed.py:1549: GangFailure</failure></testcase></testsuite></testsuites>

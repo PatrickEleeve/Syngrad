@@ -48,6 +48,8 @@ class SQLiteControlPlane:
         CREATE TABLE IF NOT EXISTS finality_tip(id INTEGER PRIMARY KEY CHECK(id=1),height BIGINT NOT NULL,block_hash TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS finality_observations(block_hash TEXT PRIMARY KEY,first_seen BIGINT NOT NULL);
         CREATE TABLE IF NOT EXISTS reservations(reservation_id TEXT NOT NULL,generation INTEGER NOT NULL,job_id TEXT NOT NULL,unit_id TEXT NOT NULL,PRIMARY KEY(reservation_id,generation));
+        CREATE TABLE IF NOT EXISTS service_terminal_cleanups(reservation_id TEXT NOT NULL,generation BIGINT NOT NULL,job_id TEXT NOT NULL,unit_id TEXT NOT NULL,payload TEXT NOT NULL,fingerprint TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'pending',visits BIGINT NOT NULL DEFAULT 0,last_error TEXT,PRIMARY KEY(reservation_id,generation));
+        CREATE INDEX IF NOT EXISTS service_terminal_cleanup_pending ON service_terminal_cleanups(state,visits,reservation_id);
         CREATE TABLE IF NOT EXISTS service_admissions(event_id TEXT PRIMARY KEY,job_id TEXT NOT NULL,unit_id TEXT NOT NULL,reservation_id TEXT NOT NULL,generation BIGINT NOT NULL,payload TEXT NOT NULL,fingerprint TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'pending',visits BIGINT NOT NULL DEFAULT 0,last_error TEXT,UNIQUE(job_id,unit_id,reservation_id,generation));
         CREATE INDEX IF NOT EXISTS service_admissions_scope ON service_admissions(job_id,unit_id,generation);
         CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY AUTOINCREMENT,event TEXT NOT NULL,payload TEXT NOT NULL,delivered INTEGER NOT NULL DEFAULT 0);
@@ -522,7 +524,16 @@ class SQLiteControlPlane:
                 (json.dumps(asdict(fresh), sort_keys=True), job_id, unit_id),
             )
 
-    def drain_unit(self, owner, epoch, job_id, unit_id):
+    def drain_unit(
+        self,
+        owner,
+        epoch,
+        job_id,
+        unit_id,
+        *,
+        expected_reservation_id=None,
+        expected_generation=None,
+    ):
         """Release only after finalized proof all previous payment rights ended.
 
         A closed submission window alone is insufficient: validation, challenge
@@ -532,6 +543,13 @@ class SQLiteControlPlane:
         if not row["auth"]:
             return
         old = FinalizedAuthorization(**json.loads(row["auth"]))
+        if (
+            expected_reservation_id is not None
+            and old.reservation_id != expected_reservation_id
+        ) or (
+            expected_generation is not None and old.generation != expected_generation
+        ):
+            raise Conflict("terminal cleanup cannot drain another authorization scope")
         final = self.authorization_reader(old.reservation_id)
         if not isinstance(final, FinalizedAuthorization):
             raise PermissionError("unverifiable final chain state")

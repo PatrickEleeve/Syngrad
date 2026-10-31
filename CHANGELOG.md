@@ -8,6 +8,17 @@ Version tags use the `vX.Y.Z` format.
 
 ### Compute PR review corrections
 
+- Declare NumPy for Torch checkpoint serialization, validate the actual byte bridge
+  before native launch, and install CI dependencies into isolated job environments.
+- Protect global tenant/route/request-id identity together with logical admission;
+  fence registration and response completion, preserving the original response
+  and recovery-only behavior for unknown broadcasts. See ADR0068.
+- Persist exact reservation/generation cleanup intent before authorization drain,
+  then recover resource, validation-slot and artifact duties independently of
+  live-contract selection or a newer generation's workflow.
+- Derive native libpython loader paths from the selected interpreter's verified
+  installation and record bounded diagnostics before Torch import, without
+  inheriting ambient loader variables or relaxing restricted imports.
 - Require strictly increasing replacement generations with exact retries,
   all-history finalized-rights checks and atomic admission; durably deliver adopted
   bindings across the API/control database boundary.

@@ -24,6 +24,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import sysconfig
 import time
 from typing import Protocol
 import uuid
@@ -36,7 +37,78 @@ class NativeRankDependencyError(RuntimeError):
     """The selected native rank interpreter cannot load approved dependencies."""
 
 
-def native_rank_environment(environment=None, *, dependency_paths=()):
+def _loaded_python_libraries():
+    """Inspect loaded interpreter libraries, without consulting ambient loader vars."""
+    try:
+        mappings = Path("/proc/self/maps").read_text().splitlines()
+    except OSError:
+        return ()
+    expected = sysconfig.get_config_var("INSTSONAME")
+    libraries = set()
+    for mapping in mappings:
+        fields = mapping.split(maxsplit=5)
+        if len(fields) == 6 and Path(fields[5]).name == expected:
+            path = Path(fields[5])
+            if path.is_file():
+                libraries.add(str(path.resolve(strict=True)))
+    return tuple(sorted(libraries))
+
+
+def native_python_runtime_library_dirs(python_executable=None):
+    """Preserve only the selected current interpreter's verified libpython dirs.
+
+    setup-python may require its toolchain libpython rather than a same-ABI
+    system library with a different compiled installation prefix. Ambient
+    LD_LIBRARY_PATH/LD_PRELOAD are never copied. Alternate interpreter binaries
+    require their own installed loader configuration, not this process's libs.
+    """
+    executable = python_executable or sys.executable
+    try:
+        if not os.path.samefile(executable, sys.executable):
+            return ()
+    except OSError:
+        return ()
+    trusted = [
+        Path(base).resolve() / "lib" for base in (sys.base_prefix, sys.base_exec_prefix)
+    ]
+    result = set()
+    for value in _loaded_python_libraries():
+        library = Path(value)
+        if any(library.is_relative_to(root) for root in trusted):
+            result.add(str(library.parent))
+        else:
+            raise NativeRankDependencyError(
+                "loaded libpython is outside the selected interpreter installation"
+            )
+    return tuple(sorted(result))
+
+
+def native_interpreter_diagnostics():
+    """Bounded import-free interpreter evidence; no environment variable dump."""
+    import importlib.util
+
+    origins = {}
+    for name in ("torch", "numpy"):
+        try:
+            spec = importlib.util.find_spec(name)
+            origins[name] = str(spec.origin)[:1024] if spec is not None else None
+        except (ImportError, ValueError, AttributeError) as exc:
+            origins[name] = {"error": type(exc).__name__}
+    return {
+        "executable": str(sys.executable)[:1024],
+        "prefix": str(sys.prefix)[:1024],
+        "base_prefix": str(sys.base_prefix)[:1024],
+        "base_exec_prefix": str(sys.base_exec_prefix)[:1024],
+        "sys_path": [str(value)[:1024] for value in sys.path[:64]],
+        "torch_spec_origin": origins["torch"],
+        "numpy_spec_origin": origins["numpy"],
+        "loaded_libpython": list(_loaded_python_libraries()),
+    }
+
+
+def native_rank_environment(
+    environment=None, *, dependency_paths=(), python_executable=None
+):
     """Build native rank env from reviewed values, never parent sys.path/env.
 
     Extra dependency roots are a local operator installation choice, not funded
@@ -54,6 +126,13 @@ def native_rank_environment(environment=None, *, dependency_paths=()):
         if canonical not in roots:
             roots.append(canonical)
     result = dict(environment or {})
+    # Even reviewed workload values cannot select an interpreter loader. Only
+    # the operator-selected interpreter layout determines this native setting.
+    result.pop("LD_LIBRARY_PATH", None)
+    result.pop("LD_PRELOAD", None)
+    libraries = native_python_runtime_library_dirs(python_executable)
+    if libraries:
+        result["LD_LIBRARY_PATH"] = os.pathsep.join(libraries)
     result.update(
         PATH=os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
         PYTHONPATH=os.pathsep.join(roots),
@@ -96,9 +175,33 @@ def preflight_native_rank(
     }
     script = r"""
 import hashlib, importlib, importlib.util, json, pathlib, sys
+import sysconfig
+spec = importlib.util.find_spec('torch')
+numpy_spec = importlib.util.find_spec('numpy')
+loaded = []
+try:
+    expected_library = sysconfig.get_config_var('INSTSONAME')
+    for mapping in pathlib.Path('/proc/self/maps').read_text().splitlines():
+        fields = mapping.split(maxsplit=5)
+        if len(fields) == 6 and pathlib.Path(fields[5]).name == expected_library:
+            loaded.append(str(pathlib.Path(fields[5]).resolve()))
+except OSError:
+    pass
+before = {'executable': str(sys.executable)[:1024], 'prefix': str(sys.prefix)[:1024],
+    'base_prefix': str(sys.base_prefix)[:1024], 'base_exec_prefix': str(sys.base_exec_prefix)[:1024],
+    'sys_path': [str(value)[:1024] for value in sys.path[:64]],
+    'torch_spec_origin': str(spec.origin)[:1024] if spec else None,
+    'numpy_spec_origin': str(numpy_spec.origin)[:1024] if numpy_spec else None,
+    'loaded_libpython': sorted(set(loaded))}
+print('FLCHAIN_NATIVE_INTERPRETER=' + json.dumps(before, sort_keys=True), flush=True)
 import torch
 import torch.distributed as dist
 import torch.distributed.run
+import numpy as np
+# Check the actual CPU byte conversion used by distributed object collectives
+# and checkpoint hashing, including NumPy/Torch ABI compatibility.
+if torch.tensor([1, 2, 3], dtype=torch.uint8).numpy().tobytes() != bytes([1, 2, 3]):
+    raise RuntimeError('Torch/NumPy checkpoint byte bridge failed')
 expected = json.loads(sys.argv[1])
 origins = {}
 for name, source in expected.items():
@@ -111,8 +214,11 @@ if not dist.is_available() or not getattr(dist, 'is_' + backend + '_available')(
     raise RuntimeError('native distributed backend unavailable: ' + backend)
 print(json.dumps({'executable': sys.executable, 'prefix': sys.prefix,
     'torch_version': str(torch.__version__), 'torch_origin': str(pathlib.Path(torch.__file__).resolve()),
+    'numpy_version': str(np.__version__), 'numpy_origin': str(pathlib.Path(np.__file__).resolve()),
+    'checkpoint_numpy_bridge': '010203',
     'backend': backend, 'code': origins}, sort_keys=True))
 """
+    parent_diagnostics = native_interpreter_diagnostics()
     try:
         result = subprocess.run(
             [executable, "-c", script, json.dumps(expected), backend],
@@ -124,16 +230,33 @@ print(json.dumps({'executable': sys.executable, 'prefix': sys.prefix,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise NativeRankDependencyError(
-            f"native rank dependency preflight failed ({type(exc).__name__}); install CPU Torch with the selected interpreter"
+            f"native rank dependency preflight failed ({type(exc).__name__}); install CPU Torch and NumPy with the selected interpreter"
         ) from exc
+    lines = result.stdout.splitlines()
+    child_diagnostics = None
+    for line in lines:
+        if line.startswith("FLCHAIN_NATIVE_INTERPRETER="):
+            try:
+                child_diagnostics = json.loads(line.split("=", 1)[1])
+            except ValueError:
+                pass
+    diagnostic_report = json.dumps(
+        {"parent": parent_diagnostics, "child": child_diagnostics}, sort_keys=True
+    )
     if result.returncode:
-        # Only the bounded import traceback; never include the parent environment.
+        # Only bounded interpreter evidence and import traceback, never env.
         detail = result.stderr[-8192:]
         raise NativeRankDependencyError(
-            f"native rank dependency preflight failed (exit={result.returncode}, interpreter={executable}): {detail}"
+            f"native rank dependency preflight failed (exit={result.returncode}, interpreter={executable}): {detail}\ninterpreter_diagnostics={diagnostic_report}"
         )
     try:
-        report = json.loads(result.stdout)
+        report = json.loads(lines[-1])
+        report["interpreter_diagnostics"] = {
+            "parent": parent_diagnostics,
+            "child": child_diagnostics,
+        }
+        if child_diagnostics is None:
+            raise ValueError("missing pre-import interpreter diagnostics")
     except ValueError as exc:
         raise NativeRankDependencyError(
             "invalid native dependency preflight report"
@@ -1380,7 +1503,6 @@ def run_distributed(
                 "FLCHAIN_DISTRIBUTED_IMAGE",
                 "FLCHAIN_EXECUTOR_ENVIRONMENT_DIGEST",
                 "FLCHAIN_EXECUTOR_COMPATIBILITY_DIGEST",
-                "LD_LIBRARY_PATH",
             ):
                 if name in os.environ:
                     environment[name] = os.environ[name]

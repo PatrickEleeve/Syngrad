@@ -133,6 +133,9 @@ class IdempotencyJournal:
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS api_admissions(event_id TEXT PRIMARY KEY,payload TEXT NOT NULL,ready INTEGER NOT NULL DEFAULT 0,acked INTEGER NOT NULL DEFAULT 0)"
         )
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS api_request_claims(tenant TEXT,route TEXT,key TEXT,fingerprint TEXT,token TEXT,phase TEXT,PRIMARY KEY(tenant,route,key))"
+        )
         if "delivery_visits" not in {
             row[1] for row in self.db.execute("PRAGMA table_info(api_admissions)")
         }:
@@ -397,6 +400,7 @@ class IdempotencyJournal:
         token = uuid.uuid4().hex
         existing = False
         checked_history = None
+        recovery_only = False
 
         def transaction(fn):
             with self.lock:
@@ -410,7 +414,7 @@ class IdempotencyJournal:
                     raise
 
         def claim():
-            nonlocal existing, checked_history
+            nonlocal existing, checked_history, token, recovery_only
             old = self.db.execute(
                 "SELECT fingerprint,response FROM api_requests WHERE tenant=? AND route=? AND key=?",
                 (scope[0], route, key),
@@ -419,6 +423,29 @@ class IdempotencyJournal:
                 raise Conflict("idempotency key has different payload")
             if old and old[1] is not None:
                 return json.loads(old[1])
+            recovery_only = old is not None
+            identity = self.db.execute(
+                "SELECT fingerprint,token,phase FROM api_request_claims WHERE tenant=? AND route=? AND key=?",
+                (scope[0], route, key),
+            ).fetchone()
+            if identity and identity[0] != fingerprint:
+                raise Conflict("idempotency key has different payload")
+            if identity and identity[2] == "broadcast_intent":
+                # A retry only reconciles; it must not revoke the in-flight
+                # sender's right to durably record its exact response.
+                token = identity[1]
+                recovery_only = True
+            self.db.execute(
+                "INSERT OR REPLACE INTO api_request_claims VALUES(?,?,?,?,?,?)",
+                (
+                    scope[0],
+                    route,
+                    key,
+                    fingerprint,
+                    token,
+                    "broadcast_intent" if recovery_only else "checking",
+                ),
+            )
             rows = list(
                 self.db.execute(
                     "SELECT * FROM api_unit_contracts WHERE tenant=? AND job_id=? AND unit_id=?",
@@ -468,6 +495,16 @@ class IdempotencyJournal:
             )
             return None
 
+        def reject_owned_claims():
+            self.db.execute(
+                "UPDATE api_admission_claims SET phase='rejected' WHERE tenant=? AND job_id=? AND unit_id=? AND token=? AND phase='checking'",
+                (*scope, token),
+            )
+            self.db.execute(
+                "UPDATE api_request_claims SET phase='rejected' WHERE tenant=? AND route=? AND key=? AND token=? AND phase='checking'",
+                (scope[0], route, key, token),
+            )
+
         cached = transaction(claim)
         if cached is not None:
             return cached
@@ -475,15 +512,31 @@ class IdempotencyJournal:
             try:
                 validate()
             except BaseException:
-                transaction(
-                    lambda: self.db.execute(
-                        "UPDATE api_admission_claims SET phase='rejected' WHERE tenant=? AND job_id=? AND unit_id=? AND token=?",
-                        (*scope, token),
-                    )
-                )
+                transaction(reject_owned_claims)
                 raise
 
         def register():
+            identity = self.db.execute(
+                "SELECT fingerprint,token FROM api_request_claims WHERE tenant=? AND route=? AND key=?",
+                (scope[0], route, key),
+            ).fetchone()
+            if identity != (fingerprint, token):
+                raise Conflict("idempotency request ownership superseded")
+            request = self.db.execute(
+                "SELECT fingerprint,response FROM api_requests WHERE tenant=? AND route=? AND key=?",
+                (scope[0], route, key),
+            ).fetchone()
+            if request and request[0] != fingerprint:
+                raise Conflict("idempotency key has different payload")
+            if request and request[1] is not None:
+                # A matching concurrent completion is authoritative. Our
+                # unregistered logical intent must not remain wedged.
+                reject_owned_claims()
+                self.db.execute(
+                    "UPDATE api_request_claims SET phase='complete' WHERE tenant=? AND route=? AND key=? AND fingerprint=? AND token=?",
+                    (scope[0], route, key, fingerprint, token),
+                )
+                return json.loads(request[1])
             if not existing:
                 current = self.db.execute(
                     "SELECT token,phase FROM api_admission_claims WHERE tenant=? AND job_id=? AND unit_id=?",
@@ -527,10 +580,11 @@ class IdempotencyJournal:
                 "INSERT OR IGNORE INTO api_quotes VALUES(?,?,?)",
                 (scope[0], quote_id, retained_json),
             )
-            self.db.execute(
-                "INSERT OR IGNORE INTO api_requests VALUES(?,?,?,?,NULL,?)",
-                (scope[0], route, key, fingerprint, payload),
-            )
+            if request is None:
+                self.db.execute(
+                    "INSERT INTO api_requests VALUES(?,?,?,?,NULL,?)",
+                    (scope[0], route, key, fingerprint, payload),
+                )
             encoded = json.dumps(
                 event_payload, sort_keys=True, separators=(",", ":"), allow_nan=False
             )
@@ -550,22 +604,56 @@ class IdempotencyJournal:
                     (*scope, token),
                 )
 
-        transaction(register)
-        result = reconcile() if existing else action()
+            self.db.execute(
+                "UPDATE api_request_claims SET phase='broadcast_intent' WHERE tenant=? AND route=? AND key=? AND fingerprint=? AND token=?",
+                (scope[0], route, key, fingerprint, token),
+            )
+
+        try:
+            registered_response = transaction(register)
+        except BaseException:
+            transaction(reject_owned_claims)
+            raise
+        if registered_response is not None:
+            return registered_response
+        result = reconcile() if existing or recovery_only else action()
         if result is None:
             raise Conflict(
                 "mutation outcome unknown; no exact finalized match; no rebroadcast"
             )
 
         def complete():
-            self.db.execute(
-                "UPDATE api_requests SET response=? WHERE tenant=? AND route=? AND key=?",
+            request = self.db.execute(
+                "SELECT fingerprint,response FROM api_requests WHERE tenant=? AND route=? AND key=?",
+                (scope[0], route, key),
+            ).fetchone()
+            if not request or request[0] != fingerprint:
+                raise Conflict("idempotency request binding changed")
+            if request[1] is not None:
+                return json.loads(request[1])
+            identity = self.db.execute(
+                "SELECT fingerprint,token FROM api_request_claims WHERE tenant=? AND route=? AND key=?",
+                (scope[0], route, key),
+            ).fetchone()
+            if identity != (fingerprint, token):
+                raise Conflict(
+                    "idempotency request ownership superseded; reconcile before retry"
+                )
+            changed = self.db.execute(
+                "UPDATE api_requests SET response=? WHERE tenant=? AND route=? AND key=? AND fingerprint=? AND response IS NULL",
                 (
                     json.dumps(result, sort_keys=True, allow_nan=False),
                     scope[0],
                     route,
                     key,
+                    fingerprint,
                 ),
+            ).rowcount
+            if changed != 1:
+                raise Conflict("idempotency completion superseded")
+            self.db.execute(
+                "UPDATE api_request_claims SET phase='complete' WHERE tenant=? AND route=? AND key=? AND token=?",
+                (scope[0], route, key, token),
             )
             self.db.execute(
                 "UPDATE api_admissions SET ready=1 WHERE event_id=?",
@@ -576,8 +664,9 @@ class IdempotencyJournal:
                 (*scope, key, fingerprint),
             )
 
-        transaction(complete)
-        return result
+            return result
+
+        return transaction(complete)
 
     def contracts(self, tenant, job_id, unit_id=None):
         query = "SELECT * FROM api_unit_contracts WHERE tenant=? AND job_id=?"

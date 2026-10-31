@@ -20,6 +20,96 @@ A test file being listed is not a claim that its tests passed. Final command
 results belong in the implementation handoff. No section below is certified as
 production complete.
 
+## PR 133 global request identity and interrupted cleanup follow-up
+
+The subsequent review of `b8b2d79` closes the direct reverse-generation and
+normal resident readmission triggers, but identifies two additional crash/race
+boundaries: a logical-unit claim did not serialize the globally scoped request
+key, and cleanup could become unreachable after authorization drain committed.
+The rank dependency preflight correctly rejected missing Torch, but the reported
+remote CI jobs still failed before pytest. The earlier local full-suite and live
+results below remain evidence for their recorded source, not proof that these
+new boundaries or remote CI are resolved. See
+[ADR0068](adr/0068-request-identity-and-terminal-cleanup-recovery.md) and this
+round's [validation record](evidence/compute-pr133-crash-recovery-validation.md).
+
+Global `(tenant, route, request key)` ownership and logical-unit admission now
+share one SQLite transaction. Both registration and completion verify the request
+fingerprint and ownership token; an existing response remains immutable. Checking
+takeover fences stale validators, while an already recorded broadcast intent
+permits only exact reconciliation and preserves the in-flight sender's token.
+Legacy pending requests cannot rebroadcast even if their contract registry is
+missing. The auditor independently ran **42 API/admission tests**, including five
+portable global-key regressions with separate spawned processes for different
+jobs/units, registration conflicts and an already completed exact response.
+
+The auditor also independently ran **2 loader tests plus 7 existing native rank
+boundary tests**. A real shared-CPython experiment reproduces different loaded
+`libpython` libraries selecting different installation prefixes for the same
+executable: removing the loader directory hides real CPU Torch, and the repaired
+environment restores the selected prefix and passes real Torch preflight. The
+repair derives only the currently loaded interpreter library within its trusted
+installation; it does not inherit arbitrary loader variables, secrets or parent
+Python paths. Failed preflight now reports bounded parent/child interpreter
+evidence before importing Torch. This proves the local failure mechanism; the
+historical GitHub runner cause and success of new remote CI runs remain separate
+claims requiring their own evidence.
+
+Terminal cleanup now persists an immutable reservation/generation intent before
+draining authorization. Recovery reads the exact workflow/intent identity,
+rechecks fresh finalized financial closure, and idempotently releases only that
+reservation's inventory, service slots and artifact obligations. A newer
+permission cannot be drained by an old cleanup; queue settlement remains scoped.
+Legacy drain-without-intent state recovers from its durable workflow identity,
+without guessing the largest generation or weakening new-work selection.
+Related audit obligations keep cleanup pending even after the financial queue
+settles. The auditor independently ran **79 cleanup/resident/control/OCI/remote
+service tests with actual PostgreSQL configured**. The final dedicated cleanup
+file independently passes **10 tests**: interruptions after each of five
+independently committed boundaries, legacy recovery, deferred audit evidence,
+old-cleanup/new-generation isolation, rejection of unfinalized/retained rights,
+and durable retry fairness after process interruption. These runs overlap and
+must not be summed. Chain finality and execution in these focused tests are explicit
+fixtures. After the clean-environment NumPy correction, the integration owner
+reports the final frozen main suite at **2,209 passed, 23 skipped, 5 warnings in
+149.10 seconds**, with actual PostgreSQL, opt-in Docker and CPU thread limits;
+E2E/IPFS suites were excluded. The auditor did not independently rerun that full
+suite. The preceding 2,206-pass run predates the NumPy guard and is superseded
+for this source. Neither full-suite count alone proves a clean installation;
+the separate fresh-environment evidence below covers that boundary.
+
+The auditor independently inspected the **PASS**
+[real-chain interrupted-cleanup report](evidence/compute-pr133-terminal-cleanup-smoke.json):
+all nine implementation hashes and the driver hash match the frozen
+cleanup source. Its **24 finalized transactions** include one expected duplicate
+claim rejection. After committed drain, authorization is absent while the resource
+lease remains unreleased and two service slots remain. Reconstruction after the
+actual coordinator lease expires releases the old resource and both slots and
+settles the queue. The recovered loop then accepts the API-only replacement,
+without manual preparation, and pays exactly **1 CMP once**, with zero remaining
+role liabilities. Three finalized snapshots conserve and cover escrow. This is
+explicit in-process service reconstruction with real PostgreSQL, chain and Docker,
+not an OS process kill. Three artifact obligations close against finalized state;
+only retention expiry/deletion advances a simulated clock. The native
+preflight/NumPy changes are outside those nine hashed service modules.
+
+The two affected CI jobs now create separate fresh virtual environments, install
+using `python -m pip install --no-user`, and build the privacy wheel for that
+same selected interpreter. Preflight remains mandatory and its diagnostics are
+retained. The auditor reviewed the workflow diff; local syntax validation and
+local test success do not establish that the remote CI jobs have passed.
+A fresh installation additionally exposed a real missing NumPy dependency:
+preflight imported Torch successfully, but actual gang training could not use
+its Tensor/NumPy bridge. NumPy 2.3.5 is now explicit in the Torch/all extras and
+the two CI installations; preflight tests an actual uint8 tensor-to-NumPy byte
+conversion before launch. The auditor independently ran **11 native/NumPy
+boundary tests**, including real Torch with NumPy absent, then reran the **4-test
+gang file in the fresh Python 3.12 virtual environment: 4 passed in 16.26 seconds**.
+Two tests perform real HTTPS CPU training; two test wire/environment behavior.
+The clean-environment evidence's implementation/test hashes match the final
+source. This independently qualifies that local installation path, not Python
+3.11, the privacy wheel job, physical multi-host/GPU or remote CI success.
+
 ## PR 133 resident readmission and rank-environment follow-up
 
 The subsequent review of `e3c7ec8` left six of the seven original findings closed,
