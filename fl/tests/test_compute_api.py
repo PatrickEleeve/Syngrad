@@ -28,7 +28,7 @@ def setup(tmp_path):
     control=SQLiteControlPlane(tmp_path/'control.db',clock=lambda:100,authorization_reader=lambda _:None)
     journal=IdempotencyJournal(tmp_path/'api.db'); chain=Settlement()
     principals={'a':Principal('tenant','alice',frozenset({'compute:read','compute:write'})),'b':Principal('other','bob',frozenset({'compute:read','compute:write'})),'reader':Principal('tenant','reader',frozenset({'compute:read'}))}
-    api=ComputeAPI(control=control,authenticate=lambda h:principals.get(h.get('authorization')),settlement_for=lambda _:chain,quote_reader=lambda tenant,key:Quote(tenant,'job','unit',{'generation':1,'quote_hash':'0x'+'12'*32,'price':10}),journal=journal)
+    api=ComputeAPI(control=control,authenticate=lambda h:principals.get(h.get('authorization')),settlement_for=lambda _:chain,quote_reader=lambda tenant,key:Quote(tenant,'job','unit',{'generation':1,'quote_hash':'0x'+'12'*32,'price':10,'input_manifest_hash':'0x'+'34'*32}),journal=journal)
     yield api,control,chain,journal,tmp_path
     control.close(); journal.close()
 
@@ -72,7 +72,7 @@ def test_quote_trusted_version_and_pending_status(setup):
     assert len(chain.calls)==2
     assert chain.calls[1][1][0]==namespaced_id('tenant','job','job')
     api.quote_reader=lambda *_:Quote('other','job','unit',{})
-    assert api.handle('POST','/v1/quotes/accept',{'authorization':'a'},{**body,'client_request_id':'q2'})[0]==403
+    assert api.handle('POST','/v1/quotes/accept',{'authorization':'a'},{**body,'client_request_id':'q2'})[0]==409
 
 def signed_body():
     data=vector()['receipt']; data['usage_counter']=0; data['generation']=1; data['job_id']=namespaced_id('tenant','job','job'); data['unit_id']=namespaced_id('tenant','unit','unit')
@@ -266,7 +266,7 @@ def test_fixed_output_blocks_new_generation_before_reserve_but_cached_history_is
     original=api.handle('POST','/v1/quotes/accept',{'authorization':'a'},first)
     assert original[0]==202
     control.db.execute('UPDATE units SET output=?',('sha256:'+'ab'*32,))
-    api.quote_reader=lambda *_:Quote('tenant','job','unit',{'generation':2,'quote_hash':'0x'+'34'*32,'price':10})
+    api.quote_reader=lambda *_:Quote('tenant','job','unit',{'generation':2,'quote_hash':'0x'+'34'*32,'price':10,'input_manifest_hash':'0x'+'34'*32})
     before=len(chain.calls)
     later=api.handle('POST','/v1/quotes/accept',{'authorization':'a'},{'job_id':'job','quote_id':'q2','client_request_id':'second'})
     assert later[0]==409 and 'fixed-price output' in later[1]['error']
@@ -274,3 +274,74 @@ def test_fixed_output_blocks_new_generation_before_reserve_but_cached_history_is
     assert len(api.journal.contracts('tenant','job'))==1
     assert api.handle('POST','/v1/quotes/accept',{'authorization':'a'},first)==original
     assert len(chain.calls)==before
+
+
+def test_admission_outbox_survives_delivery_failure_and_cached_replay(setup):
+    api,control,chain,journal,_=setup
+    submit(api)
+    received=[]
+    def unavailable(event_id,payload):
+        received.append(event_id)
+        raise ConnectionError('control unavailable after chain send')
+    control.receive_admission=unavailable
+    body={'job_id':'job','quote_id':'q','client_request_id':'accept'}
+    original=api.handle('POST','/v1/quotes/accept',{'authorization':'a'},body)
+    assert original[0]==202
+    pending=journal.pending_admissions()
+    assert len(pending)==1 and pending[0]['payload']['generation']==1
+    assert pending[0]['payload']['island_id'] is None
+    count=len(chain.calls)
+    control.receive_admission=lambda event_id,payload:received.append(event_id)
+    api.quote_reader=lambda *_:(_ for _ in ()).throw(AssertionError('mutable reader consulted'))
+    assert api.handle('POST','/v1/quotes/accept',{'authorization':'a'},body)==original
+    assert len(chain.calls)==count and journal.pending_admissions()==[]
+    assert received==[pending[0]['event_id']]*2
+
+
+def test_completed_pre_outbox_request_backfill_uses_retained_quote(setup):
+    api,control,chain,journal,_=setup
+    submit(api)
+    body={'job_id':'job','quote_id':'q','client_request_id':'accept'}
+    original=api.handle('POST','/v1/quotes/accept',{'authorization':'a'},body)
+    row=journal.db.execute('SELECT event_id,payload FROM api_admissions').fetchone()
+    event={'event_id':row[0],'payload':json.loads(row[1])}
+    journal.db.execute('DELETE FROM api_admissions')
+    received=[]
+    control.receive_admission=lambda event_id,payload:received.append((event_id,payload))
+    api.quote_reader=lambda *_:(_ for _ in ()).throw(AssertionError('mutable reader consulted'))
+    assert api.handle('POST','/v1/quotes/accept',{'authorization':'a'},body)==original
+    assert received==[(event['event_id'],event['payload'])]
+    assert journal.pending_admissions()==[]
+
+
+def test_admission_delivery_is_bounded_fair_and_failure_isolated(setup):
+    api,control,_,journal,_=setup
+    for n in range(130):
+        journal.db.execute('INSERT INTO api_admissions(event_id,payload,ready) VALUES(?,?,1)',(str(n),json.dumps({'n':n})))
+    seen=[]
+    def receive(event_id,payload):
+        seen.append(payload['n'])
+        if payload['n']<128:raise ValueError('quarantined old event')
+    control.receive_admission=receive
+    api.flush_admissions()
+    assert seen==list(range(128))
+    api.flush_admissions()
+    assert seen[128:130]==[128,129]
+    assert len(journal.pending_admissions())==128
+
+
+def test_admission_registration_failure_rolls_back_contract_request_and_event(setup):
+    api,control,chain,journal,_=setup
+    submit(api)
+    journal.db.execute("CREATE TRIGGER fail_admission BEFORE INSERT ON api_admissions BEGIN SELECT RAISE(ABORT,'injected commit failure'); END")
+    body={'job_id':'job','quote_id':'q','client_request_id':'accept'}
+    before=len(chain.calls)
+    assert api.handle('POST','/v1/quotes/accept',{'authorization':'a'},body)[0]==503
+    assert len(chain.calls)==before
+    assert journal.contracts('tenant','job')==[]
+    assert journal.db.execute("SELECT COUNT(*) FROM api_requests WHERE route='/v1/quotes/accept'").fetchone()[0]==0
+    assert journal.db.execute('SELECT COUNT(*) FROM api_admissions').fetchone()[0]==0
+    assert journal.retained_quotes()==[]
+    journal.db.execute('DROP TRIGGER fail_admission')
+    assert api.handle('POST','/v1/quotes/accept',{'authorization':'a'},body)[0]==202
+    assert len(chain.calls)==before+1

@@ -118,8 +118,11 @@ def main():
             "compute_service_oci.py",
             "compute_executor.py",
             "compute/service.py",
+            "compute/control.py",
+            "compute/postgres_schema.sql",
         )
     }
+    report["harness_sha256"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     transport = FinalizingTransport(rpc, report["transactions"], save)
 
     def key(name):
@@ -135,7 +138,6 @@ def main():
     provider_clients = [ComputeSettlementClient(transport, k) for k in providers]
     verify_client = ComputeSettlementClient(transport, verifier)
     arbitrate_client = ComputeSettlementClient(transport, arbitrator)
-    relay = ComputeSettlementClient(transport, relayer)
     price = 10**12
 
     def query(name, params=()):
@@ -149,7 +151,7 @@ def main():
     def height():
         return rpc.get_block_number(rpc.get_chain_finalised_head())
 
-    control = journal = None
+    control = journal = port = None
     try:
         assert query("Enabled") is True
         for client, signer, role in (
@@ -256,7 +258,6 @@ def main():
                 "client_request_id": "create-" + run,
             },
         )
-        epoch = control.acquire_coordinator("generation-smoke", 900)
         owner = "generation-smoke"
 
         def snapshot(label, units):
@@ -315,7 +316,12 @@ def main():
             )
             terms["quote_hash"] = canonical_quote_hash(genesis, job_id, unit, terms)
             quote_id = "quote-" + str(generation)
-            quotes[quote_id] = Quote(tenant, public_job, logical, terms)
+            execution = {
+                "island_id": ("island-a", "island-b")[index],
+                "island_hash": h("smoke-island-" + str(index)),
+                "submit_until": int(time.time()) + 600,
+            }
+            quotes[quote_id] = Quote(tenant, public_job, logical, terms, execution)
             request(
                 "POST",
                 "/v1/quotes/accept",
@@ -340,11 +346,12 @@ def main():
                 generation,
                 terms["quote_hash"],
                 terms["input_manifest_hash"],
-                ("island-a", "island-b")[index],
-                h("smoke-island-" + str(index)),
-                int(time.time()) + 600,
+                execution["island_id"],
+                execution["island_hash"],
+                execution["submit_until"],
             )
-            bindings[binding.reservation_id] = binding
+            # Deliberately do not update the port's registry. The resident
+            # worker must discover this binding through the durable API event.
             return binding, terms
 
         first, first_terms = offer(1, 0, 18)
@@ -371,60 +378,96 @@ def main():
             DockerCapabilities.probe(admitted_provider=True), workspace_root=root
         )
 
-        def make_port():
-            return ConfiguredOCIPort(
-                control,
-                substrate=transport,
-                artifacts=artifacts,
-                backend=backend,
-                bindings=bindings,
-                inventory=inventory,
-                admission=admission,
-                provider_signers={
-                    b.reservation_id: workers[b.generation - 1]
-                    for b in bindings.values()
-                },
-                beneficiary_signers={
-                    b.reservation_id: providers[b.generation - 1]
-                    for b in bindings.values()
-                },
-                relayer=relayer,
-                verifier=verifier,
-                service_capacity=capacities,
-            )
+        class NoOutputFirstGeneration(ConfiguredOCIPort):
+            def execute(self, job_id, unit_id, attempt, lease_until):
+                if self._binding(job_id, unit_id).generation == 1:
+                    # Explicit infrastructure fault injection, never a worker
+                    # verification failure or a fabricated chain outcome.
+                    raise ConnectionError("smoke first provider unavailable")
+                return super().execute(job_id, unit_id, attempt, lease_until)
 
-        make_port().prepare(owner, epoch, job_id, logical)
-        control.start_attempt(owner, epoch, job_id, logical, 1)
-        # The first accepted provider produces no output. Wait for actual chain
-        # expiration, rather than editing a finality fixture or block storage.
-        while height() <= first_terms["submit_by"]:
-            time.sleep(0.5)
-        relay.finalize(job_id, first.chain_unit_id)
-        expired = snapshot("first-generation-refunded", [first.chain_unit_id])
-        assert expired["units"][first.chain_unit_id]["state"] == "Refunded"
-        assert expired["ledger"]["available"] == price
-        control.drain_unit(owner, epoch, job_id, logical)
-        inventory.release_gang(owner, epoch, first.reservation_id)
-        second, _ = offer(2, 1, 120)
-        assert first.chain_unit_id != second.chain_unit_id
-        port = make_port()
-        # Explicitly authorize replacement before the service selects its active
-        # binding; all previous payment rights were proven extinguished above.
-        port.prepare(owner, epoch, job_id, logical)
-        loop = WorkerLoop(
-            control, port, owner=owner, coordinator_ttl=900, attempt_ttl=120
+        port = NoOutputFirstGeneration(
+            control,
+            substrate=transport,
+            artifacts=artifacts,
+            backend=backend,
+            bindings=bindings,
+            inventory=inventory,
+            admission=admission,
+            provider_signers={
+                chain_unit_id(tenant, public_job, logical, i + 1): workers[i]
+                for i in range(2)
+            },
+            beneficiary_signers={
+                chain_unit_id(tenant, public_job, logical, i + 1): providers[i]
+                for i in range(2)
+            },
+            relayer=relayer,
+            verifier=verifier,
+            service_capacity=capacities,
+            api_journal_db=root / "api.sqlite",
         )
+        loop = WorkerLoop(
+            control, port, owner=owner, coordinator_ttl=900, attempt_ttl=5
+        )
+        # Keep this exact loop and port alive across both generations. The first
+        # provider is unavailable; actual finalized block expiry triggers refund.
         while True:
             loop.run_once()
             queue = control.db.execute(
                 "SELECT * FROM workflow_queue WHERE job_id=? AND unit_id=?",
                 (job_id, logical),
             ).fetchone()
-            if queue and queue["errors"]:
-                raise RuntimeError("replacement workflow: " + str(queue["last_error"]))
             if queue and queue["phase"] == "settled":
+                assert queue["generation"] == 1
+                assert queue["receipt"] is None
+                assert control._unit(job_id, logical)["output"] is None
                 break
             time.sleep(0.5)
+        expired = snapshot("first-generation-refunded", [first.chain_unit_id])
+        assert expired["units"][first.chain_unit_id]["state"] == "Refunded"
+        assert expired["ledger"]["available"] == price
+        assert control._unit(job_id, logical)["auth"] is None
+        report["resident_worker"] = {
+            "same_loop_and_port": True,
+            "manual_prepare_or_authorize": False,
+            "first_fault": "injected provider infrastructure unavailability before output",
+            "first_queue_phase": queue["phase"],
+            "first_generation": queue["generation"],
+            "first_errors": queue["errors"],
+        }
+        save()
+        second, _ = offer(2, 1, 120)
+        assert first.chain_unit_id != second.chain_unit_id
+        assert second.reservation_id not in bindings
+        while True:
+            loop.run_once()
+            queue = control.db.execute(
+                "SELECT * FROM workflow_queue WHERE job_id=? AND unit_id=?",
+                (job_id, logical),
+            ).fetchone()
+            if queue and queue["generation"] == 2 and queue["errors"]:
+                raise RuntimeError("replacement workflow: " + str(queue["last_error"]))
+            if queue and queue["generation"] == 2 and queue["phase"] == "settled":
+                report["resident_worker"]["second_generation"] = queue["generation"]
+                report["resident_worker"]["second_queue_phase"] = queue["phase"]
+                break
+            time.sleep(0.5)
+        history = list(
+            control.db.execute(
+                "SELECT generation,reservation_id,snapshot,snapshot_hash FROM workflow_queue_history WHERE job_id=? AND unit_id=?",
+                (job_id, logical),
+            )
+        )
+        assert len(history) == 1
+        assert history[0]["generation"] == 1
+        assert history[0]["reservation_id"] == first.reservation_id
+        archived = json.loads(history[0]["snapshot"])
+        assert archived["phase"] == "settled" and archived["receipt"] is None
+        assert archived["errors"] == report["resident_worker"]["first_errors"]
+        report["resident_worker"]["archived_first_scope_hash"] = history[0][
+            "snapshot_hash"
+        ]
         settled = snapshot(
             "replacement-paid", [first.chain_unit_id, second.chain_unit_id]
         )
@@ -517,6 +560,8 @@ def main():
         raise
     finally:
         save()
+        if port is not None:
+            port.close()
         if journal is not None:
             journal.close()
         if control is not None:

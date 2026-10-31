@@ -8,6 +8,15 @@ Version tags use the `vX.Y.Z` format.
 
 ### Compute PR review corrections
 
+- Require strictly increasing replacement generations with exact retries,
+  all-history finalized-rights checks and atomic admission; durably deliver adopted
+  bindings across the API/control database boundary.
+- Let resident workers discover accepted replacement bindings, verify finalized
+  terms and requeue a drained task while retaining prior reservation history.
+- Preflight native ranks with their actual Python interpreter and restricted
+  environment, including Torch/backend imports and reviewed code origins. Missing
+  dependencies remain infrastructure failures. Use static rendezvous to preserve
+  authenticated node ranks and checkpoint ownership. Retain spec51/FL12; see ADR0067.
 - Require verifier/arbitrator consent to each exact quote and liability before
   provider acceptance can lock their collateral; cap the full contract horizon.
 - Make cancellation durable across the OCI launch boundary and retain unconfirmed

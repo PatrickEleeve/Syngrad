@@ -75,6 +75,8 @@ class ConfiguredOCIPort:
         arbitrator=None,
         service_capacity=(),
         clock=time.time,
+        api_journal_db=None,
+        admission_source=None,
     ):
         self.control, self.substrate = control, substrate
         self.artifacts, self.backend = artifacts, backend
@@ -84,41 +86,272 @@ class ConfiguredOCIPort:
         self.relayer = ComputeSettlementClient(substrate, relayer)
         self.verifier = ComputeSettlementClient(substrate, verifier)
         self.service_capacity, self.clock = tuple(service_capacity), clock
-        grouped={}
-        for b in bindings.values():grouped.setdefault((b.spec.job_id,b.unit_id),[]).append(b)
-        self.units={key:values[0] for key,values in grouped.items() if len(values)==1}
+        grouped = {}
+        for b in bindings.values():
+            grouped.setdefault((b.spec.job_id, b.unit_id), []).append(b)
+        self.units = {
+            key: values[0] for key, values in grouped.items() if len(values) == 1
+        }
         self._owner = self._epoch = None
+        if api_journal_db is not None and admission_source is not None:
+            raise ValueError("configure one admission source")
+        if api_journal_db is not None:
+            from .compute_api import IdempotencyJournal
+
+            admission_source = IdempotencyJournal(api_journal_db)
+        self.admission_source = admission_source
 
     def set_context(self, owner, epoch):
         self._owner, self._epoch = owner, epoch
 
     def _binding(self, job, unit):
-        candidates={b.reservation_id:b for b in self.bindings.values() if (b.spec.job_id,b.unit_id)==(job,unit)}
-        override=self.units.get((job,unit))
-        if override is not None:candidates[override.reservation_id]=override
-        row=self.control._unit(job,unit)
-        if row['auth']:
-            current=json.loads(row['auth'])
-            binding=candidates.get(current['reservation_id'])
-            if binding is None or binding.generation!=current['generation']:
-                raise Conflict('current authorization has no exact immutable binding')
+        # Rehydrate exact immutable adopted bindings on demand, including already
+        # acknowledged/admitted and settled histories after service restart.
+        durable = list(
+            self.control.db.execute(
+                "SELECT payload FROM service_admissions WHERE job_id=? AND unit_id=? ORDER BY generation LIMIT 65",
+                (job, unit),
+            )
+        )
+        if len(durable) > 64:
+            raise Conflict("adopted registry exceeds bounded native job contract count")
+        payloads = [json.loads(r[0]) for r in durable]
+        for payload in payloads:
+            try:
+                self._remember_admission_binding(payload)
+            except PermissionError:
+                if all(
+                    payload[k] is None
+                    for k in ("island_id", "island_hash", "submit_until")
+                ):
+                    continue
+                raise
+        candidates = {
+            b.reservation_id: b
+            for b in self.bindings.values()
+            if (b.spec.job_id, b.unit_id) == (job, unit)
+        }
+        override = self.units.get((job, unit))
+        if override is not None:
+            candidates[override.reservation_id] = override
+        row = self.control._unit(job, unit)
+        if row["auth"]:
+            current = json.loads(row["auth"])
+            binding = candidates.get(current["reservation_id"])
+            if binding is None or binding.generation != current["generation"]:
+                raise Conflict("current authorization has no exact immutable binding")
             return binding
-        if len(candidates)==1:return next(iter(candidates.values()))
-        if not candidates:raise KeyError((job,unit))
-        snapshot=self.relayer.snapshot(job,[b.chain_unit_id for b in candidates.values()])
-        live=[]
-        for binding in candidates.values():
-            value=snapshot['units'].get(hex32(binding.chain_unit_id))
-            if value and value['terms']['generation']==binding.generation and value['terms']['quote_hash']==binding.quote_hash and value['state'] not in ('Paid','Refunded'):
-                live.append(binding)
-        if len(live)!=1:raise Conflict('logical unit requires one finalized live contract after prior authorization drains')
+        if len(candidates) == 1 and not payloads:
+            return next(iter(candidates.values()))
+        if not candidates:
+            raise KeyError((job, unit))
+        keys = {b.chain_unit_id for b in candidates.values()} | {
+            p["chain_unit_id"] for p in payloads
+        }
+        snapshot = self.relayer.snapshot(job, sorted(keys))
+        if snapshot.get("finalized") is not True:
+            raise PermissionError("finalized adopted registry snapshot unavailable")
+        live = []
+        references = {
+            b.chain_unit_id: (b.generation, b.quote_hash, b.reservation_id)
+            for b in candidates.values()
+        }
+        references.update(
+            {
+                p["chain_unit_id"]: (
+                    p["generation"],
+                    p["quote_hash"],
+                    p["reservation_id"],
+                )
+                for p in payloads
+            }
+        )
+        for key, (generation, quote_hash, reservation) in references.items():
+            value = snapshot["units"].get(hex32(key))
+            if (
+                not value
+                or value["terms"]["generation"] != generation
+                or hex32(value["terms"]["quote_hash"]) != hex32(quote_hash)
+            ):
+                raise Conflict("adopted contract is not finalized with exact terms")
+            if value["state"] not in ("Paid", "Refunded"):
+                if reservation not in candidates:
+                    raise PermissionError(
+                        "live adopted contract lacks trusted execution metadata"
+                    )
+                live.append(candidates[reservation])
+        if len(live) != 1:
+            raise Conflict(
+                "logical unit requires one finalized live contract after prior authorization drains"
+            )
         return live[0]
 
+    def _remember_admission_binding(self, payload):
+        reservation = payload["reservation_id"]
+        existing = self.bindings.get(reservation)
+        if existing is not None:
+            if (
+                existing.spec.job_id,
+                existing.unit_id,
+                existing.chain_unit_id,
+                existing.generation,
+                existing.quote_hash,
+                existing.input_manifest_hash,
+            ) != (
+                payload["job_id"],
+                payload["unit_id"],
+                payload["chain_unit_id"],
+                payload["generation"],
+                payload["quote_hash"],
+                payload["input_manifest_hash"],
+            ):
+                raise Conflict("admission differs from configured immutable binding")
+            return existing
+        if any(
+            payload[k] is None for k in ("island_id", "island_hash", "submit_until")
+        ):
+            raise PermissionError("trusted execution metadata unavailable")
+        job = self.control.db.execute(
+            "SELECT spec FROM jobs WHERE job_id=?", (payload["job_id"],)
+        ).fetchone()
+        binding = AuthorizationBinding(
+            JobSpec.from_dict(json.loads(job[0])),
+            payload["unit_id"],
+            payload["chain_unit_id"],
+            payload["generation"],
+            payload["quote_hash"],
+            payload["input_manifest_hash"],
+            payload["island_id"],
+            payload["island_hash"],
+            payload["submit_until"],
+        )
+        if binding.reservation_id != reservation:
+            raise PermissionError("admission reservation derivation mismatch")
+        self.bindings[reservation] = binding
+        return binding
+
+    def poll_admissions(self, owner, epoch, limit=32):
+        source = getattr(self, "admission_source", None)
+        if source is not None:
+            try:
+                source_events = source.pending_admissions(limit=limit)
+                self.last_admission_source_error = None
+            except Exception as exc:
+                source_events = []
+                self.last_admission_source_error = type(exc).__name__
+            for item in source_events:
+                try:
+                    self.control.receive_admission(item["event_id"], item["payload"])
+                    source.acknowledge_admission(item["event_id"])
+                except Exception:
+                    retry = getattr(source, "note_admission_retry", None)
+                    if retry is not None:
+                        try:
+                            retry(item["event_id"])
+                        except Exception as exc:
+                            self.last_admission_source_error = type(exc).__name__
+        # Bounded round-robin registry hydration also restores settled artifact
+        # responsibilities, while _binding lazily restores an exact active scope.
+        cursor = getattr(self, "_admission_binding_cursor", "")
+        page = list(
+            self.control.db.execute(
+                "SELECT event_id,payload FROM service_admissions WHERE event_id>? ORDER BY event_id LIMIT ?",
+                (cursor, limit),
+            )
+        )
+        self._admission_binding_cursor = page[-1][0] if page else ""
+        for item in page:
+            try:
+                self._remember_admission_binding(json.loads(item[1]))
+            except Exception:
+                pass
+        records = list(
+            self.control.db.execute(
+                "SELECT * FROM service_admissions WHERE state='pending' ORDER BY visits,event_id LIMIT ?",
+                (limit,),
+            )
+        )
+        for record in records:
+            with self.control._tx():
+                self.control._fence(owner, epoch)
+                self.control.db.execute(
+                    "UPDATE service_admissions SET visits=visits+1 WHERE event_id=?",
+                    (record["event_id"],),
+                )
+            error = None
+            state = "pending"
+            try:
+                binding = self._remember_admission_binding(
+                    json.loads(record["payload"])
+                )
+                with self.control._tx():
+                    self.control._fence(owner, epoch)
+                    current = self.control._unit(record["job_id"], record["unit_id"])
+                    maximum = self.control.db.execute(
+                        "SELECT MAX(generation) FROM service_admissions WHERE job_id=? AND unit_id=?",
+                        (record["job_id"], record["unit_id"]),
+                    ).fetchone()[0]
+                    historical = self.control.db.execute(
+                        "SELECT MAX(generation) FROM reservations WHERE job_id=? AND unit_id=?",
+                        (record["job_id"], record["unit_id"]),
+                    ).fetchone()[0]
+                if record["generation"] < maximum or (
+                    historical is not None and record["generation"] < historical
+                ):
+                    state = "superseded"
+                elif current["auth"] and (
+                    json.loads(current["auth"])["reservation_id"],
+                    json.loads(current["auth"])["generation"],
+                ) == (binding.reservation_id, binding.generation):
+                    state = "admitted"
+                else:
+                    if current["output"] is not None:
+                        raise Conflict("fixed output prevents rebooking")
+                    if current["auth"]:
+                        self.control.drain_unit(
+                            owner, epoch, binding.spec.job_id, binding.unit_id
+                        )
+                    selected = self._binding(binding.spec.job_id, binding.unit_id)
+                    if selected.reservation_id != binding.reservation_id:
+                        raise Conflict(
+                            "admission is not the unique finalized live binding"
+                        )
+                    # No authorization is inferred from a notification or txhash.
+                    # Existing prepare verifies finalized contract, resources and
+                    # inventory before calling authorize_unit under its target CAS.
+                    self.prepare(owner, epoch, binding.spec.job_id, binding.unit_id)
+                    actual = self.control._unit(binding.spec.job_id, binding.unit_id)
+                    auth = json.loads(actual["auth"]) if actual["auth"] else {}
+                    if (auth.get("reservation_id"), auth.get("generation")) != (
+                        binding.reservation_id,
+                        binding.generation,
+                    ):
+                        raise Conflict("prepare did not authorize exact admission")
+                    state = "admitted"
+            except Exception as exc:
+                error = type(exc).__name__
+            with self.control._tx():
+                self.control._fence(owner, epoch)
+                self.control.db.execute(
+                    "UPDATE service_admissions SET state=?,last_error=? WHERE event_id=?",
+                    (state, error, record["event_id"]),
+                )
+
+    def close(self):
+        source = getattr(self, "admission_source", None)
+        if source is not None:
+            source.close()
+
     @staticmethod
-    def _signer_for(signers,binding):
-        for key in (binding.reservation_id,hex32(binding.chain_unit_id),binding.unit_id):
-            if key in signers:return signers[key]
-        raise PermissionError('no signer configured for exact reservation')
+    def _signer_for(signers, binding):
+        for key in (
+            binding.reservation_id,
+            hex32(binding.chain_unit_id),
+            binding.unit_id,
+        ):
+            if key in signers:
+                return signers[key]
+        raise PermissionError("no signer configured for exact reservation")
 
     def _chain_unit(self, binding):
         return self.relayer.snapshot(binding.spec.job_id, [binding.chain_unit_id])[
@@ -489,7 +722,7 @@ class ConfiguredOCIPort:
         self._require_compute(binding)
         unit = self._chain_unit(binding)
         terms = unit["terms"]
-        signer = self._signer_for(self.provider_signers,binding)
+        signer = self._signer_for(self.provider_signers, binding)
         if account_id_bytes(signer.public_key) != bytes.fromhex(
             hex32(terms["signing_key"])[2:]
         ):
@@ -550,32 +783,69 @@ class ConfiguredOCIPort:
         )
 
     def _write_once(self, job_id, unit_id, action, send, *, reservation_id=None):
-        reservation_id=reservation_id or self._binding(job_id,unit_id).reservation_id
+        reservation_id = reservation_id or self._binding(job_id, unit_id).reservation_id
         # Old logical-only records remain intact. Automatically attach them only
         # when exactly one historical binding makes their scope unambiguous.
         with self.control._tx():
-            self.control._fence(self._owner,self._epoch)
-            self.control.db.execute("CREATE TABLE IF NOT EXISTS service_writes(job_id TEXT,unit_id TEXT,action TEXT,submitted BIGINT NOT NULL,tx_hash TEXT,PRIMARY KEY(job_id,unit_id,action))")
-            self.control.db.execute("CREATE TABLE IF NOT EXISTS service_writes_v2(job_id TEXT,unit_id TEXT,reservation_id TEXT,action TEXT,submitted BIGINT NOT NULL,tx_hash TEXT,PRIMARY KEY(job_id,unit_id,reservation_id,action))")
-            self.control.db.execute("CREATE TABLE IF NOT EXISTS service_writes_legacy_scope(job_id TEXT,unit_id TEXT,reservation_id TEXT,PRIMARY KEY(job_id,unit_id))")
-            legacy=list(self.control.db.execute('SELECT action,submitted,tx_hash FROM service_writes WHERE job_id=? AND unit_id=?',(job_id,unit_id)))
+            self.control._fence(self._owner, self._epoch)
+            self.control.db.execute(
+                "CREATE TABLE IF NOT EXISTS service_writes(job_id TEXT,unit_id TEXT,action TEXT,submitted BIGINT NOT NULL,tx_hash TEXT,PRIMARY KEY(job_id,unit_id,action))"
+            )
+            self.control.db.execute(
+                "CREATE TABLE IF NOT EXISTS service_writes_v2(job_id TEXT,unit_id TEXT,reservation_id TEXT,action TEXT,submitted BIGINT NOT NULL,tx_hash TEXT,PRIMARY KEY(job_id,unit_id,reservation_id,action))"
+            )
+            self.control.db.execute(
+                "CREATE TABLE IF NOT EXISTS service_writes_legacy_scope(job_id TEXT,unit_id TEXT,reservation_id TEXT,PRIMARY KEY(job_id,unit_id))"
+            )
+            legacy = list(
+                self.control.db.execute(
+                    "SELECT action,submitted,tx_hash FROM service_writes WHERE job_id=? AND unit_id=?",
+                    (job_id, unit_id),
+                )
+            )
             if legacy:
-                scope=self.control.db.execute('SELECT reservation_id FROM service_writes_legacy_scope WHERE job_id=? AND unit_id=?',(job_id,unit_id)).fetchone()
+                scope = self.control.db.execute(
+                    "SELECT reservation_id FROM service_writes_legacy_scope WHERE job_id=? AND unit_id=?",
+                    (job_id, unit_id),
+                ).fetchone()
                 if scope is None:
-                    bindings={b.reservation_id for b in self.bindings.values() if (b.spec.job_id,b.unit_id)==(job_id,unit_id)}
-                    if len(bindings)!=1:raise Conflict('ambiguous legacy write intents require finalized transaction/reservation migration')
-                    scope=(next(iter(bindings)),)
-                    self.control.db.execute('INSERT INTO service_writes_legacy_scope VALUES(?,?,?)',(job_id,unit_id,scope[0]))
+                    bindings = {
+                        b.reservation_id
+                        for b in self.bindings.values()
+                        if (b.spec.job_id, b.unit_id) == (job_id, unit_id)
+                    }
+                    if len(bindings) != 1:
+                        raise Conflict(
+                            "ambiguous legacy write intents require finalized transaction/reservation migration"
+                        )
+                    scope = (next(iter(bindings)),)
+                    self.control.db.execute(
+                        "INSERT INTO service_writes_legacy_scope VALUES(?,?,?)",
+                        (job_id, unit_id, scope[0]),
+                    )
                 for old in legacy:
-                    self.control.db.execute('INSERT INTO service_writes_v2 VALUES(?,?,?,?,?,?) ON CONFLICT(job_id,unit_id,reservation_id,action) DO NOTHING',(job_id,unit_id,scope[0],old[0],old[1],old[2]))
-            row=self.control.db.execute('SELECT submitted FROM service_writes_v2 WHERE job_id=? AND unit_id=? AND reservation_id=? AND action=?',(job_id,unit_id,reservation_id,action)).fetchone()
-            now=int(self.clock())
-            if row is not None and now-row[0]<60:return
-            self.control.db.execute('INSERT INTO service_writes_v2 VALUES(?,?,?,?,?,NULL) ON CONFLICT(job_id,unit_id,reservation_id,action) DO UPDATE SET submitted=excluded.submitted,tx_hash=NULL',(job_id,unit_id,reservation_id,action,now))
-        result=send()
+                    self.control.db.execute(
+                        "INSERT INTO service_writes_v2 VALUES(?,?,?,?,?,?) ON CONFLICT(job_id,unit_id,reservation_id,action) DO NOTHING",
+                        (job_id, unit_id, scope[0], old[0], old[1], old[2]),
+                    )
+            row = self.control.db.execute(
+                "SELECT submitted FROM service_writes_v2 WHERE job_id=? AND unit_id=? AND reservation_id=? AND action=?",
+                (job_id, unit_id, reservation_id, action),
+            ).fetchone()
+            now = int(self.clock())
+            if row is not None and now - row[0] < 60:
+                return
+            self.control.db.execute(
+                "INSERT INTO service_writes_v2 VALUES(?,?,?,?,?,NULL) ON CONFLICT(job_id,unit_id,reservation_id,action) DO UPDATE SET submitted=excluded.submitted,tx_hash=NULL",
+                (job_id, unit_id, reservation_id, action, now),
+            )
+        result = send()
         with self.control._tx():
-            self.control._fence(self._owner,self._epoch)
-            self.control.db.execute('UPDATE service_writes_v2 SET tx_hash=? WHERE job_id=? AND unit_id=? AND reservation_id=? AND action=?',(result.transaction_hash,job_id,unit_id,reservation_id,action))
+            self.control._fence(self._owner, self._epoch)
+            self.control.db.execute(
+                "UPDATE service_writes_v2 SET tx_hash=? WHERE job_id=? AND unit_id=? AND reservation_id=? AND action=?",
+                (result.transaction_hash, job_id, unit_id, reservation_id, action),
+            )
 
     def reconcile_settlement(self, job_id, unit_id):
         binding = self._binding(job_id, unit_id)
@@ -628,7 +898,7 @@ class ConfiguredOCIPort:
                 reservation_id=binding.reservation_id,
             )
         elif state == "Claimable":
-            signer = self._signer_for(self.beneficiary_signers,binding)
+            signer = self._signer_for(self.beneficiary_signers, binding)
             if account_id_bytes(terms["beneficiary"]) != signer.public_key:
                 raise PermissionError(
                     "claim requires separate configured beneficiary signer"
@@ -762,6 +1032,7 @@ def configured_port(config):
         relayer=signer(config["relayer_key"]),
         verifier=signer(config["verifier_key"]),
         service_capacity=[ServiceCapacity(**c) for c in config["service_capacity"]],
+        api_journal_db=config.get("api_journal_db"),
     )
     control.submit_job(job, config["client_request_id"])
     return control, port

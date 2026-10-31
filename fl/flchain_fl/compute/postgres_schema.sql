@@ -19,3 +19,6 @@ CREATE TABLE IF NOT EXISTS service_slots(reservation_id TEXT NOT NULL,account TE
 CREATE TABLE IF NOT EXISTS admission_cache(reservation_id TEXT PRIMARY KEY,observation TEXT NOT NULL,expires BIGINT NOT NULL);
 
 CREATE TABLE IF NOT EXISTS workflow_queue(job_id TEXT NOT NULL,unit_id TEXT NOT NULL,phase TEXT NOT NULL DEFAULT 'queued',receipt TEXT,receipt_id TEXT,owner_epoch BIGINT NOT NULL DEFAULT 0,claim_until BIGINT NOT NULL DEFAULT 0,errors BIGINT NOT NULL DEFAULT 0,last_error TEXT,PRIMARY KEY(job_id,unit_id));
+
+CREATE TABLE IF NOT EXISTS service_admissions(event_id TEXT PRIMARY KEY,job_id TEXT NOT NULL,unit_id TEXT NOT NULL,reservation_id TEXT NOT NULL,generation BIGINT NOT NULL,payload TEXT NOT NULL,fingerprint TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'pending',visits BIGINT NOT NULL DEFAULT 0,last_error TEXT,UNIQUE(job_id,unit_id,reservation_id,generation));
+CREATE INDEX IF NOT EXISTS service_admissions_scope ON service_admissions(job_id,unit_id,generation);

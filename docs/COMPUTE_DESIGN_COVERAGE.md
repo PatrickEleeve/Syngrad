@@ -20,6 +20,87 @@ A test file being listed is not a claim that its tests passed. Final command
 results belong in the implementation handoff. No section below is certified as
 production complete.
 
+## PR 133 resident readmission and rank-environment follow-up
+
+The subsequent review of `e3c7ec8` left six of the seven original findings closed,
+but demonstrated that the original generation-key correction did not guarantee
+strictly increasing adoption or automatic discovery by a resident WorkerLoop.
+The previous live driver manually prepared the replacement; its PASS is retained
+as historical evidence below, not evidence of automatic rebooking.
+
+Frozen source now rejects a new generation unless it exceeds every adopted or
+requested legacy generation. A durable per-logical-unit claim serializes API
+processes; a token and historical-registry snapshot are rechecked before the
+binding, original request and notification intent commit together. Every other
+historical binding must be exactly matched and terminal at finalized state, with
+no conflicting control authorization or fixed output. Unknown broadcasts are
+reconciled read-only and never repeated. Exact cached replies preserve their
+original response; read-only old-binding replay cannot replace the current claim.
+
+The API journal and control database are **not one atomic transaction**. Their
+handoff is a durable outbox: control first commits an idempotent event, then the
+source acknowledges delivery. A separate persistent control state remains pending
+until fresh finalized authority is verified. Source loss does not erase that
+state. An event wakes discovery; it is not execution authorization. The same
+WorkerLoop polls events even when the old queue is settled, verifies/authorizes
+the replacement, and archives the drained old scope. Target generation checks
+reject stale authorizations and conflicting same-generation reservations. Exact
+bindings reload after restart, including admitted and settled history. Bounded
+fair retries record a visit before external work, so a crash does not indefinitely
+pin the first candidate. Unresolved legacy ambiguity still fails closed.
+
+The auditor independently ran **97 tests** across API, generation, admission
+review, resident readmission, queue, OCI and remote-service suites with actual
+PostgreSQL configured. These include real multiprocessing admission contention,
+both database-commit interruption windows, source outage, late old authorization
+convergence, cached old-event replay, and the same persistent WorkerLoop rebooking
+without manual prepare. Their chain/execution ports are explicit fixtures;
+final fresh-node and full-suite results are recorded separately in
+[the readmission validation report](evidence/compute-pr133-readmission-validation.md).
+They must not be inferred from these focused tests. The integration owner reports
+**2,186 passed, 23 skipped, 5 warnings in 142.90 seconds** for the final frozen
+main Python suite with actual PostgreSQL, opt-in live Docker and CPU thread limits;
+E2E/IPFS suites were excluded. This is an owner-run result, not this auditor's
+independent full-suite rerun.
+
+The final fresh-node [resident readmission report](evidence/compute-pr133-resident-readmission-smoke.json)
+records **PASS with 24 finalized transactions**, including one expected rejected
+duplicate claim. The auditor independently checked all seven implementation
+hashes and the driver hash against the frozen checkout, inspected the driver,
+and verified conservation/backing in all three finalized snapshots. The same
+WorkerLoop and port remain alive: generation 1 produces no output during an
+injected infrastructure outage, reaches actual block expiry and `Refunded`, then
+only the API accepts generation 2. No manual prepare/authorize or replacement
+binding insertion activates it. The resident loop discovers and pays the distinct
+replacement contract; both queue scopes settle, with the first scope archived.
+Exactly **1 CMP** deposited is paid once, all remaining payment rights and role
+liabilities are zero, and reopening the API journal preserves both histories.
+Three artifact obligations close against finalized state; only subsequent
+retention expiry/deletion uses a simulated clock. The report's runtime WASM hash
+is `e803ba84aa77519f55db065310073119e3b22f6c32961e7b6ba2e1dd1581aec4`
+(spec 51). This is a development-chain, real PostgreSQL/Docker run with two
+identified providers on one Docker host, an in-process API handler and designated
+V0 verifier; it is not HTTPS API, physical multi-host/GPU, production policy or
+issuance acceptance.
+
+The newer CI diagnostics establish the **direct cause** of the observed rank
+failure: its subprocess could not import Torch. The precise historical reason
+why parent and child import visibility differed is not assumed. Native rank
+execution now uses the selected interpreter and a controlled environment, checks
+Torch/backend and reviewed source origins in that exact environment, and fails
+as infrastructure error if dependencies are absent. Preflight is bounded by the
+remaining lease and followed by finality/fence/cancellation checks; cancellation
+and launch share a short lock. A separate actual local test exposed dynamic
+rendezvous changing node-to-rank placement: fixed gangs now use static rendezvous
+and verify rank/node/device assignments, including when node 1 starts first.
+The auditor independently ran **7 dependency/preflight/timeout tests** and the
+**4-test gang transport file**, all passing. Two of those four tests execute real
+HTTPS CPU training (normal order and node 1 starting first); the other two cover
+wire/environment behavior. The executor owner reports **50 combined
+distributed/network/gang tests** passing. These local results do not establish
+remote CI success or real GPU/physical multi-host qualification. Production
+policy and the six closed findings were not expanded in this follow-up.
+
 ## PR 133 review corrections
 
 The follow-up review identified seven concrete authorization/lifecycle defects.
@@ -31,7 +112,7 @@ from overlapping runs must not be summed as unique coverage.
 | 1 Third-party role collateral | Fixed. Verifier and arbitrator must each sign an exact `(job, unit, role, quote_hash, liability)` approval before provider acceptance. Liability is snapshotted at reservation; acceptance consumes both approvals atomically with all three collateral checks. Offered consent can be withdrawn during pauses. Reservation bounds the final arbitration deadline; old exits remain available. Auditor independently ran all **32 settlement tests**. |
 | 2 Cancellation before OCI launch | Fixed. Durable cancellation intent and an OS launch lock fence execution; separate Docker create/start prevents delayed requests from recreating a running container after removal. Worker cancellation remains durable until stop is confirmed, with fair bounded retries and per-item exception isolation. Auditor independently ran **55 executor/GPU-inventory/remote-worker tests**; this run used mock GPU inventory. The executor owner separately reports actual Docker checks, not independently reproduced in this audit. |
 | 3 Orphaned ordinary output | Fixed in the inspected output-plan path. An immutable per-execution plan precedes grant issuance, rejects a different manifest under a new request ID, and permits terminal maintenance to discover uploads without result delivery, including late PUT. Auditor independently ran **3 tests** covering cross-process contention, actual mutual-TLS orphan/late-upload cleanup, and a bad first maintenance item not blocking a healthy later item. Maintenance persists only the exception class and continues per item. Chain termination remains an explicit fixture. |
-| 4 Replacement generation chain identity | Fixed in frozen API/control/service code. Generation 1 retains its old chain key; later generations derive independent job/unit/generation keys with persistent history and exact receipt/reservation matching. Legacy generation>1 ambiguity is quarantined. The auditor independently ran **53 API/chain/OCI/remote tests** and **22 queue tests** with actual PostgreSQL configured. The first live attempt exposed new queues inheriting a migration-only `legacy` default: insertion now explicitly writes `unbound`, while conflict handling preserves genuine legacy rows. SQLite and actual PostgreSQL empty-old-schema → two historical reservations → fresh queue regressions pass. Old fixed outputs/receipts are retained, and write intents use the captured reservation. Final fresh-node recovery subsequently passed; the report and scope are independently inspected below. The first stalled attempt is not counted as a PASS. |
+| 4 Replacement generation chain identity | Fixed in frozen API/control/service code. Generation 1 retains its old chain key; later generations derive independent job/unit/generation keys with persistent history and exact receipt/reservation matching. Legacy generation>1 ambiguity is quarantined. The auditor independently ran **53 API/chain/OCI/remote tests** and **22 queue tests** with actual PostgreSQL configured. The first live attempt exposed new queues inheriting a migration-only `legacy` default: insertion now explicitly writes `unbound`, while conflict handling preserves genuine legacy rows. SQLite and actual PostgreSQL empty-old-schema → two historical reservations → fresh queue regressions pass. Old fixed outputs/receipts are retained, and write intents use the captured reservation. The manually prepared fresh-node recovery subsequently passed; its historical scope is inspected below. Strict admission ordering and resident discovery required the additional follow-up above. The first stalled attempt is not counted as a PASS. |
 | 5 Cross-year committed payouts | Fixed. Mature grants/session awards spend against their approval year; global outstanding commitments protect principal and funded balances across years. No calendar boundary silently expires an earned allocation. |
 | 6 Caller-selected reward batches | Fixed within the bounded trusted-review model. Governance seals one closed fiscal period with the full reviewed job list, explicit budget, immutable role allocations and evidence. Public keepers select only which fixed allocations to transfer. Missing funds, zero budget or a positive role rounding to zero reject the seal without consuming eligibility. Safety pauses block new seals while existing sealed claims remain payable. Completeness of the reviewed period remains a governance evidence assumption, not automatic proof of all commercial demand. |
 | 7 Business authority after Sudo removal | Fixed. Append-only Treasury actions route commercial review, team allocation, session awards, delivery-period sealing and bounded legacy commitment reconciliation through signed proposals, independent approval, delay and execution. No general Root proxy was added. Beneficiaries and known commercial parties recuse; execution rechecks new conflicts. Protected pools cannot receive personal allocations. Sudo remains filtered. |
@@ -45,8 +126,8 @@ compiled only under `cfg(test)`; production getters still return zero.
 The integration owner separately reports **571 full Rust workspace tests**, strict
 Clippy/format checks and a fresh WASM/node build passing after these changes
 (WASM SHA256 `e803ba84aa77519f55db065310073119e3b22f6c32961e7b6ba2e1dd1581aec4`).
-The owner also reports the final Python run with real PostgreSQL and opt-in live
-Docker: **2,150 passed, 23 skipped, 5 warnings**. Full-suite/build results are
+For that preceding correction, the owner reported a Python run with real
+PostgreSQL and opt-in live Docker: **2,150 passed, 23 skipped, 5 warnings**. Full-suite/build results are
 owner-run, not independent full-suite reruns by this auditor. The live report
 below was independently inspected and checked against the frozen source hashes.
 
@@ -61,12 +142,12 @@ performing business evidence scans. These weights are not benchmark results;
 large period reviews can exceed the supported development batch size and need a
 separate bounded migration/qualification plan, not understated block costs.
 
-## Final PR 133 live generation recovery evidence
+## Historical PR 133 manually prepared generation recovery evidence
 
 [The final generation smoke report](evidence/compute-pr133-generation-smoke.json)
 records **PASS** on a fresh local node and PostgreSQL schema using the new WASM
 hash above. The auditor inspected the report and driver, checked all five recorded
-Python source hashes against this checkout, and mechanically verified its 24
+Python source hashes against that preceding frozen checkout, and mechanically verified its 24
 transaction records, conservation snapshots, distinct generation keys, zero
 remaining collateral liabilities and sole expected duplicate-claim rejection.
 This was an inspection of the owner's actual run, not a second independent run.
@@ -87,15 +168,15 @@ The first live attempt exposed the PostgreSQL `legacy` default defect and was
 stopped; it is not counted as a successful run. The final PASS used another fresh
 node/schema after that fix. Its API handler is in process rather than HTTPS,
 providers share one Docker host, and verification uses the designated local V0
-verifier. It proves this controlled generation recovery and single-payment path,
-not a physical multi-host, GPU, commercial-independence or production-policy
+verifier. It proves this controlled, manually prepared generation recovery and single-payment
+path, not automatic discovery by a resident worker or a physical multi-host, GPU, commercial-independence or production-policy
 acceptance campaign. It does not establish a live governance upgrade or supply
 adoption merely because that code is present in the tested WASM.
 
-The original CI gang-training failure's root cause remains **unconfirmed**.
-Subsequent repeated local HTTPS/Gloo passes, thread bounds and better saved agent
-logs improve evidence and diagnosis; they do not retrospectively identify that
-historical CI failure. Real GPU/NCCL/FSDP and physical multi-host qualification
+At that earlier checkpoint, the CI gang failure's cause was unconfirmed. Newer
+CI logs subsequently identified missing Torch in the rank subprocess, as detailed
+above; the historical parent/child environment difference is not inferred merely
+from passing local tests. Real GPU/NCCL/FSDP and physical multi-host qualification
 remain unaccepted, and skipped tests are not passes.
 
 ## Current implementation wave and external gates

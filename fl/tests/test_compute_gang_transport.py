@@ -41,7 +41,6 @@ IMAGE = "reviewed-native-fixture@sha256:" + "a" * 64
 
 @pytest.fixture
 def cluster(tmp_path):
-    pytest.importorskip("torch")
     inputs, config, policy = training_fixture(tmp_path, steps=2)
     descriptor = builtin_registry(IMAGE, distributed_policy=policy).resolve(
         "byte-lm-ddp-train-v1"
@@ -222,6 +221,10 @@ def cluster(tmp_path):
             dict(row) for row in api.db.execute("SELECT id,state,exit_code FROM ranks")
         ]
         report["agents"].append({"node": policy.node_ids[index], "ranks": rows})
+        for report_path in (tmp_path / f"agent-{index}").rglob("native-python.json"):
+            (diagnostics / f"agent-{index}-native-python.json").write_bytes(
+                report_path.read_bytes()
+            )
         for log in (tmp_path / f"agent-{index}").rglob("agent.log"):
             # Fixed reviewed log only; bound diagnostics independently of output.
             with log.open("rb") as stream:
@@ -263,6 +266,17 @@ def test_actual_authenticated_two_node_training_and_bounded_checkpoint_transfer(
     )
     assert result["topology"] == "authenticated-logical-local-agents"
     assert (tmp_path / "remote/checkpoint/COMPLETE.json").is_file()
+    import torch
+
+    complete = torch.load(
+        tmp_path / "remote/checkpoint/checkpoint.pt",
+        map_location="cpu",
+        weights_only=True,
+    )
+    for rank, state in enumerate(complete["state"]["ranks"]):
+        assert state["rank"] == rank
+        assert state["node"] == c["policy"].node_ids[rank]
+        assert state["node_rank"] == rank and state["local_rank"] == 0
     for api in c["apis"]:
         rows = api.db.execute("SELECT task,state,exit_code FROM ranks").fetchall()
         assert (
@@ -357,3 +371,52 @@ def test_rank_environment_bounds_cpu_library_concurrency(cluster):
         "VECLIB_MAXIMUM_THREADS",
     ):
         assert environment[name] == "1"
+
+
+def test_authenticated_static_ranks_allow_node_one_to_start_first(
+    cluster, tmp_path, monkeypatch
+):
+    from flchain_fl.compute_distributed import LocalGangTransport
+
+    c = cluster
+    started = threading.Event()
+    original = LocalGangTransport.start
+    order = []
+
+    def start(transport, node_id, command, environment, log_path):
+        assert command[command.index("--rdzv_backend") + 1] == "static"
+        if node_id == c["policy"].node_ids[0]:
+            assert started.wait(10), "node one must reach torchrun first"
+        handle = original(transport, node_id, command, environment, log_path)
+        order.append(node_id)
+        if node_id == c["policy"].node_ids[1]:
+            started.set()
+        return handle
+
+    monkeypatch.setattr(LocalGangTransport, "start", start)
+    result = run_distributed(
+        c["config"],
+        c["inputs"],
+        tmp_path / "reversed",
+        c["policy"],
+        transport=c["transport"],
+    )
+    assert order == [c["policy"].node_ids[1], c["policy"].node_ids[0]]
+    assert result["world_size"] == 2 and result["verification"] == "UNVERIFIED"
+    assert (tmp_path / "reversed/checkpoint/COMPLETE.json").is_file()
+    import torch
+
+    complete = torch.load(
+        tmp_path / "reversed/checkpoint/checkpoint.pt",
+        map_location="cpu",
+        weights_only=True,
+    )
+    for rank, state in enumerate(complete["state"]["ranks"]):
+        assert state["node"] == c["policy"].node_ids[rank]
+        assert state["node_rank"] == rank and state["local_rank"] == 0
+    for api in c["apis"]:
+        row = api.db.execute("SELECT id FROM ranks").fetchone()
+        report = json.loads(
+            (api.root / row["id"][7:] / "outputs/native-python.json").read_text()
+        )
+        assert report["backend"] == "gloo" and report["torch_version"]

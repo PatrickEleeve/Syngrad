@@ -227,3 +227,40 @@ withdrawn or replayed. The adapter provides no alternate signer, Sudo or
 third-party-signing shortcut. API `role_approvals_required:true` describes the
 Offered workflow requirement, not a claim about whether either approval has
 already been submitted or finalized.
+
+## Atomic generation admission and recoverable wake events
+
+A new logical-unit binding must use a generation strictly greater than every
+adopted generation, including requested legacy records. All other contracts
+must exactly match their recorded generation and quote and be finalized Paid
+or Refunded; any different control authorization or fixed output blocks the
+new binding. Merely configuring a quote does not adopt it.
+
+The SQLite journal claims the logical unit with `BEGIN IMMEDIATE` before
+external reads. It releases its database lock while reading control and chain
+state, then checks the claim token and atomically registers the immutable
+contract, original request intent, retained quote metadata and admission outbox.
+Only the claim owner can broadcast. Concurrent requests cannot reserve another
+generation while the outcome remains unknown. An ambiguous send is reconciled
+against exact finalized contract bytes and is never blindly rebroadcast.
+An exact adopted binding under another request ID performs only reconciliation;
+it does not change the current logical claim or send another reserve. Original
+cached requests return their original response even after later generations.
+
+Known submission responses and exact finalized reconciliation mark the same
+stable admission event ready. `pending_admissions(limit=128)` and
+`acknowledge_admission(event_id)` support an at-least-once bridge to
+`control.receive_admission(event_id, payload)`. Delivery is bounded and fair;
+one rejected event does not block other events or change a committed API
+response. Cached replay and API startup recover undelivered events from retained
+immutable metadata. The worker service may use `api_journal_db` to pump events
+without an API request. The two databases do not share an atomic transaction:
+control deduplicates before acknowledgement, and a lost acknowledgement safely
+repeats the same event.
+
+The event is a candidate notification, never execution authorization. Trusted
+`Quote.execution` metadata supplies `island_id`, `island_hash` and the local
+`submit_until` cutoff; legacy four-argument quotes leave these fields absent.
+Workers still require independent finalized contract/provider verification,
+resource admission and current fencing before authorization. No event, HTTP
+202 response or transaction hash proves finality or authorizes payment.

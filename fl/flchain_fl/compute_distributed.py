@@ -32,6 +32,129 @@ DISTRIBUTED_WORKLOADS = frozenset({"byte-lm-ddp-train-v1", "byte-lm-fsdp-train-v
 POLICY_ENV = "FLCHAIN_DISTRIBUTED_POLICY"
 
 
+class NativeRankDependencyError(RuntimeError):
+    """The selected native rank interpreter cannot load approved dependencies."""
+
+
+def native_rank_environment(environment=None, *, dependency_paths=()):
+    """Build native rank env from reviewed values, never parent sys.path/env.
+
+    Extra dependency roots are a local operator installation choice, not funded
+    workload parameters. The default requires Torch installed for the selected
+    interpreter; user-site and incidental parent PYTHONPATH are excluded.
+    """
+    roots = [str(Path(__file__).resolve().parents[1])]
+    for value in dependency_paths:
+        path = Path(value)
+        if not path.is_absolute() or not path.is_dir():
+            raise ValueError(
+                "native dependency roots must be installed absolute directories"
+            )
+        canonical = str(path.resolve(strict=True))
+        if canonical not in roots:
+            roots.append(canonical)
+    result = dict(environment or {})
+    result.update(
+        PATH=os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        PYTHONPATH=os.pathsep.join(roots),
+        PYTHONNOUSERSITE="1",
+        PYTHONUNBUFFERED="1",
+        OMP_NUM_THREADS="1",
+        OPENBLAS_NUM_THREADS="1",
+        MKL_NUM_THREADS="1",
+        NUMEXPR_NUM_THREADS="1",
+        VECLIB_MAXIMUM_THREADS="1",
+    )
+    return result
+
+
+def preflight_native_rank(
+    environment, *, python_executable=None, backend="gloo", timeout=30
+):
+    """Import with the exact rank interpreter/environment before any launch.
+
+    Validate code origins as well as imports: an unrelated installed flchain_fl
+    must not satisfy a preflight for this reviewed workload implementation.
+    """
+    executable = python_executable or sys.executable
+    if not os.path.isabs(executable) or not os.access(executable, os.X_OK):
+        raise ValueError(
+            "native rank interpreter must be an installed absolute executable"
+        )
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("native preflight requires positive bounded timeout")
+    if backend not in ("gloo", "nccl"):
+        raise ValueError("unsupported native rank backend")
+    expected = {
+        "flchain_fl.compute_distributed": str(Path(__file__).resolve()),
+        "flchain_fl.compute_workloads": str(
+            Path(__file__).with_name("compute_workloads.py").resolve()
+        ),
+        "flchain_fl.pretraining": str(
+            Path(__file__).with_name("pretraining.py").resolve()
+        ),
+    }
+    script = r"""
+import hashlib, importlib, importlib.util, json, pathlib, sys
+import torch
+import torch.distributed as dist
+import torch.distributed.run
+expected = json.loads(sys.argv[1])
+origins = {}
+for name, source in expected.items():
+    actual = pathlib.Path(importlib.util.find_spec(name).origin if name.endswith('.pretraining') else importlib.import_module(name).__file__).resolve()
+    if actual != pathlib.Path(source):
+        raise RuntimeError('native workload code origin mismatch: ' + name)
+    origins[name] = {'path': str(actual), 'sha256': hashlib.sha256(actual.read_bytes()).hexdigest()}
+backend = sys.argv[2]
+if not dist.is_available() or not getattr(dist, 'is_' + backend + '_available')():
+    raise RuntimeError('native distributed backend unavailable: ' + backend)
+print(json.dumps({'executable': sys.executable, 'prefix': sys.prefix,
+    'torch_version': str(torch.__version__), 'torch_origin': str(pathlib.Path(torch.__file__).resolve()),
+    'backend': backend, 'code': origins}, sort_keys=True))
+"""
+    try:
+        result = subprocess.run(
+            [executable, "-c", script, json.dumps(expected), backend],
+            env=dict(environment),
+            capture_output=True,
+            text=True,
+            timeout=min(30, timeout),
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise NativeRankDependencyError(
+            f"native rank dependency preflight failed ({type(exc).__name__}); install CPU Torch with the selected interpreter"
+        ) from exc
+    if result.returncode:
+        # Only the bounded import traceback; never include the parent environment.
+        detail = result.stderr[-8192:]
+        raise NativeRankDependencyError(
+            f"native rank dependency preflight failed (exit={result.returncode}, interpreter={executable}): {detail}"
+        )
+    try:
+        report = json.loads(result.stdout)
+    except ValueError as exc:
+        raise NativeRankDependencyError(
+            "invalid native dependency preflight report"
+        ) from exc
+    for name, source in expected.items():
+        if report["code"][name]["sha256"] != _hash(Path(source)):
+            raise NativeRankDependencyError(
+                "native workload code changed during dependency preflight"
+            )
+    return report
+
+
+def static_rendezvous_timeout(configured, expires_at, now):
+    remaining = int(expires_at - now)
+    if remaining < 1:
+        raise PermissionError(
+            "rank lease expired or insufficient for bounded rendezvous"
+        )
+    return min(configured, remaining)
+
+
 def _canonical(value):
     return json.dumps(
         value, sort_keys=True, separators=(",", ":"), allow_nan=False
@@ -897,10 +1020,12 @@ def _rank_main(config, input_dir, stage, session):
     world = group["world_size"]
     rank = int(os.environ["RANK"])
     local_rank = int(os.environ["LOCAL_RANK"])
+    node_rank = int(os.environ["GROUP_RANK"])
     if (
         int(os.environ["WORLD_SIZE"]) != world
         or not 0 <= rank < world
         or not 0 <= local_rank < group["ranks_per_node"]
+        or rank != node_rank * group["ranks_per_node"] + local_rank
     ):
         raise ValueError("torchrun rank/world differs from funded group")
     torch.set_num_threads(1)
@@ -1047,6 +1172,9 @@ def _rank_main(config, input_dir, stage, session):
                 "FLCHAIN_EXECUTOR_COMPATIBILITY_DIGEST", "native-local-reviewed-v1"
             ),
             "rank": rank,
+            "node_rank": node_rank,
+            "node": identity["rank_binding"][rank]["node"],
+            "local_rank": local_rank,
             "world_size": world,
             "step": completed + config["training"]["steps"],
             "epoch": epoch,
@@ -1208,13 +1336,13 @@ def run_distributed(
                 if policy.network_scope == "loopback"
                 else policy.node_data_addresses[node_rank],
                 "--rdzv_backend",
-                "c10d",
+                "static",
                 "--rdzv_endpoint",
                 rendezvous_endpoint(policy),
                 "--rdzv_id",
                 session,
                 "--rdzv_conf",
-                f"timeout={group['timeout_seconds']}",
+                f"timeout={static_rendezvous_timeout(group['timeout_seconds'], policy.gang_expires_at, clock())}",
                 "--max_restarts",
                 "0",
                 "--monitor_interval",
@@ -1246,6 +1374,7 @@ def run_distributed(
                 "PYTHONUNBUFFERED": "1",
                 "FLCHAIN_DISTRIBUTED_RANK_BINDING": _canonical(rank_binding).decode(),
             }
+            environment = native_rank_environment(environment)
             for name in (
                 "FLCHAIN_DISTRIBUTED_IMPLEMENTATION",
                 "FLCHAIN_DISTRIBUTED_IMAGE",
@@ -1268,6 +1397,23 @@ def run_distributed(
                             "node UUID partition exceeds leased CUDA visibility"
                         )
                 environment["CUDA_VISIBLE_DEVICES"] = ",".join(assigned)
+            if isinstance(transport, LocalGangTransport):
+                report = preflight_native_rank(
+                    environment,
+                    backend=group["backend"],
+                    timeout=deadline - time.monotonic(),
+                )
+                (stage / f"node-{node_rank}-python.json").write_text(
+                    json.dumps(report, sort_keys=True)
+                )
+            journal.fence(policy, session, generation, int(clock()))
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    "distributed gang deadline reached during dependency preflight"
+                )
+            checker = getattr(transport, "check_fence", None)
+            if checker is not None:
+                checker()
             prepare = getattr(transport, "prepare_launch", None)
             intent = (
                 prepare(node, command, environment, stage / f"node-{node_rank}.log")
@@ -1466,11 +1612,23 @@ def run_distributed(
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser(
+        "preflight-native", help="check actual sanitized native CPU rank dependencies"
+    )
     rank = sub.add_parser("rank")
     for name in ("config", "input", "stage"):
         rank.add_argument("--" + name, type=Path, required=True)
     rank.add_argument("--session", required=True)
     args = parser.parse_args()
+    if args.command == "preflight-native":
+        print(
+            json.dumps(
+                preflight_native_rank(native_rank_environment()),
+                sort_keys=True,
+                indent=2,
+            )
+        )
+        return
     _rank_main(
         json.loads(args.config.read_text()),
         args.input.resolve(strict=True),

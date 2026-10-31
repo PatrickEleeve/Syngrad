@@ -353,6 +353,18 @@ class WorkerLoop:
         context = getattr(self.port, "set_context", None)
         if context is not None:
             context(self.owner, epoch)
+        poll = getattr(self.port, "poll_admissions", None)
+        if poll is None:
+            poll = getattr(getattr(self.port, "base", None), "poll_admissions", None)
+        if poll is not None:
+            # Adoption notifications wake even settled rows, but only the port's
+            # finalized-chain prepare may create executable control authority.
+            try:
+                poll(self.owner, epoch)
+            except Exception as exc:
+                self.last_admission_error = type(exc).__name__
+            else:
+                self.last_admission_error = None
         queued = self._consume(epoch, outbox_limit)
         # Count visits before external work so crashes and waiting items cannot
         # monopolize the next bounded batch. Persisted across worker takeover.

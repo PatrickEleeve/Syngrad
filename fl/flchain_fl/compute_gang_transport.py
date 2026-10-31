@@ -32,6 +32,10 @@ from .compute_distributed import (
     _hash,
     rendezvous_endpoint,
     bound_checkpoint,
+    native_rank_environment,
+    preflight_native_rank,
+    NativeRankDependencyError,
+    static_rendezvous_timeout,
 )
 from .compute_executor import ExecutionLease, ExecutionResult
 from .compute_remote import IDENTITY_FIELDS, validate_identity
@@ -300,13 +304,13 @@ def rank_command(
         if policy.network_scope == "loopback"
         else policy.node_data_addresses[task.node_rank],
         "--rdzv_backend",
-        "c10d",
+        "static",
         "--rdzv_endpoint",
         rendezvous_endpoint(policy),
         "--rdzv_id",
         task.session,
         "--rdzv_conf",
-        f"timeout={group['timeout_seconds']}",
+        f"timeout={static_rendezvous_timeout(group['timeout_seconds'], min(policy.gang_expires_at, task.lease_until), time.time()) if hasattr(task, 'lease_until') else group['timeout_seconds']}",
         "--max_restarts",
         "0",
         "--monitor_interval",
@@ -423,37 +427,63 @@ class NativeDevelopmentRankRuntime:
 
     kind = "native-development"
 
-    def __init__(self):
-        self.handles = {}
-        self.lock = threading.RLock()
-
-    def run(self, task, approval, inputs, outputs, record):
+    def __init__(self, *, python_executable=None, dependency_paths=()):
         import sys
 
+        self.python_executable = python_executable or sys.executable
+        self.dependency_paths = tuple(dependency_paths)
+        self.handles = {}
+        self.cancelled = set()
+        self.lock = threading.RLock()
+
+    def run(self, task, approval, inputs, outputs, record, *, before_launch=None):
         if (
             approval.policy.network_scope != "loopback"
             or approval.manifest.params.get("device", "cpu") != "cpu"
         ):
             raise PermissionError("native development ranks are loopback CPU only")
         config = approval.manifest.params
-        environment = rank_environment(approval, config)
-        environment.update(
-            PATH=os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-            PYTHONPATH=str(Path(__file__).resolve().parents[1]),
-            PYTHONUNBUFFERED="1",
+        environment = native_rank_environment(
+            rank_environment(approval, config), dependency_paths=self.dependency_paths
         )
+        try:
+            remaining = (
+                min(
+                    task.lease_until, approval.lease.expires_at, approval.lease.deadline
+                )
+                - time.time()
+            )
+            if remaining <= 0:
+                raise PermissionError(
+                    "native rank lease expired before dependency preflight"
+                )
+            report = preflight_native_rank(
+                environment, python_executable=self.python_executable, timeout=remaining
+            )
+        except NativeRankDependencyError as exc:
+            (outputs / "agent.log").write_text(str(exc) + "\n")
+            raise
+        (outputs / "native-python.json").write_text(json.dumps(report, sort_keys=True))
         command = rank_command(
             config,
             approval.policy,
             task,
-            python=sys.executable,
+            python=self.python_executable,
             inputs=str(inputs),
             stage=str(outputs / "candidate"),
         )
-        handle = LocalGangTransport().start(
-            task.node_id, command, environment, outputs / "agent.log"
-        )
+        if before_launch is not None:
+            before_launch()
         with self.lock:
+            if task.task_id in self.cancelled or time.time() >= min(
+                task.lease_until, approval.lease.expires_at, approval.lease.deadline
+            ):
+                raise PermissionError(
+                    "native rank cancelled or expired during dependency preflight"
+                )
+            handle = LocalGangTransport().start(
+                task.node_id, command, environment, outputs / "agent.log"
+            )
             self.handles[task.task_id] = handle
         record(handle.recovery_identity())
         deadline = min(
@@ -491,6 +521,7 @@ class NativeDevelopmentRankRuntime:
 
     def stop(self, task, lease, identity):
         with self.lock:
+            self.cancelled.add(task.task_id)
             handle = self.handles.get(task.task_id)
         if handle is None:
             if not identity:
@@ -806,12 +837,28 @@ class GangNodeAPI:
                             pass
 
             threading.Thread(target=watch, daemon=True).start()
+
+            def before_native_launch():
+                last_staging_check[0] = 0
+                check_staging()
+                fresh = self.authorizer(task)
+                if not isinstance(fresh, GangRankApproval):
+                    raise PermissionError("independent prelaunch finality unavailable")
+                fresh.validate(task, int(self.clock()))
+                last_staging_check[0] = 0
+                check_staging()
+
             result = self.runtime.run(
                 task,
                 approval,
                 inputs,
                 outputs,
                 lambda identity: self._record(task, identity),
+                **(
+                    {"before_launch": before_native_launch}
+                    if isinstance(self.runtime, NativeDevelopmentRankRuntime)
+                    else {}
+                ),
             )
             with self.lock:
                 row = self.db.execute(

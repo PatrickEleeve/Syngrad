@@ -99,6 +99,43 @@ are local durable state; all executors on one host must keep sharing the same
 canonical workspace and GPU ledger. See ADR0066 for the threat model, explicit
 governance completeness assumption and remaining hardware acceptance boundaries.
 
+### PR #133 resident replacement correction (ADR 0067)
+
+The same unreleased spec51/FL12 bundle now requires strictly increasing newly
+adopted generations, with exact immutable-binding retries preserved. Admission
+uses a durable per-logical-unit claim to serialize the maximum-generation check,
+every other registered contract's finalized terminal-state checks,
+control-authorization drain and new registration. External checks run without a
+held database writer lock; the claim token fences stale validators at commit.
+Filtering history to lower generations is insufficient. An adopted binding and
+its delivery intent commit together in the API journal. Control ingestion is
+idempotent across the separate control database; pending delivery survives
+restart. Unknown chain broadcasts still require exact finalized reconciliation,
+not another broadcast. Resident deployments configure `api_journal_db` to pump
+the durable source journal continuously; a one-time callback cannot close the
+cross-database crash gap.
+
+Resident services refresh durable binding history and verify each candidate
+against finalized chain terms before authorizing and requeuing it. Terminal
+workflow rows do not suppress higher-generation discovery; old reservation
+receipts and delivery intents remain archived separately. Manual `prepare()` is
+not required to reveal an accepted replacement. Missing finality, a live different
+binding or unresolved older rights continue to block execution.
+
+Native development ranks preflight Torch, the distributed backend and reviewed
+workload code origins using the actual absolute rank interpreter and restricted
+rank environment. User-site and incidental parent import paths are excluded;
+extra dependency roots require operator configuration. Static Torch rendezvous
+preserves the reviewed node/global-rank identity; arrival-order rank reassignment
+would invalidate checkpoint collector and rank-state ownership. Preflight dependency
+failure remains infrastructure failure, never verification PASS or worker FAIL.
+The local admission event ID uses `FLCHAIN_COMPUTE_ADMISSION_V1`; the generated
+capability inventory records that local hash domain. These changes add local
+recovery state without changing JobSpec/quote/receipt bytes, runtime storage or
+dispatch indices. They do not constitute another
+interface bump, production activation, GPU qualification or CI success claim.
+See ADR0067 for the cross-database recovery contract and validation boundaries.
+
 The same unreleased source bundle adds remote worker JSON v1 and the separate
 `FLCHAIN_COMPUTE_ARTIFACT_GRANT_V1` HMAC domain. Native receipt/quote encodings,
 existing JobSpec v1 canonical bytes, runtime storage and call indices are

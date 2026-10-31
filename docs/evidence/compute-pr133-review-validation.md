@@ -1,4 +1,13 @@
-# PR #133 review corrections
+# PR #133 first review corrections (historical `e3c7ec8`)
+
+This report records the first correction, not the latest PR head. The second
+review found two remaining generation boundaries: reverse-order admission and
+resident-worker readmission. In particular, the live driver below manually
+called `prepare()` before creating its WorkerLoop; it did **not** establish
+automatic readmission by an already-running worker. Subsequent CI diagnostics
+also established that the actual rank subprocess could not import Torch,
+although the local parent process could. The local passing checks below remain
+historical evidence, not proof that either CI task passed.
 
 The review targeted initial commit `08a3ae9`. ADR0066 and COMPAT describe the
 corrective interfaces and migration boundaries. This report separates local

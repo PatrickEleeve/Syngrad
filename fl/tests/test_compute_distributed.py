@@ -378,3 +378,223 @@ def test_nonzero_agent_exit_is_not_a_stop_proof_for_surviving_rank(tmp_path):
         handle.kill()
         handle.wait(timeout=5)
         rank.wait(timeout=5)
+
+
+@pytest.fixture
+def isolated_native_python(tmp_path):
+    import venv
+
+    installation = tmp_path / "python"
+    venv.EnvBuilder(with_pip=False).create(installation)
+    dependencies = tmp_path / "operator-dependencies"
+    package = dependencies / "torch" / "distributed"
+    package.mkdir(parents=True)
+    (dependencies / "torch/__init__.py").write_text(
+        "__version__ = 'test-import-only'\n"
+    )
+    (package / "__init__.py").write_text(
+        "def is_available(): return True\ndef is_gloo_available(): return True\n"
+    )
+    (package / "run.py").write_text("# Import-only fake; never used for training.\n")
+    return str(installation / "bin/python"), dependencies
+
+
+def test_native_rank_detects_parent_pythonpath_only_torch(
+    isolated_native_python, monkeypatch
+):
+    from flchain_fl.compute_distributed import (
+        NativeRankDependencyError,
+        native_rank_environment,
+        preflight_native_rank,
+    )
+
+    python, dependencies = isolated_native_python
+    monkeypatch.setenv("PYTHONPATH", str(dependencies))
+    monkeypatch.setenv("PYTHONUSERBASE", str(dependencies))
+    monkeypatch.setenv("FLCHAIN_PARENT_SECRET_TEST", "must-not-reach-ranks")
+    # This is the original CI boundary: the *same* executable can import Torch
+    # in the parent environment, while the actual sanitized rank cannot.
+    parent = subprocess.run(
+        [python, "-c", "import torch; print(torch.__version__)"],
+        env=dict(os.environ),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert parent.stdout.strip() == "test-import-only"
+    child = native_rank_environment()
+    assert child["PYTHONNOUSERSITE"] == "1"
+    assert str(dependencies) not in child["PYTHONPATH"]
+    assert "PYTHONUSERBASE" not in child and "FLCHAIN_PARENT_SECRET_TEST" not in child
+    with pytest.raises(NativeRankDependencyError, match="No module named 'torch'"):
+        preflight_native_rank(child, python_executable=python)
+
+
+def test_native_rank_explicit_operator_dependencies_and_code_origins(
+    isolated_native_python,
+):
+    from flchain_fl.compute_distributed import (
+        native_rank_environment,
+        preflight_native_rank,
+    )
+
+    python, dependencies = isolated_native_python
+    child = native_rank_environment(dependency_paths=(dependencies,))
+    report = preflight_native_rank(child, python_executable=python)
+    assert report["torch_version"] == "test-import-only"
+    assert Path(report["torch_origin"]).is_relative_to(dependencies)
+    assert report["executable"] == python
+    assert report["backend"] == "gloo"
+    for name, source in report["code"].items():
+        assert (
+            source["sha256"]
+            == hashlib.sha256(Path(source["path"]).read_bytes()).hexdigest()
+        )
+        assert name.startswith("flchain_fl.")
+
+
+def test_native_rank_rejects_other_workload_installation(
+    isolated_native_python, tmp_path
+):
+    from flchain_fl.compute_distributed import (
+        NativeRankDependencyError,
+        native_rank_environment,
+        preflight_native_rank,
+    )
+
+    python, dependencies = isolated_native_python
+    package = dependencies / "flchain_fl"
+    package.mkdir()
+    for module in ("__init__", "compute_distributed", "compute_workloads"):
+        (package / f"{module}.py").write_text("# Other installed code.\n")
+    child = native_rank_environment()
+    child["PYTHONPATH"] = str(dependencies)
+    with pytest.raises(
+        NativeRankDependencyError, match="workload code origin mismatch"
+    ):
+        preflight_native_rank(child, python_executable=python)
+
+
+def native_runtime_fixture(tmp_path, python):
+    from types import SimpleNamespace
+    from flchain_fl.compute_executor import ExecutionLease
+    from flchain_fl.compute_gang_transport import NativeDevelopmentRankRuntime
+    from flchain_fl.compute_workloads import builtin_registry
+
+    inputs, config, policy = fixture(tmp_path)
+    descriptor = builtin_registry(
+        "fixture@sha256:" + "a" * 64, distributed_policy=policy
+    ).resolve("byte-lm-ddp-train-v1")
+    lease = ExecutionLease("r", 0, time.time() + 60, time.time() + 60, True)
+    approval = SimpleNamespace(
+        policy=policy,
+        manifest=SimpleNamespace(params=config),
+        descriptor=descriptor,
+        lease=lease,
+    )
+    task = SimpleNamespace(
+        task_id="native-unit-test",
+        session="f" * 32,
+        node_id=policy.node_ids[0],
+        node_rank=0,
+        lease_until=lease.expires_at,
+    )
+    outputs = tmp_path / "native-output"
+    outputs.mkdir()
+    return (
+        NativeDevelopmentRankRuntime(python_executable=python),
+        task,
+        approval,
+        inputs,
+        outputs,
+    )
+
+
+def test_native_runtime_missing_child_dependency_logs_without_launch(
+    isolated_native_python, tmp_path, monkeypatch
+):
+    from flchain_fl.compute_distributed import NativeRankDependencyError
+
+    python, _ = isolated_native_python
+    runtime, task, approval, inputs, outputs = native_runtime_fixture(tmp_path, python)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("missing dependency must not launch torchrun")
+
+    monkeypatch.setattr(LocalGangTransport, "start", forbidden)
+    with pytest.raises(NativeRankDependencyError, match="No module named 'torch'"):
+        runtime.run(task, approval, inputs, outputs, lambda _: None)
+    assert "No module named 'torch'" in (outputs / "agent.log").read_text()
+    assert not runtime.handles
+
+
+def test_native_runtime_cancel_during_preflight_fences_late_launch(
+    tmp_path, monkeypatch
+):
+    import flchain_fl.compute_gang_transport as transport
+
+    runtime, task, approval, inputs, outputs = native_runtime_fixture(
+        tmp_path, sys.executable
+    )
+    entered, release = threading.Event(), threading.Event()
+    failures = []
+
+    def preflight(*args, **kwargs):
+        assert 0 < kwargs["timeout"] <= 60
+        entered.set()
+        assert release.wait(5)
+        return {}
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("cancelled preflight must not launch torchrun")
+
+    monkeypatch.setattr(transport, "preflight_native_rank", preflight)
+    monkeypatch.setattr(LocalGangTransport, "start", forbidden)
+
+    def run():
+        try:
+            runtime.run(task, approval, inputs, outputs, lambda _: None)
+        except PermissionError as exc:
+            failures.append(str(exc))
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert entered.wait(5)
+    assert runtime.stop(task, approval.lease, None)
+    release.set()
+    thread.join(5)
+    assert len(failures) == 1 and "cancelled or expired" in failures[0]
+    assert not runtime.handles
+
+
+def test_native_runtime_expiry_after_preflight_fences_late_launch(
+    tmp_path, monkeypatch
+):
+    import flchain_fl.compute_gang_transport as transport
+
+    runtime, task, approval, inputs, outputs = native_runtime_fixture(
+        tmp_path, sys.executable
+    )
+    task.lease_until = time.time() + 0.05
+
+    def preflight(*args, **kwargs):
+        assert 0 < kwargs["timeout"] < 0.1
+        time.sleep(0.06)
+        return {}
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("expired preflight must not launch torchrun")
+
+    monkeypatch.setattr(transport, "preflight_native_rank", preflight)
+    monkeypatch.setattr(LocalGangTransport, "start", forbidden)
+    with pytest.raises(PermissionError, match="expired"):
+        runtime.run(task, approval, inputs, outputs, lambda _: None)
+
+
+def test_static_rendezvous_timeout_never_exceeds_lease_or_configuration():
+    from flchain_fl.compute_distributed import static_rendezvous_timeout
+
+    assert static_rendezvous_timeout(30, 103.5, 100) == 3
+    assert static_rendezvous_timeout(2, 200, 100) == 2
+    with pytest.raises(PermissionError, match="expired"):
+        static_rendezvous_timeout(30, 100.9, 100)

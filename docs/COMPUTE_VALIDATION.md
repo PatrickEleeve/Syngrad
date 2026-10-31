@@ -9,8 +9,13 @@ and recovery procedures are in [COMPUTE_SERVICE.md](COMPUTE_SERVICE.md).
 
 ADR0066 addresses the initial PR's collateral consent, cancellation, output
 retention, generation replacement, cross-year awards, reward batching and
-governance reachability findings. The current corrective results are recorded in
-[the PR review evidence](evidence/compute-pr133-review-validation.md). The older
+governance reachability findings. ADR0067 follows up on strictly increasing
+admission, durable resident-worker readmission, and native rank dependency and
+rank-placement checks. The [first review evidence](evidence/compute-pr133-review-validation.md)
+is historical: its generation smoke explicitly prepared the replacement before
+starting the WorkerLoop and did not prove automatic resident-worker readmission.
+Current follow-up results are in [the readmission validation report](evidence/compute-pr133-readmission-validation.md).
+The older
 tables below are historical implementation-wave results, not counts for the
 corrected PR head. Native/runtime tests and old financial smoke evidence do not
 substitute for the new real-chain generation driver.
@@ -24,8 +29,13 @@ python scripts/compute_generation_smoke.py --allow-dev-keys \
 Run against a newly built disposable Development node, PostgreSQL and the pinned
 local Docker image. The harness funds a job through the actual API handler,
 obtains each role's own signed consent, waits for actual first-contract expiry,
-reuses returned escrow for generation 2 with another dev provider, runs the
-WorkerLoop, and checks unique payment and retained contract history. Artifact
+reuses returned escrow for generation 2 with another dev provider, and checks
+unique payment and retained contract history. The revised driver keeps the same
+WorkerLoop and port alive throughout: generation 1 has an explicit injected
+infrastructure outage before output; generation 2 enters only through API quote
+acceptance and normal on-chain role/provider consent. The driver never calls
+`prepare()` or `control.authorize()` itself, and does not inject the new binding
+into the worker registry. Durable admission discovery must activate generation 2. Artifact
 obligations close only after actual finality; deletion advances a separately
 labelled simulated retention clock. It is neither production nor physical
 multi-host acceptance. A fresh run ID creates isolated PostgreSQL/journal state.

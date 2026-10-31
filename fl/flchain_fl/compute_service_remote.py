@@ -1628,6 +1628,7 @@ def configured_remote_port(config):
         verifier=signer(config["verifier_key"]),
         service_capacity=[ServiceCapacity(**c) for c in config["service_capacity"]],
         clock=clock,
+        api_journal_db=config.get("api_journal_db"),
     )
     base.configure_remote(registry, workers, config["unit_workers"])
     base.resource_lease_seconds = resource_ttl

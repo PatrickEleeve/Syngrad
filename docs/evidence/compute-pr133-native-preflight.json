@@ -1,0 +1,21 @@
+{
+  "backend": "gloo",
+  "code": {
+    "flchain_fl.compute_distributed": {
+      "path": "/workspace/FLChain/fl/flchain_fl/compute_distributed.py",
+      "sha256": "35e111ca4ca14853c2c923fd3be1908edbadf324671fce0a09b8987e8c49f24f"
+    },
+    "flchain_fl.compute_workloads": {
+      "path": "/workspace/FLChain/fl/flchain_fl/compute_workloads.py",
+      "sha256": "e257a50a0e20b5626390bf0e7b0c52012aec23d17175be1df858b9f61836c3f9"
+    },
+    "flchain_fl.pretraining": {
+      "path": "/workspace/FLChain/fl/flchain_fl/pretraining.py",
+      "sha256": "f34874e52be1ebc006caa7f5688cd412806750fc953222faab2cdf17f6478c0f"
+    }
+  },
+  "executable": "/workspace/flchain-venv/bin/python",
+  "prefix": "/workspace/flchain-venv",
+  "torch_origin": "/workspace/flchain-venv/lib/python3.12/site-packages/torch/__init__.py",
+  "torch_version": "2.10.0+cpu"
+}

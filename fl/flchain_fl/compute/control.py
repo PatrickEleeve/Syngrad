@@ -10,6 +10,7 @@ constructing a FinalizedAuthorization is not itself cryptographic proof.
 from contextlib import contextmanager
 from dataclasses import asdict
 import json
+import hashlib
 import sqlite3
 from .job import JobSpec, digest, identifier, integer
 from .scheduler import FinalizedAuthorization
@@ -47,6 +48,8 @@ class SQLiteControlPlane:
         CREATE TABLE IF NOT EXISTS finality_tip(id INTEGER PRIMARY KEY CHECK(id=1),height BIGINT NOT NULL,block_hash TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS finality_observations(block_hash TEXT PRIMARY KEY,first_seen BIGINT NOT NULL);
         CREATE TABLE IF NOT EXISTS reservations(reservation_id TEXT NOT NULL,generation INTEGER NOT NULL,job_id TEXT NOT NULL,unit_id TEXT NOT NULL,PRIMARY KEY(reservation_id,generation));
+        CREATE TABLE IF NOT EXISTS service_admissions(event_id TEXT PRIMARY KEY,job_id TEXT NOT NULL,unit_id TEXT NOT NULL,reservation_id TEXT NOT NULL,generation BIGINT NOT NULL,payload TEXT NOT NULL,fingerprint TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'pending',visits BIGINT NOT NULL DEFAULT 0,last_error TEXT,UNIQUE(job_id,unit_id,reservation_id,generation));
+        CREATE INDEX IF NOT EXISTS service_admissions_scope ON service_admissions(job_id,unit_id,generation);
         CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY AUTOINCREMENT,event TEXT NOT NULL,payload TEXT NOT NULL,delivered INTEGER NOT NULL DEFAULT 0);
         """)
         if [
@@ -138,6 +141,126 @@ class SQLiteControlPlane:
             self._event("job_submitted", job_id=spec.job_id)
             return spec.job_id
 
+    def receive_admission(self, event_id, payload):
+        """Persist an API adoption hint, never manufacture chain authorization.
+
+        Callers may retry after either database commits. A delivered API event
+        remains pending here until a worker verifies the exact finalized contract.
+        """
+        fields = {
+            "version",
+            "event_id",
+            "job_id",
+            "public_job_id",
+            "tenant_id",
+            "unit_id",
+            "reservation_id",
+            "generation",
+            "chain_unit_id",
+            "quote_hash",
+            "input_manifest_hash",
+            "island_id",
+            "island_hash",
+            "submit_until",
+        }
+        if (
+            not isinstance(payload, dict)
+            or set(payload) != fields
+            or payload["version"] != 1
+            or payload["event_id"] != event_id
+        ):
+            raise ValueError("invalid admission event")
+        for name in (
+            "event_id",
+            "job_id",
+            "public_job_id",
+            "tenant_id",
+            "unit_id",
+            "reservation_id",
+            "chain_unit_id",
+            "quote_hash",
+            "input_manifest_hash",
+        ):
+            identifier(payload[name], name)
+        integer(payload["generation"], "generation", 1)
+        if payload["generation"] >= 2**32:
+            raise ValueError("invalid admission generation")
+        execution = (
+            payload["island_id"],
+            payload["island_hash"],
+            payload["submit_until"],
+        )
+        if any(v is not None for v in execution):
+            identifier(execution[0], "island_id")
+            identifier(execution[1], "island_hash")
+            integer(execution[2], "submit_until", 1)
+        encoded = json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), allow_nan=False
+        )
+        if len(encoded.encode()) > 1024 * 1024:
+            raise ValueError("admission event exceeds bound")
+        fingerprint = hashlib.sha256(encoded.encode()).hexdigest()
+        with self._tx():
+            self._unit(payload["job_id"], payload["unit_id"])
+            job = self.db.execute(
+                "SELECT tenant FROM jobs WHERE job_id=?", (payload["job_id"],)
+            ).fetchone()
+            if job[0] != payload["tenant_id"]:
+                raise PermissionError("admission tenant mismatch")
+            old = self.db.execute(
+                "SELECT fingerprint FROM service_admissions WHERE event_id=?",
+                (event_id,),
+            ).fetchone()
+            if old:
+                if old[0] != fingerprint:
+                    raise Conflict("immutable admission event changed")
+                return
+            same_generation = self.db.execute(
+                "SELECT reservation_id FROM service_admissions WHERE job_id=? AND unit_id=? AND generation=?",
+                (payload["job_id"], payload["unit_id"], payload["generation"]),
+            ).fetchone()
+            if same_generation and same_generation[0] != payload["reservation_id"]:
+                raise Conflict("generation already has another immutable admission")
+            current = self._unit(payload["job_id"], payload["unit_id"])
+            if current["auth"]:
+                active = json.loads(current["auth"])
+                if (
+                    active["generation"] == payload["generation"]
+                    and active["reservation_id"] != payload["reservation_id"]
+                ):
+                    raise Conflict(
+                        "generation differs from existing control authorization"
+                    )
+            same = self.db.execute(
+                "SELECT fingerprint FROM service_admissions WHERE job_id=? AND unit_id=? AND reservation_id=? AND generation=?",
+                (
+                    payload["job_id"],
+                    payload["unit_id"],
+                    payload["reservation_id"],
+                    payload["generation"],
+                ),
+            ).fetchone()
+            if same:
+                raise Conflict("reservation already has another admission event")
+            self.db.execute(
+                "INSERT INTO service_admissions(event_id,job_id,unit_id,reservation_id,generation,payload,fingerprint) VALUES(?,?,?,?,?,?,?)",
+                (
+                    event_id,
+                    payload["job_id"],
+                    payload["unit_id"],
+                    payload["reservation_id"],
+                    payload["generation"],
+                    encoded,
+                    fingerprint,
+                ),
+            )
+            self._event(
+                "binding_adopted",
+                job_id=payload["job_id"],
+                unit_id=payload["unit_id"],
+                event_id=event_id,
+            )
+
     def authorize_unit(self, owner, epoch, job_id, unit_id, reservation_id):
         # Read chain before opening DB transaction. No network I/O under DB lock.
         auth = self.authorization_reader(reservation_id)
@@ -180,6 +303,15 @@ class SQLiteControlPlane:
                 raise PermissionError(
                     "reservation does not bind this job specification and unit"
                 )
+            target = self.db.execute(
+                "SELECT reservation_id,generation FROM service_admissions WHERE job_id=? AND unit_id=? ORDER BY generation DESC LIMIT 1",
+                (job_id, unit_id),
+            ).fetchone()
+            if target and (
+                auth.generation < target[1]
+                or (auth.generation == target[1] and auth.reservation_id != target[0])
+            ):
+                raise Conflict("newer immutable admission supersedes authorization")
             if row["auth"]:
                 old = json.loads(row["auth"])
                 if (

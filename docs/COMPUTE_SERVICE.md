@@ -128,6 +128,58 @@ gang lease, reacquire the same immutable resource contract before execution.
 Service slots remain occupied until explicit finalized terminal release;
 cache/config expiry does not release open dispute responsibility.
 
+## Resident generation replacement and cross-database recovery
+
+For API-driven replacements, configure `api_journal_db` with the absolute path
+of the durable API journal. The resident OCI/remote coordinator must be able to
+read and acknowledge that same journal throughout its lifetime; a copied startup
+snapshot is insufficient. This local journal access is a deployment requirement,
+not an HTTP authentication bypass or permission to trust customer binding fields.
+Retain its volume, the control database and signer/service journals across restart.
+An admission callback alone cannot recover a crash after the API commits and
+before the control database receives the adopted binding.
+
+The API protects adoption of each logical tenant/job/unit across processes. New
+generations must strictly exceed the adopted maximum, all different registered
+contracts must have finalized terminal rights, and a different control
+authorization must have drained. Exact retries preserve their binding; they do
+not authorize another reservation broadcast. The immutable binding and durable
+delivery intent commit together in the API journal. Pending delivery is retried
+until the separate control database durably receives it and the source is
+acknowledged. An ambiguous broadcast requires exact finalized reconciliation.
+The API journal exposes `pending_admissions()` and
+`acknowledge_admission(event_id)`; control stores immutable candidates through
+`receive_admission(event_id, payload)` in `service_admissions`. Source delivery
+readiness is separate from finalized execution authorization. Unresolved
+`broadcast_intent` claims cannot authorize another send.
+
+Each resident pass discovers candidates before filtering terminal workflow rows.
+Discovery restores immutable binding history, then checks the exact finalized
+job/unit, generation, reservation and quote. It is not execution authorization.
+Offered, stale, missing or conflicting observations remain non-executable. Once
+the accepted target passes financial, resource and coordinator-fencing checks,
+the ordinary preparation/authorization path emits the durable control outbox
+event. The queue archives the old reservation scope before requeuing the new
+one; it never reuses an older receipt or execution result. Operators must not
+manually call `prepare()` to make an accepted replacement visible, or delete the
+old `settled` row as a recovery workaround. See ADR0067.
+
+Native development gang ranks additionally preflight dependencies using the
+same absolute interpreter and restricted environment as the actual rank command.
+Install CPU Torch in that interpreter, or configure reviewed absolute dependency
+roots explicitly. Parent-process imports, user-site packages and ambient
+`PYTHONPATH` are not dependency acceptance evidence. Preflight checks Torch,
+the distributed backend and reviewed workload code origins; dependency failures
+remain infrastructure failures. Run
+`python -m flchain_fl.compute_distributed preflight-native` with the intended
+interpreter to diagnose installation before service startup; per-attempt checks
+and their remaining-lease deadline still apply. Inspect `native-python.json` or
+the bounded `agent.log` diagnostic, not only the parent pytest import. OCI
+execution continues to use image-contained dependencies, not host import roots.
+Static rendezvous binds authenticated nodes to
+fixed ranks so arrival order cannot change the checkpoint collector or ownership
+of rank-local RNG/sampler state. This is not GPU or cross-host qualification.
+
 ## Inspect without changing authority
 
 Use a read-only PostgreSQL role for monitoring. The DSN must select the same
@@ -140,9 +192,19 @@ SELECT id, owner, epoch, expires FROM coordinator;
 SELECT job_id, unit_id, execution, artifact, verification, settlement,
        attempt, lease_until, epoch, output, spent_raw FROM units;
 SELECT id, event, delivered FROM outbox ORDER BY id;
+SELECT event_id, job_id, unit_id, reservation_id, generation, state,
+       visits, last_error FROM service_admissions ORDER BY job_id, unit_id, generation;
 SELECT reservation_id, job_id, unit_id, expires, released FROM resource_leases;
 SELECT reservation_id, account, role, expires FROM service_slots;
 ```
+
+`service_admissions` remains `pending` while finality or preparation is unavailable;
+`admitted` records successful exact authorization and `superseded` retains older
+immutable targets. `WorkerLoop.last_admission_error` reports a pump failure's
+exception class. Inspect `api_admissions.ready/acked` and
+`api_admission_claims.phase` in the source SQLite API journal to distinguish
+unresolved broadcasts from undelivered candidates. Do not mark these rows
+acknowledged or complete manually to force execution.
 
 `last_error` contains an exception class, not credential-bearing RPC details.
 Inspect chain storage at a finalized block and the immutable binding when
