@@ -374,3 +374,39 @@ struck-through because the RESIDUALS under each are the part that still
    post-spec-17 as `fl/tests/test_grpc_fuzz.py` (seeded, reproducible).
    Residual: volumetric DoS (rate limiting / connection quotas) remains
    deployment-level (reverse proxy) rather than in-process.
+
+## Native compute market (controlled development)
+
+The general compute contracts in runtime spec 51 have independent escrow,
+collateral, dispute deposits and funded budget accounts. They do not change
+the legacy FL proof or consensus trust model. See
+[ADR 0063](adr/0063-native-compute-market.md) and the
+[design coverage ledger](COMPUTE_DESIGN_COVERAGE.md).
+
+Receipt signatures bind the genesis, job, unit, reservation generation, quote,
+image, input and output. Epoch/attempt fencing prevents stale coordinators from
+publishing an authoritative output; it cannot prevent an isolated machine from
+continuing physical computation. An independently supervised deadline reaper
+must stop expired containers. Re-execution after a lost lease is possible;
+on-chain receipt and claim transitions bound the fixed-price payment to once.
+
+V0 validators and arbitrators are identified, bonded trust roles. Independent
+deterministic re-execution supports the included CPU fixture, not arbitrary
+GPU training correctness. Operator-reported identity, topology and hardware
+measurements do not prove independent ownership or trusted hardware. Missing
+evidence remains inconclusive, and fixed deadlines permit financial closure
+without an available coordinator. A permanent consensus halt still prevents
+all chain transactions.
+
+The API pilot holds configured signing keys and authenticates tenants with
+mutual TLS; compromise of that service compromises its custodial wallets.
+PostgreSQL and the local artifact store are trusted infrastructure. Artifact
+obligations prevent ordinary cleanup while claims remain open, but do not
+provide remote availability against storage destruction. Docker isolation on
+an admitted host does not protect workloads from the host administrator.
+
+Commercial eligibility relies on explicit review of external rebates and
+affiliations. A signature, fee payment or self-reported utilization cannot
+prove independent demand. Production admission and incentive spending remain
+disabled; provisional weights, governance origins, candidate token supply and
+fee-split adapters require separate production implementation/acceptance.

@@ -1,0 +1,162 @@
+from dataclasses import replace
+import pytest
+from flchain_fl.compute import (
+    AdmissionObservation,
+    DurableInventory,
+    GangRequest,
+    NodeProfile,
+    Conflict,
+)
+from flchain_fl.compute_plan import InsufficientCapacity
+import test_compute_control as control_tests
+from test_compute_control import spec, H
+
+
+@pytest.fixture
+def plane(tmp_path):
+    """Reuse the control fixture without an import shadowed by test arguments."""
+    yield from control_tests.plane.__wrapped__(tmp_path)
+
+
+def request(**changes):
+    base = GangRequest(
+        "job",
+        "unit",
+        "r",
+        "provider",
+        "island",
+        "amd64",
+        2,
+        1,
+        128,
+        0,
+        "",
+        0,
+        "eu",
+        1,
+        "verify-v1",
+        "data",
+        H,
+        10,
+        200,
+    )
+    return replace(base, **changes)
+
+
+def profile(**changes):
+    base = NodeProfile(
+        "node",
+        "island",
+        "provider",
+        "amd64",
+        2,
+        256,
+        0,
+        "",
+        0,
+        "eu",
+        1,
+        ("verify-v1",),
+        ("data",),
+        (H,),
+        100,
+        100,
+        "fabric",
+        100,
+        100,
+    )
+    return replace(base, **changes)
+
+
+def setup(plane):
+    db, now, auth, path = plane
+    db.submit_job(spec(), "request")
+    e = db.acquire_coordinator("a", 100)
+    admission = [
+        AdmissionObservation(
+            "r",
+            "job",
+            "unit",
+            "provider",
+            10,
+            H,
+            100,
+            200,
+            True,
+            True,
+            True,
+            True,
+            True,
+        )
+    ]
+    inventory = DurableInventory(db, admission_reader=lambda _: admission[0])
+    inventory.register_node("a", e, profile())
+    return db, e, inventory, admission
+
+
+def test_gang_atomic_capacity_and_release(plane):
+    db, e, inventory, admission = setup(plane)
+    with pytest.raises(InsufficientCapacity):
+        inventory.reserve_gang("a", e, request(replicas=3), 10)
+    assert db.db.execute("SELECT COUNT(*) FROM resource_leases").fetchone()[0] == 0
+    assert inventory.reserve_gang("a", e, request(), 10) == {"node": 2}
+    assert inventory.reserve_gang("a", e, request(), 10) == {"node": 2}
+    inventory.release_gang("a", e, "r")
+    assert inventory.reserve_gang("a", e, request(), 10) == {"node": 2}
+
+
+def test_expired_gang_after_finality_requires_same_contract_rereservation(plane):
+    db, e, inventory, admission = setup(plane)
+    inventory.reserve_gang("a", e, request(), 2)
+    plane[1][0] = 103
+    with pytest.raises(Conflict, match="expired"):
+        db.authorize_unit("a", e, "job", "unit", "r")
+    with pytest.raises(Conflict, match="immutable"):
+        inventory.reserve_gang("a", e, request(replicas=1), 5)
+    inventory.reserve_gang("a", e, request(), 5)
+    db.authorize_unit("a", e, "job", "unit", "r")
+    db.start_attempt("a", e, "job", "unit", 20)
+    assert db.get_job("job")["units"][0]["lease_until"] == 108
+    with pytest.raises(Conflict, match="running"):
+        inventory.release_gang("a", e, "r")
+
+
+def test_stale_measurements_and_admission_fail_closed(plane):
+    db, e, inventory, admission = setup(plane)
+    inventory.register_node("a", e, profile(measured_at=0, measurement_ttl=1))
+    with pytest.raises(InsufficientCapacity):
+        inventory.reserve_gang("a", e, request(), 5)
+    inventory.register_node("a", e, profile(topology_measured_at=0, topology_ttl=1))
+    inventory.register_node(
+        "a", e, profile(node_id="node2", topology_measured_at=0, topology_ttl=1)
+    )
+    with pytest.raises(InsufficientCapacity):
+        inventory.reserve_gang("a", e, request(replicas=3), 5)
+    admission[0] = replace(admission[0], liability_reserved=False)
+    with pytest.raises(PermissionError):
+        inventory.reserve_gang("a", e, request(), 5)
+
+
+def test_per_device_gpu_memory_is_not_pooled(plane):
+    db, e, inventory, admission = setup(plane)
+    inventory.register_node(
+        "a", e, profile(gpu_count=2, gpu_model="A", gpu_memory_mib=16)
+    )
+    with pytest.raises(InsufficientCapacity):
+        inventory.reserve_gang(
+            "a", e, request(gpus_per_replica=1, gpu_model="A", gpu_memory_mib=32), 5
+        )
+
+
+def test_finality_rechecks_admission_and_measurements(plane):
+    db, e, inventory, admission = setup(plane)
+    inventory.register_node("a", e, profile(measurement_ttl=5))
+    inventory.reserve_gang("a", e, request(), 30)
+    admission[0] = replace(admission[0], verifier_capacity_reserved=False)
+    with pytest.raises(PermissionError):
+        db.authorize_unit("a", e, "job", "unit", "r")
+    admission[0] = replace(admission[0], verifier_capacity_reserved=True)
+    plane[1][0] = 106
+    with pytest.raises(Conflict, match="measurements"):
+        db.authorize_unit("a", e, "job", "unit", "r")
+    assert db.get_job("job")["units"][0]["auth"] is None

@@ -1,0 +1,106 @@
+{
+  "build": {
+    "dockerfile_sha256": "da3a32b6f8e9ea0749c4f7b967812e2d377e01a5460f22e339ada5ff76478c9f",
+    "image_id": "sha256:e323c0a5e9457b61fd7d66175c35c403b8ed85218a8567bc1374ff6bb9d20474",
+    "repo_digests": [
+      "localhost:5001/flchain-compute@sha256:7f927559697975b33f96d0c9c7788b5fb0c03e47c6b685232c2e609c073b27bf"
+    ],
+    "requirements_sha256": "a84349b796ec37ea782fb68ae73360fbb7755a57e17b2a8104f90aaff5a684b8",
+    "runtime": {
+      "cuda_available": false,
+      "gloo": true,
+      "numpy": "2.3.5",
+      "python": "3.11.18",
+      "torch": "2.10.0+cpu"
+    },
+    "source_sha256": "9d3cd0aecce1389236968166d72fdd2ef71e7666f71fd81b2c81e24c3a7e9105"
+  },
+  "checkpoint_files_host_readable": true,
+  "completion": {
+    "node_exit_codes": [
+      0
+    ],
+    "precision": "float32",
+    "rank_cursors": [
+      {
+        "cursor": 4,
+        "epoch": 0,
+        "rank": 0,
+        "step": 2,
+        "world_size": 2
+      },
+      {
+        "cursor": 4,
+        "epoch": 0,
+        "rank": 1,
+        "step": 2,
+        "world_size": 2
+      }
+    ],
+    "rank_ids": [
+      0,
+      1
+    ],
+    "steps": 2,
+    "world_size": 2
+  },
+  "control_journal": {
+    "delivery_excludes_control_directory": true,
+    "inspection_uid": 65534,
+    "path_within_output_mount": ".control/gang.sqlite",
+    "read_only_reopen_states": [
+      [
+        "complete"
+      ]
+    ]
+  },
+  "date_utc": "2026-10-31",
+  "delivered_sha256": {
+    "checkpoint/COMPLETE.json": "4ab5cd1741593f22f8a160b056bc3e234514d0c02f2a9a07562e5269d5657235",
+    "checkpoint/candidate.json": "9029123571be48e7aa35c56d4a1d63cfaaa49b258b38f029b57437360d40fca9",
+    "checkpoint/checkpoint.pt": "64b9471e842800a27ddba2f1f2c8869065c09cb909e6b0c6527c756fe34d6e02",
+    "checkpoint/rank-0.pt": "88c694c41d4bacb2f1bf745b400853aa8ec032a9b1da28f3fab8c3fe7a83a787",
+    "checkpoint/rank-1.pt": "9a1d57815f4a63d114771f10f0909a69e420817d208fa6eb01dd84d6440c9d68",
+    "checkpoint/training.pt": "7baf1ef4ced960a7309f6333a6b9c6bbfcf313564649072263291184bcf23e9f",
+    "result.json": "2649ebdbfe5879e0602b4a6d4ae23cbb1b19bf0678169fb1486baaaa698c2d28"
+  },
+  "execution": {
+    "architecture": "amd64",
+    "environment_digest": "sha256:c99e603006d4c25f034772201839e4eb1c206e6c9072babf7a615bae18f0664d",
+    "evidence": "process exit is not computation verification; architecture=amd64",
+    "gpu_devices": [],
+    "returncode": 0,
+    "status": "COMPLETED"
+  },
+  "fixed_during_acceptance": {
+    "network_isolation_relaxed": false,
+    "observed_failure": "TorchElastic default bootstrap selected a container hostname that did not resolve under network=none",
+    "remedy": "fixed reviewed torchrun --local_addr uses approved loopback/private node address"
+  },
+  "limits": [
+    "Single-container CPU execution only; not physical multi-host qualification.",
+    "No GPU, CUDA, NCCL or FSDP hardware acceptance.",
+    "Model execution completion is not independent correctness verification or payment authorization.",
+    "Image is available only in the local loopback registry; reproduce with the committed build recipe."
+  ],
+  "schema_version": 1,
+  "scope": {
+    "authorization": "explicit local execution-lease fixture",
+    "containers": 1,
+    "cpu_gloo_ranks": 2,
+    "gpu_devices": [],
+    "logical_agents": 1,
+    "model_verification": "UNVERIFIED",
+    "network": "none; approved in-container loopback",
+    "payment_authorized": false,
+    "physical_hosts": 1
+  },
+  "source_verified": {
+    "container_source_matches_checkout": true,
+    "external_image_publication": false,
+    "frozen_checkout_before_after": true,
+    "hash_locked_dependencies": true,
+    "proxy_ca_build_secret_only": true
+  },
+  "status": "PASS_LOCAL_OCI_EXECUTION"
+}

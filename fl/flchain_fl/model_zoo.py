@@ -537,6 +537,22 @@ def _build_named_trainer(
     # model available for legacy unit/smoke callers, but make the 256-parameter
     # fixture the safe default for an unspecified daemon model.
     name = (model_name or "demo-v2").strip().lower()
+    from .model_registry import (
+        build_registered_trainer, registered_trainers, require_local_training,
+    )
+
+    if name == "byte-lm":
+        require_local_training()
+        from .pretraining import build_pretrainer
+
+        path = os.getenv("FLCHAIN_TRAIN_TEXT", "")
+        if not path:
+            raise ValueError("byte-lm requires FLCHAIN_TRAIN_TEXT (UTF-8 training file)")
+        return build_pretrainer(path, batch_size=batch_size, max_grad_norm=max_grad_norm)
+    if name in registered_trainers():
+        return build_registered_trainer(
+            name, batch_size=batch_size, max_grad_norm=max_grad_norm,
+        )
     if name == "demo":
         from .worker import build_demo_trainer
 
@@ -566,5 +582,5 @@ def _build_named_trainer(
         )
     raise ValueError(
         f"unknown WORKER_MODEL: {model_name!r} "
-        "(choices: demo, demo-v2, mnist-cnn, lora)"
+        "(built-ins: demo, demo-v2, mnist-cnn, lora, byte-lm; or registered local trainer)"
     )

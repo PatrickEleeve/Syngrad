@@ -248,6 +248,7 @@ pub fn development_config() -> Result<ChainSpec, String> {
                     session_keys("Alice"),
                 ],
             },
+            "computeSettlement": { "enabled": true },
             // Dev/local genesis opts back into the permissive dev posture.
             "aggregation": {
                 "allowUnattestedFinalize": true,

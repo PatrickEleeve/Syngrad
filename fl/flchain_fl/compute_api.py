@@ -1,0 +1,443 @@
+"""Injected-port reference Compute API, with a stdlib WSGI transport.
+
+This module does not implement production identity, wallet custody, TLS, rate
+limits or deployment policy. Authenticate must verify the actual caller at a
+trusted boundary and supply tenant + permissions. Never use body tenant claims
+or an unverified forwarded header as that boundary. Settlement ports must be
+bound to the authorized caller's signer, not a shared privileged wallet.
+"""
+from dataclasses import dataclass, replace
+import hashlib
+import json
+import sqlite3
+import threading
+from .compute.job import JobSpec
+from .compute.control import Conflict
+from .compute_protocol import ComputeReceipt, fixed_bytes
+
+
+def namespaced_id(tenant, kind, identifier):
+    if not all(isinstance(x,str) and x for x in (tenant,kind,identifier)):
+        raise ValueError("nonempty identifiers required")
+    encoded = b"FLCHAIN_COMPUTE_API_V1" + b"".join(len(x.encode()).to_bytes(4,"little") + x.encode() for x in (tenant,kind,identifier))
+    return "0x" + hashlib.sha256(encoded).hexdigest()
+
+
+@dataclass(frozen=True)
+class Principal:
+    tenant_id: str
+    subject: str
+    permissions: frozenset[str]
+
+    def require(self, permission):
+        if not self.tenant_id or not self.subject or permission not in self.permissions:
+            raise PermissionError("caller lacks permission")
+
+
+@dataclass(frozen=True)
+class Quote:
+    tenant_id: str
+    job_id: str
+    unit_id: str
+    terms: dict
+
+
+class IdempotencyJournal:
+    """Durable reference journal; a crashed mutation requires reconciliation.
+
+    A pending entry reconciles only an exact finalized state match and never
+    authorizes another broadcast. Production needs wallet outbox management,
+    safe non-inclusion handling and PostgreSQL HA.
+    """
+    def __init__(self, path):
+        self.db = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+        self.lock = threading.Lock()
+        self.db.execute("CREATE TABLE IF NOT EXISTS api_requests(tenant TEXT,route TEXT,key TEXT,fingerprint TEXT,response TEXT,PRIMARY KEY(tenant,route,key))")
+        if 'request_payload' not in {row[1] for row in self.db.execute('PRAGMA table_info(api_requests)')}:
+            self.db.execute('ALTER TABLE api_requests ADD COLUMN request_payload TEXT')
+        self.db.execute("CREATE TABLE IF NOT EXISTS api_quotes(tenant TEXT,key TEXT,payload TEXT,PRIMARY KEY(tenant,key))")
+
+    def retain_quote(self, item):
+        """Retain immutable adopted quote bindings across operator-file changes."""
+        payload=json.dumps(item,sort_keys=True,separators=(",",":"),allow_nan=False)
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                old=self.db.execute("SELECT payload FROM api_quotes WHERE tenant=? AND key=?",(item['tenant_id'],item['quote_id'])).fetchone()
+                if old and old[0]!=payload:
+                    raise Conflict("immutable quote metadata changed")
+                self.db.execute("INSERT OR IGNORE INTO api_quotes VALUES(?,?,?)",(item['tenant_id'],item['quote_id'],payload))
+                self.db.execute("COMMIT")
+            except BaseException:
+                self.db.execute("ROLLBACK")
+                raise
+
+    def retained_quotes(self):
+        with self.lock:
+            return [json.loads(row[0]) for row in self.db.execute("SELECT payload FROM api_quotes ORDER BY tenant,key")]
+
+    def close(self):
+        self.db.close()
+
+    def request_for_reconciliation(self, tenant, route, key):
+        with self.lock:
+            row=self.db.execute('SELECT request_payload FROM api_requests WHERE tenant=? AND route=? AND key=?',(tenant,route,key)).fetchone()
+        if not row or row[0] is None:
+            raise KeyError('no durable original request; manual investigation required')
+        return json.loads(row[0])
+
+    def execute(self, tenant, route, key, body, action, reconcile=None):
+        if not isinstance(key,str) or not key.strip():
+            raise ValueError("client_request_id required")
+        payload=json.dumps(body,sort_keys=True,separators=(",",":"),allow_nan=False)
+        fingerprint=hashlib.sha256(payload.encode()).hexdigest()
+        pending=False
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                old=self.db.execute("SELECT fingerprint,response FROM api_requests WHERE tenant=? AND route=? AND key=?",(tenant,route,key)).fetchone()
+                if old:
+                    if old[0]!=fingerprint:
+                        raise Conflict("idempotency key has different payload")
+                    pending=old[1] is None
+                    result=None if pending else json.loads(old[1])
+                else:
+                    self.db.execute("INSERT INTO api_requests(tenant,route,key,fingerprint,response,request_payload) VALUES(?,?,?,?,NULL,?)",(tenant,route,key,fingerprint,payload))
+                    result=None
+                self.db.execute("COMMIT")
+            except BaseException:
+                self.db.execute("ROLLBACK");raise
+        if result is not None:
+            return result
+        if pending:
+            result=reconcile() if reconcile else None
+            if result is None:
+                raise Conflict("mutation outcome unknown; no exact finalized match; no rebroadcast")
+        else:
+            result=action()
+        encoded=json.dumps(result,sort_keys=True,allow_nan=False)
+        with self.lock:
+            self.db.execute("UPDATE api_requests SET response=? WHERE tenant=? AND route=? AND key=? AND response IS NULL",(encoded,tenant,route,key))
+        return result
+
+
+class ComputeAPI:
+    def __init__(self, *, control, authenticate, settlement_for, quote_reader, journal):
+        self.control = control
+        self.authenticate = authenticate
+        self.settlement_for = settlement_for
+        self.quote_reader = quote_reader
+        self.journal = journal
+
+    def _job(self, principal, public_id):
+        internal = namespaced_id(principal.tenant_id,"job",public_id)
+        job = self.control.get_job(internal)
+        if job["tenant"] != principal.tenant_id:
+            raise PermissionError("tenant mismatch")
+        return internal, job
+
+    @staticmethod
+    def _finalized_job(chain,job_id,units=(),require_customer=True):
+        snapshot=chain.snapshot(job_id,units)
+        ledger=snapshot.get('ledger')
+        if snapshot.get('finalized') is not True or not ledger:
+            return None
+        if require_customer and not chain.is_customer(ledger):
+            raise PermissionError('finalized job customer differs from authorized wallet')
+        return snapshot
+
+    @staticmethod
+    def _reconciled_submission(snapshot):
+        return {'transaction_hash':None,'finalized':True,'reconciled':True,'block_hash':snapshot['block_hash']}
+
+    def handle(self, method, path, headers, body=None):
+        """Return (HTTP status, JSON object); all ports are explicitly injected."""
+        try:
+            principal = self.authenticate(headers)
+            if not isinstance(principal, Principal):
+                return 401, {"error":"authentication required"}
+            principal.require("compute:read" if method == "GET" else "compute:write")
+            body = {} if body is None else body
+            if not isinstance(body,dict):
+                raise ValueError("JSON object required")
+            chain = self.settlement_for(principal)
+            parts = path.strip("/").split("/")
+            if method == "POST" and path == "/v1/jobs":
+                spec = JobSpec.from_dict(body["spec"])
+                if spec.tenant_id != principal.tenant_id:
+                    raise PermissionError("tenant mismatch")
+                internal = namespaced_id(principal.tenant_id,"job",spec.job_id)
+                bound_spec = replace(spec,job_id=internal)
+                def create():
+                    self.control.submit_job(bound_spec,body["client_request_id"])
+                    spec_hash = "0x" + bound_spec.spec_hash.removeprefix("sha256:")
+                    tx = chain.create_job(internal,spec_hash,bound_spec.budget_raw).to_dict()
+                    return {"job_id":spec.job_id,"chain_job_id":internal,"finalized":False,"funding_submission":tx}
+                def reconcile_create():
+                    observed=self._finalized_job(chain,internal)
+                    if observed is None: return None
+                    ledger=observed['ledger']
+                    if (fixed_bytes(ledger['spec_hash'],32,'spec_hash')!=bytes.fromhex(bound_spec.spec_hash[7:]) or ledger['deposited']!=bound_spec.budget_raw):
+                        raise Conflict('finalized job differs from immutable create request')
+                    self.control.submit_job(bound_spec,body['client_request_id'])
+                    return {'job_id':spec.job_id,'chain_job_id':internal,'finalized':True,'funding_submission':self._reconciled_submission(observed)}
+                return 202,self.journal.execute(principal.tenant_id,path,body["client_request_id"],body,create,reconcile_create)
+            if len(parts) >= 3 and parts[:2] == ["v1","jobs"]:
+                job_id, job = self._job(principal,parts[2])
+                if len(parts)==3 and method=="GET":
+                    snapshot = chain.snapshot(job_id,[namespaced_id(principal.tenant_id,"unit",unit["unit_id"]) for unit in job["units"]])
+                    return 200, {"job_id":parts[2],"state":job["state"],"units":job["units"],"settlement":snapshot}
+                if len(parts)==4 and parts[3]=="cancel" and method=="POST":
+                    def cancel():
+                        self.control.cancel_job(job_id)
+                        tx = chain.cancel(job_id).to_dict()
+                        observed = chain.snapshot(job_id)
+                        ledger = observed.get("ledger")
+                        return {"state":"draining","submission":tx,"refundable_raw":ledger.get("available") if ledger else None,"settlement":observed}
+                    def reconcile_cancel():
+                        observed=self._finalized_job(chain,job_id)
+                        if observed is None or observed['ledger'].get('cancelled') is not True: return None
+                        self.control.cancel_job(job_id)
+                        return {'state':'draining','submission':self._reconciled_submission(observed),'refundable_raw':observed['ledger']['available'],'settlement':observed}
+                    return 200,self.journal.execute(principal.tenant_id,path,body["client_request_id"],body,cancel,reconcile_cancel)
+            if method=="POST" and path=="/v1/quotes/accept":
+                job_id,job = self._job(principal,body["job_id"])
+                quote = self.quote_reader(principal.tenant_id,body["quote_id"])
+                if not isinstance(quote,Quote) or (quote.tenant_id,quote.job_id) != (principal.tenant_id,body["job_id"]):
+                    raise PermissionError("quote binding mismatch")
+                if quote.unit_id not in {unit["unit_id"] for unit in job["units"]}:
+                    raise PermissionError("quote unit not in job")
+                unit_id = namespaced_id(principal.tenant_id,"unit",quote.unit_id)
+                def reserve():
+                    return {"submission":chain.reserve(job_id,unit_id,quote.terms).to_dict(),"provider_acceptance_required":True}
+                def reconcile_reserve():
+                    from .compute_protocol import contract_scale_bytes
+                    observed=self._finalized_job(chain,job_id,[unit_id])
+                    if observed is None: return None
+                    unit=observed.get('units',{}).get(unit_id)
+                    if not unit: return None
+                    actual=dict(unit['terms'])
+                    if isinstance(actual.get('signing_key'),list): actual['signing_key']=bytes(actual['signing_key'])
+                    if contract_scale_bytes(actual)!=contract_scale_bytes(quote.terms):
+                        raise Conflict('finalized reservation differs from exact adopted quote')
+                    return {'submission':self._reconciled_submission(observed),'provider_acceptance_required':unit['state']=='Offered'}
+                return 202,self.journal.execute(principal.tenant_id,path,body["client_request_id"],body,reserve,reconcile_reserve)
+            if method=="POST" and path=="/v1/receipts":
+                job_id,job = self._job(principal,body["job_id"])
+                receipt = ComputeReceipt.from_dict(body["receipt"])
+                if receipt.job_id != fixed_bytes(job_id,32,"job_id"):
+                    raise PermissionError("receipt job binding mismatch")
+                if receipt.unit_id not in {fixed_bytes(namespaced_id(principal.tenant_id,"unit",unit["unit_id"]),32,"unit_id") for unit in job["units"]}:
+                    raise PermissionError("receipt unit not in job")
+                signature = fixed_bytes(body["provider_signature"],64,"signature")
+                def submit():
+                    return {"receipt_id":receipt.receipt_id,"submission":chain.submit_receipt(receipt,signature).to_dict()}
+                def reconcile_receipt():
+                    unit_id='0x'+receipt.unit_id.hex()
+                    observed=self._finalized_job(chain,job_id,[unit_id],require_customer=False)
+                    if observed is None: return None
+                    unit=observed.get('units',{}).get(unit_id)
+                    if not unit or unit.get('receipt_hash')!=receipt.receipt_id: return None
+                    return {'receipt_id':receipt.receipt_id,'submission':self._reconciled_submission(observed)}
+                return 202,self.journal.execute(principal.tenant_id,path,receipt.receipt_id,body,submit,reconcile_receipt)
+            return 404,{"error":"route not found"}
+        except PermissionError:
+            return 403,{"error":"caller not authorized"}
+        except KeyError:
+            return 404,{"error":"resource or required field missing"}
+        except Conflict as error:
+            return 409,{"error":str(error)}
+        except (ValueError,TypeError) as error:
+            return 400,{"error":str(error)}
+        except Exception:
+            return 503,{"error":"dependency unavailable; reconcile before retry"}
+
+    def __call__(self, environ, start_response):
+        try:
+            length = int(environ.get("CONTENT_LENGTH") or 0)
+            if not 0 <= length <= 1_048_576:
+                raise ValueError("request too large")
+            raw = environ["wsgi.input"].read(length)
+            body = json.loads(raw) if raw else None
+            headers = {key[5:].replace("_","-").lower(): value for key,value in environ.items() if key.startswith("HTTP_")}
+            status,response = self.handle(environ["REQUEST_METHOD"],environ["PATH_INFO"],headers,body)
+        except (ValueError,UnicodeError):
+            status,response = 400,{"error":"invalid JSON request"}
+        payload = json.dumps(response,allow_nan=False).encode()
+        reasons = {200:"OK",202:"Accepted",400:"Bad Request",401:"Unauthorized",403:"Forbidden",404:"Not Found",409:"Conflict",503:"Service Unavailable"}
+        start_response(f"{status} {reasons[status]}",[("Content-Type","application/json"),("Content-Length",str(len(payload)))])
+        return [payload]
+
+
+def serve_mtls(api, *, host, port, cert_file, key_file, ca_file):
+    """Bounded private pilot HTTPS server. Auth uses only verified TLS peers.
+
+    Single request at a time, backlog8, 15s I/O, 1MiB bodies, 2MiB responses.
+    Caller headers never enter the authentication callback. No access-body logs.
+    """
+    import ssl
+    from http.server import HTTPServer,BaseHTTPRequestHandler
+    class Handler(BaseHTTPRequestHandler):
+        def setup(self):
+            super().setup(); self.connection.settimeout(15)
+        def log_message(self,*args): pass
+        def do_GET(self): self._dispatch()
+        def do_POST(self): self._dispatch()
+        def _dispatch(self):
+            try:
+                if self.headers.get('Transfer-Encoding') or sum(len(k)+len(v) for k,v in self.headers.items())>16384:
+                    raise ValueError('excessive headers')
+                size=int(self.headers.get('Content-Length','0'))
+                limit=api.request_limit(self.path) if hasattr(api,'request_limit') else 1_048_576
+                if not 0<=size<=limit: raise ValueError('body too large')
+                raw=self.rfile.read(size)
+                if len(raw)!=size: raise ValueError('incomplete body')
+                body=json.loads(raw) if raw else None
+                cert=self.connection.getpeercert(binary_form=True)
+                if not cert:
+                    status,result=401,{'error':'verified client certificate required'}
+                else:
+                    status,result=api.handle(self.command,self.path,{'tls-peer-sha256':hashlib.sha256(cert).hexdigest()},body)
+                payload=json.dumps(result,allow_nan=False).encode()
+                if len(payload)>2_097_152:
+                    status,payload=503,b'{"error":"response exceeds pilot service limit"}'
+            except (ValueError,UnicodeError):
+                status,payload=400,b'{"error":"invalid request"}'
+            except Exception:
+                status,payload=503,b'{"error":"dependency unavailable; reconcile before retry"}'
+            self.send_response(status)
+            self.send_header('Content-Type','application/json')
+            self.send_header('Content-Length',str(len(payload)))
+            self.send_header('Connection','close'); self.end_headers()
+            self.wfile.write(payload); self.close_connection=True
+    context=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version=ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(cert_file,key_file)
+    context.load_verify_locations(cafile=ca_file)
+    context.verify_mode=ssl.CERT_REQUIRED
+    class Server(HTTPServer):
+        request_queue_size=8
+        def get_request(self):
+            sock,address=super().get_request(); sock.settimeout(15)
+            try: return context.wrap_socket(sock,server_side=True),address
+            except BaseException:
+                sock.close(); raise
+    return Server((host,port),Handler)
+
+
+def configured_api(config):
+    """Actual RPC/wallet/control ports; immutable operator-provisioned quotes.
+
+    Owner-only wallet files, one custodial pilot wallet per certificate principal.
+    Quote IDs equal the canonical hash; changed terms cannot reuse an accepted ID.
+    PostgreSQL is optional; SQLite is for single-process local reference use.
+    """
+    import time
+    from pathlib import Path
+    from substrateinterface import SubstrateInterface,Keypair
+    from .compute.control import SQLiteControlPlane
+    from .compute_chain import ComputeSettlementClient,AuthorizationBinding,FinalizedAuthorizationReader
+    from .compute_protocol import canonical_quote_hash,reservation_id
+    def secret(path):
+        import os,stat
+        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW)
+        with os.fdopen(fd) as source:
+            info=os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode & 0o077:
+                raise ValueError('wallet/DSN files must be owned by service user and owner-only regular files')
+            return source.read().strip()
+    substrate=SubstrateInterface(url=config['rpc_url'])
+    genesis=substrate.get_block_hash(0)
+    if fixed_bytes(genesis,32,'genesis')!=fixed_bytes(config['genesis_hash'],32,'configured genesis'):
+        raise ValueError('RPC genesis differs from configured network')
+    from .chain_client import SubstrateRPCClient
+    version=substrate.get_block_runtime_version(substrate.get_chain_finalised_head())['specVersion']
+    if not SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION<=version<=SubstrateRPCClient.MAX_SUPPORTED_SPEC_VERSION:
+        raise ValueError('unsupported runtime spec version')
+    identities={}; wallets={}
+    for identity in config['identities']:
+        fingerprint=identity['certificate_sha256'].lower()
+        if len(fingerprint)!=64 or any(c not in '0123456789abcdef' for c in fingerprint) or fingerprint in identities:
+            raise ValueError('invalid or duplicate certificate fingerprint')
+        principal=Principal(identity['tenant_id'],identity['subject'],frozenset(identity['permissions']))
+        if principal.subject in wallets: raise ValueError('wallet subjects must be unique')
+        wallets[principal.subject]=ComputeSettlementClient(substrate,Keypair.create_from_uri(secret(identity['key_uri_file'])))
+        identities[fingerprint]=principal
+    journal=IdempotencyJournal(config['journal_db'])
+    provisioned=json.loads(Path(config['quotes_file']).read_text())
+    for item in provisioned:
+        job=namespaced_id(item['tenant_id'],'job',item['job_id'])
+        unit=namespaced_id(item['tenant_id'],'unit',item['unit_id'])
+        expected=canonical_quote_hash(genesis,job,unit,item['terms'])
+        if item['quote_id']!=expected or item['terms']['quote_hash']!=expected:
+            raise ValueError('quote differs from immutable network-bound canonical hash')
+        journal.retain_quote(item)
+    indexed={}
+    for item in journal.retained_quotes():
+        job=namespaced_id(item['tenant_id'],'job',item['job_id'])
+        unit=namespaced_id(item['tenant_id'],'unit',item['unit_id'])
+        expected=canonical_quote_hash(genesis,job,unit,item['terms'])
+        if item['quote_id']!=expected or item['terms']['quote_hash']!=expected:
+            raise ValueError('quote differs from immutable network-bound canonical hash')
+        key=(item['tenant_id'],item['quote_id'])
+        if key in indexed: raise ValueError('duplicate quote ID')
+        indexed[key]=json.dumps(item,sort_keys=True)
+    def quote_reader(tenant,quote_id):
+        item=json.loads(indexed[(tenant,quote_id)])
+        return Quote(item['tenant_id'],item['job_id'],item['unit_id'],item['terms'])
+    holder={}
+    def binding_reader(requested):
+        for encoded in indexed.values():
+            item=json.loads(encoded); terms=item['terms']
+            job=namespaced_id(item['tenant_id'],'job',item['job_id']); unit=namespaced_id(item['tenant_id'],'unit',item['unit_id'])
+            if '0x'+reservation_id(job,unit,terms['generation']).hex()!=requested: continue
+            row=holder['control'].db.execute('SELECT spec FROM jobs WHERE job_id=?',(job,)).fetchone()
+            if not row: raise KeyError('job not locally adopted')
+            return AuthorizationBinding(JobSpec.from_dict(json.loads(row[0])),item['unit_id'],unit,terms['generation'],terms['quote_hash'],terms['input_manifest_hash'],item['island_id'],item['island_hash'],item['submit_until'])
+        raise KeyError('unknown reservation')
+    reader=FinalizedAuthorizationReader(substrate,binding_reader=binding_reader,clock=lambda:int(time.time()))
+    if config.get('postgres_dsn_file'):
+        from .compute.postgres import PostgreSQLControlPlane
+        control=PostgreSQLControlPlane(secret(config['postgres_dsn_file']),clock=lambda:int(time.time()),authorization_reader=reader)
+    else:
+        control=SQLiteControlPlane(config['state_db'],clock=lambda:int(time.time()),authorization_reader=reader)
+    holder['control']=control
+    api=ComputeAPI(control=control,authenticate=lambda headers:identities.get(headers.get('tls-peer-sha256')),settlement_for=lambda principal:wallets[principal.subject],quote_reader=quote_reader,journal=journal)
+    api.rpc=substrate
+    return api
+
+
+def main():
+    import argparse
+    from pathlib import Path
+    parser=argparse.ArgumentParser(description='Private compute pilot API with required mutual TLS')
+    parser.add_argument('--config',required=True)
+    parser.add_argument('--reconcile-route',choices=['/v1/jobs','/v1/quotes/accept','/v1/receipts'],help='Reconcile a durable original POST; never broadcasts pending operations')
+    parser.add_argument('--reconcile-cancel-job',help='Public job ID for a pending cancel')
+    parser.add_argument('--request-key',help='Original client_request_id, or stable receipt_id')
+    parser.add_argument('--certificate-sha256',help='Select the pinned certificate principal from operator config')
+    args=parser.parse_args()
+    try:
+        config=json.loads(Path(args.config).read_text()); api=configured_api(config)
+    except Exception:
+        parser.error('configuration or dependency initialization failed; check private config and chain connection')
+    if args.reconcile_route or args.reconcile_cancel_job:
+        try:
+            principal=api.authenticate({'tls-peer-sha256':args.certificate_sha256})
+            if not isinstance(principal,Principal) or not args.request_key:
+                parser.error('reconciliation requires configured certificate fingerprint and original request key')
+            route=args.reconcile_route or '/v1/jobs/'+args.reconcile_cancel_job+'/cancel'
+            body=api.journal.request_for_reconciliation(principal.tenant_id,route,args.request_key)
+            status,result=api.handle('POST',route,{'tls-peer-sha256':args.certificate_sha256},body)
+            print(json.dumps({'status':status,'result':result},sort_keys=True))
+        finally:
+            api.control.close();api.journal.close();api.rpc.close()
+        return
+    server=serve_mtls(api,host=config.get('host','127.0.0.1'),port=config.get('port',8443),cert_file=config['tls_cert_file'],key_file=config['tls_key_file'],ca_file=config['tls_ca_file'])
+    try: server.serve_forever()
+    except KeyboardInterrupt: pass
+    finally:
+        server.server_close(); api.control.close(); api.journal.close(); api.rpc.close()
+
+
+if __name__=='__main__': main()

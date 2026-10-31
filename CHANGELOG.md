@@ -6,6 +6,55 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Compute governance and optional fixed supply
+
+- Append identified-member ComputeGovernance at index 18 with immutable
+  electorate/policy snapshots, multiparty role separation, related-party recusal,
+  per-track live proposal bounds, timelocks, expiry and atomic execution.
+- Add admission-only emergency overlays and delayed recovery; normal settlement
+  exits and previously locked order terms remain available. Exact-hash bounded
+  runtime upgrades use a separate checked execution path.
+- Add one-time, typed fixed-supply adoption only for fresh governed genesis after
+  a complete raw account/reference/issuance audit. Legacy adoption is blocked
+  pending a separate migration. Adoption issues nothing; known mint, raw-storage
+  and privileged bypass routes are filtered, and burns never reopen minting.
+- Keep governance membership/policies and supply adoption disabled by default.
+  Candidate 1B CMP/pool allocations remain unapproved; the entire source bundle
+  remains unreleased runtime51/FL12. See ADR0065 and
+  `docs/COMPUTE_SUPPLY_GOVERNANCE.md` for upgrade-authority and migration limits.
+
+### Remote compute execution
+
+- Add certificate-pinned HTTPS worker pull, durable assignment/result journals,
+  scoped expiring artifact transfers, and a local development PKI generator.
+- Add trusted pinned-image workload registration, CPU batch execution and
+  byte-level language-model training, checkpoint resume and inference. Model
+  execution does not automatically authorize payment or verification PASS.
+- Add explicit NVIDIA GPU UUID allocation, architecture/capability checks and
+  durable device exclusion shared by managed worker processes. Real GPU and
+  cross-host acceptance remain separate validation work.
+- Add immutable provider receipt signing intents and cross-process signature
+  replay protection after authoritative output acceptance.
+- Add a non-root workload image and actual HTTPS/OCI integration harness;
+  see `docs/COMPUTE_REMOTE.md` for limits and configuration.
+
+### Native compute market (development)
+
+- Append native funded compute settlement and budgeting pallets, independent
+  collateral/escrow/dispute balances, signed immutable receipts, bounded disputes,
+  cancellation draining, direct exits and commercially reviewed incentive caps.
+- Add PostgreSQL control/inventory, gang leases, authenticated Job API, immutable
+  artifacts, pinned OCI execution and independent crash-recovery lease reaper.
+- Coordinate runtime51/FL envelope12; production compute and incentive spending
+  remain disabled. See `docs/COMPUTE_DESIGN_COVERAGE.md` for acceptance evidence.
+
+### Local compute development
+
+- Add explicit local trainer registration, from-scratch byte-LM text pretraining
+  with evaluation/checkpoint recovery, and offline resource/topology-aware gang
+  placement planning. These are local foundations, not generic on-chain jobs or
+  production-calibrated model support; see `docs/GENERAL_COMPUTE.md`.
+
 ### Operations
 
 - Calibration gzip artifacts are decompressed in bounded chunks instead of

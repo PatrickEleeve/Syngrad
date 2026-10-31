@@ -20,6 +20,7 @@ flchain-aggregator = "flchain_fl.aggregator:main"
 flchain-ops-health = "flchain_fl.storage_health:main"
 
 [project.optional-dependencies]
+compute = ["psycopg[binary]>=3.2,<4"]
 torch = ["torch==2.10.0"]
 flower = ["flwr>=1.27,<1.28"]
 substrate = ["substrate-interface>=1.0"]

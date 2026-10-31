@@ -1,10 +1,69 @@
 # FLChain Interface & Compatibility Inventory
 
+## Compute source release: runtime 51 / FL envelope 12
+
+ComputeSettlement, ComputeEconomics and ComputeGovernance append indices 16, 17
+and 18; old pallet and call indices remain intact. Native compute receipt/quote/provider v1
+use separate domain-prefixed fixed SCALE encodings; runtime block heights are
+u64. `protocol/compute-v1-vectors.json` is shared Rust/Python evidence.
+No old payload, threshold-unmask or audit-reveal subprotocol number changes.
+Python clients accept spec51 only; update all daemons together. New compute
+admission is enabled only by the explicit development genesis, not production.
+Production economics policy is zero and issuance is unchanged. No network reset
+or production migration is performed. See ADR0063 and COMPUTE_DESIGN_COVERAGE.
+
+The same unreleased bundle now includes explicit identified-member governance
+and an opt-in, fresh-genesis-only fixed-supply guard (ADR 0065). It retains
+spec51/FL12; this is not a second released interface increment. Governance
+calls 0–5 are propose, approve, execute, cancel, expire and execute_with_preimage.
+The new `FLCHAIN_COMPUTE_GOVERNANCE_V1` domain binds typed actions, evidence,
+recusals and frozen electorate/policy; existing receipt/quote and FL domains do
+not change. Genesis `council_members`, `safety_members` and `track_policies` default
+empty, so no candidate threshold, production electorate or issuance is adopted.
+
+New ComputeGovernance storage holds the fail-closed authority latch, adopted
+track policies, immutable proposal snapshots, total/per-track active counters,
+emergency window/incident ceilings and upgrade/supply approval records. Live
+capacity is bounded per track; terminal records are retained for audit. Typed
+execution preserves existing contract terms and funded budget limits. Exact
+upgrade preimages must match the approved BLAKE2-256 hash and pass checked
+System::set_code; no arbitrary RuntimeCall dispatch is exposed. Once governance
+activates, every Sudo call and raw System code path is filtered. Emergency
+admission is an overlay: resume cannot clear baseline or legacy pauses, and
+settlement exits remain available.
+
+`ComputeSupply` is a protected raw-storage namespace, not pallet index 19.
+`FreshGovernedGenesisV1` records a complete fresh-genesis account/issuance audit;
+`FixedSupplyAdoptionV1` records one exact delayed supply-adoption action. Empty
+governance genesis and legacy upgrades receive no provenance. Existing-network
+adoption is therefore blocked pending a separate reviewed migration; no baseline
+reset/import or production migration is implemented. Adoption mints nothing and
+freezes known mint/forced-issuance entrances; burns never restore mint capacity.
+Raw namespace forgery/deletion is rejected even before adoption. See
+`COMPUTE_SUPPLY_GOVERNANCE.md` for the runtime-composition/upgrade authority limit.
+
+No checked-in production genesis adopts governance or supply. Treat all new
+storage as part of this unreleased source bundle: a live network needs an
+explicit migration or controlled testnet reset and accepted-rights review, not
+an assumption that default genesis initialization reconstructs legacy state.
+
+The historical spec50 baseline below describes the prior interface.
+
+The same unreleased source bundle adds remote worker JSON v1 and the separate
+`FLCHAIN_COMPUTE_ARTIFACT_GRANT_V1` HMAC domain. Native receipt/quote encodings,
+existing JobSpec v1 canonical bytes, runtime storage and call indices are
+unchanged by this addition. A new workload manifest is committed through the
+existing input-hash field before funding. Remote execution reports are unsigned
+evidence; they do not replace verifier decisions or authorize another payment.
+See ADR 0064 and `COMPUTE_REMOTE.md` for deployment boundaries.
+
+
 Baseline snapshot for the production-testnet program (M0). **Every PR that
 changes an interface listed here must update this file in the same commit.**
 
-The current interface boundary is runtime `spec_version` 50 and
-`FL_PROTOCOL_VERSION` 11 (ADR 0061). Python clients support exactly spec 50.
+At that historical baseline, the interface boundary was runtime `spec_version`
+50 and `FL_PROTOCOL_VERSION` 11 (ADR 0061). Its Python clients supported exactly
+spec 50; the current source-release boundary is listed above.
 Production proposals/finalization require nonzero DA commitments; production
 verifiers abstain without verified DA. Vector preparation now requires a
 registered worker's sr25519 signature in binary gRPC metadata, binding genesis
@@ -2081,3 +2140,16 @@ Spec 15 (M6) additions — 7B LoRA data plane + dual-layer DA:
   validation). rustc 1.93.0 ICEs on the runtime WASM build
   (check_mod_deathness); pallet tests run with `SKIP_WASM_BUILD=1`.
 - Python stubs: protobuf gencode 6.31.1; runtime protobuf must be ≥ gencode.
+
+## Local general-compute foundation (ADR 0062)
+
+Adds Python-only local trainer registration, `byte-lm` construction, standalone
+pretraining CLI and offline placement planning. No wire, proof, receipt, SCALE,
+runtime spec or FL protocol change; no migration. New models do not acquire
+production audit eligibility. Existing model builders remain compatible.
+
+The source inventory now includes `model_registry.py` and `pretraining.py`.
+As with other runtime source changes, fingerprints change for existing model
+families too: regenerate declarations and calibrations before upgrading a
+production fleet. This does not add a new runtime-profile schema or model
+identity validation rule.

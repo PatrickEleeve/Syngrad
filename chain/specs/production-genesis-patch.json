@@ -1,4 +1,6 @@
 {
+  "computeSettlement": {"enabled": false},
+  "computeGovernance": {"councilMembers": [], "safetyMembers": [], "trackPolicies": []},
   "flPow": {
     "dpBudgetLimitMilli": 100000,
     "requireTranscript": true,
