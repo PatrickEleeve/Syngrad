@@ -205,9 +205,9 @@ jobs:
           python -c "from importlib.metadata import version; v=version('flwr'); assert v.startswith('1.27.'), v"
           python -m pytest contract_tests/test_strategy_flower.py -v
 
-  # The general Python job intentionally stays torch-free. Keep the fleet
-  # calibration harness from being silently import-skipped by exercising its
-  # real CPU re-execution path in a small, explicit job.
+  # The general Python job exercises CPU gang training. This separate job
+  # explicitly installs Opacus and exercises training/privacy calibration and
+  # the fleet audit campaign's real CPU re-execution path.
   calibration:
     name: Training + privacy calibration (CPU torch)
     runs-on: [self-hosted, patrick-wsl]

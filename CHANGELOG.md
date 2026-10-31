@@ -8,6 +8,12 @@ Version tags use the `vX.Y.Z` format.
 
 ### Compute PR review corrections
 
+- Retry signer-journal initialization contention within one bounded budget,
+  closing failed connections and preserving atomic provider identity binding and
+  the existing sign-once receipt semantics. Retain spec51/FL12; see ADR0069.
+- Isolate wrong-installation tests from the checkout working directory; make the
+  shared-library fixture use complete private baseline/selected installations and
+  preserve bounded subprocess diagnostics without weakening runtime guards.
 - Declare NumPy for Torch checkpoint serialization, validate the actual byte bridge
   before native launch, and install CI dependencies into isolated job environments.
 - Protect global tenant/route/request-id identity together with logical admission;

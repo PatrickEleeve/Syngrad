@@ -68,6 +68,24 @@ logical islands share one measured host; the inventory admits disjoint shares
 of that host. These artifacts are reproducible local acceptance evidence,
 not evidence of two independent hosts or operators.
 
+## Shared signer journal startup
+
+Every process using one provider key must retain and share the same receipt
+journal; creating separate journals does not provide cross-process sign-once
+protection. Concurrent first startup now retries only SQLite BUSY/LOCKED
+initialization contention within the configured `ReceiptSignerJournal` timeout
+(default 30 seconds). One monotonic budget covers WAL confirmation, synchronous
+mode, schema initialization and identity binding; it is not renewed per retry.
+Failed connections roll back and close before backoff/reopen. Initialization
+requires confirmed WAL mode and binds schema/identity atomically.
+
+A provider-key/algorithm mismatch, corrupt state or non-lock infrastructure error
+fails instead of rebinding or looping. Restore the correct journal/dependencies;
+do not delete an identity or signed intent to make startup succeed. After startup
+the original signing transactions, authoritative acceptance callback, immutable
+payload conflict guard and signature replay behavior still apply. A larger parent
+test queue timeout cannot fix a constructor database-lock exception. See ADR0069.
+
 ## Durable stages and recovery
 
 `WorkerLoop` obtains a unique coordinator-instance lease and epoch. A restarted
@@ -229,6 +247,15 @@ mapped libpython before Torch import, so failure preserves evidence that a
 success-only report could not provide. A local shared-Python causal fixture does
 not establish a remote CI root cause or CI success. Inspect the actual failed
 process diagnostics before attributing a failure to a runtime-library mismatch.
+For runtime regression diagnosis, a wrong-installation test must prove the fake
+package is actually selected from an isolated working directory. The
+shared-library fixture uses complete private baseline and selected installations,
+checks exact prefix/library ownership and saves bounded failed-stage logs plus
+layout/library hashes. It does not rely on an original toolcache directory being
+present after relocation. Keep these local fixture results separate from actual
+rank evidence, historical CI diagnosis and remote calibration completion. See
+ADR0069; do not relax production origin checks to accommodate a fixture layout.
+
 Static rendezvous binds authenticated nodes to
 fixed ranks so arrival order cannot change the checkpoint collector or ownership
 of rank-local RNG/sampler state. This is not GPU or cross-host qualification.

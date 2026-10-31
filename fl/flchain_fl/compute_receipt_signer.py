@@ -11,9 +11,11 @@ from __future__ import annotations
 
 from dataclasses import fields
 import hashlib
+import math
 from pathlib import Path
 import sqlite3
 import threading
+import time
 from typing import Callable
 
 from .compute_protocol import ComputeReceipt, RECEIPT_DOMAIN, fixed_bytes
@@ -85,34 +87,77 @@ class ReceiptSignerJournal:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.path = path.resolve()
         self._lock = threading.RLock()
-        self._db = sqlite3.connect(
-            self.path, timeout=timeout, isolation_level=None, check_same_thread=False
-        )
-        self.path.chmod(0o600)
-        self._db.execute("PRAGMA journal_mode=WAL")
-        self._db.execute("PRAGMA synchronous=FULL")
-        self._db.execute(
-            "CREATE TABLE IF NOT EXISTS identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1), public_key BLOB NOT NULL, algorithm TEXT NOT NULL)"
-        )
-        self._db.execute(
-            "CREATE TABLE IF NOT EXISTS intents (genesis BLOB NOT NULL, job BLOB NOT NULL, unit BLOB NOT NULL, reservation BLOB NOT NULL, generation INTEGER NOT NULL, payload BLOB NOT NULL, payload_sha256 TEXT NOT NULL, signature BLOB, PRIMARY KEY(genesis,job,unit,reservation,generation))"
-        )
-        self._db.execute("BEGIN IMMEDIATE")
-        try:
-            identity = self._db.execute(
-                "SELECT public_key,algorithm FROM identity WHERE singleton=1"
-            ).fetchone()
-            if identity is None:
-                self._db.execute(
-                    "INSERT INTO identity VALUES (1,?,?)", (self.public_key, "sr25519")
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or not 0 <= timeout <= (2**31 - 1) / 1000
+        ):
+            raise ValueError("finite nonnegative SQLite timeout required")
+        deadline = time.monotonic() + timeout
+        delay = 0.005
+        while True:
+            connection = None
+            try:
+                # WAL mode initialization can return BUSY immediately even with
+                # SQLite's busy handler. Bound the entire initialization, not
+                # each individual statement, with one explicit retry budget.
+                connection = sqlite3.connect(
+                    self.path, timeout=0, isolation_level=None, check_same_thread=False
                 )
-            elif identity != (self.public_key, "sr25519"):
-                raise ValueError("journal is locked to another provider key")
-            self._db.execute("COMMIT")
-        except BaseException:
-            self._db.execute("ROLLBACK")
-            self._db.close()
-            raise
+                self.path.chmod(0o600)
+                mode = connection.execute("PRAGMA journal_mode=WAL").fetchone()
+                if mode is None or mode[0].lower() != "wal":
+                    raise RuntimeError("receipt journal requires SQLite WAL mode")
+                connection.execute("PRAGMA synchronous=FULL")
+                connection.execute("BEGIN IMMEDIATE")
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1), public_key BLOB NOT NULL, algorithm TEXT NOT NULL)"
+                )
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS intents (genesis BLOB NOT NULL, job BLOB NOT NULL, unit BLOB NOT NULL, reservation BLOB NOT NULL, generation INTEGER NOT NULL, payload BLOB NOT NULL, payload_sha256 TEXT NOT NULL, signature BLOB, PRIMARY KEY(genesis,job,unit,reservation,generation))"
+                )
+                identity = connection.execute(
+                    "SELECT public_key,algorithm FROM identity WHERE singleton=1"
+                ).fetchone()
+                if identity is None:
+                    connection.execute(
+                        "INSERT INTO identity VALUES (1,?,?)",
+                        (self.public_key, "sr25519"),
+                    )
+                elif identity != (self.public_key, "sr25519"):
+                    raise ValueError("journal is locked to another provider key")
+                connection.execute("COMMIT")
+                # Preserve the caller's original timeout for signing transactions.
+                connection.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
+                self._db = connection
+                break
+            except BaseException as error:
+                if connection is not None:
+                    try:
+                        if connection.in_transaction:
+                            connection.rollback()
+                    finally:
+                        connection.close()
+                remaining = deadline - time.monotonic()
+                if not self._initialization_contention(error) or remaining <= 0:
+                    raise
+                time.sleep(min(delay, remaining))
+                delay = min(delay * 2, 0.1)
+
+    @staticmethod
+    def _initialization_contention(error):
+        if not isinstance(error, sqlite3.OperationalError):
+            return False
+        code = getattr(error, "sqlite_errorcode", None)
+        if code is not None:
+            return code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+        # Older Python SQLite bindings do not expose SQLite result codes.
+        return str(error).lower() in (
+            "database is locked",
+            "database table is locked",
+            "database schema is locked",
+        )
 
     @staticmethod
     def _slot(receipt):

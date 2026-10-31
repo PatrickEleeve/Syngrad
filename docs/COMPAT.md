@@ -166,6 +166,25 @@ preflight exercises the real Torch-to-NumPy byte bridge required by checkpoint
 serialization. CI installs into fresh per-job virtual environments. This preserves
 the restricted import boundary and makes no assertion that a particular remote CI failure has been diagnosed or passed.
 
+### PR #133 signer startup and runtime fixtures (ADR 0069)
+
+Receipt signer initialization now applies one bounded monotonic contention budget
+to WAL confirmation, schema creation and provider identity binding. Only SQLite
+BUSY/LOCKED conditions retry with rollback, connection close and reopen; identity
+conflicts and other errors remain failures. The existing receipt domain,
+transactional sign-once intent, payload conflict rejection and signature replay
+semantics do not change. These are local corrections within spec51/FL12 with no
+Rust storage, dispatch or wire-format change. See ADR0069 for fixture isolation
+and evidence limits; local validation does not complete a remote CI job.
+
+Native runtime regression fixtures now isolate their working directory and prove
+which installation was selected before testing rejection. The shared-library
+fixture provides complete baseline/selected private prefixes and preserves
+bounded failure diagnostics, rather than assuming a relocated interpreter's
+compiled toolcache prefix exists. Production origin checks and dependency/NumPy
+bridge checks remain intact. A fixture correction does not establish a historical
+CI failure's cause or convert a cancelled calibration job into completed evidence.
+
 The same unreleased source bundle adds remote worker JSON v1 and the separate
 `FLCHAIN_COMPUTE_ARTIFACT_GRANT_V1` HMAC domain. Native receipt/quote encodings,
 existing JobSpec v1 canonical bytes, runtime storage and call indices are

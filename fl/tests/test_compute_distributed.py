@@ -468,7 +468,7 @@ def test_native_rank_explicit_operator_dependencies_and_code_origins(
 
 
 def test_native_rank_rejects_other_workload_installation(
-    isolated_native_python, tmp_path
+    isolated_native_python, tmp_path, monkeypatch
 ):
     from flchain_fl.compute_distributed import (
         NativeRankDependencyError,
@@ -483,6 +483,24 @@ def test_native_rank_rejects_other_workload_installation(
         (package / f"{module}.py").write_text("# Other installed code.\n")
     child = native_rank_environment()
     child["PYTHONPATH"] = str(dependencies)
+    isolated_cwd = tmp_path / "isolated-cwd"
+    isolated_cwd.mkdir()
+    monkeypatch.chdir(isolated_cwd)
+    selected = subprocess.run(
+        [
+            python,
+            "-c",
+            "import flchain_fl.compute_distributed as module; print(module.__file__)",
+        ],
+        env=child,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert (
+        Path(selected.stdout.strip()).resolve()
+        == (package / "compute_distributed.py").resolve()
+    )
     with pytest.raises(
         NativeRankDependencyError, match="workload code origin mismatch"
     ):
@@ -650,12 +668,14 @@ def test_native_loader_allowlist_rejects_ambient_paths(tmp_path, monkeypatch):
 def test_native_shared_library_prefix_is_preserved(tmp_path):
     """Real shared CPython + real CPU Torch; not a simulated import package.
 
-    A private libpython copy gets an equal-length compiled prefix replacement.
-    The launcher defaults to the original library; LD_LIBRARY_PATH selects the
-    toolchain copy. This recreates two same-ABI runtimes choosing different
-    prefixes for the *same executable*, without changing any system install.
+    Two private libpython copies get equal-length compiled prefix replacements.
+    The launcher defaults to a complete baseline without Torch; LD_LIBRARY_PATH
+    selects the complete toolchain copy with real Torch. Both runtimes can boot,
+    independently of the archive's original installation path. No system install
+    is changed, and the same executable must select the correct prefix/library.
     """
     import secrets
+    import shlex
     import shutil
     import sysconfig
     import torch
@@ -668,32 +688,126 @@ def test_native_shared_library_prefix_is_preserved(tmp_path):
         Path(str(sysconfig.get_config_var("LIBDIR"))) / str(name),
     ]
     library = next((path for path in candidates if path.is_file()), None)
-    compiled = str(sysconfig.get_config_var("prefix"))
+    configure = shlex.split(str(sysconfig.get_config_var("CONFIG_ARGS") or ""))
+    configured_prefix = next(
+        (arg.split("=", 1)[1] for arg in configure if arg.startswith("--prefix=")), None
+    )
+    compiled = configured_prefix or str(sysconfig.get_config_var("prefix"))
     if library is None or not 8 <= len(compiled) <= 128:
         pytest.skip("installed shared CPython library/prefix unavailable")
     raw = library.read_bytes()
+    diagnostics = Path(
+        os.environ.get("FLCHAIN_GANG_DIAGNOSTICS_DIR", "test-results/compute-gang")
+    )
+    diagnostics.mkdir(parents=True, exist_ok=True)
+    stages = (
+        diagnostics
+        / f"shared-python-{sys.version_info.major}.{sys.version_info.minor}-{tmp_path.name}"
+    )
+    stages.mkdir(parents=True, exist_ok=True)
+    (stages / "layout.json").write_text(
+        json.dumps(
+            {
+                "executable": sys.executable,
+                "base_prefix": sys.base_prefix,
+                "sysconfig_prefix": sysconfig.get_config_var("prefix"),
+                "compiled_prefix": compiled,
+                "library": str(library),
+                "library_sha256": hashlib.sha256(raw).hexdigest(),
+            },
+            indent=2,
+        )
+    )
+
+    def invoke(stage, command, *, environment=None, timeout=45):
+        try:
+            result = subprocess.run(
+                command,
+                env=environment,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            stdout = exc.stdout or b""
+            stderr = exc.stderr or b""
+            (stages / f"{stage}.stdout").write_text(
+                (
+                    stdout.decode(errors="replace")
+                    if isinstance(stdout, bytes)
+                    else stdout
+                )[-65536:]
+            )
+            (stages / f"{stage}.stderr").write_text(
+                (
+                    stderr.decode(errors="replace")
+                    if isinstance(stderr, bytes)
+                    else stderr
+                )[-65536:]
+            )
+            pytest.fail(f"{stage} timed out; diagnostics={stages}")
+        (stages / f"{stage}.stdout").write_text(result.stdout[-65536:])
+        (stages / f"{stage}.stderr").write_text(result.stderr[-65536:])
+        assert result.returncode == 0, (
+            f"{stage} exit={result.returncode}; diagnostics={stages}; stdout={result.stdout[-8192:]}; stderr={result.stderr[-8192:]}"
+        )
+        return result
+
     if compiled.encode() + b"\0" not in raw:
         pytest.skip("CPython library does not expose fixture compiled-prefix landmark")
-    # Atomic creation prevents overwriting any unrelated /tmp path.
-    while True:
-        prefix = Path("/tmp") / secrets.token_hex(len(compiled))[0 : len(compiled) - 5]
-        try:
-            prefix.mkdir(mode=0o700)
-            break
-        except FileExistsError:
-            continue
+
+    # Both defaults must be complete private installations. A relocated CI
+    # archive's original compiled /opt/hostedtoolcache prefix may not exist;
+    # that missing stdlib is not the loader behavior this test intends to prove.
+    def private_prefix():
+        while True:
+            value = (
+                Path("/tmp") / secrets.token_hex(len(compiled))[0 : len(compiled) - 5]
+            )
+            try:
+                value.mkdir(mode=0o700)
+                return value
+            except FileExistsError:
+                continue
+
+    prefix, baseline = private_prefix(), private_prefix()
     try:
-        libs = prefix / "lib"
-        stdlib = libs / f"python{sys.version_info.major}.{sys.version_info.minor}"
-        stdlib.mkdir(parents=True)
-        (libs / name).write_bytes(
-            raw.replace(compiled.encode() + b"\0", str(prefix).encode() + b"\0")
-        )
-        for entry in Path(sysconfig.get_path("stdlib")).iterdir():
-            if entry.name != "site-packages":
-                (stdlib / entry.name).symlink_to(
-                    entry, target_is_directory=entry.is_dir()
+        for installation in (prefix, baseline):
+            directory = installation / "lib"
+            standard = (
+                directory / f"python{sys.version_info.major}.{sys.version_info.minor}"
+            )
+            standard.mkdir(parents=True)
+            (directory / name).write_bytes(
+                raw.replace(
+                    compiled.encode() + b"\0", str(installation).encode() + b"\0"
                 )
+            )
+            for entry in Path(sysconfig.get_path("stdlib")).iterdir():
+                if entry.name != "site-packages":
+                    (standard / entry.name).symlink_to(
+                        entry, target_is_directory=entry.is_dir()
+                    )
+        libs, baseline_libs = prefix / "lib", baseline / "lib"
+        stdlib = libs / f"python{sys.version_info.major}.{sys.version_info.minor}"
+        (stages / "fixture.json").write_text(
+            json.dumps(
+                {
+                    "selected_fixture_prefix": str(prefix),
+                    "selected_library": str(libs / name),
+                    "selected_library_sha256": hashlib.sha256(
+                        (libs / name).read_bytes()
+                    ).hexdigest(),
+                    "baseline_fixture_prefix": str(baseline),
+                    "baseline_library": str(baseline_libs / name),
+                    "baseline_library_sha256": hashlib.sha256(
+                        (baseline_libs / name).read_bytes()
+                    ).hexdigest(),
+                },
+                indent=2,
+            )
+        )
         site = stdlib / "site-packages"
         site.mkdir()
         for entry in Path(torch.__file__).resolve().parent.parent.iterdir():
@@ -707,18 +821,17 @@ def test_native_shared_library_prefix_is_preserved(tmp_path):
         )
         executable = tmp_path / "bin/python"
         executable.parent.mkdir()
-        subprocess.run(
+        invoke(
+            "compile",
             [
                 "cc",
                 str(source),
-                "-L" + str(library.parent),
+                "-L" + str(baseline_libs),
                 "-l:" + name,
-                "-Wl,-rpath," + str(library.parent),
+                "-Wl,-rpath," + str(baseline_libs),
                 "-o",
                 str(executable),
             ],
-            check=True,
-            capture_output=True,
         )
         script = r"""
 import json, os, subprocess, sys
@@ -729,7 +842,11 @@ environment = native_rank_environment()
 old_environment = dict(environment)
 old_environment.pop('LD_LIBRARY_PATH', None)
 probe = "import json;from flchain_fl.compute_distributed import native_interpreter_diagnostics;print(json.dumps(native_interpreter_diagnostics()))"
-old = subprocess.run([sys.executable, '-c', probe], env=old_environment, capture_output=True, text=True, check=True)
+old = subprocess.run([sys.executable, '-c', probe], env=old_environment, capture_output=True, text=True, check=False)
+print('old-child stdout=' + old.stdout[-65536:], file=sys.stderr)
+print('old-child stderr=' + old.stderr[-65536:], file=sys.stderr)
+if old.returncode:
+    raise RuntimeError('old-child failed: exit=' + str(old.returncode))
 fixed = preflight_native_rank(environment)
 print(json.dumps({'parent': parent, 'old_child': json.loads(old.stdout), 'fixed_child': fixed, 'selected_library_dirs': environment.get('LD_LIBRARY_PATH'), 'torch_version': torch.__version__}))
 """
@@ -742,13 +859,8 @@ print(json.dumps({'parent': parent, 'old_child': json.loads(old.stdout), 'fixed_
             "OPENBLAS_NUM_THREADS": "1",
             "MKL_NUM_THREADS": "1",
         }
-        completed = subprocess.run(
-            [str(executable), "-c", script],
-            env=environment,
-            capture_output=True,
-            text=True,
-            timeout=45,
-            check=True,
+        completed = invoke(
+            "launcher", [str(executable), "-c", script], environment=environment
         )
         report = json.loads(completed.stdout)
         report["fixture"] = {
@@ -756,10 +868,13 @@ print(json.dumps({'parent': parent, 'old_child': json.loads(old.stdout), 'fixed_
             "original_library_sha256": hashlib.sha256(raw).hexdigest(),
             "compiled_prefix": compiled,
             "selected_fixture_prefix": str(prefix),
+            "baseline_fixture_prefix": str(baseline),
             "library_copy_only": True,
         }
         assert report["parent"]["prefix"] == str(prefix)
-        assert report["old_child"]["prefix"] != str(prefix)
+        assert report["old_child"]["prefix"] == str(baseline)
+        assert report["old_child"]["torch_spec_origin"] is None
+        assert report["old_child"]["loaded_libpython"] == [str(baseline_libs / name)]
         assert report["fixed_child"]["prefix"] == str(prefix)
         assert report["fixed_child"]["torch_version"] == str(torch.__version__)
         assert report["selected_library_dirs"] == str(libs)
@@ -775,6 +890,7 @@ print(json.dumps({'parent': parent, 'old_child': json.loads(old.stdout), 'fixed_
         )
     finally:
         shutil.rmtree(prefix)
+        shutil.rmtree(baseline)
 
 
 def test_native_rank_requires_numpy_for_checkpoint_bytes(isolated_native_python):

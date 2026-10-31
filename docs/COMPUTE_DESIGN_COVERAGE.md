@@ -20,6 +20,53 @@ A test file being listed is not a claim that its tests passed. Final command
 results belong in the implementation handoff. No section below is certified as
 production complete.
 
+## PR 133 concurrent signer initialization and runtime fixture follow-up
+
+The review of `e608d3b` closes the preceding global-idempotency, interrupted
+cleanup and Torch-subprocess findings. It reports both actual two-agent HTTPS
+training tests passing in both Python and Privacy CI jobs. Those closed paths
+are not reopened here. Overall CI was not green: a signer-journal first-open
+race, two runtime-test failures, one toolchain download failure and an unfinished
+calibration job remain distinct items.
+
+The new signer finding is availability during initial WAL setup: eight concurrent
+first openers can encounter immediate `database is locked` despite the connection
+timeout. The observed successful openers still invoked the signer only once;
+there is no evidence of duplicate signing from this initialization defect.
+Initialization now uses one monotonic timeout budget for WAL confirmation,
+full-sync setup and transactional table/identity creation. Only SQLite BUSY or
+LOCKED results retry; each failed attempt rolls back and closes its connection.
+Provider-key conflicts fail without rebinding, and successful initialization
+restores the original signing-transaction timeout. Canonical receipt/signing
+transactions and domains are unchanged. The auditor independently ran **28
+signer tests**, including three rounds of eight real spawn processes synchronized
+before first construction, concurrent different-key rejection, stage-specific
+contention, bounded exhaustion and failed-connection closure. All same-key
+processes succeed with one signer invocation and identical persisted bytes.
+
+The wrong-installation fixture now enters an isolated working directory and
+first proves the fake module was selected before demanding rejection by the
+unchanged production source guard. The shared-library fixture records bounded
+stdout/stderr and layout evidence before failures. An official Python 3.11.18
+toolchain extracted into a local directory reproduced a bootstrap failure when
+the old fixture relied on an absent original compiled-prefix standard library.
+The revised fixture supplies two complete private installations: the baseline
+child must successfully start without Torch, and the selected child must use its
+verified library/prefix and pass real Torch/NumPy preflight. No system library is
+modified, and child failure is not accepted as success.
+
+The auditor independently ran both final runtime fixtures with the official
+shared Python 3.11.18 toolchain from both repository root and `fl/`: **2 passed
+in each working directory**, without skips. Production runtime/source checks
+were not modified. This local layout reproduction does not establish the exact
+stderr of the historical CI failure, which lacked retained diagnostics. Final
+whole-suite and remaining CI results are recorded separately in the
+[signer/bootstrap validation record](evidence/compute-pr133-signer-bootstrap-validation.md);
+these focused checks do not mark the cancelled calibration or toolchain-download
+job complete. The only production module changed in this follow-up is receipt
+journal initialization; runtime/chain interfaces and prior closed paths remain
+unchanged.
+
 ## PR 133 global request identity and interrupted cleanup follow-up
 
 The subsequent review of `b8b2d79` closes the direct reverse-generation and
