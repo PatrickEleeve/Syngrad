@@ -15,6 +15,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import hashlib
+import fcntl
+import os
+from contextlib import contextmanager
 import csv
 import io
 import ipaddress
@@ -435,7 +438,40 @@ class DockerOCIBackend:
         self.journal.execute(
             "CREATE TABLE IF NOT EXISTS gpu_allocations(uuid TEXT PRIMARY KEY,name TEXT NOT NULL,deadline REAL NOT NULL)"
         )
+        self.journal.execute(
+            "CREATE TABLE IF NOT EXISTS cancellations(name TEXT PRIMARY KEY)"
+        )
+        self.journal.execute(
+            "CREATE TABLE IF NOT EXISTS cancellation_stops(name TEXT PRIMARY KEY)"
+        )
         self.journal.commit()
+        (self.workspace_root / ".execution-locks").mkdir(exist_ok=True, mode=0o700)
+
+    @contextmanager
+    def _launch_lock(self, name, *, blocking=True):
+        path = self.workspace_root / ".execution-locks" / name
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        locked = False
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+                locked = True
+            except BlockingIOError:
+                pass
+            yield locked
+        finally:
+            if locked:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+    def _cancelled(self, name):
+        with sqlite3.connect(self.workspace_root / ".execution-journal.sqlite") as db:
+            return (
+                db.execute(
+                    "SELECT 1 FROM cancellations WHERE name=?", (name,)
+                ).fetchone()
+                is not None
+            )
 
     @staticmethod
     def container_name(lease: ExecutionLease) -> str:
@@ -882,15 +918,16 @@ class DockerOCIBackend:
             deadline = float(labels["flchain.deadline"])
             if not math.isfinite(deadline):
                 raise ValueError("invalid managed execution deadline")
-            if self.clock() >= deadline:
-                self.runner(prefix + ["rm", "--force", identifier], **options)
-                name = json.loads(details.stdout)[0].get("Name", "").lstrip("/")
-                with self.journal:
-                    self.journal.execute(
-                        "UPDATE executions SET state='expired' WHERE name=?", (name,)
-                    )
-                self._release_gpus(name)
-                removed.append(identifier)
+            name = json.loads(details.stdout)[0].get("Name", "").lstrip("/")
+            if self.clock() >= deadline or self._cancelled(name):
+                stopped = self._cancel_name(name)
+                if stopped.status == "CANCELLED":
+                    with self.journal:
+                        self.journal.execute(
+                            "UPDATE executions SET state='expired' WHERE name=?",
+                            (name,),
+                        )
+                    removed.append(identifier)
         # Recover a crash between durable allocation and Docker launch. Expiry
         # alone is insufficient: the local daemon must confirm no live process.
         records = list(
@@ -900,37 +937,66 @@ class DockerOCIBackend:
             )
         )
         for (name,) in records:
-            if self._confirm_stopped(name):
-                self._release_gpus(name)
+            self._cancel_name(name)
+        for (name,) in list(
+            self.journal.execute(
+                "SELECT name FROM cancellations WHERE name NOT IN (SELECT name FROM cancellation_stops)"
+            )
+        ):
+            self._cancel_name(name)
         return tuple(removed)
 
-    def cancel(self, lease: ExecutionLease) -> ExecutionResult:
+    def _cancel_name(self, name):
+        # Commit before touching Docker: absence is not evidence that a delayed
+        # launch cannot still create the container.
+        with sqlite3.connect(self.workspace_root / ".execution-journal.sqlite") as db:
+            db.execute("INSERT OR IGNORE INTO cancellations VALUES(?)", (name,))
         try:
             self.runner(
-                [
-                    "docker",
-                    "--host=unix:///var/run/docker.sock",
-                    "rm",
-                    "--force",
-                    self.container_name(lease),
-                ],
+                ["docker", "--host=unix:///var/run/docker.sock", "rm", "--force", name],
                 timeout=10,
                 check=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 env={"PATH": "/usr/local/bin:/usr/bin:/bin"},
             )
+            removed = True
         except (OSError, subprocess.SubprocessError):
+            removed = False
+        with self._launch_lock(name, blocking=False) as quiescent:
+            if not quiescent or (not removed and not self._confirm_stopped(name)):
+                return ExecutionResult(
+                    "INCONCLUSIVE",
+                    None,
+                    "cancellation durable; launch/termination unconfirmed",
+                )
+            self._release_gpus(name)
+            with sqlite3.connect(
+                self.workspace_root / ".execution-journal.sqlite"
+            ) as db:
+                db.execute(
+                    "INSERT OR IGNORE INTO cancellation_stops VALUES(?)", (name,)
+                )
             return ExecutionResult(
-                "INCONCLUSIVE", None, "container termination unconfirmed"
+                "CANCELLED",
+                None,
+                "launch fenced and container stopped; obligations remain",
             )
-        self._release_gpus(self.container_name(lease))
-        return ExecutionResult(
-            "CANCELLED", None, "container removed; existing obligations remain"
-        )
+
+    def cancel(self, lease: ExecutionLease) -> ExecutionResult:
+        return self._cancel_name(self.container_name(lease))
 
     def run(self, spec: ExecutionSpec, lease: ExecutionLease) -> ExecutionResult:
         command = self.build_command(spec, lease)
+        name = self.container_name(lease)
+        with self._launch_lock(name):
+            if self._cancelled(name):
+                return ExecutionResult(
+                    "CANCELLED", None, "durable cancellation prevents OCI launch"
+                )
+            return self._run_locked(spec, lease, command)
+
+    def _run_locked(self, spec, lease, command):
         timeout = min(spec.max_seconds, lease.remaining(self.clock()))
         devices = self.resolve_gpu_devices(spec.gpu_devices) if spec.gpu_devices else ()
         if devices:
@@ -946,6 +1012,13 @@ class DockerOCIBackend:
             )
 
         def finish(status, returncode, evidence):
+            if self._cancelled(self.container_name(lease)):
+                status = (
+                    "CANCELLED"
+                    if self._confirm_stopped(self.container_name(lease))
+                    else "INCONCLUSIVE"
+                )
+                evidence = "durable cancellation; output rejected"
             if devices:
                 if self._confirm_stopped(self.container_name(lease)):
                     self._release_gpus(self.container_name(lease))
@@ -981,8 +1054,37 @@ class DockerOCIBackend:
         except ValueError:
             return finish("EXPIRED", None, "lease expired before OCI launch")
         try:
+            # A detached/late Docker CLI after executor death may create only a
+            # STOPPED container. Removal then fences any delayed start request;
+            # unlike `docker run`, one RPC cannot recreate-and-start after rm.
+            create_command = list(command)
+            create_command[2] = "create"
+            created = self.runner(
+                create_command,
+                timeout=min(10, timeout),
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env={"PATH": "/usr/local/bin:/usr/bin:/bin"},
+            )
+            if created.returncode != 0:
+                return finish(
+                    "INCONCLUSIVE", created.returncode, "OCI container creation failed"
+                )
+            if self._cancelled(self.container_name(lease)):
+                self._cancel_name(self.container_name(lease))
+                return finish(
+                    "CANCELLED", None, "durable cancellation prevents OCI start"
+                )
+            timeout = min(spec.max_seconds, lease.remaining(self.clock()))
             result = self.runner(
-                command,
+                [
+                    "docker",
+                    "--host=unix:///var/run/docker.sock",
+                    "start",
+                    "--attach",
+                    self.container_name(lease),
+                ],
                 timeout=timeout,
                 check=False,
                 stdout=subprocess.DEVNULL,
@@ -1014,6 +1116,9 @@ class DockerOCIBackend:
             return finish(
                 "EXPIRED", None, "bounded lease/deadline reached; container removed"
             )
+        except ValueError:
+            self._cancel_name(self.container_name(lease))
+            return finish("EXPIRED", None, "lease expired before OCI start")
         except OSError:
             return finish("INCONCLUSIVE", None, "OCI infrastructure unavailable")
         if result.returncode in (125, 126, 127):

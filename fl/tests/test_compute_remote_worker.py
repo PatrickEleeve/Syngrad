@@ -589,7 +589,9 @@ def test_cancelled_transport_lease_stops_executor_and_never_publishes_output(set
     worker.run_once()
     row = worker.db.execute("SELECT * FROM assignments").fetchone()
     assert backend.cancelled >= 1 and row["manifest"] is None
-    assert json.loads(row["result"])["status"] == "INFRA_ERROR"
+    assert row["state"] == "cancelling" and row["result"] is None
+    worker.run_once()
+    assert worker.db.execute("SELECT state FROM assignments").fetchone()[0] == "expired"
     remote = p["queue"].result(p["execution_id"])
     assert remote is None or (
         remote["status"] == "INFRA_ERROR" and remote["output_manifest_hash"] is None
@@ -909,3 +911,116 @@ def test_staging_error_is_recorded_before_os_lock_release_and_can_safely_resume(
     assert p["backend"].calls == 1
     replacement.close()
     worker.close()
+
+
+def test_real_oci_backend_cancel_during_preflight_prevents_late_create(setup):
+    """Actual worker/backend composition; recording Docker runner, no workload."""
+    import threading
+    import subprocess
+    from types import SimpleNamespace
+    from flchain_fl.compute_executor import DockerOCIBackend, DockerCapabilities
+
+    p = setup
+    root = p["options"]["workspace_root"]
+    root.mkdir(parents=True, exist_ok=True)
+    cancelled = threading.Event()
+    calls = []
+
+    def runner(command, **kwargs):
+        calls.append(command)
+        if "rm" in command:
+            cancelled.set()
+            raise subprocess.CalledProcessError(1, command)  # pre-create absence
+        return SimpleNamespace(returncode=0, stdout="")
+
+    backend = DockerOCIBackend(
+        DockerCapabilities(True, True, True, True),
+        workspace_root=root,
+        runner=runner,
+        clock=p["options"]["clock"],
+    )
+    original = backend.build_command
+
+    def slow_preflight(spec, lease):
+        command = original(spec, lease)
+        assert cancelled.wait(5), "heartbeat must cancel before preflight completes"
+        return command
+
+    backend.build_command = slow_preflight
+    p["transport"].active = False
+    worker = RemoteWorker(
+        **{**p["options"], "backend": backend, "heartbeat_seconds": 0.01}
+    )
+    worker.run_once()
+    assert any("rm" in c for c in calls)
+    assert not any(any(op in c for op in ("run", "create", "start")) for c in calls)
+    row = worker.db.execute("SELECT * FROM assignments").fetchone()
+    assert row["state"] == "cancelling" and row["manifest"] is None
+    worker.run_once()
+    assert worker.db.execute("SELECT state FROM assignments").fetchone()[0] == "expired"
+    worker.close()
+
+
+def test_unconfirmed_cancel_survives_worker_restart_without_releasing_assignment(setup):
+    p = setup
+
+    class UnknownStop(CPUBackend):
+        def cancel(self, lease):
+            self.cancelled += 1
+            return ExecutionResult("INCONCLUSIVE", None, "daemon unavailable")
+
+    backend = UnknownStop()
+    options = {**p["options"], "backend": backend}
+    worker = RemoteWorker(**options)
+    envelope = p["transport"].lease("cancel-restart")
+    worker._accept(envelope)
+    worker.db.execute("UPDATE assignments SET state='cancelling'")
+    worker.run_once()
+    assert (
+        worker.db.execute("SELECT state FROM assignments").fetchone()[0] == "cancelling"
+    )
+    worker.close()
+    replacement = RemoteWorker(**options)
+    replacement.run_once()
+    row = replacement.db.execute("SELECT * FROM assignments").fetchone()
+    assert row["state"] == "cancelling" and row["result"] is None
+    assert backend.calls == 0 and backend.cancelled == 2
+    replacement.close()
+
+
+def test_unconfirmed_cancellations_rotate_durably_and_errors_do_not_starve(setup):
+    p = setup
+
+    class UnknownStops(CPUBackend):
+        def cancel(self, lease):
+            self.cancelled += 1
+            if self.cancelled == 1:
+                raise OSError("daemon temporarily unavailable")
+            return ExecutionResult("INCONCLUSIVE", None, "stop unknown")
+
+    backend = UnknownStops()
+    options = {**p["options"], "backend": backend}
+    worker = RemoteWorker(**options)
+    for i in range(17):
+        worker.db.execute(
+            "INSERT INTO assignments(execution_id,identity_hash,task,lease_id,expires,state) VALUES(?,?,?,?,?,?)",
+            (f"{i:064x}", str(i), canonical(p["task"]), str(i), 99, "cancelling"),
+        )
+    worker.run_once()
+    assert backend.cancelled == 16
+    worker.close()
+    restarted = RemoteWorker(**options)
+    restarted.run_once()
+    assert (
+        restarted.db.execute(
+            "SELECT visits FROM worker_visits WHERE execution_id=?", (f"{16:064x}",)
+        ).fetchone()[0]
+        == 1
+    )
+    assert (
+        restarted.db.execute(
+            "SELECT COUNT(*) FROM assignments WHERE state='expired'"
+        ).fetchone()[0]
+        == 0
+    )
+    restarted.close()

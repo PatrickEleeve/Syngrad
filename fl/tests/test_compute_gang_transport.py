@@ -5,6 +5,7 @@ physical multi-host, GPU, NCCL or FSDP acceptance is claimed by these tests.
 """
 
 import json
+import os
 from pathlib import Path
 from dataclasses import replace
 import threading
@@ -194,6 +195,42 @@ def cluster(tmp_path):
         identity=identity,
         descriptor=descriptor,
     )
+    # Snapshot before teardown changes states/exit codes. CI uploads this fixed
+    # directory even when pytest fails; never copy task credentials or PKI.
+    diagnostics = (
+        Path(
+            os.environ.get("FLCHAIN_GANG_DIAGNOSTICS_DIR", "test-results/compute-gang")
+        )
+        / tmp_path.name
+    )
+    diagnostics.mkdir(parents=True, exist_ok=True)
+    report = {
+        "thread_limits": {
+            key: "1"
+            for key in (
+                "OMP_NUM_THREADS",
+                "OPENBLAS_NUM_THREADS",
+                "MKL_NUM_THREADS",
+                "NUMEXPR_NUM_THREADS",
+                "VECLIB_MAXIMUM_THREADS",
+            )
+        },
+        "agents": [],
+    }
+    for index, api in enumerate(apis):
+        rows = [
+            dict(row) for row in api.db.execute("SELECT id,state,exit_code FROM ranks")
+        ]
+        report["agents"].append({"node": policy.node_ids[index], "ranks": rows})
+        for log in (tmp_path / f"agent-{index}").rglob("agent.log"):
+            # Fixed reviewed log only; bound diagnostics independently of output.
+            with log.open("rb") as stream:
+                stream.seek(max(0, log.stat().st_size - 256 * 1024))
+                (
+                    diagnostics / f"agent-{index}-{log.parent.parent.name}.log"
+                ).write_bytes(stream.read())
+    (diagnostics / "agents.json").write_text(json.dumps(report, indent=2))
+    print(f"Gang agent diagnostics: {diagnostics.resolve()}")
     for api in apis:
         for row in api.db.execute(
             "SELECT * FROM ranks WHERE state IN ('intent','running','stopping')"
@@ -306,3 +343,17 @@ def test_wire_rejects_commands_identity_or_rank_partition_mutation(cluster):
         == 403
     )
     assert api.db.execute("SELECT COUNT(*) FROM ranks").fetchone()[0] == 0
+
+
+def test_rank_environment_bounds_cpu_library_concurrency(cluster):
+    from flchain_fl.compute_gang_transport import rank_environment
+
+    environment = rank_environment(cluster["approval"], cluster["config"])
+    for name in (
+        "OMP_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+        "VECLIB_MAXIMUM_THREADS",
+    ):
+        assert environment[name] == "1"

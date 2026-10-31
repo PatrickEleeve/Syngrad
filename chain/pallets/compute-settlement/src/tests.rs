@@ -33,6 +33,7 @@ impl Config for Test {
     type RiskAccount = RiskRevenue;
     type EmergencyOrigin = frame_system::EnsureRoot<AccountId32>;
     type MaxPause = frame_support::traits::ConstU64<10>;
+    type MaxContractDuration = frame_support::traits::ConstU64<100>;
     type RevenueAccount = RevenueDestination;
     type ValidationLiability = ConstU128<1>;
     type Currency = Balances;
@@ -109,6 +110,27 @@ fn reserve(
     t.quote_hash = Compute::quote_hash(job, unit, &t);
     Compute::reserve(origin, job, unit, t)
 }
+#[frame_support::transactional]
+fn accept(origin: RuntimeOrigin, job: H256, unit: H256) -> DispatchResult {
+    if let Some(u) = Units::<Test>::get(job, unit)
+        && u.state == State::Offered
+    {
+        for (role, who, liability) in [
+            (2u8, u.terms.verifier, u.verifier_liability),
+            (3u8, u.terms.arbitrator, u.arbitrator_liability),
+        ] {
+            Compute::approve_role_contract(
+                RuntimeOrigin::signed(who),
+                job,
+                unit,
+                role,
+                u.terms.quote_hash,
+                liability,
+            )?;
+        }
+    }
+    Compute::accept(origin, job, unit)
+}
 fn setup() {
     assert_ok!(Compute::register_role(origin(4), 2));
     assert_ok!(Compute::register_role(origin(5), 3));
@@ -125,7 +147,7 @@ fn setup() {
     assert_ok!(Compute::bond(origin(2), 100));
     assert_ok!(Compute::create_job(origin(1), h(1), h(2), 1_000));
     assert_ok!(reserve(origin(1), h(1), h(3), terms()));
-    assert_ok!(Compute::accept(origin(2), h(1), h(3)));
+    assert_ok!(accept(origin(2), h(1), h(3)));
 }
 fn receipt() -> Receipt {
     Receipt {
@@ -287,10 +309,7 @@ fn concurrent_coverage_ceil_and_role_separation() {
     ext().execute_with(|| {
         setup();
         assert_ok!(reserve(origin(1), h(1), h(40), terms()));
-        assert_noop!(
-            Compute::accept(origin(2), h(1), h(40)),
-            Error::<Test>::BondCoverage
-        );
+        assert_noop!(accept(origin(2), h(1), h(40)), Error::<Test>::BondCoverage);
         assert_eq!(Liabilities::<Test>::get(a(2)), 80);
         let mut t = terms();
         t.verifier = a(2);
@@ -315,10 +334,7 @@ fn concurrent_coverage_ceil_and_role_separation() {
             Error::<Test>::InvalidTerms
         );
         assert_ok!(Compute::cancel(origin(1), h(1)));
-        assert_noop!(
-            Compute::accept(origin(2), h(1), h(40)),
-            Error::<Test>::InvalidState
-        );
+        assert_noop!(accept(origin(2), h(1), h(40)), Error::<Test>::InvalidState);
         invariant();
     });
 }
@@ -416,7 +432,7 @@ fn independent_audit_can_earn_when_main_computation_fails() {
         audit.parent_receipt = Units::<Test>::get(h(1), h(3)).unwrap().receipt_hash;
         audit.audit_scope = h(20);
         assert_ok!(reserve(origin(1), h(1), h(40), audit.clone()));
-        assert_ok!(Compute::accept(origin(6), h(1), h(40)));
+        assert_ok!(accept(origin(6), h(1), h(40)));
         // Use a real dedicated audit execution key and independent identity.
 
         let mut r = receipt();
@@ -594,12 +610,9 @@ fn mandatory_audit_budget_is_atomic_and_execution_requires_accepted_auditor() {
             h(1),
             vec![(h(40), main), (h(41), audit)].try_into().unwrap()
         ));
-        assert_noop!(
-            Compute::accept(origin(2), h(1), h(40)),
-            Error::<Test>::InvalidTerms
-        );
-        assert_ok!(Compute::accept(origin(6), h(1), h(41)));
-        assert_ok!(Compute::accept(origin(2), h(1), h(40)));
+        assert_noop!(accept(origin(2), h(1), h(40)), Error::<Test>::InvalidTerms);
+        assert_ok!(accept(origin(6), h(1), h(41)));
+        assert_ok!(accept(origin(2), h(1), h(40)));
         assert_eq!(Jobs::<Test>::get(h(1)).unwrap().locked, 300);
         invariant();
     });
@@ -660,8 +673,8 @@ fn appendix_a_eight_contract_pairs_end_with_41_paid_and_59_refunded() {
         ));
         assert_eq!(Jobs::<Test>::get(h(1)).unwrap().available, 36);
         for i in 0..8 {
-            assert_ok!(Compute::accept(origin(6), h(1), h(60 + i)));
-            assert_ok!(Compute::accept(origin(2), h(1), h(40 + i)));
+            assert_ok!(accept(origin(6), h(1), h(60 + i)));
+            assert_ok!(accept(origin(2), h(1), h(40 + i)));
         }
         for i in [0, 1, 2, 3, 4, 7] {
             for (id, key, charge) in [(h(40 + i), pair(), 7), (h(60 + i), auditor.clone(), 1)] {
@@ -759,7 +772,7 @@ fn commercial_eligibility_is_funded_terminal_and_reviewed() {
             false
         ));
         assert_ok!(reserve(origin(1), h(1), h(3), terms()));
-        assert_ok!(Compute::accept(origin(2), h(1), h(3)));
+        assert_ok!(accept(origin(2), h(1), h(3)));
         deliver();
         assert_eq!(Compute::eligible_net_fee(h(1)), None);
         let collector = sr25519::Pair::from_seed(&[60; 32]);
@@ -790,7 +803,7 @@ fn commercial_eligibility_is_funded_terminal_and_reviewed() {
         fee.parent_receipt = Units::<Test>::get(h(1), h(3)).unwrap().receipt_hash;
         fee.audit_scope = h(20);
         assert_ok!(reserve(origin(1), h(1), h(40), fee));
-        assert_ok!(Compute::accept(origin(6), h(1), h(40)));
+        assert_ok!(accept(origin(6), h(1), h(40)));
         let mut r = receipt();
         r.unit_id = h(40);
         r.quote_hash = Units::<Test>::get(h(1), h(40)).unwrap().terms.quote_hash;
@@ -871,10 +884,7 @@ fn verifier_and_arbitrator_native_collateral_cannot_cover_concurrent_orders_twic
         assert_ok!(Compute::unbond(origin(4), 98));
         assert_ok!(Compute::bond(origin(2), 100));
         assert_ok!(reserve(origin(1), h(1), h(40), terms()));
-        assert_noop!(
-            Compute::accept(origin(2), h(1), h(40)),
-            Error::<Test>::BondCoverage
-        );
+        assert_noop!(accept(origin(2), h(1), h(40)), Error::<Test>::BondCoverage);
         assert_eq!(Liabilities::<Test>::get(a(2)), 80);
         assert_eq!(Liabilities::<Test>::get(a(4)), 1);
         assert_eq!(Liabilities::<Test>::get(a(5)), 1);
@@ -962,13 +972,10 @@ fn appendix_a_failed_main_retains_only_earned_audit_not_success_fees() {
         for (id, t) in [(h(3), main), (h(40), audit), (h(41), fee)] {
             assert_ok!(reserve(origin(1), h(1), id, t));
         }
-        assert_ok!(Compute::accept(origin(8), h(1), h(41)));
-        assert_noop!(
-            Compute::accept(origin(2), h(1), h(3)),
-            Error::<Test>::InvalidTerms
-        );
-        assert_ok!(Compute::accept(origin(6), h(1), h(40)));
-        assert_ok!(Compute::accept(origin(2), h(1), h(3)));
+        assert_ok!(accept(origin(8), h(1), h(41)));
+        assert_noop!(accept(origin(2), h(1), h(3)), Error::<Test>::InvalidTerms);
+        assert_ok!(accept(origin(6), h(1), h(40)));
+        assert_ok!(accept(origin(2), h(1), h(3)));
         for (id, key) in [(h(3), pair()), (h(40), audit_key), (h(41), fee_key)] {
             let t = Units::<Test>::get(h(1), id).unwrap().terms;
             let r = Receipt {
@@ -1064,7 +1071,7 @@ fn validator_and_risk_service_fees_transfer_only_to_locked_sovereign_destination
                 Error::<Test>::InvalidTerms
             );
             assert_ok!(reserve(origin(1), h(1), h(40), t));
-            assert_ok!(Compute::accept(origin(6), h(1), h(40)));
+            assert_ok!(accept(origin(6), h(1), h(40)));
             let mut r = receipt();
             r.unit_id = h(40);
             r.quote_hash = Units::<Test>::get(h(1), h(40)).unwrap().terms.quote_hash;
@@ -1154,12 +1161,9 @@ fn duplicate_audits_cannot_charge_or_fake_independent_auditor_count() {
         assert_eq!(Jobs::<Test>::get(h(1)), before);
         audit.audit_scope = h(21);
         assert_ok!(reserve(origin(1), h(1), h(42), audit.clone()));
-        assert_ok!(Compute::accept(origin(6), h(1), h(41)));
-        assert_ok!(Compute::accept(origin(6), h(1), h(42)));
-        assert_noop!(
-            Compute::accept(origin(2), h(1), h(40)),
-            Error::<Test>::InvalidTerms
-        );
+        assert_ok!(accept(origin(6), h(1), h(41)));
+        assert_ok!(accept(origin(6), h(1), h(42)));
+        assert_noop!(accept(origin(2), h(1), h(40)), Error::<Test>::InvalidTerms);
         let other = sr25519::Pair::from_seed(&[80; 32]);
         assert_ok!(Compute::register_provider(
             origin(8),
@@ -1175,8 +1179,8 @@ fn duplicate_audits_cannot_charge_or_fake_independent_auditor_count() {
         audit.beneficiary = a(8);
         audit.audit_scope = h(20);
         assert_ok!(reserve(origin(1), h(1), h(43), audit));
-        assert_ok!(Compute::accept(origin(8), h(1), h(43)));
-        assert_ok!(Compute::accept(origin(2), h(1), h(40)));
+        assert_ok!(accept(origin(8), h(1), h(43)));
+        assert_ok!(accept(origin(2), h(1), h(40)));
         invariant();
     });
 }
@@ -1208,10 +1212,7 @@ fn dynamic_runtime_gate_blocks_new_liabilities_without_blocking_earned_funds_or_
             Compute::reserve_bundle(origin(1), h(1), vec![(h(41), contract)].try_into().unwrap()),
             Error::<Test>::Disabled
         );
-        assert_noop!(
-            Compute::accept(origin(2), h(1), h(40)),
-            Error::<Test>::Disabled
-        );
+        assert_noop!(accept(origin(2), h(1), h(40)), Error::<Test>::Disabled);
         assert_noop!(Compute::bond(origin(2), 100), Error::<Test>::Disabled);
         assert_noop!(
             Compute::register_role(origin(8), 2),
@@ -1254,6 +1255,275 @@ fn dynamic_runtime_gate_blocks_new_liabilities_without_blocking_earned_funds_or_
             Compute::create_job(origin(1), h(51), h(2), 100),
             Error::<Test>::Disabled
         );
+        invariant();
+    });
+}
+
+#[test]
+fn registered_roles_do_not_authorize_low_price_or_unbounded_third_party_liability() {
+    ext().execute_with(|| {
+        setup();
+        System::set_block_number(11);
+        assert_ok!(Compute::finalize(origin(8), h(1), h(3)));
+        assert_ok!(Compute::refund(origin(1), h(1)));
+        assert_ok!(Compute::create_job(origin(1), h(50), h(51), 1));
+        let mut attack = terms();
+        attack.price = 1;
+        attack.liability = 1;
+        attack.submit_by = u64::MAX - 10;
+        attack.verify_by = u64::MAX - 5;
+        attack.challenge_period = 1;
+        attack.arbitrate_by = u64::MAX - 1;
+        assert_noop!(
+            reserve(origin(1), h(50), h(52), attack.clone()),
+            Error::<Test>::InvalidTerms
+        );
+        assert!(!Units::<Test>::contains_key(h(50), h(52)));
+        attack.submit_by = 90;
+        attack.verify_by = 95;
+        attack.arbitrate_by = 110;
+        assert_ok!(reserve(origin(1), h(50), h(52), attack));
+        assert_noop!(
+            Compute::accept(origin(2), h(50), h(52)),
+            Error::<Test>::MissingRoleApproval
+        );
+        for who in [a(2), a(4), a(5)] {
+            assert_eq!(Liabilities::<Test>::get(who), 0);
+        }
+        // No victim approval or accepted liability exists, so the entire role
+        // collateral remains withdrawable even if the malicious offer persists.
+        assert_ok!(Compute::unbond(origin(4), 100));
+        assert_ok!(Compute::unbond(origin(5), 100));
+        frame_support::storage::unhashed::put(ADMISSION_PAUSED, &true);
+        System::set_block_number(91);
+        assert_ok!(Compute::finalize(origin(8), h(50), h(52)));
+        assert_ok!(Compute::refund(origin(1), h(50)));
+        invariant();
+    });
+}
+
+#[test]
+fn role_consent_is_quote_role_liability_bound_revocable_and_consumed_exactly_once() {
+    ext().execute_with(|| {
+        setup();
+        assert_ok!(Compute::bond(origin(2), 100));
+        assert_ok!(reserve(origin(1), h(1), h(40), terms()));
+        assert_ok!(reserve(origin(1), h(1), h(41), terms()));
+        let u = Units::<Test>::get(h(1), h(40)).unwrap();
+        let q = u.terms.quote_hash;
+        assert_noop!(
+            Compute::approve_role_contract(origin(2), h(1), h(40), 2, q, 1),
+            Error::<Test>::Unauthorized
+        );
+        assert_noop!(
+            Compute::approve_role_contract(origin(4), h(1), h(40), 3, q, 1),
+            Error::<Test>::Unauthorized
+        );
+        assert_noop!(
+            Compute::approve_role_contract(origin(4), h(1), h(40), 1, q, 1),
+            Error::<Test>::InvalidTerms
+        );
+        assert_noop!(
+            Compute::approve_role_contract(origin(4), h(1), h(40), 2, h(99), 1),
+            Error::<Test>::QuoteMismatch
+        );
+        assert_noop!(
+            Compute::approve_role_contract(origin(4), h(1), h(40), 2, q, 2),
+            Error::<Test>::QuoteMismatch
+        );
+        assert_noop!(
+            Compute::approve_role_contract(origin(4), h(1), h(41), 2, q, 1),
+            Error::<Test>::QuoteMismatch
+        );
+        let before = [
+            Liabilities::<Test>::get(a(2)),
+            Liabilities::<Test>::get(a(4)),
+            Liabilities::<Test>::get(a(5)),
+        ];
+        assert_ok!(Compute::approve_role_contract(
+            origin(4),
+            h(1),
+            h(40),
+            2,
+            q,
+            1
+        ));
+        assert_noop!(
+            Compute::accept(origin(2), h(1), h(40)),
+            Error::<Test>::MissingRoleApproval
+        );
+        assert_eq!(RoleApprovals::<Test>::get(h(1), (h(40), 2)), Some((q, 1)));
+        assert_ok!(Compute::approve_role_contract(
+            origin(5),
+            h(1),
+            h(40),
+            3,
+            q,
+            1
+        ));
+        // Duplicate approval is an exact idempotent authorization, not capacity.
+        assert_ok!(Compute::approve_role_contract(
+            origin(5),
+            h(1),
+            h(40),
+            3,
+            q,
+            1
+        ));
+        assert_eq!(
+            [
+                Liabilities::<Test>::get(a(2)),
+                Liabilities::<Test>::get(a(4)),
+                Liabilities::<Test>::get(a(5))
+            ],
+            before
+        );
+        frame_support::storage::unhashed::put(ADMISSION_PAUSED, &true);
+        assert_ok!(Compute::withdraw_role_contract(
+            origin(4),
+            h(1),
+            h(40),
+            2,
+            q,
+            1
+        ));
+        frame_support::storage::unhashed::put(ADMISSION_PAUSED, &false);
+        assert_noop!(
+            Compute::accept(origin(2), h(1), h(40)),
+            Error::<Test>::MissingRoleApproval
+        );
+        assert_noop!(
+            Compute::withdraw_role_contract(origin(4), h(1), h(40), 2, q, 1),
+            Error::<Test>::MissingRoleApproval
+        );
+        assert_ok!(Compute::approve_role_contract(
+            origin(4),
+            h(1),
+            h(40),
+            2,
+            q,
+            1
+        ));
+        assert_ok!(Compute::accept(origin(2), h(1), h(40)));
+        assert!(RoleApprovals::<Test>::get(h(1), (h(40), 2)).is_none());
+        assert!(RoleApprovals::<Test>::get(h(1), (h(40), 3)).is_none());
+        assert_noop!(
+            Compute::accept(origin(2), h(1), h(40)),
+            Error::<Test>::InvalidState
+        );
+        assert_noop!(
+            Compute::approve_role_contract(origin(4), h(1), h(40), 2, q, 1),
+            Error::<Test>::InvalidState
+        );
+        assert_noop!(
+            Compute::withdraw_role_contract(origin(5), h(1), h(40), 3, q, 1),
+            Error::<Test>::InvalidState
+        );
+        assert_eq!(Liabilities::<Test>::get(a(4)), before[1] + 1);
+        assert_eq!(Liabilities::<Test>::get(a(5)), before[2] + 1);
+        // Consent for unit40 cannot authorize unit41, whose canonical quote differs.
+        assert_noop!(
+            Compute::accept(origin(2), h(1), h(41)),
+            Error::<Test>::MissingRoleApproval
+        );
+        System::set_block_number(11);
+        for id in [h(3), h(40), h(41)] {
+            assert_ok!(Compute::finalize(origin(8), h(1), id));
+        }
+        assert_ok!(Compute::refund(origin(1), h(1)));
+        assert_ok!(Compute::unbond(origin(4), 100));
+        assert_ok!(Compute::unbond(origin(5), 100));
+        assert_noop!(
+            Compute::approve_role_contract(origin(4), h(1), h(40), 2, q, 1),
+            Error::<Test>::InvalidState
+        );
+        invariant();
+    });
+}
+
+#[test]
+fn failed_accept_rolls_back_both_role_approvals_and_all_collateral() {
+    ext().execute_with(|| {
+        setup();
+        assert_ok!(reserve(origin(1), h(1), h(40), terms()));
+        let q = Units::<Test>::get(h(1), h(40)).unwrap().terms.quote_hash;
+        for (who, role) in [(4, 2), (5, 3)] {
+            assert_ok!(Compute::approve_role_contract(
+                origin(who),
+                h(1),
+                h(40),
+                role,
+                q,
+                1
+            ));
+        }
+        assert_noop!(
+            Compute::accept(origin(2), h(1), h(40)),
+            Error::<Test>::BondCoverage
+        );
+        assert_eq!(RoleApprovals::<Test>::get(h(1), (h(40), 2)), Some((q, 1)));
+        assert_eq!(RoleApprovals::<Test>::get(h(1), (h(40), 3)), Some((q, 1)));
+        assert_eq!(Liabilities::<Test>::get(a(2)), 80);
+        assert_eq!(Liabilities::<Test>::get(a(4)), 1);
+        assert_eq!(Liabilities::<Test>::get(a(5)), 1);
+        System::set_block_number(11);
+        assert_ok!(Compute::finalize(origin(8), h(1), h(40)));
+        assert!(RoleApprovals::<Test>::get(h(1), (h(40), 2)).is_none());
+        assert!(RoleApprovals::<Test>::get(h(1), (h(40), 3)).is_none());
+        invariant();
+    });
+}
+
+#[test]
+fn lifetime_boundary_and_expired_or_cancelled_offer_consent_preserve_role_exit() {
+    ext().execute_with(|| {
+        setup();
+        let mut t = terms();
+        t.arbitrate_by = 102;
+        assert_noop!(
+            reserve(origin(1), h(1), h(40), t.clone()),
+            Error::<Test>::InvalidTerms
+        );
+        t.arbitrate_by = 101;
+        assert_ok!(reserve(origin(1), h(1), h(40), t));
+        let q = Units::<Test>::get(h(1), h(40)).unwrap().terms.quote_hash;
+        assert_ok!(Compute::approve_role_contract(
+            origin(4),
+            h(1),
+            h(40),
+            2,
+            q,
+            1
+        ));
+        System::set_block_number(11);
+        assert_noop!(
+            Compute::approve_role_contract(origin(5), h(1), h(40), 3, q, 1),
+            Error::<Test>::Deadline
+        );
+        assert_noop!(
+            Compute::accept(origin(2), h(1), h(40)),
+            Error::<Test>::Deadline
+        );
+        assert_ok!(Compute::cancel(origin(1), h(1)));
+        assert_noop!(
+            Compute::approve_role_contract(origin(5), h(1), h(40), 3, q, 1),
+            Error::<Test>::InvalidState
+        );
+        frame_support::storage::unhashed::put(ADMISSION_PAUSED, &true);
+        assert_ok!(Compute::withdraw_role_contract(
+            origin(4),
+            h(1),
+            h(40),
+            2,
+            q,
+            1
+        ));
+        for id in [h(3), h(40)] {
+            assert_ok!(Compute::finalize(origin(8), h(1), id));
+        }
+        assert_ok!(Compute::refund(origin(1), h(1)));
+        assert_ok!(Compute::unbond(origin(4), 100));
+        assert_ok!(Compute::unbond(origin(5), 100));
         invariant();
     });
 }

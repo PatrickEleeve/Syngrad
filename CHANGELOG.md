@@ -6,6 +6,22 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Compute PR review corrections
+
+- Require verifier/arbitrator consent to each exact quote and liability before
+  provider acceptance can lock their collateral; cap the full contract horizon.
+- Make cancellation durable across the OCI launch boundary and retain unconfirmed
+  resource claims. Persist v1 output plans before grants so lost results and late
+  uploads remain discoverable for obligation-aware cleanup.
+- Give replacement generations independent chain units and retain contract,
+  receipt and service-journal history instead of reusing old settlement keys.
+- Keep delayed grants/session awards charged to their approval-year budgets and
+  reserve aggregate commitments across years. Seal funded closed-year delivery
+  allocations before public keepers can settle them.
+- Connect commercial, team, session and sealed-period operations to bounded
+  delayed governance actions while retaining the Sudo ban. Add CI rank diagnostics
+  and a local real-chain timeout/replacement acceptance driver. See ADR0066.
+
 ### Compute governance and optional fixed supply
 
 - Append identified-member ComputeGovernance at index 18 with immutable

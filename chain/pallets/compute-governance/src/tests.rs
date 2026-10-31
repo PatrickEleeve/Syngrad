@@ -11,6 +11,11 @@ construct_runtime!(pub enum Test {System:frame_system,Governance:governance});
 #[derive_impl(frame_system::config_preludes::TestDefaultConfig)]
 impl frame_system::Config for Test {
     type Block = Block;
+    type BlockWeights = TestBlockWeights;
+}
+parameter_types! {
+    pub TestBlockWeights: frame_system::limits::BlockWeights = frame_system::limits::BlockWeights::simple_max(
+        Weight::from_parts(100_000_000_000, 2_000_000));
 }
 thread_local! {
     static ENABLED:Cell<bool>=const {Cell::new(true)};
@@ -18,6 +23,7 @@ thread_local! {
     static ORDINARY_THRESHOLD:Cell<u32>=const {Cell::new(2)};
     static FAIL_EXECUTOR:Cell<bool>=const {Cell::new(false)};
     static PROTECTED:Cell<u64>=const {Cell::new(50)};
+    static REVIEW_READS:Cell<u32>=const {Cell::new(0)};
 }
 pub struct Policy;
 impl GovernancePolicy for Policy {
@@ -80,11 +86,19 @@ impl GovernanceActions<u64> for Executor {
         }
         Ok(())
     }
-    fn related_parties(action: &Action<u64>) -> Vec<u64> {
-        if matches!(action,Action::Grant{project,..} if *project==[8;32]) {
-            vec![4]
+    fn review_weight(action: &Action<u64>) -> Weight {
+        if matches!(action, Action::NewOrderParameter { key: 999, .. }) {
+            Weight::MAX
         } else {
-            vec![]
+            Weight::zero()
+        }
+    }
+    fn related_parties(action: &Action<u64>) -> Result<Vec<u64>, DispatchError> {
+        REVIEW_READS.set(REVIEW_READS.get() + 1);
+        if matches!(action,Action::Grant{project,..} if *project==[8;32]) {
+            Ok(vec![4])
+        } else {
+            Ok(vec![])
         }
     }
 }
@@ -104,6 +118,7 @@ fn ext() -> sp_io::TestExternalities {
     ORDINARY_THRESHOLD.set(2);
     FAIL_EXECUTOR.set(false);
     PROTECTED.set(50);
+    REVIEW_READS.set(0);
     MaxPause::set(10);
     let mut storage = frame_system::GenesisConfig::<Test>::default()
         .build_storage()
@@ -708,5 +723,197 @@ fn genesis_hook_runs_after_validated_storage_without_default_adoption() {
         assert!(!Governance::governance_authority_active());
         assert!(sp_io::storage::get(b"gov:test:genesis-hook").is_none());
         assert!(SupplyFreezeApprovals::<Test>::iter().next().is_none());
+    });
+}
+
+#[test]
+fn business_actions_bind_evidence_amounts_and_exclude_beneficiaries() {
+    ext().execute_with(|| {
+        System::set_block_number(1);
+        let action = Action::AllocateTeam {
+            beneficiary: 2,
+            amount: 10,
+            evidence: [7; 32],
+        };
+        assert_eq!(action.track(), Track::Treasury);
+        assert_noop!(
+            Governance::propose(
+                RuntimeOrigin::signed(2),
+                [30; 32],
+                action.clone(),
+                [1; 32],
+                vec![].try_into().unwrap()
+            ),
+            Error::<Test>::ConflictOfInterest
+        );
+        assert_ok!(Governance::propose(
+            RuntimeOrigin::signed(1),
+            [30; 32],
+            action,
+            [1; 32],
+            vec![].try_into().unwrap()
+        ));
+        assert_noop!(
+            Governance::approve(RuntimeOrigin::signed(2), [30; 32]),
+            Error::<Test>::ConflictOfInterest
+        );
+        assert_ok!(Governance::approve(RuntimeOrigin::signed(3), [30; 32]));
+        assert_ok!(Governance::approve(RuntimeOrigin::signed(4), [30; 32]));
+        System::set_block_number(6);
+        assert_noop!(
+            Governance::execute(RuntimeOrigin::signed(2), [30; 32]),
+            Error::<Test>::ConflictOfInterest
+        );
+        assert_ok!(Governance::execute(RuntimeOrigin::signed(5), [30; 32]));
+        for (n, action) in [
+            Action::AllocateTeam {
+                beneficiary: 50,
+                amount: 10,
+                evidence: [1; 32],
+            },
+            Action::AllocateTeam {
+                beneficiary: 20,
+                amount: 0,
+                evidence: [1; 32],
+            },
+            Action::AttestCommercial {
+                job: [1; 32],
+                spec_hash: [2; 32],
+                net_fee: 1,
+                evidence: [0; 32],
+            },
+            Action::AttestSession {
+                session: 1,
+                pool: 2,
+                recipients: vec![(20, 1)].try_into().unwrap(),
+                evidence: [1; 32],
+            },
+            Action::AttestSession {
+                session: 1,
+                pool: 3,
+                recipients: vec![(20, 1), (20, 2)].try_into().unwrap(),
+                evidence: [1; 32],
+            },
+            Action::AttestSession {
+                session: 1,
+                pool: 3,
+                recipients: vec![(50, 1)].try_into().unwrap(),
+                evidence: [1; 32],
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                Governance::propose(
+                    RuntimeOrigin::signed(1),
+                    [40 + n as u8; 32],
+                    action,
+                    [1; 32],
+                    vec![].try_into().unwrap()
+                )
+                .is_err()
+            );
+        }
+    });
+}
+
+#[test]
+fn session_all_beneficiaries_recuse_and_seal_lists_are_bounded_and_unique() {
+    ext().execute_with(|| {
+        System::set_block_number(1);
+        let action = Action::AttestSession {
+            session: 7,
+            pool: 3,
+            recipients: vec![(2, 10), (3, 20)].try_into().unwrap(),
+            evidence: [1; 32],
+        };
+        assert_ok!(Governance::propose(
+            RuntimeOrigin::signed(1),
+            [60; 32],
+            action,
+            [1; 32],
+            vec![].try_into().unwrap()
+        ));
+        for who in [2, 3] {
+            assert_noop!(
+                Governance::approve(RuntimeOrigin::signed(who), [60; 32]),
+                Error::<Test>::ConflictOfInterest
+            );
+        }
+        for who in [4, 5] {
+            assert_ok!(Governance::approve(RuntimeOrigin::signed(who), [60; 32]));
+        }
+        System::set_block_number(6);
+        assert_ok!(Governance::execute(RuntimeOrigin::signed(6), [60; 32]));
+        for jobs in [vec![], vec![[1; 32], [1; 32]], vec![[0; 32]]] {
+            assert_noop!(
+                Governance::propose(
+                    RuntimeOrigin::signed(1),
+                    [61; 32],
+                    Action::SealDeliveryPeriod {
+                        period: 0,
+                        jobs: jobs.try_into().unwrap(),
+                        budget: 10,
+                        evidence: [1; 32]
+                    },
+                    [1; 32],
+                    vec![].try_into().unwrap()
+                ),
+                Error::<Test>::InvalidEvidence
+            );
+        }
+        assert!(BoundedVec::<[u8; 32], ConstU32<64>>::try_from(vec![[1; 32]; 65]).is_err());
+    });
+}
+
+#[test]
+fn oversized_action_is_rejected_before_proposal_or_approval_can_lock_it() {
+    ext().execute_with(|| {
+        System::set_block_number(1);
+        assert_noop!(
+            Governance::propose(
+                RuntimeOrigin::signed(1),
+                [70; 32],
+                Action::NewOrderParameter { key: 999, value: 1 },
+                [1; 32],
+                vec![].try_into().unwrap()
+            ),
+            Error::<Test>::ActionTooHeavy
+        );
+        assert!(!Proposals::<Test>::contains_key([70; 32]));
+        assert_eq!(ActiveProposals::<Test>::get(), 0);
+    });
+}
+
+#[test]
+fn preimage_entry_rejects_business_before_expensive_related_party_reads() {
+    ext().execute_with(|| {
+        System::set_block_number(1);
+        assert_ok!(Governance::propose(
+            RuntimeOrigin::signed(1),
+            [71; 32],
+            Action::AllocateTeam {
+                beneficiary: 20,
+                amount: 10,
+                evidence: [1; 32]
+            },
+            [1; 32],
+            vec![].try_into().unwrap()
+        ));
+        for who in [2, 3] {
+            assert_ok!(Governance::approve(RuntimeOrigin::signed(who), [71; 32]));
+        }
+        System::set_block_number(6);
+        let reads = REVIEW_READS.get();
+        assert_noop!(
+            Governance::execute_with_preimage(
+                RuntimeOrigin::signed(4),
+                [71; 32],
+                vec![1].try_into().unwrap()
+            ),
+            Error::<Test>::WrongPreimage
+        );
+        assert_eq!(REVIEW_READS.get(), reads);
     });
 }

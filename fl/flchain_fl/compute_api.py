@@ -13,7 +13,7 @@ import sqlite3
 import threading
 from .compute.job import JobSpec
 from .compute.control import Conflict
-from .compute_protocol import ComputeReceipt, fixed_bytes
+from .compute_protocol import ComputeReceipt, fixed_bytes, uint, reservation_id
 
 
 def namespaced_id(tenant, kind, identifier):
@@ -21,6 +21,15 @@ def namespaced_id(tenant, kind, identifier):
         raise ValueError("nonempty identifiers required")
     encoded = b"FLCHAIN_COMPUTE_API_V1" + b"".join(len(x.encode()).to_bytes(4,"little") + x.encode() for x in (tenant,kind,identifier))
     return "0x" + hashlib.sha256(encoded).hexdigest()
+
+
+def chain_unit_id(tenant, public_job_id, logical_unit_id, generation):
+    """Gen1 wire-compatible key; later generations never reuse chain storage."""
+    uint(generation,32,'generation')
+    if generation<1: raise ValueError('generation must be positive')
+    if generation==1: return namespaced_id(tenant,'unit',logical_unit_id)
+    identity=json.dumps([public_job_id,logical_unit_id,generation],separators=(',',':'),ensure_ascii=True)
+    return namespaced_id(tenant,'unit-generation-v2',identity)
 
 
 @dataclass(frozen=True)
@@ -56,6 +65,65 @@ class IdempotencyJournal:
         if 'request_payload' not in {row[1] for row in self.db.execute('PRAGMA table_info(api_requests)')}:
             self.db.execute('ALTER TABLE api_requests ADD COLUMN request_payload TEXT')
         self.db.execute("CREATE TABLE IF NOT EXISTS api_quotes(tenant TEXT,key TEXT,payload TEXT,PRIMARY KEY(tenant,key))")
+        self.db.execute("CREATE TABLE IF NOT EXISTS api_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS api_legacy_quotes(tenant TEXT,key TEXT,payload TEXT,PRIMARY KEY(tenant,key))")
+        self.db.execute("CREATE TABLE IF NOT EXISTS api_unit_contracts(tenant TEXT,job_id TEXT,unit_id TEXT,generation INTEGER,chain_unit_id TEXT,quote_id TEXT,quote_hash TEXT,reservation_id TEXT,derivation INTEGER,PRIMARY KEY(tenant,job_id,unit_id,generation))")
+        with self.lock:
+            self.db.execute('BEGIN IMMEDIATE')
+            try:
+                schema=self.db.execute("SELECT value FROM api_meta WHERE key='unit_schema'").fetchone()
+                if schema is None:
+                    self.db.execute('INSERT INTO api_legacy_quotes SELECT * FROM api_quotes')
+                    self.db.execute("INSERT INTO api_meta VALUES('unit_schema','2')")
+                elif schema[0]!='2':raise ValueError('unsupported API unit registry schema')
+                self.db.execute('COMMIT')
+            except BaseException:
+                self.db.execute('ROLLBACK');raise
+
+    def legacy_quotes(self):
+        with self.lock:
+            return [json.loads(row[0]) for row in self.db.execute('SELECT payload FROM api_legacy_quotes ORDER BY tenant,key')]
+
+    def legacy_contracts(self,tenant,job_id,unit_id=None):
+        with self.lock:
+            requested=set()
+            for row in self.db.execute("SELECT request_payload FROM api_requests WHERE tenant=? AND route='/v1/quotes/accept'",(tenant,)):
+                if row[0]:requested.add(json.loads(row[0]).get('quote_id'))
+        records=[]
+        for item in self.legacy_quotes():
+            if item['tenant_id']!=tenant or item['job_id']!=job_id or (unit_id is not None and item['unit_id']!=unit_id):continue
+            generation=item['terms'].get('generation')
+            if type(generation) is not int or not 1<=generation<2**32:continue
+            key=namespaced_id(tenant,'unit',item['unit_id'])
+            records.append({'tenant_id':tenant,'job_id':job_id,'unit_id':item['unit_id'],'generation':generation,'chain_unit_id':key,'quote_id':item['quote_id'],'quote_hash':item['terms']['quote_hash'],'derivation':1,'requested':item['quote_id'] in requested,'migration_required':generation>1})
+        return records
+
+    def is_legacy_quote(self,tenant,quote_id):
+        with self.lock:
+            return self.db.execute('SELECT 1 FROM api_legacy_quotes WHERE tenant=? AND key=?',(tenant,quote_id)).fetchone() is not None
+
+    def register_contract(self,quote,quote_id):
+        generation=quote.terms['generation']
+        unit=chain_unit_id(quote.tenant_id,quote.job_id,quote.unit_id,generation)
+        job=namespaced_id(quote.tenant_id,'job',quote.job_id)
+        record=(quote.tenant_id,quote.job_id,quote.unit_id,generation,unit,quote_id,quote.terms['quote_hash'],'0x'+reservation_id(job,unit,generation).hex(),1 if generation==1 else 2)
+        with self.lock:
+            self.db.execute('BEGIN IMMEDIATE')
+            try:
+                old=self.db.execute('SELECT * FROM api_unit_contracts WHERE tenant=? AND job_id=? AND unit_id=? AND generation=?',record[:4]).fetchone()
+                if old and tuple(old)!=record: raise Conflict('generation already binds another immutable quote/chain unit')
+                self.db.execute('INSERT OR IGNORE INTO api_unit_contracts VALUES(?,?,?,?,?,?,?,?,?)',record)
+                self.db.execute('COMMIT')
+            except BaseException:
+                self.db.execute('ROLLBACK');raise
+        return dict(zip(('tenant_id','job_id','unit_id','generation','chain_unit_id','quote_id','quote_hash','reservation_id','derivation'),record))
+
+    def contracts(self,tenant,job_id,unit_id=None):
+        query='SELECT * FROM api_unit_contracts WHERE tenant=? AND job_id=?';params=[tenant,job_id]
+        if unit_id is not None:query+=' AND unit_id=?';params.append(unit_id)
+        columns=('tenant_id','job_id','unit_id','generation','chain_unit_id','quote_id','quote_hash','reservation_id','derivation')
+        with self.lock:return [dict(zip(columns,row)) for row in self.db.execute(query+' ORDER BY unit_id,generation',params)]
+
 
     def retain_quote(self, item):
         """Retain immutable adopted quote bindings across operator-file changes."""
@@ -78,6 +146,15 @@ class IdempotencyJournal:
 
     def close(self):
         self.db.close()
+
+    def cached_response(self,tenant,route,key,body):
+        payload=json.dumps(body,sort_keys=True,separators=(',',':'),allow_nan=False)
+        fingerprint=hashlib.sha256(payload.encode()).hexdigest()
+        with self.lock:
+            row=self.db.execute('SELECT fingerprint,response FROM api_requests WHERE tenant=? AND route=? AND key=?',(tenant,route,key)).fetchone()
+        if row is None:return None
+        if row[0]!=fingerprint:raise Conflict('idempotency key has different payload')
+        return json.loads(row[1]) if row[1] is not None else None
 
     def request_for_reconciliation(self, tenant, route, key):
         with self.lock:
@@ -185,8 +262,19 @@ class ComputeAPI:
             if len(parts) >= 3 and parts[:2] == ["v1","jobs"]:
                 job_id, job = self._job(principal,parts[2])
                 if len(parts)==3 and method=="GET":
-                    snapshot = chain.snapshot(job_id,[namespaced_id(principal.tenant_id,"unit",unit["unit_id"]) for unit in job["units"]])
-                    return 200, {"job_id":parts[2],"state":job["state"],"units":job["units"],"settlement":snapshot}
+                    contracts=self.journal.contracts(principal.tenant_id,parts[2])
+                    legacy=self.journal.legacy_contracts(principal.tenant_id,parts[2])
+                    keys={r['chain_unit_id'] for r in contracts+legacy}
+                    # Gen1 existed before the registry; keep its chain history
+                    # visible even when an old quote book needs operator repair.
+                    keys.update(chain_unit_id(principal.tenant_id,parts[2],u['unit_id'],1) for u in job['units'])
+                    snapshot=chain.snapshot(job_id,sorted(keys))
+                    units=[]
+                    for local in job['units']:
+                        auth=json.loads(local['auth']) if local.get('auth') else None
+                        current=next((r for r in contracts if auth and r['reservation_id']==auth['reservation_id'] and r['generation']==auth['generation']),None)
+                        units.append({**local,'current_contract':current,'contract_history':[r for r in contracts if r['unit_id']==local['unit_id']]})
+                    return 200, {"job_id":parts[2],"state":job["state"],"units":units,"contracts":contracts,"legacy_quotes":legacy,"settlement":snapshot}
                 if len(parts)==4 and parts[3]=="cancel" and method=="POST":
                     def cancel():
                         self.control.cancel_job(job_id)
@@ -202,14 +290,39 @@ class ComputeAPI:
                     return 200,self.journal.execute(principal.tenant_id,path,body["client_request_id"],body,cancel,reconcile_cancel)
             if method=="POST" and path=="/v1/quotes/accept":
                 job_id,job = self._job(principal,body["job_id"])
+                cached=self.journal.cached_response(principal.tenant_id,path,body['client_request_id'],body)
+                if cached is not None:return 202,cached
                 quote = self.quote_reader(principal.tenant_id,body["quote_id"])
                 if not isinstance(quote,Quote) or (quote.tenant_id,quote.job_id) != (principal.tenant_id,body["job_id"]):
                     raise PermissionError("quote binding mismatch")
                 if quote.unit_id not in {unit["unit_id"] for unit in job["units"]}:
                     raise PermissionError("quote unit not in job")
-                unit_id = namespaced_id(principal.tenant_id,"unit",quote.unit_id)
+                generation=quote.terms['generation']
+                unit_id=chain_unit_id(principal.tenant_id,quote.job_id,quote.unit_id,generation)
+                if generation>1 and self.journal.is_legacy_quote(principal.tenant_id,body['quote_id']):
+                    raise Conflict('pre-v2 generation>1 quote is quarantined; reconcile legacy key and regenerate quote, never reinterpret journal')
+                previous=[r for r in self.journal.contracts(principal.tenant_id,quote.job_id,quote.unit_id) if r['generation']<generation]
+                legacy_previous=[r for r in self.journal.legacy_contracts(principal.tenant_id,quote.job_id,quote.unit_id) if r['requested']]
+                previous+=legacy_previous
+                local=next(u for u in job['units'] if u['unit_id']==quote.unit_id)
+                auth=json.loads(local['auth']) if local.get('auth') else None
+                known=self.journal.contracts(principal.tenant_id,quote.job_id,quote.unit_id)
+                if local.get('output') and not any(r['generation']==generation for r in known):
+                    raise Conflict('submitted fixed-price output cannot be rerun under this logical unit')
+                if auth and auth['generation']<generation:raise Conflict('control authorization must drain before a new generation')
+                if previous:
+                    observed=self._finalized_job(chain,job_id,[r['chain_unit_id'] for r in previous])
+                    if observed is None:raise Conflict('prior generation finality unavailable')
+                    for prior in previous:
+                        value=observed.get('units',{}).get(prior['chain_unit_id'])
+                        if value and prior.get('derivation')==1 and prior.get('migration_required') and value['terms']['generation']!=prior['generation']:
+                            if value.get('state') not in ('Paid','Refunded'):raise Conflict('legacy chain key still retains payment rights under another generation')
+                            continue # immutable legacy key can never execute the rejected legacy generation
+                        if not value or value.get('state') not in ('Paid','Refunded') or value['terms']['generation']!=prior['generation']:
+                            raise Conflict('prior generation retains or may retain payment rights')
+                self.journal.register_contract(quote,body['quote_id'])
                 def reserve():
-                    return {"submission":chain.reserve(job_id,unit_id,quote.terms).to_dict(),"provider_acceptance_required":True}
+                    return {"submission":chain.reserve(job_id,unit_id,quote.terms).to_dict(),"provider_acceptance_required":True,"role_approvals_required":True,"chain_unit_id":unit_id,"generation":generation}
                 def reconcile_reserve():
                     from .compute_protocol import contract_scale_bytes
                     observed=self._finalized_job(chain,job_id,[unit_id])
@@ -220,15 +333,17 @@ class ComputeAPI:
                     if isinstance(actual.get('signing_key'),list): actual['signing_key']=bytes(actual['signing_key'])
                     if contract_scale_bytes(actual)!=contract_scale_bytes(quote.terms):
                         raise Conflict('finalized reservation differs from exact adopted quote')
-                    return {'submission':self._reconciled_submission(observed),'provider_acceptance_required':unit['state']=='Offered'}
+                    return {'submission':self._reconciled_submission(observed),'provider_acceptance_required':unit['state']=='Offered','role_approvals_required':unit['state']=='Offered','chain_unit_id':unit_id,'generation':generation}
                 return 202,self.journal.execute(principal.tenant_id,path,body["client_request_id"],body,reserve,reconcile_reserve)
             if method=="POST" and path=="/v1/receipts":
                 job_id,job = self._job(principal,body["job_id"])
                 receipt = ComputeReceipt.from_dict(body["receipt"])
                 if receipt.job_id != fixed_bytes(job_id,32,"job_id"):
                     raise PermissionError("receipt job binding mismatch")
-                if receipt.unit_id not in {fixed_bytes(namespaced_id(principal.tenant_id,"unit",unit["unit_id"]),32,"unit_id") for unit in job["units"]}:
-                    raise PermissionError("receipt unit not in job")
+                contracts=self.journal.contracts(principal.tenant_id,body['job_id'])
+                match=[r for r in contracts if fixed_bytes(r['chain_unit_id'],32,'chain unit')==receipt.unit_id and r['generation']==receipt.generation and fixed_bytes(r['quote_hash'],32,'quote hash')==receipt.quote_hash and fixed_bytes(r['reservation_id'],32,'reservation')==receipt.reservation_id]
+                if len(match)!=1 or match[0]['unit_id'] not in {u['unit_id'] for u in job['units']}:
+                    raise PermissionError('receipt does not belong to a registered immutable generation')
                 signature = fixed_bytes(body["provider_signature"],64,"signature")
                 def submit():
                     return {"receipt_id":receipt.receipt_id,"submission":chain.submit_receipt(receipt,signature).to_dict()}
@@ -337,7 +452,7 @@ def configured_api(config):
     from substrateinterface import SubstrateInterface,Keypair
     from .compute.control import SQLiteControlPlane
     from .compute_chain import ComputeSettlementClient,AuthorizationBinding,FinalizedAuthorizationReader
-    from .compute_protocol import canonical_quote_hash,reservation_id
+    from .compute_protocol import canonical_quote_hash
     def secret(path):
         import os,stat
         fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW)
@@ -367,21 +482,38 @@ def configured_api(config):
     provisioned=json.loads(Path(config['quotes_file']).read_text())
     for item in provisioned:
         job=namespaced_id(item['tenant_id'],'job',item['job_id'])
-        unit=namespaced_id(item['tenant_id'],'unit',item['unit_id'])
+        unit=chain_unit_id(item['tenant_id'],item['job_id'],item['unit_id'],item['terms']['generation'])
         expected=canonical_quote_hash(genesis,job,unit,item['terms'])
+        legacy=journal.is_legacy_quote(item['tenant_id'],item['quote_id']) and item['terms']['generation']>1
+        if legacy:
+            expected=canonical_quote_hash(genesis,job,namespaced_id(item['tenant_id'],'unit',item['unit_id']),item['terms'])
         if item['quote_id']!=expected or item['terms']['quote_hash']!=expected:
             raise ValueError('quote differs from immutable network-bound canonical hash')
         journal.retain_quote(item)
     indexed={}
     for item in journal.retained_quotes():
         job=namespaced_id(item['tenant_id'],'job',item['job_id'])
-        unit=namespaced_id(item['tenant_id'],'unit',item['unit_id'])
+        unit=chain_unit_id(item['tenant_id'],item['job_id'],item['unit_id'],item['terms']['generation'])
         expected=canonical_quote_hash(genesis,job,unit,item['terms'])
+        legacy=journal.is_legacy_quote(item['tenant_id'],item['quote_id']) and item['terms']['generation']>1
+        if legacy:
+            expected=canonical_quote_hash(genesis,job,namespaced_id(item['tenant_id'],'unit',item['unit_id']),item['terms'])
         if item['quote_id']!=expected or item['terms']['quote_hash']!=expected:
             raise ValueError('quote differs from immutable network-bound canonical hash')
         key=(item['tenant_id'],item['quote_id'])
         if key in indexed: raise ValueError('duplicate quote ID')
         indexed[key]=json.dumps(item,sort_keys=True)
+    # Migrate only provable gen1 legacy contracts. Later legacy generations
+    # were signed for the old reused key and require explicit operator repair.
+    final=substrate.get_chain_finalised_head()
+    for item in journal.legacy_quotes():
+        if item['terms'].get('generation')!=1:continue
+        job=namespaced_id(item['tenant_id'],'job',item['job_id'])
+        unit=chain_unit_id(item['tenant_id'],item['job_id'],item['unit_id'],1)
+        observed=substrate.query('ComputeSettlement','Units',params=[job,unit],block_hash=final)
+        observed=observed.value if hasattr(observed,'value') else observed
+        if observed and observed['terms']['generation']==1 and observed['terms']['quote_hash']==item['terms']['quote_hash']:
+            journal.register_contract(Quote(item['tenant_id'],item['job_id'],item['unit_id'],item['terms']),item['quote_id'])
     def quote_reader(tenant,quote_id):
         item=json.loads(indexed[(tenant,quote_id)])
         return Quote(item['tenant_id'],item['job_id'],item['unit_id'],item['terms'])
@@ -389,8 +521,10 @@ def configured_api(config):
     def binding_reader(requested):
         for encoded in indexed.values():
             item=json.loads(encoded); terms=item['terms']
-            job=namespaced_id(item['tenant_id'],'job',item['job_id']); unit=namespaced_id(item['tenant_id'],'unit',item['unit_id'])
-            if '0x'+reservation_id(job,unit,terms['generation']).hex()!=requested: continue
+            records=journal.contracts(item['tenant_id'],item['job_id'],item['unit_id'])
+            record=next((r for r in records if r['reservation_id']==requested and r['quote_id']==item['quote_id']),None)
+            if record is None:continue
+            job=namespaced_id(item['tenant_id'],'job',item['job_id']);unit=record['chain_unit_id']
             row=holder['control'].db.execute('SELECT spec FROM jobs WHERE job_id=?',(job,)).fetchone()
             if not row: raise KeyError('job not locally adopted')
             return AuthorizationBinding(JobSpec.from_dict(json.loads(row[0])),item['unit_id'],unit,terms['generation'],terms['quote_hash'],terms['input_manifest_hash'],item['island_id'],item['island_hash'],item['submit_until'])

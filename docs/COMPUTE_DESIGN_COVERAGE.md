@@ -20,6 +20,84 @@ A test file being listed is not a claim that its tests passed. Final command
 results belong in the implementation handoff. No section below is certified as
 production complete.
 
+## PR 133 review corrections
+
+The follow-up review identified seven concrete authorization/lifecycle defects.
+This section supersedes earlier test counts only for the affected fixes; counts
+from overlapping runs must not be summed as unique coverage.
+
+| Finding | Current implementation and evidence |
+|---|---|
+| 1 Third-party role collateral | Fixed. Verifier and arbitrator must each sign an exact `(job, unit, role, quote_hash, liability)` approval before provider acceptance. Liability is snapshotted at reservation; acceptance consumes both approvals atomically with all three collateral checks. Offered consent can be withdrawn during pauses. Reservation bounds the final arbitration deadline; old exits remain available. Auditor independently ran all **32 settlement tests**. |
+| 2 Cancellation before OCI launch | Fixed. Durable cancellation intent and an OS launch lock fence execution; separate Docker create/start prevents delayed requests from recreating a running container after removal. Worker cancellation remains durable until stop is confirmed, with fair bounded retries and per-item exception isolation. Auditor independently ran **55 executor/GPU-inventory/remote-worker tests**; this run used mock GPU inventory. The executor owner separately reports actual Docker checks, not independently reproduced in this audit. |
+| 3 Orphaned ordinary output | Fixed in the inspected output-plan path. An immutable per-execution plan precedes grant issuance, rejects a different manifest under a new request ID, and permits terminal maintenance to discover uploads without result delivery, including late PUT. Auditor independently ran **3 tests** covering cross-process contention, actual mutual-TLS orphan/late-upload cleanup, and a bad first maintenance item not blocking a healthy later item. Maintenance persists only the exception class and continues per item. Chain termination remains an explicit fixture. |
+| 4 Replacement generation chain identity | Fixed in frozen API/control/service code. Generation 1 retains its old chain key; later generations derive independent job/unit/generation keys with persistent history and exact receipt/reservation matching. Legacy generation>1 ambiguity is quarantined. The auditor independently ran **53 API/chain/OCI/remote tests** and **22 queue tests** with actual PostgreSQL configured. The first live attempt exposed new queues inheriting a migration-only `legacy` default: insertion now explicitly writes `unbound`, while conflict handling preserves genuine legacy rows. SQLite and actual PostgreSQL empty-old-schema → two historical reservations → fresh queue regressions pass. Old fixed outputs/receipts are retained, and write intents use the captured reservation. Final fresh-node recovery subsequently passed; the report and scope are independently inspected below. The first stalled attempt is not counted as a PASS. |
+| 5 Cross-year committed payouts | Fixed. Mature grants/session awards spend against their approval year; global outstanding commitments protect principal and funded balances across years. No calendar boundary silently expires an earned allocation. |
+| 6 Caller-selected reward batches | Fixed within the bounded trusted-review model. Governance seals one closed fiscal period with the full reviewed job list, explicit budget, immutable role allocations and evidence. Public keepers select only which fixed allocations to transfer. Missing funds, zero budget or a positive role rounding to zero reject the seal without consuming eligibility. Safety pauses block new seals while existing sealed claims remain payable. Completeness of the reviewed period remains a governance evidence assumption, not automatic proof of all commercial demand. |
+| 7 Business authority after Sudo removal | Fixed. Append-only Treasury actions route commercial review, team allocation, session awards, delivery-period sealing and bounded legacy commitment reconciliation through signed proposals, independent approval, delay and execution. No general Root proxy was added. Beneficiaries and known commercial parties recuse; execution rechecks new conflicts. Protected pools cannot receive personal allocations. Sudo remains filtered. |
+
+For findings 5–7, the auditor independently ran **32 economics tests**, **22
+governance tests**, and **32 runtime tests**. Runtime business regressions exercise
+actual signed proposal/approval/delayed dispatch, including sealed payout and
+reconciliation. Their pre-existing terminal commercial ledger is a test fixture,
+not new live-chain settlement evidence. Nonzero budget and incentive settings are
+compiled only under `cfg(test)`; production getters still return zero.
+The integration owner separately reports **571 full Rust workspace tests**, strict
+Clippy/format checks and a fresh WASM/node build passing after these changes
+(WASM SHA256 `e803ba84aa77519f55db065310073119e3b22f6c32961e7b6ba2e1dd1581aec4`).
+The owner also reports the final Python run with real PostgreSQL and opt-in live
+Docker: **2,150 passed, 23 skipped, 5 warnings**. Full-suite/build results are
+owner-run, not independent full-suite reruns by this auditor. The live report
+below was independently inspected and checked against the frozen source hashes.
+
+Legacy economics state without a commitment-ledger marker fails closed until a
+bounded raw-key/DecodeAll reconciliation validates the old per-year totals,
+principal and backing. Excess or corrupt history requires separate migration
+work; it is not silently treated as zero. New actions carry bounded payloads and
+conservative action-specific review weights, including nested eligibility reads.
+A proposal whose execution exceeds normal block limits is rejected before being
+stored. The low-weight upgrade-preimage entry rejects non-upgrade actions before
+performing business evidence scans. These weights are not benchmark results;
+large period reviews can exceed the supported development batch size and need a
+separate bounded migration/qualification plan, not understated block costs.
+
+## Final PR 133 live generation recovery evidence
+
+[The final generation smoke report](evidence/compute-pr133-generation-smoke.json)
+records **PASS** on a fresh local node and PostgreSQL schema using the new WASM
+hash above. The auditor inspected the report and driver, checked all five recorded
+Python source hashes against this checkout, and mechanically verified its 24
+transaction records, conservation snapshots, distinct generation keys, zero
+remaining collateral liabilities and sole expected duplicate-claim rejection.
+This was an inspection of the owner's actual run, not a second independent run.
+
+Generation 1 was accepted but delivered no receipt, then expired through actual
+finalized blocks into `Refunded`; its 1 CMP returned to **available escrow**, not
+to the customer's wallet. The API reserved generation 2 under a distinct chain
+unit for another identified provider. Actual Docker and the WorkerLoop produced
+the result, the designated verifier passed it, and the real challenge window
+elapsed before payment. Exactly **1 CMP** was paid once; duplicate claim returned
+`InvalidState`. All recorded snapshots satisfy deposit conservation and escrow
+backing, and all provider/verifier/arbitrator liabilities end at zero. Reopening
+the API journal preserves both generations. Three artifact records had their
+obligations closed from actual finalized settlement; only the subsequent
+retention-expiry deletion clock was explicitly simulated.
+
+The first live attempt exposed the PostgreSQL `legacy` default defect and was
+stopped; it is not counted as a successful run. The final PASS used another fresh
+node/schema after that fix. Its API handler is in process rather than HTTPS,
+providers share one Docker host, and verification uses the designated local V0
+verifier. It proves this controlled generation recovery and single-payment path,
+not a physical multi-host, GPU, commercial-independence or production-policy
+acceptance campaign. It does not establish a live governance upgrade or supply
+adoption merely because that code is present in the tested WASM.
+
+The original CI gang-training failure's root cause remains **unconfirmed**.
+Subsequent repeated local HTTPS/Gloo passes, thread bounds and better saved agent
+logs improve evidence and diagnosis; they do not retrospectively identify that
+historical CI failure. Real GPU/NCCL/FSDP and physical multi-host qualification
+remain unaccepted, and skipped tests are not passes.
+
 ## Current implementation wave and external gates
 
 Large sharded checkpoints and opt-in governance/supply enforcement now have the
@@ -128,7 +206,7 @@ Reviewed fixes and current evidence boundaries:
 | 5 Resource registration and scheduling | `compute/scheduler.py`, `compute/control.py`, `compute/inventory.py`, pre-existing `compute_plan.py` | Partial authorization/fencing and durable all-or-none gang inventory with capability, region, trust and measurement TTL filtering. Observations are trusted operator inputs; actual topology probing, independent identity certification, fair queues, data-aware scoring and multi-host capacity enforcement require evidence/integration. |
 | 6 Data and isolation | `compute_artifacts.py`, `compute_executor.py`; artifact/executor tests | Partial immutable content/chunks, certificate-bound expiring GET/PUT grants, retained obligations, restrictive CPU/GPU container execution and real local TLS/Docker tests. Large sharded checkpoint transport, funded aggregate caps, selected-file scopes and partial/late-upload retention are implemented with local TLS evidence. Broader network/storage admission limits and distributed checkpoint compatibility still require acceptance. |
 | 7 Execution and recovery | `compute/control.py`, `compute/postgres.py`, `compute/service.py`, `compute_service_oci.py`: durable transactions/outbox, epoch/attempt/generation fencing | Partial SQLite and PostgreSQL adapter implementations. PostgreSQL uses one advisory writer lock; real PostgreSQL concurrency tests are reported by the control-plane owner. A durable outbox-consuming worker loop and concrete local-dev OCI port now exist. HA, distributed lease takeover, deployed recovery and partition/restart fault campaigns need acceptance. Fixed-deadline cleanup, rejected-result drain and bounded fair queue traversal are implemented and tested. At-least-once execution must never imply duplicate fixed-price payment. |
-| 8 Quotes/contracts | Settlement `Contract`, reserve/accept, independent parent-linked audit units | Partial immutable fixed-price terms. Atomic bundle reservation and required child admission are implemented; adversarial ordering and canonical u64 quote/receipt golden tests pass. Job/quote consent uses signed extrinsics, and dedicated fee routing is implemented; deployed quote-to-executor integration needs acceptance. Resource-time billing deferred. |
+| 8 Quotes/contracts | Settlement `Contract`, reserve/accept, independent parent-linked audit units | Partial immutable fixed-price terms. Atomic bundle reservation and required child admission are implemented; adversarial ordering and canonical u64 quote/receipt golden tests pass. Job/quote consent and per-contract verifier/arbitrator approval use signed extrinsics, maximum contract duration is bounded, and dedicated fee routing is implemented; deployed quote-to-executor integration needs acceptance. Resource-time billing deferred. |
 | 9 Chain/consensus | Existing Aura/GRANDPA/DPoS; new appended runtime pallets | Existing consensus preserved. Finalized authorization/receipt/claim RPC adapters and timestamp/no-progress finality gates are implemented. Direct local chain/PostgreSQL/OCI smoke passed; weights/storage-growth benchmarks and actual multi-host acceptance remain pending. |
 | 10 Objects/modules | Compute settlement combines registry/market/ledger responsibilities; economics has dedicated pool keys | Partial. Provider key/operator/island commitments and events are implemented. Identity certification, payee rotation delay, bounded listing/pruning and policy snapshots require review. Separate crates alone do not establish complete responsibilities. |
 | 11 Financial lifecycle | Settlement create/reserve/accept/receipt/verify/challenge/arbitrate/finalize/claim/refund/cancel | Implemented normal signed exit calls with no coordinator or admission requirement. Runtime-balance cancellation, replay and timeout cases pass; live chain acceptance remains separately reported. |
@@ -143,7 +221,7 @@ Reviewed fixes and current evidence boundaries:
 | 20 Supply | Economics transfers existing balances; production candidate caps disabled | Production issuance intentionally unapproved. Opt-in fresh-governed-genesis fixed-supply freeze and privileged-path filters are implemented and tested. Legacy adoption is blocked pending verified migration; inherited-rights inventory and production approval remain external gates. No 1B issuance performed; burns never justify claiming new mint allowance. |
 | 21 Budgets/vesting | Economics annual/principal accounting, grant delays, vesting arithmetic | Partial. Funded immutable team allocations/claims, funded committed grant budgets, milestone evidence and earned-income separation are implemented. Cumulative curves, cross-pool anti-reset, bootstrap provenance and complete pool constraints need review/tests. |
 | 22 Validator operations | Economics unique-session payment hook and fee pool | Partial hook. Candidate FeeHandler exists but production routing remains unchanged. Completed authority snapshots, governance-attested service awards and delayed unique payouts are implemented. Actual performance-evidence independence and live cost/security-budget measurements remain pending. No fixed APY or assumed production fee split. |
-| 23 Governance | Configurable governance origin, delayed grants, bounded admission/grant pauses, disabled defaults | Partial. Typed delayed member tracks, role/conflict snapshots, bounded emergency/recovery, exact upgrade preimages and actual authority filters are implemented and tested. No token-voting system or proof of hidden affiliations is claimed; production authority adoption remains disabled. Sudo is not production governance. |
+| 23 Governance | Configurable governance origin, delayed grants, bounded admission/grant pauses, disabled defaults | Partial. Typed delayed member tracks, role/conflict snapshots, bounded business-review/award/sealing actions, emergency/recovery, exact upgrade preimages and actual authority filters are implemented and tested. No token-voting system or proof of hidden affiliations is claimed; production authority adoption remains disabled. Sudo is not production governance. |
 | 24 Threat model | Regression tests and findings below | Partial. Model covers replay, stale leases, budget races and missing evidence. Hidden affiliations, governance compromise, CMP purchasing-power risk and permanent chain halt remain explicit trust limits. |
 | 25 Migration | Append-only runtime interfaces, separate compute domains/accounts, COMPAT/ADR | Pending final compatibility validation. Preserve all existing FL calls/storage and dirty foundation work. Coordinate spec/client/protocol updates, regenerate calibration fingerprints, inventory live obligations before upgrade. No reset authorized by implementation alone. |
 | 26 Phases | Controlled local/devnet vertical-slice implementation | P0/P2 engineering work only until demonstrated. P1 real 3–6 hosts/2–3 islands, independent auditors, P3 attack measurements, P4 paid pilot and P5 expansion have no acceptance evidence here. |
@@ -169,7 +247,7 @@ Reviewed fixes and current evidence boundaries:
 | Recovery | Kill worker/coordinator/storage/node; chain stops; finality stalls while blocks advance | Component restart and actual local Docker/TLS lost-response recovery are recorded; multi-host/node/storage fault campaigns remain pending. |
 | Audit fairness | Valid audit paid on main FAIL; missing/repeated/fabricated audit unpaid | Parent-linked independent audit contracts and main-FAIL/audit-paid examples pass. Duplicate logical audits are rejected, and required audits count distinct providers; the latest regression run passes. |
 | Bounded disputes | Empty complaint rejected; one case; no timer extension; timeout refund | Pallet transition tests pass; independent arbitration availability under load remains unmeasured. |
-| Liability | Atomic concurrent admission; no premature release; no double role backing | Concurrent role coverage and capped signed-equivocation compensation are tested; other attributable fault classes require separately defined policy. |
+| Liability | Atomic concurrent admission; no premature release; no double role backing | Exact quote/liability role consent, atomic concurrent role coverage and capped signed-equivocation compensation are tested; other attributable fault classes require separately defined policy. |
 | Incentive coalition | All roles share one cap; fee refunds/rebates and protocol-funded jobs excluded | Runtime connects to terminal paid-fee accounting and privileged commercial review; hidden rebates and affiliations remain explicit assumptions. |
 | Supply/budgets | Lifetime issuance, burn/no-remint, principal/annual/vesting rounding, routing | Production disabled. Fresh-genesis fixed-supply and governance runtime guards pass focused tests; live legacy migration and production adoption remain unapproved. |
 | Upgrade/data | Legacy decode and balance/liability continuity; retention until final closure | Full suite results are separately recorded; live migration rehearsal pending. Artifact concurrency tests cover both local adapter and authenticated HTTP publication/download retention. |

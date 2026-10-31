@@ -53,7 +53,7 @@ Each entry contains `quote_id`, `tenant_id`, public `job_id`, public DAG
 `island_hash`, and `submit_until` (a conservative Unix execution cutoff).
 `terms.quote_hash` and `quote_id` must equal
 `canonical_quote_hash(genesis_hash, namespaced_id(tenant,'job',job_id),
-namespaced_id(tenant,'unit',unit_id), terms)`. This hashes the fixed SCALE
+chain_unit_id(tenant, public_job_id, logical_unit_id, terms['generation']), terms)`. This hashes the fixed SCALE
 Contract with `quote_hash` zeroed, binding all terms, identities, genesis, job
 and unit. Runtime block numbers are **u64**. `submit_until` is separate from the
 chain's `submit_by` height. Quotes are validated at startup and retained immutably in the API journal,
@@ -74,8 +74,9 @@ Requests use JSON and the authenticated client certificate:
   plus actual Jobs and all Units queried at one finalized chain hash.
 - `POST /v1/quotes/accept`: `{"job_id":"...", "quote_id":"0x...",
   "client_request_id":"..."}` submits the customer's `reserve` for the
-  exact trusted quote. The provider must independently call `accept` from its
-  registered account. HTTP acceptance never means chain finality.
+  exact trusted quote. The named verifier and arbitrator must each sign their
+  own per-contract approval before the provider independently calls `accept`
+  from its registered account. HTTP acceptance never means chain finality.
 - `POST /v1/receipts`: `{"job_id":"...", "receipt":<exact v1 object>,
   "provider_signature":"0x<64 bytes>"}`. The signature covers
   `FLCHAIN_COMPUTE_RECEIPT_V1 || SCALE(Receipt)`, never serialized JSON. Its
@@ -140,3 +141,89 @@ quote encoding, real sr25519 verification, tenant isolation, crash replay,
 finalized chain bindings and timestamp freshness, lost-response reconciliation,
 and actual loopback mutual TLS. They do not establish
 internet-facing capacity or multi-host availability.
+
+
+## Generations, history and schema migration
+
+Use the public helper
+`chain_unit_id(tenant_id, public_job_id, logical_unit_id, generation)` everywhere
+that needs the chain storage key. Generation 1 preserves the previous
+`namespaced_id(tenant,'unit',logical_unit)` exactly. Generation 2 and later use
+a distinct v2 domain incorporating public job ID, logical unit ID and the exact
+positive u32 generation. The canonical quote must be recalculated for that
+actual key. Reservation IDs continue to bind chain job, chain unit and generation.
+
+The API journal's unit-registry schema is now version 2. Before broadcasting a
+reserve, it durably binds `(tenant, public job, logical unit, generation)` to one
+immutable chain key, quote hash/ID and reservation ID. A generation cannot be
+rebound to a different quote. Previous control authorization must first drain,
+and prior registered contracts must be terminal at finalized chain state. A
+logical unit with an already committed fixed-price output cannot be rerun: the
+API rejects a new generation before reserving a contract that control cannot
+execute. Historical cached responses remain unchanged as stored JSON data
+and do not invoke quote lookup, change a mapping or broadcast again.
+Submission or timeout alone does not extinguish old payment rights.
+
+GET returns every registered generation in `contracts` and each logical unit's
+`contract_history`, plus all historical chain keys in the pinned settlement
+snapshot. `current_contract` follows the control plane's exact current
+reservation/generation; it is never selected by quote sorting or largest number.
+Receipt ownership checks require the registered chain unit, generation,
+reservation and quote hash together. A valid old receipt can be retried only
+against its old contract; it cannot publish an output into a newer generation.
+No old on-chain Unit, quote, receipt or journal row is deleted.
+
+On first opening a pre-v2 journal, retained quotes are copied into an immutable
+legacy index. Configured startup imports generation-1 mappings only when the
+actual finalized Unit matches the stored generation and quote hash. Generation-1
+keys and existing request payloads/fingerprints are unchanged. Pre-v2 quotes for
+generation >1 were signed for the old reused key: they remain visible in
+`legacy_quotes` and are quarantined from further acceptance. Existing completed
+request responses are returned unchanged as historical records; this does not
+authorize another submission. Their old journal
+must never be reconciled against a newly derived key. Operators must establish
+whether that legacy Unit/transaction ever existed and whether payment rights
+ended, then issue a new canonical quote for the v2 key. Unknown pending outcomes
+still block rebooking; do not erase their journal to force another broadcast.
+There is intentionally no automatic legacy-gen>1 rebinding or destructive repair
+endpoint. Unknown future registry schema versions are rejected.
+
+The OCI service chooses bindings using current control authorization. Without an
+authorization and with multiple historical bindings, only one finalized live
+contract may be selected. Provider/beneficiary signer maps may use reservation
+IDs or actual chain-unit IDs; logical-unit keys remain compatible for a single
+provider. Its `service_writes_v2` journal scopes receipt/verify/finalize/claim
+intents by reservation. Legacy logical-only write rows remain untouched: they
+are automatically imported only if one binding makes their scope unambiguous.
+Otherwise an operator must reconcile the original finalized transaction and
+record its reservation in `service_writes_legacy_scope` before continuing; never
+assign old writes to whichever binding happens to be current.
+
+## Independent verifier and arbitrator consent
+
+`/v1/quotes/accept` only submits the customer's `reserve`, creating an Offered
+contract. Role enrollment does not consent to arbitrary customer contracts.
+After that Unit is finalized, the named role accounts separately approve the
+exact contract from their **own** signed clients:
+
+```python
+unit = verifier.snapshot(chain_job, [chain_unit])["units"][chain_unit]
+quote_hash = unit["terms"]["quote_hash"]
+verifier.approve_role_contract(chain_job, chain_unit, 2, quote_hash,
+                              unit["verifier_liability"])
+arbitrator.approve_role_contract(chain_job, chain_unit, 3, quote_hash,
+                                unit["arbitrator_liability"])
+# After both approvals finalize, the provider uses its own signed client:
+provider.accept(chain_job, chain_unit)
+```
+
+The liability values are the stored Unit's role-specific snapshots, **not** the
+provider's `terms.liability`, price or an estimated bond. Approval binds the
+actual generation's chain key and quote. The provider's `accept` atomically
+consumes both approvals and locks the authorized liabilities. An Offered
+contract approval may be withdrawn by that same role through
+`withdraw_role_contract` with the same arguments; consumed approvals cannot be
+withdrawn or replayed. The adapter provides no alternate signer, Sudo or
+third-party-signing shortcut. API `role_approvals_required:true` describes the
+Offered workflow requirement, not a claim about whether either approval has
+already been submitted or finalized.

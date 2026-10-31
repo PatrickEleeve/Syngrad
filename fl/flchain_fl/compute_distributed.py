@@ -904,6 +904,7 @@ def _rank_main(config, input_dir, stage, session):
     ):
         raise ValueError("torchrun rank/world differs from funded group")
     torch.set_num_threads(1)
+    torch.set_num_interop_threads(1)
     if config.get("device", "cpu") == "cuda":
         if (
             not torch.cuda.is_available()
@@ -1234,6 +1235,10 @@ def run_distributed(
                 "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
                 "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
                 "OMP_NUM_THREADS": "1",
+                "OPENBLAS_NUM_THREADS": "1",
+                "MKL_NUM_THREADS": "1",
+                "NUMEXPR_NUM_THREADS": "1",
+                "VECLIB_MAXIMUM_THREADS": "1",
                 "GLOO_SOCKET_IFNAME": policy.interface,
                 "NCCL_SOCKET_IFNAME": policy.interface,
                 "NCCL_IB_DISABLE": "1",
@@ -1390,7 +1395,42 @@ def run_distributed(
         (output / "result.json").chmod(0o444)
         _fsync_directory(output)
         return result
-    except BaseException:
+    except BaseException as failure:
+        # Preserve the original observations before cancellation rewrites agent
+        # states. Diagnostics never turn a failed gang into a successful result.
+        try:
+            agents = []
+            for node, handle in zip(policy.node_ids, handles):
+                item = {"node": node}
+                try:
+                    item["exit_code"] = handle.poll()
+                    item["parent_failure_code"] = getattr(
+                        handle, "failure_code", lambda: None
+                    )()
+                except Exception as diagnostic_error:
+                    item["status_error"] = type(diagnostic_error).__name__
+                agents.append(item)
+            directory = output / ".control" / "diagnostics" / session
+            directory.mkdir(parents=True, exist_ok=True)
+            for log in stage.glob("node-*.log"):
+                with log.open("rb") as stream:
+                    stream.seek(max(0, log.stat().st_size - 256 * 1024))
+                    (directory / log.name).write_bytes(stream.read())
+            (directory / "failure.json").write_text(
+                json.dumps(
+                    {
+                        "session": session,
+                        "error": type(failure).__name__,
+                        "agents": agents,
+                        "thread_limits": 1,
+                    },
+                    sort_keys=True,
+                    indent=2,
+                )
+            )
+            print(f"Gang failure diagnostics: {directory}", flush=True)
+        except OSError:
+            pass
         try:
             records = list(
                 journal.db.execute(

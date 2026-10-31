@@ -722,6 +722,7 @@ class RemoteWorker:
             return False
         stop = threading.Event()
         cancelled = threading.Event()
+        cancellation_database = self.db.execute("PRAGMA database_list").fetchone()[2]
 
         def heartbeat():
             while not stop.wait(self.heartbeat_seconds):
@@ -734,10 +735,24 @@ class RemoteWorker:
                     )
                 except Exception:
                     valid = False
-                if not valid:
+                if not valid or cancelled.is_set():
                     cancelled.set()
-                    self.backend.cancel(lease)
-                    return
+                    try:
+                        with sqlite3.connect(cancellation_database) as cancellation_db:
+                            cancellation_db.execute(
+                                "UPDATE assignments SET state='cancelling' WHERE execution_id=?",
+                                (execution_id,),
+                            )
+                    except sqlite3.Error:
+                        # A contended worker journal must not skip the backend's
+                        # independent durable cancellation or stop retry.
+                        pass
+                    try:
+                        self.backend.cancel(lease)
+                    except Exception:
+                        pass
+                    # Keep stopping while launch may still be in flight. Durable
+                    # state also lets a replacement worker resume this duty.
 
         thread = threading.Thread(target=heartbeat, daemon=True)
         thread.start()
@@ -750,6 +765,10 @@ class RemoteWorker:
         if cancelled.is_set() or self.clock() >= min(
             row["expires"], task["lease_until"]
         ):
+            self.db.execute(
+                "UPDATE assignments SET state='cancelling' WHERE execution_id=?",
+                (execution_id,),
+            )
             self.backend.cancel(lease)
             raise TimeoutError("remote lease cancelled or expired")
         if result.status != "COMPLETED":
@@ -987,18 +1006,46 @@ class RemoteWorker:
                     "UPDATE assignments SET last_error=? WHERE execution_id=?",
                     (type(exc).__name__, row["execution_id"]),
                 )
-        for row in self.db.execute(
-            "SELECT * FROM assignments WHERE state IN ('accepted','staging','preparing','running') AND expires<=? ORDER BY expires,execution_id LIMIT 16",
-            (self.clock(),),
-        ):
-            if self.clock() >= row["expires"]:
-                self.backend.cancel(
-                    self._lease(json.loads(row["task"]), row["expires"])
-                )
+        # Persist visits before external Docker I/O so unconfirmed old stops
+        # cannot starve later cancellations, including after worker restart.
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            stopping = list(
                 self.db.execute(
-                    "UPDATE assignments SET state='expired',last_error='InterruptedExecution' WHERE execution_id=?",
+                    "SELECT a.* FROM assignments a LEFT JOIN worker_visits v ON a.execution_id=v.execution_id WHERE a.state='cancelling' OR (a.state IN ('accepted','staging','preparing','running') AND a.expires<=?) ORDER BY COALESCE(v.visits,0),a.expires,a.execution_id LIMIT 16",
+                    (self.clock(),),
+                )
+            )
+            for row in stopping:
+                self.db.execute(
+                    "INSERT INTO worker_visits VALUES(?,1) ON CONFLICT(execution_id) DO UPDATE SET visits=worker_visits.visits+1",
                     (row["execution_id"],),
                 )
+                self.db.execute(
+                    "UPDATE assignments SET state='cancelling' WHERE execution_id=?",
+                    (row["execution_id"],),
+                )
+            self.db.execute("COMMIT")
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+        for row in stopping:
+            try:
+                stopped = self.backend.cancel(
+                    self._lease(json.loads(row["task"]), row["expires"])
+                )
+            except Exception as exc:
+                self.db.execute(
+                    "UPDATE assignments SET last_error=? WHERE execution_id=?",
+                    (type(exc).__name__, row["execution_id"]),
+                )
+                continue
+            if getattr(stopped, "status", None) != "CANCELLED":
+                continue
+            self.db.execute(
+                "UPDATE assignments SET state='expired',last_error='InterruptedExecution' WHERE execution_id=?",
+                (row["execution_id"],),
+            )
         accepted = self.db.execute(
             "SELECT * FROM assignments WHERE state IN ('accepted','staging') AND expires>? ORDER BY execution_id LIMIT 1",
             (self.clock(),),
@@ -1031,6 +1078,7 @@ class RemoteWorker:
             "acknowledged",
             "expired",
             "cancelled",
+            "cancelling",
             "preparing",
             "running",
         ):

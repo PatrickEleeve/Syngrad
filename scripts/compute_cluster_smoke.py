@@ -325,6 +325,13 @@ def main():
             )
             terms["quote_hash"] = canonical_quote_hash(genesis, job_id, unit, terms)
             customer_client.reserve(job_id, unit, terms)
+            offered = query("Units", [job_id, unit])
+            verify_client.approve_role_contract(
+                job_id, unit, 2, terms["quote_hash"], offered["verifier_liability"]
+            )
+            arbitrate_client.approve_role_contract(
+                job_id, unit, 3, terms["quote_hash"], offered["arbitrator_liability"]
+            )
             provider_clients[i].accept(job_id, unit)
             binding = AuthorizationBinding(
                 job,

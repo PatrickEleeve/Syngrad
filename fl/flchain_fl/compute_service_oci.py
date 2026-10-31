@@ -35,6 +35,7 @@ from .compute_chain import (
     hex32,
 )
 from .compute_protocol import ComputeReceipt, account_id_bytes
+from .compute.control import Conflict
 from .compute_artifacts import LocalArtifactStore, digest
 from .compute_executor import (
     DockerCapabilities,
@@ -83,14 +84,41 @@ class ConfiguredOCIPort:
         self.relayer = ComputeSettlementClient(substrate, relayer)
         self.verifier = ComputeSettlementClient(substrate, verifier)
         self.service_capacity, self.clock = tuple(service_capacity), clock
-        self.units = {(b.spec.job_id, b.unit_id): b for b in bindings.values()}
+        grouped={}
+        for b in bindings.values():grouped.setdefault((b.spec.job_id,b.unit_id),[]).append(b)
+        self.units={key:values[0] for key,values in grouped.items() if len(values)==1}
         self._owner = self._epoch = None
 
     def set_context(self, owner, epoch):
         self._owner, self._epoch = owner, epoch
 
     def _binding(self, job, unit):
-        return self.units[(job, unit)]
+        candidates={b.reservation_id:b for b in self.bindings.values() if (b.spec.job_id,b.unit_id)==(job,unit)}
+        override=self.units.get((job,unit))
+        if override is not None:candidates[override.reservation_id]=override
+        row=self.control._unit(job,unit)
+        if row['auth']:
+            current=json.loads(row['auth'])
+            binding=candidates.get(current['reservation_id'])
+            if binding is None or binding.generation!=current['generation']:
+                raise Conflict('current authorization has no exact immutable binding')
+            return binding
+        if len(candidates)==1:return next(iter(candidates.values()))
+        if not candidates:raise KeyError((job,unit))
+        snapshot=self.relayer.snapshot(job,[b.chain_unit_id for b in candidates.values()])
+        live=[]
+        for binding in candidates.values():
+            value=snapshot['units'].get(hex32(binding.chain_unit_id))
+            if value and value['terms']['generation']==binding.generation and value['terms']['quote_hash']==binding.quote_hash and value['state'] not in ('Paid','Refunded'):
+                live.append(binding)
+        if len(live)!=1:raise Conflict('logical unit requires one finalized live contract after prior authorization drains')
+        return live[0]
+
+    @staticmethod
+    def _signer_for(signers,binding):
+        for key in (binding.reservation_id,hex32(binding.chain_unit_id),binding.unit_id):
+            if key in signers:return signers[key]
+        raise PermissionError('no signer configured for exact reservation')
 
     def _chain_unit(self, binding):
         return self.relayer.snapshot(binding.spec.job_id, [binding.chain_unit_id])[
@@ -461,7 +489,7 @@ class ConfiguredOCIPort:
         self._require_compute(binding)
         unit = self._chain_unit(binding)
         terms = unit["terms"]
-        signer = self.provider_signers[unit_id]
+        signer = self._signer_for(self.provider_signers,binding)
         if account_id_bytes(signer.public_key) != bytes.fromhex(
             hex32(terms["signing_key"])[2:]
         ):
@@ -510,6 +538,7 @@ class ConfiguredOCIPort:
             lambda: self.relayer.submit_receipt(
                 receipt, bytes.fromhex(intent["signature"][2:])
             ),
+            reservation_id=binding.reservation_id,
         )
         # Submission is deliberately not treated as finality. Reconciliation on
         # the next loop iteration queries the exact immutable receipt hash.
@@ -520,32 +549,33 @@ class ConfiguredOCIPort:
             == receipt.receipt_id
         )
 
-    def _write_once(self, job_id, unit_id, action, send):
-        # Persist intent before sending. A lost response never triggers a fresh
-        # broadcast until finalized state has been rechecked and grace elapsed.
+    def _write_once(self, job_id, unit_id, action, send, *, reservation_id=None):
+        reservation_id=reservation_id or self._binding(job_id,unit_id).reservation_id
+        # Old logical-only records remain intact. Automatically attach them only
+        # when exactly one historical binding makes their scope unambiguous.
         with self.control._tx():
-            self.control._fence(self._owner, self._epoch)
-            self.control.db.execute(
-                "CREATE TABLE IF NOT EXISTS service_writes(job_id TEXT,unit_id TEXT,action TEXT,submitted BIGINT NOT NULL,tx_hash TEXT,PRIMARY KEY(job_id,unit_id,action))"
-            )
-            row = self.control.db.execute(
-                "SELECT submitted FROM service_writes WHERE job_id=? AND unit_id=? AND action=?",
-                (job_id, unit_id, action),
-            ).fetchone()
-            now = int(self.clock())
-            if row is not None and now - row[0] < 60:
-                return
-            self.control.db.execute(
-                "INSERT INTO service_writes VALUES(?,?,?,?,NULL) ON CONFLICT(job_id,unit_id,action) DO UPDATE SET submitted=excluded.submitted,tx_hash=NULL",
-                (job_id, unit_id, action, now),
-            )
-        result = send()
+            self.control._fence(self._owner,self._epoch)
+            self.control.db.execute("CREATE TABLE IF NOT EXISTS service_writes(job_id TEXT,unit_id TEXT,action TEXT,submitted BIGINT NOT NULL,tx_hash TEXT,PRIMARY KEY(job_id,unit_id,action))")
+            self.control.db.execute("CREATE TABLE IF NOT EXISTS service_writes_v2(job_id TEXT,unit_id TEXT,reservation_id TEXT,action TEXT,submitted BIGINT NOT NULL,tx_hash TEXT,PRIMARY KEY(job_id,unit_id,reservation_id,action))")
+            self.control.db.execute("CREATE TABLE IF NOT EXISTS service_writes_legacy_scope(job_id TEXT,unit_id TEXT,reservation_id TEXT,PRIMARY KEY(job_id,unit_id))")
+            legacy=list(self.control.db.execute('SELECT action,submitted,tx_hash FROM service_writes WHERE job_id=? AND unit_id=?',(job_id,unit_id)))
+            if legacy:
+                scope=self.control.db.execute('SELECT reservation_id FROM service_writes_legacy_scope WHERE job_id=? AND unit_id=?',(job_id,unit_id)).fetchone()
+                if scope is None:
+                    bindings={b.reservation_id for b in self.bindings.values() if (b.spec.job_id,b.unit_id)==(job_id,unit_id)}
+                    if len(bindings)!=1:raise Conflict('ambiguous legacy write intents require finalized transaction/reservation migration')
+                    scope=(next(iter(bindings)),)
+                    self.control.db.execute('INSERT INTO service_writes_legacy_scope VALUES(?,?,?)',(job_id,unit_id,scope[0]))
+                for old in legacy:
+                    self.control.db.execute('INSERT INTO service_writes_v2 VALUES(?,?,?,?,?,?) ON CONFLICT(job_id,unit_id,reservation_id,action) DO NOTHING',(job_id,unit_id,scope[0],old[0],old[1],old[2]))
+            row=self.control.db.execute('SELECT submitted FROM service_writes_v2 WHERE job_id=? AND unit_id=? AND reservation_id=? AND action=?',(job_id,unit_id,reservation_id,action)).fetchone()
+            now=int(self.clock())
+            if row is not None and now-row[0]<60:return
+            self.control.db.execute('INSERT INTO service_writes_v2 VALUES(?,?,?,?,?,NULL) ON CONFLICT(job_id,unit_id,reservation_id,action) DO UPDATE SET submitted=excluded.submitted,tx_hash=NULL',(job_id,unit_id,reservation_id,action,now))
+        result=send()
         with self.control._tx():
-            self.control._fence(self._owner, self._epoch)
-            self.control.db.execute(
-                "UPDATE service_writes SET tx_hash=? WHERE job_id=? AND unit_id=? AND action=?",
-                (result.transaction_hash, job_id, unit_id, action),
-            )
+            self.control._fence(self._owner,self._epoch)
+            self.control.db.execute('UPDATE service_writes_v2 SET tx_hash=? WHERE job_id=? AND unit_id=? AND reservation_id=? AND action=?',(result.transaction_hash,job_id,unit_id,reservation_id,action))
 
     def reconcile_settlement(self, job_id, unit_id):
         binding = self._binding(job_id, unit_id)
@@ -566,6 +596,7 @@ class ConfiguredOCIPort:
                 unit_id,
                 "finalize",
                 lambda: self.relayer.finalize(job_id, binding.chain_unit_id),
+                reservation_id=binding.reservation_id,
             )
         elif state == "Pending":
             output = self.control._unit(job_id, unit_id)["output"]
@@ -586,6 +617,7 @@ class ConfiguredOCIPort:
                         outcome,
                         "0x" + observation.report_digest[7:],
                     ),
+                    reservation_id=binding.reservation_id,
                 )
         elif state == "Verified" and height > int(unit["challenge_until"]):
             self._write_once(
@@ -593,9 +625,10 @@ class ConfiguredOCIPort:
                 unit_id,
                 "finalize",
                 lambda: self.relayer.finalize(job_id, binding.chain_unit_id),
+                reservation_id=binding.reservation_id,
             )
         elif state == "Claimable":
-            signer = self.beneficiary_signers[unit_id]
+            signer = self._signer_for(self.beneficiary_signers,binding)
             if account_id_bytes(terms["beneficiary"]) != signer.public_key:
                 raise PermissionError(
                     "claim requires separate configured beneficiary signer"
@@ -607,6 +640,7 @@ class ConfiguredOCIPort:
                 lambda: ComputeSettlementClient(self.substrate, signer).claim(
                     job_id, binding.chain_unit_id
                 ),
+                reservation_id=binding.reservation_id,
             )
         elif state in ("Paid", "Refunded"):
             if self._owner is None:

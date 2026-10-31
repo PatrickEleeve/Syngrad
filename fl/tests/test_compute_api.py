@@ -3,7 +3,7 @@ from io import BytesIO
 import json
 import pytest
 from flchain_fl.compute import SQLiteControlPlane
-from flchain_fl.compute_api import ComputeAPI,Principal,Quote,IdempotencyJournal,namespaced_id
+from flchain_fl.compute_api import ComputeAPI,Principal,Quote,IdempotencyJournal,namespaced_id,chain_unit_id
 from flchain_fl.compute_chain import Submission
 from flchain_fl.compute_protocol import ComputeReceipt,reservation_id
 from test_compute_control import spec
@@ -28,7 +28,7 @@ def setup(tmp_path):
     control=SQLiteControlPlane(tmp_path/'control.db',clock=lambda:100,authorization_reader=lambda _:None)
     journal=IdempotencyJournal(tmp_path/'api.db'); chain=Settlement()
     principals={'a':Principal('tenant','alice',frozenset({'compute:read','compute:write'})),'b':Principal('other','bob',frozenset({'compute:read','compute:write'})),'reader':Principal('tenant','reader',frozenset({'compute:read'}))}
-    api=ComputeAPI(control=control,authenticate=lambda h:principals.get(h.get('authorization')),settlement_for=lambda _:chain,quote_reader=lambda tenant,key:Quote(tenant,'job','unit',{'quote_hash':'0x'+'12'*32,'price':10}),journal=journal)
+    api=ComputeAPI(control=control,authenticate=lambda h:principals.get(h.get('authorization')),settlement_for=lambda _:chain,quote_reader=lambda tenant,key:Quote(tenant,'job','unit',{'generation':1,'quote_hash':'0x'+'12'*32,'price':10}),journal=journal)
     yield api,control,chain,journal,tmp_path
     control.close(); journal.close()
 
@@ -75,12 +75,17 @@ def test_quote_trusted_version_and_pending_status(setup):
     assert api.handle('POST','/v1/quotes/accept',{'authorization':'a'},{**body,'client_request_id':'q2'})[0]==403
 
 def signed_body():
-    data=vector()['receipt']; data['usage_counter']=0; data['job_id']=namespaced_id('tenant','job','job'); data['unit_id']=namespaced_id('tenant','unit','unit')
+    data=vector()['receipt']; data['usage_counter']=0; data['generation']=1; data['job_id']=namespaced_id('tenant','job','job'); data['unit_id']=namespaced_id('tenant','unit','unit')
     data['reservation_id']='0x'+reservation_id(data['job_id'],data['unit_id'],data['generation']).hex()
     return {'job_id':'job','receipt':data,'provider_signature':'0x'+'11'*64}
 
+def register_receipt(api,body):
+    r=body['receipt']
+    api.journal.register_contract(Quote('tenant','job','unit',{'generation':r['generation'],'quote_hash':r['quote_hash']}),'manual-receipt')
+
+
 def test_receipt_stable_retries_and_tenant_isolation(setup):
-    api,control,chain,*_=setup; submit(api); body=signed_body()
+    api,control,chain,*_=setup; submit(api); body=signed_body(); register_receipt(api,body)
     status,result=api.handle('POST','/v1/receipts',{'authorization':'a'},body)
     assert status==202 and result['receipt_id']==ComputeReceipt.from_dict(body['receipt']).receipt_id
     assert api.handle('POST','/v1/receipts',{'authorization':'a'},body)[1]==result
@@ -215,7 +220,7 @@ def test_lost_success_reconciles_exact_finalized_create_without_rebroadcast(setu
 
 def test_lost_receipt_and_cancel_success_reconcile_from_exact_finalized_state(setup):
     api,control,chain,journal,path=setup;submit(api)
-    receipt_body=signed_body();receipt=ComputeReceipt.from_dict(receipt_body['receipt'])
+    receipt_body=signed_body();register_receipt(api,receipt_body);receipt=ComputeReceipt.from_dict(receipt_body['receipt'])
     calls=[]
     def lost(*args): calls.append(args); raise TimeoutError('lost committed result')
     chain.submit_receipt=lost
@@ -244,7 +249,7 @@ def test_lost_quote_adoption_reconciles_only_exact_terms(setup):
     def lost(*args): calls.append(args); raise TimeoutError('lost committed reserve')
     chain.reserve=lost;body={'job_id':'job','quote_id':terms['quote_hash'],'client_request_id':'quote-lost'}
     assert api.handle('POST','/v1/quotes/accept',{'authorization':'a'},body)[0]==503
-    unit=namespaced_id('tenant','unit','unit')
+    unit=chain_unit_id('tenant','job','unit',terms['generation'])
     observed={'finalized':True,'block_hash':'0xfinal','ledger':{'available':0},'units':{unit:{'state':'Reserved','terms':{**terms,'price':terms['price']+1}}}}
     chain.snapshot=lambda *args:observed
     assert api.handle('POST','/v1/quotes/accept',{'authorization':'a'},body)[0]==409
@@ -253,3 +258,19 @@ def test_lost_quote_adoption_reconciles_only_exact_terms(setup):
     assert status==202 and result['submission']['reconciled'] is True
     assert result['provider_acceptance_required'] is False
     assert len(calls)==1
+
+
+def test_fixed_output_blocks_new_generation_before_reserve_but_cached_history_is_exact(setup):
+    api,control,chain,*_=setup;submit(api)
+    first={'job_id':'job','quote_id':'q1','client_request_id':'first'}
+    original=api.handle('POST','/v1/quotes/accept',{'authorization':'a'},first)
+    assert original[0]==202
+    control.db.execute('UPDATE units SET output=?',('sha256:'+'ab'*32,))
+    api.quote_reader=lambda *_:Quote('tenant','job','unit',{'generation':2,'quote_hash':'0x'+'34'*32,'price':10})
+    before=len(chain.calls)
+    later=api.handle('POST','/v1/quotes/accept',{'authorization':'a'},{'job_id':'job','quote_id':'q2','client_request_id':'second'})
+    assert later[0]==409 and 'fixed-price output' in later[1]['error']
+    assert len(chain.calls)==before
+    assert len(api.journal.contracts('tenant','job'))==1
+    assert api.handle('POST','/v1/quotes/accept',{'authorization':'a'},first)==original
+    assert len(chain.calls)==before

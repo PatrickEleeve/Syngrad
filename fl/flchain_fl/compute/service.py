@@ -61,12 +61,218 @@ class WorkerLoop:
         self.coordinator_ttl, self.attempt_ttl = coordinator_ttl, attempt_ttl
         with control._tx():
             control.db.execute(
-                "CREATE TABLE IF NOT EXISTS workflow_queue(job_id TEXT NOT NULL,unit_id TEXT NOT NULL,phase TEXT NOT NULL DEFAULT 'queued',receipt TEXT,receipt_id TEXT,owner_epoch BIGINT NOT NULL DEFAULT 0,claim_until BIGINT NOT NULL DEFAULT 0,errors BIGINT NOT NULL DEFAULT 0,last_error TEXT,PRIMARY KEY(job_id,unit_id))"
+                "CREATE TABLE IF NOT EXISTS workflow_queue(job_id TEXT NOT NULL,unit_id TEXT NOT NULL,phase TEXT NOT NULL DEFAULT 'queued',receipt TEXT,receipt_id TEXT,owner_epoch BIGINT NOT NULL DEFAULT 0,claim_until BIGINT NOT NULL DEFAULT 0,errors BIGINT NOT NULL DEFAULT 0,last_error TEXT,reservation_id TEXT,generation BIGINT,scope_status TEXT NOT NULL DEFAULT 'unbound',PRIMARY KEY(job_id,unit_id))"
+            )
+
+            # Additive migration: existing unscoped rows are quarantined until
+            # their unique historical authorization can be established.
+            if hasattr(control.db, "conn"):
+                columns = {
+                    row[0]
+                    for row in control.db.execute(
+                        "SELECT column_name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='workflow_queue'"
+                    )
+                }
+            else:
+                columns = {
+                    row[1]
+                    for row in control.db.execute("PRAGMA table_info(workflow_queue)")
+                }
+            for name, definition in (
+                ("reservation_id", "TEXT"),
+                ("generation", "BIGINT"),
+                ("scope_status", "TEXT NOT NULL DEFAULT 'legacy'"),
+            ):
+                if name not in columns:
+                    control.db.execute(
+                        "ALTER TABLE workflow_queue ADD COLUMN "
+                        + name
+                        + " "
+                        + definition
+                    )
+            # Identifiers are historically unbounded. A PostgreSQL HASH index
+            # avoids btree's per-entry text-size ceiling; equality still verifies
+            # the complete canonical payload, including any hash collision.
+            index_kind = " USING hash" if hasattr(control.db, "conn") else ""
+            control.db.execute(
+                "CREATE INDEX IF NOT EXISTS workflow_unit_drained_payload ON outbox"
+                + index_kind
+                + " (payload) WHERE event='unit_drained'"
+            )
+            control.db.execute(
+                "CREATE TABLE IF NOT EXISTS workflow_queue_history(job_id TEXT NOT NULL,unit_id TEXT NOT NULL,scope_key TEXT NOT NULL,reservation_id TEXT NOT NULL,generation BIGINT NOT NULL,snapshot TEXT NOT NULL,snapshot_hash TEXT NOT NULL,archived_at BIGINT NOT NULL,owner_epoch BIGINT NOT NULL,PRIMARY KEY(job_id,unit_id,scope_key))"
             )
 
             control.db.execute(
                 "CREATE TABLE IF NOT EXISTS workflow_visits(job_id TEXT NOT NULL,unit_id TEXT NOT NULL,visits BIGINT NOT NULL DEFAULT 0,PRIMARY KEY(job_id,unit_id))"
             )
+
+    @staticmethod
+    def _row_scope(row):
+        return (
+            None
+            if row["reservation_id"] is None or row["generation"] is None
+            else (row["reservation_id"], row["generation"])
+        )
+
+    @staticmethod
+    def _auth_scope(current):
+        if not current["auth"]:
+            return None
+        auth = json.loads(current["auth"])
+        return (auth["reservation_id"], auth["generation"])
+
+    @staticmethod
+    def _check_intent_scope(encoded, job, scope):
+        value = json.loads(encoded)
+        if not isinstance(value, dict):
+            raise PermissionError("invalid durable receipt intent")
+        receipt = value.get("receipt", value)
+        if not isinstance(receipt, dict):
+            raise PermissionError("invalid durable receipt scope")
+        for key, expected in (
+            ("reservation_id", scope[0]),
+            ("generation", scope[1]),
+            ("job_id", job),
+        ):
+            if key in receipt and receipt[key] != expected:
+                raise PermissionError("receipt differs from workflow authorization")
+
+    def _drained(self, job, unit, scope):
+        if scope is None:
+            return False
+        payload = json.dumps(
+            {
+                "job_id": job,
+                "unit_id": unit,
+                "reservation_id": scope[0],
+                "generation": scope[1],
+            },
+            sort_keys=True,
+        )
+        return (
+            self.control.db.execute(
+                "SELECT 1 FROM outbox WHERE event='unit_drained' AND payload=? LIMIT 1",
+                (payload,),
+            ).fetchone()
+            is not None
+        )
+
+    def _scope_locked(self, job, unit, expected):
+        row = self.control.db.execute(
+            "SELECT * FROM workflow_queue WHERE job_id=? AND unit_id=?", (job, unit)
+        ).fetchone()
+        if (
+            row is None
+            or row["scope_status"] == "legacy"
+            or self._row_scope(row) != expected
+        ):
+            raise PermissionError("workflow scope changed")
+        actual = self._auth_scope(self.control._unit(job, unit))
+        if actual != expected and not (
+            actual is None and self._drained(job, unit, expected)
+        ):
+            raise PermissionError("authoritative workflow scope changed")
+        return row
+
+    def _sync_scope_locked(self, epoch, job, unit):
+        row = self.control.db.execute(
+            "SELECT * FROM workflow_queue WHERE job_id=? AND unit_id=?", (job, unit)
+        ).fetchone()
+        current = self.control._unit(job, unit)
+        actual = self._auth_scope(current)
+        old = self._row_scope(row)
+        if row["scope_status"] == "legacy":
+            previous = list(
+                self.control.db.execute(
+                    "SELECT reservation_id,generation FROM reservations WHERE job_id=? AND unit_id=? LIMIT 2",
+                    (job, unit),
+                )
+            )
+            if (
+                not previous
+                and actual is None
+                and current["output"] is None
+                and row["phase"] == "queued"
+                and row["receipt"] is None
+                and row["receipt_id"] is None
+            ):
+                self.control.db.execute(
+                    "UPDATE workflow_queue SET scope_status='unbound' WHERE job_id=? AND unit_id=?",
+                    (job, unit),
+                )
+                return None
+            if len(previous) != 1:
+                raise PermissionError("legacy workflow authorization is ambiguous")
+            unique = (previous[0][0], previous[0][1])
+            if actual != unique and not (
+                actual is None and self._drained(job, unit, unique)
+            ):
+                raise PermissionError("legacy workflow authorization is unverifiable")
+            if row["receipt"] is not None:
+                self._check_intent_scope(row["receipt"], job, unique)
+            # Preserve every legacy receipt byte; infer only a unique scope.
+            self.control.db.execute(
+                "UPDATE workflow_queue SET reservation_id=?,generation=?,scope_status='bound' WHERE job_id=? AND unit_id=?",
+                (*unique, job, unit),
+            )
+            row = self.control.db.execute(
+                "SELECT * FROM workflow_queue WHERE job_id=? AND unit_id=?", (job, unit)
+            ).fetchone()
+            old = unique
+        if actual is None or actual == old:
+            return old
+        assigned = self.control.db.execute(
+            "SELECT job_id,unit_id FROM reservations WHERE reservation_id=? AND generation=?",
+            actual,
+        ).fetchone()
+        if assigned is None or (assigned[0], assigned[1]) != (job, unit):
+            raise PermissionError("workflow authorization is not assigned")
+        if old is not None:
+            if not self._drained(job, unit, old) or current["output"] is not None:
+                raise PermissionError("previous workflow rights or fixed output remain")
+            snapshot = json.dumps(dict(row), sort_keys=True, separators=(",", ":"))
+            key = hashlib.sha256(
+                json.dumps(old, separators=(",", ":")).encode()
+            ).hexdigest()
+            self.control.db.execute(
+                "INSERT INTO workflow_queue_history VALUES(?,?,?,?,?,?,?,?,?)",
+                (
+                    job,
+                    unit,
+                    key,
+                    *old,
+                    snapshot,
+                    hashlib.sha256(snapshot.encode()).hexdigest(),
+                    int(self.control.clock()),
+                    epoch,
+                ),
+            )
+            self.control.db.execute(
+                "UPDATE workflow_queue SET phase='queued',receipt=NULL,receipt_id=NULL,owner_epoch=?,claim_until=0,errors=0,last_error=NULL,reservation_id=?,generation=?,scope_status='bound' WHERE job_id=? AND unit_id=?",
+                (epoch, *actual, job, unit),
+            )
+            self.control.db.execute(
+                "DELETE FROM workflow_visits WHERE job_id=? AND unit_id=?", (job, unit)
+            )
+        else:
+            if row["receipt"] is not None:
+                raise PermissionError("unbound workflow cannot adopt signed receipt")
+            self.control.db.execute(
+                "UPDATE workflow_queue SET reservation_id=?,generation=?,scope_status='bound',phase=CASE WHEN phase IN ('settled','cancelled') THEN 'queued' ELSE phase END WHERE job_id=? AND unit_id=?",
+                (*actual, job, unit),
+            )
+        return actual
+
+    def _sync_scope(self, epoch, job, unit):
+        with self.control._tx():
+            self.control._fence(self.owner, epoch)
+            return self._sync_scope_locked(epoch, job, unit)
+
+    def _assert_scope(self, epoch, job, unit, scope):
+        with self.control._tx():
+            self.control._fence(self.owner, epoch)
+            return self._scope_locked(job, unit, scope)
 
     def _timed(self, stage, function, *args):
         if self.metrics is None:
@@ -93,22 +299,32 @@ class WorkerLoop:
                         "SELECT unit_id FROM units WHERE job_id=?", (job,)
                     ):
                         self.control.db.execute(
-                            "INSERT INTO workflow_queue(job_id,unit_id) VALUES(?,?) ON CONFLICT(job_id,unit_id) DO NOTHING",
+                            "INSERT INTO workflow_queue(job_id,unit_id,scope_status) VALUES(?,?,'unbound') ON CONFLICT(job_id,unit_id) DO NOTHING",
                             (job, unit[0]),
                         )
+                        try:
+                            self._sync_scope_locked(epoch, job, unit[0])
+                        except PermissionError:
+                            pass  # Quarantined; run_once cannot perform external work.
                         count += 1
                 self.control.db.execute(
                     "UPDATE outbox SET delivered=1 WHERE id=?", (event["id"],)
                 )
         return count
 
-    def _phase(self, epoch, job, unit, phase, **fields):
+    def _phase(self, epoch, job, unit, phase, *, expected_scope, **fields):
         allowed = {"receipt", "receipt_id", "claim_until", "errors", "last_error"}
         if set(fields) - allowed:
             raise ValueError("unsupported workflow update")
         with self.control._tx():
             self.control._fence(self.owner, epoch)
+            self._scope_locked(job, unit, expected_scope)
             if "receipt" in fields:
+                if expected_scope is None:
+                    raise PermissionError(
+                        "signed receipt requires bound workflow scope"
+                    )
+                self._check_intent_scope(fields["receipt"], job, expected_scope)
                 old = self.control.db.execute(
                     "SELECT receipt FROM workflow_queue WHERE job_id=? AND unit_id=?",
                     (job, unit),
@@ -156,23 +372,26 @@ class WorkerLoop:
         progressed = waiting = 0
         for item in work:
             job, unit = item["job_id"], item["unit_id"]
+            scope = self._row_scope(item)
             try:
                 epoch = self.control.acquire_coordinator(
                     self.owner, self.coordinator_ttl
                 )
                 if context is not None:
                     context(self.owner, epoch)
+                scope = self._sync_scope(epoch, job, unit)
                 settlement = getattr(self.port, "reconcile_settlement", None)
                 if (
                     settlement is not None
                     and self._timed("settlement", settlement, job, unit) is True
                 ):
-                    self._phase(epoch, job, unit, "settled")
+                    self._phase(epoch, job, unit, "settled", expected_scope=scope)
                     progressed += 1
                     continue
                 # Recheck the authoritative epoch for each external operation.
                 with self.control._tx():
                     self.control._fence(self.owner, epoch)
+                    self._scope_locked(job, unit, scope)
                     current = self.control._unit(job, unit)
                     state = self.control.db.execute(
                         "SELECT state FROM jobs WHERE job_id=?", (job,)
@@ -213,6 +432,9 @@ class WorkerLoop:
                     self._timed(
                         "prepare", self.port.prepare, self.owner, epoch, job, unit
                     )
+                    scope = self._sync_scope(epoch, job, unit)
+                    if scope is None:
+                        raise PermissionError("prepare did not authorize workflow")
                     attempt = self.control.start_attempt(
                         self.owner, epoch, job, unit, self.attempt_ttl
                     )
@@ -222,6 +444,7 @@ class WorkerLoop:
                         job,
                         unit,
                         "executing",
+                        expected_scope=scope,
                         claim_until=current["lease_until"],
                     )
                     output = self._timed(
@@ -232,6 +455,7 @@ class WorkerLoop:
                         attempt,
                         current["lease_until"],
                     )
+                    self._assert_scope(epoch, job, unit, scope)
                     auth = json.loads(current["auth"])
                     self.control.publish_output(
                         self.owner,
@@ -242,7 +466,8 @@ class WorkerLoop:
                         auth["generation"],
                         output,
                     )
-                    self._phase(epoch, job, unit, "output")
+                    self._phase(epoch, job, unit, "output", expected_scope=scope)
+                self._assert_scope(epoch, job, unit, scope)
                 current = self.control._unit(job, unit)
                 output = current["output"]
                 if current["verification"] not in ("accepted", "rejected"):
@@ -254,13 +479,16 @@ class WorkerLoop:
                     )
                     current = self.control._unit(job, unit)
                 if current["verification"] == "rejected":
-                    self._phase(epoch, job, unit, "verification_failed")
+                    self._phase(
+                        epoch, job, unit, "verification_failed", expected_scope=scope
+                    )
                     progressed += 1
                     continue
                 if current["verification"] != "accepted":
-                    self._phase(epoch, job, unit, "inconclusive")
+                    self._phase(epoch, job, unit, "inconclusive", expected_scope=scope)
                     waiting += 1
                     continue
+                self._assert_scope(epoch, job, unit, scope)
                 intent_row = self.control.db.execute(
                     "SELECT receipt FROM workflow_queue WHERE job_id=? AND unit_id=?",
                     (job, unit),
@@ -277,25 +505,29 @@ class WorkerLoop:
                         job,
                         unit,
                         "receipt_pending",
+                        expected_scope=scope,
                         receipt=encoded,
                         receipt_id=hashlib.sha256(encoded.encode()).hexdigest(),
                     )
                 else:
                     intent = json.loads(intent_row[0])
+                self._assert_scope(epoch, job, unit, scope)
                 if (
                     self._timed("receipt", self.port.deliver_receipt, intent)
                     is not True
                 ):
-                    self._phase(epoch, job, unit, "receipt_pending")
+                    self._phase(
+                        epoch, job, unit, "receipt_pending", expected_scope=scope
+                    )
                     waiting += 1
                     continue
-                self._phase(epoch, job, unit, "receipt_finalized")
+                self._phase(epoch, job, unit, "receipt_finalized", expected_scope=scope)
                 settlement = getattr(self.port, "reconcile_settlement", None)
                 if (
                     settlement is not None
                     and self._timed("settlement", settlement, job, unit) is True
                 ):
-                    self._phase(epoch, job, unit, "settled")
+                    self._phase(epoch, job, unit, "settled", expected_scope=scope)
                 progressed += 1
             except Exception as exc:
                 # Infrastructure inability remains retryable/inconclusive. Do not
@@ -310,10 +542,11 @@ class WorkerLoop:
                         job,
                         unit,
                         row["phase"],
+                        expected_scope=scope,
                         errors=row["errors"] + 1,
                         last_error=type(exc).__name__,
                     )
-                except PermissionError:
+                except (PermissionError, Conflict):
                     pass
                 waiting += 1
             finally:

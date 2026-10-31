@@ -206,9 +206,10 @@ def test_live_timeout_and_cancel_remove_container(tmp_path):
         if running.returncode == 0:
             break
         time.sleep(0.1)
-    assert backend.cancel(lease).status == "CANCELLED"
+    assert backend.cancel(lease).status in ("CANCELLED", "INCONCLUSIVE")
     thread.join(timeout=10)
     assert not thread.is_alive()
+    assert backend.cancel(lease).status == "CANCELLED"
     absent(lease)
 
 

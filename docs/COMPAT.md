@@ -49,6 +49,56 @@ an assumption that default genesis initialization reconstructs legacy state.
 
 The historical spec50 baseline below describes the prior interface.
 
+### PR #133 corrections within the unreleased bundle (ADR 0066)
+
+ComputeSettlement appends calls 20 `approve_role_contract` and 21
+`withdraw_role_contract`, each with `(job, unit, role, quote_hash, liability)`.
+`RoleApprovals` binds verifier/arbitrator consent to the offered quote and the
+role's snapshotted liability; `accept` atomically consumes both approvals. Role
+registration alone no longer authorizes any collateral lock. New
+`MaxContractDuration` bounds `arbitrate_by` from reservation time (development
+runtime: 43,200 blocks); existing financial exits remain ungated. Existing
+Contract/Unit/receipt encoding, call indices and old error/event indices remain.
+Previously accepted orders keep their terms and liabilities; this change does
+not retroactively shorten them or fabricate consent. Earlier development chains
+need an accepted-rights inventory and drain/reconciliation or an explicit reset.
+
+Governance Action variants 0–8 retain their encoding. Append 9
+`AttestCommercial`, 10 `AllocateTeam`, 11 `AttestSession`, 12
+`SealDeliveryPeriod`, and 13 `ReconcileEconomicsCommitments`. These use the
+delayed Treasury track and explicit object/evidence/amount commitments with
+bounded recipient/job vectors and conflict checks. Runtime policy remains zero
+outside explicit test configuration; adding an action does not adopt budgets.
+Action-specific conservative weights include bounded underlying unit scans;
+proposals whose execution would exceed normal-block limits are rejected before
+storage. These bounds are not a substitute for production weight benchmarks.
+
+ComputeEconomics adds aggregate commitment accounting and a genesis ledger
+version marker, plus calls 11 `seal_delivery_period` and 12
+`reconcile_commitments`. New storage is `CommitmentLedgerVersion`,
+`TotalCommitted`, `DeliveryPeriods` and `DeliveryAllocations`; existing events
+retain their indices. Earlier development storage without that marker must undergo
+the explicit bounded, evidence-bound commitment reconciliation before new
+commitments or spending; absent totals are never assumed zero. Existing grant
+and session award encodings keep their approval year, which now remains their
+budget year when mature claims cross a calendar boundary. Delivery rewards need
+a sealed closed-year allocation; keeper calls can no longer pick a fresh scaling
+denominator or permanently consume a zero-funded job's eligibility.
+
+The local API preserves generation-1 chain IDs and adopts a domain-separated
+deterministic ID for later generations. Immutable journal mappings retain every
+generation. Legacy bindings/transaction intents with ambiguous reservation
+ownership fail closed for reconciliation, rather than being silently rebound.
+The workflow and chain-write journals retain historical generations separately;
+they never delete chain Units or replay an old generation's receipt into a new
+one. Existing JobSpec and native receipt/quote v1 canonical bytes are unchanged.
+
+V1 artifact grants keep their wire encoding but now require an immutable durable
+execution-output plan before issuance. Cancellation records and launch guards
+are local durable state; all executors on one host must keep sharing the same
+canonical workspace and GPU ledger. See ADR0066 for the threat model, explicit
+governance completeness assumption and remaining hardware acceptance boundaries.
+
 The same unreleased source bundle adds remote worker JSON v1 and the separate
 `FLCHAIN_COMPUTE_ARTIFACT_GRANT_V1` HMAC domain. Native receipt/quote encodings,
 existing JobSpec v1 canonical bytes, runtime storage and call indices are

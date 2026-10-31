@@ -189,6 +189,9 @@ pub mod pallet {
         type EmergencyOrigin: EnsureOrigin<Self::RuntimeOrigin>;
         #[pallet::constant]
         type MaxPause: Get<BlockNumberFor<Self>>;
+        /// Maximum reservation-to-arbitration lifetime, for newly offered quotes.
+        #[pallet::constant]
+        type MaxContractDuration: Get<BlockNumberFor<Self>>;
         type Currency: Currency<Self::AccountId, Balance = u128>;
         #[pallet::constant]
         type Enable: Get<bool>;
@@ -307,6 +310,20 @@ pub mod pallet {
         Cancelled {
             job: H256,
         },
+        RoleContractApproved {
+            job: H256,
+            unit: H256,
+            role: u8,
+            quote_hash: H256,
+            liability: u128,
+        },
+        RoleContractWithdrawn {
+            job: H256,
+            unit: H256,
+            role: u8,
+            quote_hash: H256,
+            liability: u128,
+        },
     }
 
     #[pallet::storage]
@@ -330,6 +347,11 @@ pub mod pallet {
         H256,
         Unit<T::AccountId, BlockNumberFor<T>>,
     >;
+    /// A role registration is not consent. Exact per-offer consent is consumed
+    /// only by a successful atomic provider acceptance.
+    #[pallet::storage]
+    pub type RoleApprovals<T: Config> =
+        StorageDoubleMap<_, Blake2_128Concat, H256, Blake2_128Concat, (H256, u8), (H256, u128)>;
     #[pallet::storage]
     pub type Bonds<T: Config> = StorageMap<_, Blake2_128Concat, T::AccountId, u128, ValueQuery>;
     #[pallet::storage]
@@ -372,6 +394,8 @@ pub mod pallet {
         MissingEvidence,
         NoChallenge,
         Insolvent,
+        MissingRoleApproval,
+        QuoteMismatch,
     }
     #[pallet::call]
     impl<T: Config> Pallet<T> {
@@ -460,6 +484,10 @@ pub mod pallet {
             Self::ensure_admission()?;
             ensure!(!Units::<T>::contains_key(job, unit), Error::<T>::Exists);
             let now = frame_system::Pallet::<T>::block_number();
+            let max_deadline = now
+                .checked_add(&T::MaxContractDuration::get())
+                .ok_or(Error::<T>::Overflow)?;
+            ensure!(terms.arbitrate_by <= max_deadline, Error::<T>::InvalidTerms);
             ensure!(
                 terms.price > 0
                     && terms.liability > 0
@@ -602,7 +630,7 @@ pub mod pallet {
             Ok(())
         }
         #[pallet::call_index(4)]
-        #[pallet::weight(Weight::from_parts(55_000_000, 8_000))]
+        #[pallet::weight(Weight::from_parts(120_000_000, 64_000))]
         #[frame_support::transactional]
         pub fn accept(origin: OriginFor<T>, job: H256, unit: H256) -> DispatchResult {
             let who = ensure_signed(origin)?;
@@ -637,6 +665,13 @@ pub mod pallet {
                     independent.len() >= u.terms.required_audits as usize,
                     Error::<T>::InvalidTerms
                 );
+                for (role, extra) in [(2u8, u.verifier_liability), (3u8, u.arbitrator_liability)] {
+                    ensure!(
+                        RoleApprovals::<T>::get(job, (unit, role))
+                            == Some((u.terms.quote_hash, extra)),
+                        Error::<T>::MissingRoleApproval
+                    );
+                }
                 let liability = Self::add(Liabilities::<T>::get(&who), u.terms.liability)?;
                 ensure!(
                     Bonds::<T>::get(&who) >= Self::coverage(liability)?,
@@ -658,6 +693,8 @@ pub mod pallet {
                     Liabilities::<T>::insert(account, total);
                 }
                 Liabilities::<T>::insert(&who, liability);
+                RoleApprovals::<T>::remove(job, (unit, 2u8));
+                RoleApprovals::<T>::remove(job, (unit, 3u8));
                 u.state = State::Reserved;
                 Self::deposit_event(Event::Accepted { job, unit });
                 Ok(())
@@ -849,6 +886,8 @@ pub mod pallet {
             let pay = u.state == State::Verified && u.outcome == Outcome::Pass;
             Self::settle(job, &mut u, pay)?;
             let matured = u.state == State::Claimable;
+            RoleApprovals::<T>::remove(job, (unit, 2u8));
+            RoleApprovals::<T>::remove(job, (unit, 3u8));
             Units::<T>::insert(job, unit, u);
             Self::deposit_event(Event::Settled {
                 job,
@@ -1163,8 +1202,92 @@ pub mod pallet {
             });
             Ok(())
         }
+        /// Signed per-contract role consent; never inferred from registration.
+        #[pallet::call_index(20)]
+        #[pallet::weight(Weight::from_parts(40_000_000, 8_000))]
+        pub fn approve_role_contract(
+            origin: OriginFor<T>,
+            job: H256,
+            unit: H256,
+            role: u8,
+            quote_hash: H256,
+            liability: u128,
+        ) -> DispatchResult {
+            let who = ensure_signed(origin)?;
+            Self::ensure_admission()?;
+            let u = Units::<T>::get(job, unit).ok_or(Error::<T>::Unknown)?;
+            Self::check_role_consent(&who, &u, role, quote_hash, liability)?;
+            ensure!(
+                !Jobs::<T>::get(job).ok_or(Error::<T>::Unknown)?.cancelled,
+                Error::<T>::InvalidState
+            );
+            ensure!(
+                frame_system::Pallet::<T>::block_number() <= u.terms.submit_by,
+                Error::<T>::Deadline
+            );
+            RoleApprovals::<T>::insert(job, (unit, role), (quote_hash, liability));
+            Self::deposit_event(Event::RoleContractApproved {
+                job,
+                unit,
+                role,
+                quote_hash,
+                liability,
+            });
+            Ok(())
+        }
+        /// Consent can be revoked before acceptance, including during a pause.
+        #[pallet::call_index(21)]
+        #[pallet::weight(Weight::from_parts(35_000_000, 8_000))]
+        pub fn withdraw_role_contract(
+            origin: OriginFor<T>,
+            job: H256,
+            unit: H256,
+            role: u8,
+            quote_hash: H256,
+            liability: u128,
+        ) -> DispatchResult {
+            let who = ensure_signed(origin)?;
+            let u = Units::<T>::get(job, unit).ok_or(Error::<T>::Unknown)?;
+            Self::check_role_consent(&who, &u, role, quote_hash, liability)?;
+            ensure!(
+                RoleApprovals::<T>::get(job, (unit, role)) == Some((quote_hash, liability)),
+                Error::<T>::MissingRoleApproval
+            );
+            RoleApprovals::<T>::remove(job, (unit, role));
+            Self::deposit_event(Event::RoleContractWithdrawn {
+                job,
+                unit,
+                role,
+                quote_hash,
+                liability,
+            });
+            Ok(())
+        }
     }
     impl<T: Config> Pallet<T> {
+        fn check_role_consent(
+            who: &T::AccountId,
+            u: &Unit<T::AccountId, BlockNumberFor<T>>,
+            role: u8,
+            quote_hash: H256,
+            liability: u128,
+        ) -> DispatchResult {
+            ensure!(u.state == State::Offered, Error::<T>::InvalidState);
+            let (expected, amount) = match role {
+                2 => (&u.terms.verifier, u.verifier_liability),
+                3 => (&u.terms.arbitrator, u.arbitrator_liability),
+                _ => return Err(Error::<T>::InvalidTerms.into()),
+            };
+            ensure!(
+                who == expected && Roles::<T>::get(who) == role,
+                Error::<T>::Unauthorized
+            );
+            ensure!(
+                quote_hash == u.terms.quote_hash && liability == amount,
+                Error::<T>::QuoteMismatch
+            );
+            Ok(())
+        }
         fn ensure_admission() -> DispatchResult {
             ensure!(
                 T::Enable::get()

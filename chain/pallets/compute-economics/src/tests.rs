@@ -34,7 +34,7 @@ impl Config for Test {
     type Currency = Balances;
     type GovernanceOrigin = frame_system::EnsureRoot<u128>;
     type Policy = Policy;
-    type SettlementEligibility = ();
+    type SettlementEligibility = Eligibility;
     type SessionServiceOrigin = frame_system::EnsureRoot<u128>;
     type SafetyOrigin = frame_system::EnsureRoot<u128>;
     type CompletedSessions = Sessions;
@@ -45,7 +45,44 @@ impl Config for Test {
     type MaxRecipients = ConstU32<8>;
     type Eta = Eta;
 }
+thread_local! {static ELIGIBLE:std::cell::RefCell<std::collections::BTreeMap<[u8;32],RewardEvidence<u128>>>=const {std::cell::RefCell::new(std::collections::BTreeMap::new())};}
+pub struct Eligibility;
+impl DeliveryEligibility<u128> for Eligibility {
+    fn finalized_reward(job: [u8; 32]) -> Option<RewardEvidence<u128>> {
+        ELIGIBLE.with(|m| m.borrow().get(&job).cloned())
+    }
+}
+fn eligible(id: u8, fee: u128, roles: Vec<(u128, u128)>) {
+    ELIGIBLE.with(|m| {
+        m.borrow_mut()
+            .insert([id; 32], (fee, Permill::one(), roles))
+    });
+}
+fn seal(period: u32, jobs: Vec<u8>, budget: u128) -> DispatchResult {
+    Economics::seal_delivery_period(
+        RuntimeOrigin::root(),
+        period,
+        jobs.into_iter()
+            .map(|i| [i; 32])
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap(),
+        budget,
+        [9; 32],
+    )
+}
+fn claim(jobs: Vec<u8>) -> DispatchResult {
+    Economics::settle_delivery(
+        RuntimeOrigin::signed(99),
+        jobs.into_iter()
+            .map(|i| [i; 32])
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap(),
+    )
+}
 fn ext() -> sp_io::TestExternalities {
+    ELIGIBLE.with(|m| m.borrow_mut().clear());
     let mut t = frame_system::GenesisConfig::<Test>::default()
         .build_storage()
         .unwrap();
@@ -55,6 +92,9 @@ fn ext() -> sp_io::TestExternalities {
     }
     .assimilate_storage(&mut t)
     .unwrap();
+    GenesisConfig::<Test>::default()
+        .assimilate_storage(&mut t)
+        .unwrap();
     t.into()
 }
 fn fund(pool: u8) {
@@ -78,29 +118,19 @@ fn cliff_and_exact_integer_vesting() {
 fn funded_delivery_aggregate_and_replay() {
     ext().execute_with(|| {
         fund(DELIVERY);
+        System::set_block_number(100);
+        eligible(1, 100, vec![(2, 20), (3, 20)]);
+        assert_noop!(seal(0, vec![1], 25), Error::<Test>::BudgetExceeded);
+        eligible(1, 100, vec![(2, 20), (3, 5)]);
         let issuance = Balances::total_issuance();
-        assert_noop!(
-            Economics::pay_delivery([0; 32], 100, Permill::one(), vec![(2, 20), (3, 20)]),
-            Error::<Test>::BudgetExceeded
-        );
-        assert_ok!(Economics::pay_delivery(
-            [0; 32],
-            100,
-            Permill::one(),
-            vec![(2, 20), (3, 5)]
-        ));
+        assert_ok!(seal(0, vec![1], 25));
+        assert_ok!(claim(vec![1]));
         assert_eq!(Balances::free_balance(2), 20);
         assert_eq!(Balances::total_issuance(), issuance);
-        assert_noop!(
-            Economics::pay_delivery([0; 32], 100, Permill::one(), vec![(2, 1)]),
-            Error::<Test>::Duplicate
-        );
-        assert_noop!(
-            Economics::pay_delivery([1; 32], 0, Permill::one(), vec![(2, 1)]),
-            Error::<Test>::BudgetExceeded
-        );
+        assert_noop!(claim(vec![1]), Error::<Test>::Duplicate);
     });
 }
+
 #[test]
 fn immutable_budget_related_project_and_timelock() {
     ext().execute_with(|| {
@@ -168,21 +198,29 @@ fn annual_unused_capacity_never_carries_and_session_unique() {
 #[test]
 fn failed_transfer_rolls_back_prior_transfers() {
     ext().execute_with(|| {
-        assert_ok!(Economics::fund(RuntimeOrigin::signed(1), DELIVERY, 10));
+        assert_ok!(Economics::fund(RuntimeOrigin::signed(1), DELIVERY, 16));
         assert_ok!(Economics::approve_budget(
             RuntimeOrigin::root(),
             DELIVERY,
             0,
             100
         ));
-        assert!(
-            Economics::pay_delivery([1; 32], 100, Permill::one(), vec![(2, 5), (3, 10)]).is_err()
+        eligible(1, 100, vec![(2, 5), (3, 10)]);
+        System::set_block_number(100);
+        assert_ok!(seal(0, vec![1], 15));
+        drop(
+            <Balances as frame_support::traits::Currency<u128>>::make_free_balance_be(
+                &Economics::account(DELIVERY),
+                6,
+            ),
         );
+        assert!(claim(vec![1]).is_err());
         assert_eq!(Balances::free_balance(2), 0);
-        assert_eq!(Paid::<Test>::get(DELIVERY), 0);
         assert!(!DeliveryPaid::<Test>::get([1; 32]));
+        assert_eq!(TotalCommitted::<Test>::get(DELIVERY), 15);
     });
 }
+
 #[test]
 fn funded_team_cliff_and_linear_claims() {
     ext().execute_with(|| {
@@ -314,18 +352,18 @@ fn proportional_rounding_is_exact_and_retains_dust() {
 fn batch_period_budget_scales_all_roles_and_jobs_together() {
     ext().execute_with(|| {
         fund(DELIVERY);
-        assert_ok!(Economics::pay_delivery_batch(vec![
-            ([1; 32], 400, Permill::one(), vec![(2, 60), (3, 40)]),
-            ([2; 32], 400, Permill::one(), vec![(4, 100)])
-        ]));
+        eligible(1, 400, vec![(2, 60), (3, 40)]);
+        eligible(2, 400, vec![(4, 100)]);
+        System::set_block_number(100);
+        assert_ok!(seal(0, vec![1, 2], 100));
+        assert_ok!(claim(vec![1, 2]));
         assert_eq!(Balances::free_balance(2), 30);
         assert_eq!(Balances::free_balance(3), 20);
         assert_eq!(Balances::free_balance(4), 50);
         assert_eq!(AnnualPaid::<Test>::get(DELIVERY, 0), 100);
-        assert!(DeliveryPaid::<Test>::get([1; 32]));
-        assert!(DeliveryPaid::<Test>::get([2; 32]));
     });
 }
+
 #[test]
 fn no_self_reported_delivery_eligibility() {
     ext().execute_with(|| {
@@ -333,7 +371,7 @@ fn no_self_reported_delivery_eligibility() {
         let jobs = vec![[1; 32]].try_into().unwrap();
         assert_noop!(
             Economics::settle_delivery(RuntimeOrigin::signed(1), jobs),
-            Error::<Test>::NotEligible
+            Error::<Test>::UnsealedDelivery
         );
         assert_eq!(Paid::<Test>::get(DELIVERY), 0);
     });
@@ -346,7 +384,7 @@ impl CompletedSessions<u128> for Sessions {
     }
 }
 #[test]
-fn funded_batch_scales_to_available_balance_not_only_budget() {
+fn explicit_seal_budget_is_funded_and_never_recomputed_by_keeper() {
     ext().execute_with(|| {
         assert_ok!(Economics::fund(RuntimeOrigin::signed(1), DELIVERY, 11));
         assert_ok!(Economics::approve_budget(
@@ -355,17 +393,18 @@ fn funded_batch_scales_to_available_balance_not_only_budget() {
             0,
             100
         ));
-        assert_ok!(Economics::pay_delivery_batch(vec![(
-            [1; 32],
-            100,
-            Permill::one(),
-            vec![(2, 10), (3, 10)]
-        )]));
+        eligible(1, 100, vec![(2, 10), (3, 10)]);
+        System::set_block_number(100);
+        assert_noop!(seal(0, vec![1], 20), Error::<Test>::BudgetExceeded);
+        assert!(!DeliveryAllocations::<Test>::contains_key([1; 32]));
+        assert_ok!(seal(0, vec![1], 10));
+        assert_ok!(claim(vec![1]));
         assert_eq!(Balances::free_balance(2), 5);
         assert_eq!(Balances::free_balance(3), 5);
         assert_eq!(Balances::free_balance(Economics::account(DELIVERY)), 1);
     });
 }
+
 #[test]
 fn session_attestation_requires_authorized_completed_membership_and_unique_funded_exit() {
     ext().execute_with(|| {
@@ -574,5 +613,340 @@ fn snapshot_failure_is_visible_and_excludes_conflicting_and_oversized_sessions()
         assert_eq!(SessionSnapshotFailures::<Test>::get(3), Some(2));
         Economics::record_session_snapshot_or_failure(4, vec![2, 2]);
         assert_eq!(SessionSnapshotFailures::<Test>::get(4), Some(4));
+    });
+}
+
+#[test]
+fn mature_grant_and_session_remain_claimable_across_year_boundary() {
+    ext().execute_with(|| {
+        fund(TREASURY);
+        fund(CONSENSUS);
+        System::set_block_number(98);
+        assert_ok!(Economics::approve_grant(
+            RuntimeOrigin::root(),
+            [7; 32],
+            TREASURY,
+            [7; 32],
+            2,
+            10,
+            [9; 32]
+        ));
+        assert_ok!(Economics::attest_session(
+            RuntimeOrigin::root(),
+            1,
+            CONSENSUS,
+            [9; 32],
+            vec![(3, 20)].try_into().unwrap()
+        ));
+        System::set_block_number(102);
+        assert_noop!(
+            Economics::execute_grant(RuntimeOrigin::signed(99), [7; 32]),
+            Error::<Test>::NotReady
+        );
+        assert_noop!(
+            Economics::settle_session(RuntimeOrigin::signed(99), 1),
+            Error::<Test>::NotReady
+        );
+        System::set_block_number(103);
+        assert_ok!(Economics::execute_grant(RuntimeOrigin::signed(99), [7; 32]));
+        System::set_block_number(350);
+        assert_ok!(Economics::settle_session(RuntimeOrigin::signed(99), 1));
+        assert_eq!(Balances::free_balance(2), 10);
+        assert_eq!(Balances::free_balance(3), 20);
+        assert_eq!(AnnualPaid::<Test>::get(TREASURY, 0), 10);
+        assert_eq!(AnnualPaid::<Test>::get(CONSENSUS, 0), 20);
+        assert_eq!(AnnualPaid::<Test>::get(TREASURY, 1), 0);
+        assert_eq!(AnnualPaid::<Test>::get(CONSENSUS, 3), 0);
+        assert_eq!(Committed::<Test>::get(TREASURY, 0), 0);
+        assert_eq!(TotalCommitted::<Test>::get(CONSENSUS), 0);
+    });
+}
+
+#[test]
+fn prior_year_obligations_remain_backed_when_new_year_grants_are_approved() {
+    ext().execute_with(|| {
+        assert_ok!(Economics::fund(RuntimeOrigin::signed(1), TREASURY, 21));
+        assert_ok!(Economics::approve_budget(
+            RuntimeOrigin::root(),
+            TREASURY,
+            0,
+            100
+        ));
+        System::set_block_number(98);
+        assert_ok!(Economics::approve_grant(
+            RuntimeOrigin::root(),
+            [1; 32],
+            TREASURY,
+            [1; 32],
+            2,
+            10,
+            [9; 32]
+        ));
+        System::set_block_number(100);
+        assert_ok!(Economics::approve_budget(
+            RuntimeOrigin::root(),
+            TREASURY,
+            1,
+            100
+        ));
+        assert_ok!(Economics::approve_grant(
+            RuntimeOrigin::root(),
+            [2; 32],
+            TREASURY,
+            [2; 32],
+            3,
+            10,
+            [9; 32]
+        ));
+        assert_eq!(TotalCommitted::<Test>::get(TREASURY), 20);
+        assert_noop!(
+            Economics::approve_grant(
+                RuntimeOrigin::root(),
+                [3; 32],
+                TREASURY,
+                [3; 32],
+                4,
+                1,
+                [9; 32]
+            ),
+            Error::<Test>::BudgetExceeded
+        );
+        System::set_block_number(103);
+        assert_ok!(Economics::execute_grant(RuntimeOrigin::signed(99), [1; 32]));
+        assert_eq!(TotalCommitted::<Test>::get(TREASURY), 10);
+        assert_eq!(Balances::free_balance(Economics::account(TREASURY)), 11);
+        assert_noop!(
+            Economics::approve_grant(
+                RuntimeOrigin::root(),
+                [3; 32],
+                TREASURY,
+                [3; 32],
+                4,
+                1,
+                [9; 32]
+            ),
+            Error::<Test>::BudgetExceeded
+        );
+    });
+}
+
+#[test]
+fn lifetime_principal_counts_old_and_new_year_unpaid_commitments() {
+    ext().execute_with(|| {
+        fund(TREASURY);
+        Paid::<Test>::insert(TREASURY, 990);
+        assert_ok!(Economics::approve_grant(
+            RuntimeOrigin::root(),
+            [1; 32],
+            TREASURY,
+            [1; 32],
+            2,
+            6,
+            [9; 32]
+        ));
+        System::set_block_number(100);
+        assert_ok!(Economics::approve_budget(
+            RuntimeOrigin::root(),
+            TREASURY,
+            1,
+            100
+        ));
+        assert_noop!(
+            Economics::approve_grant(
+                RuntimeOrigin::root(),
+                [2; 32],
+                TREASURY,
+                [2; 32],
+                3,
+                6,
+                [9; 32]
+            ),
+            Error::<Test>::BudgetExceeded
+        );
+        assert_eq!(TotalCommitted::<Test>::get(TREASURY), 6);
+    });
+}
+
+#[test]
+fn split_batches_and_keeper_order_cannot_change_sealed_allocations() {
+    fn run(order: Vec<Vec<u8>>) -> (u128, u128) {
+        let mut result = (0, 0);
+        ext().execute_with(|| {
+            fund(DELIVERY);
+            eligible(1, 400, vec![(2, 100)]);
+            eligible(2, 400, vec![(3, 100)]);
+            System::set_block_number(100);
+            assert_ok!(seal(0, vec![1, 2], 100));
+            assert_eq!(TotalCommitted::<Test>::get(DELIVERY), 100);
+            assert_ok!(Economics::fund(RuntimeOrigin::signed(1), DELIVERY, 50));
+            for batch in order {
+                assert_ok!(claim(batch));
+            }
+            result = (Balances::free_balance(2), Balances::free_balance(3));
+            assert_eq!(result, (50, 50));
+            assert_eq!(TotalCommitted::<Test>::get(DELIVERY), 0);
+            assert_eq!(AnnualPaid::<Test>::get(DELIVERY, 0), 100);
+        });
+        result
+    }
+    assert_eq!(run(vec![vec![1], vec![2]]), run(vec![vec![2], vec![1]]));
+    assert_eq!(run(vec![vec![1, 2]]), (50, 50));
+}
+
+#[test]
+fn no_funds_or_budget_or_rounding_cannot_consume_any_reward_eligibility() {
+    ext().execute_with(|| {
+        assert_ok!(Economics::approve_budget(
+            RuntimeOrigin::root(),
+            DELIVERY,
+            0,
+            100
+        ));
+        eligible(1, 400, vec![(2, 100)]);
+        System::set_block_number(100);
+        assert_noop!(claim(vec![1]), Error::<Test>::UnsealedDelivery);
+        assert_noop!(seal(0, vec![1], 0), Error::<Test>::ZeroAllocation);
+        assert_noop!(seal(0, vec![1], 100), Error::<Test>::BudgetExceeded);
+        assert!(!DeliveryPeriods::<Test>::contains_key(0));
+        assert!(!DeliveryPaid::<Test>::get([1; 32]));
+        assert_ok!(Economics::fund(RuntimeOrigin::signed(1), DELIVERY, 101));
+        assert_ok!(seal(0, vec![1], 100));
+        assert_ok!(claim(vec![1]));
+        assert_eq!(Balances::free_balance(2), 100);
+    });
+    ext().execute_with(|| {
+        fund(DELIVERY);
+        eligible(1, 8, vec![(2, 1), (3, 1)]);
+        System::set_block_number(100);
+        assert_noop!(seal(0, vec![1], 1), Error::<Test>::ZeroAllocation);
+        assert!(!DeliveryAllocations::<Test>::contains_key([1; 32]));
+        assert!(!DeliveryPaid::<Test>::get([1; 32]));
+        assert_ok!(seal(0, vec![1], 2));
+        assert_ok!(claim(vec![1]));
+        assert_eq!(Balances::free_balance(2), 1);
+        assert_eq!(Balances::free_balance(3), 1);
+    });
+}
+
+#[test]
+fn periods_are_closed_fiscal_years_immutable_and_jobs_never_repeat_across_years() {
+    ext().execute_with(|| {
+        fund(DELIVERY);
+        eligible(1, 100, vec![(2, 25)]);
+        assert_noop!(seal(0, vec![1], 25), Error::<Test>::PeriodNotClosed);
+        System::set_block_number(100);
+        assert_ok!(seal(0, vec![1], 25));
+        assert_noop!(seal(0, vec![1], 25), Error::<Test>::Duplicate);
+        assert_ok!(Economics::approve_budget(
+            RuntimeOrigin::root(),
+            DELIVERY,
+            1,
+            100
+        ));
+        System::set_block_number(200);
+        assert_noop!(seal(1, vec![1], 25), Error::<Test>::Duplicate);
+        assert_ok!(claim(vec![1]));
+        assert_eq!(AnnualPaid::<Test>::get(DELIVERY, 0), 25);
+        assert_eq!(AnnualPaid::<Test>::get(DELIVERY, 2), 0);
+    });
+}
+
+#[test]
+fn old_commitments_fail_closed_then_bounded_reconciliation_restores_cross_year_claims() {
+    ext().execute_with(|| {
+        fund(TREASURY);
+        System::set_block_number(98);
+        assert_ok!(Economics::approve_grant(
+            RuntimeOrigin::root(),
+            [1; 32],
+            TREASURY,
+            [1; 32],
+            2,
+            10,
+            [9; 32]
+        ));
+        CommitmentLedgerVersion::<Test>::kill();
+        TotalCommitted::<Test>::remove(TREASURY);
+        System::set_block_number(103);
+        assert_noop!(
+            Economics::execute_grant(RuntimeOrigin::signed(99), [1; 32]),
+            Error::<Test>::CommitmentMigrationRequired
+        );
+        assert_noop!(
+            Economics::approve_budget(RuntimeOrigin::root(), TREASURY, 1, 100),
+            Error::<Test>::CommitmentMigrationRequired
+        );
+        assert_ok!(Economics::reconcile_commitments(
+            RuntimeOrigin::root(),
+            [8; 32]
+        ));
+        assert_eq!(TotalCommitted::<Test>::get(TREASURY), 10);
+        assert_ok!(Economics::execute_grant(RuntimeOrigin::signed(99), [1; 32]));
+        assert_eq!(AnnualPaid::<Test>::get(TREASURY, 0), 10);
+        assert_noop!(
+            Economics::reconcile_commitments(RuntimeOrigin::root(), [8; 32]),
+            Error::<Test>::Duplicate
+        );
+    });
+}
+
+#[test]
+fn oversized_or_corrupt_legacy_reconciliation_never_partially_marks_ready() {
+    ext().execute_with(|| {
+        CommitmentLedgerVersion::<Test>::kill();
+        for year in 0..9 {
+            Budgets::<Test>::insert(TREASURY, year, 100);
+            Committed::<Test>::insert(TREASURY, year, 0);
+        }
+        assert_noop!(
+            Economics::reconcile_commitments(RuntimeOrigin::root(), [8; 32]),
+            Error::<Test>::TooManyLegacyEntries
+        );
+        assert!(CommitmentLedgerVersion::<Test>::get().is_none());
+        assert_eq!(TotalCommitted::<Test>::get(TREASURY), 0);
+    });
+    ext().execute_with(|| {
+        CommitmentLedgerVersion::<Test>::kill();
+        Budgets::<Test>::insert(TREASURY, 0, 100);
+        sp_io::storage::set(&Committed::<Test>::hashed_key_for(TREASURY, 0), &[255]);
+        assert_noop!(
+            Economics::reconcile_commitments(RuntimeOrigin::root(), [8; 32]),
+            Error::<Test>::InvalidEvidence
+        );
+        assert!(CommitmentLedgerVersion::<Test>::get().is_none());
+    });
+}
+
+#[test]
+fn appended_events_preserve_existing_scale_discriminants() {
+    assert_eq!(Event::<Test>::Funded { pool: 0, amount: 1 }.encode()[0], 0);
+    assert_eq!(
+        Event::<Test>::TeamClaimed {
+            beneficiary: 2,
+            amount: 1
+        }
+        .encode()[0],
+        12
+    );
+    assert_eq!(
+        Event::<Test>::CommitmentsReconciled { evidence: [9; 32] }.encode()[0],
+        13
+    );
+}
+
+#[test]
+fn safety_pause_blocks_new_seals_but_preserves_previously_sealed_claims() {
+    ext().execute_with(|| {
+        fund(DELIVERY);
+        eligible(1, 100, vec![(2, 25)]);
+        System::set_block_number(100);
+        assert_ok!(Economics::pause_new_grants(RuntimeOrigin::root(), [9; 32]));
+        assert_noop!(seal(0, vec![1], 25), Error::<Test>::Paused);
+        assert!(!DeliveryAllocations::<Test>::contains_key([1; 32]));
+        System::set_block_number(110);
+        assert_ok!(seal(0, vec![1], 25));
+        assert_ok!(Economics::pause_new_grants(RuntimeOrigin::root(), [8; 32]));
+        assert_ok!(claim(vec![1]));
+        assert_eq!(Balances::free_balance(2), 25);
     });
 }

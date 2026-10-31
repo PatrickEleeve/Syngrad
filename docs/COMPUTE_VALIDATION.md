@@ -5,6 +5,31 @@ blockchain design. The complete requirement map and remaining work are in
 [COMPUTE_DESIGN_COVERAGE.md](COMPUTE_DESIGN_COVERAGE.md). The executable service
 and recovery procedures are in [COMPUTE_SERVICE.md](COMPUTE_SERVICE.md).
 
+## PR #133 corrective validation
+
+ADR0066 addresses the initial PR's collateral consent, cancellation, output
+retention, generation replacement, cross-year awards, reward batching and
+governance reachability findings. The current corrective results are recorded in
+[the PR review evidence](evidence/compute-pr133-review-validation.md). The older
+tables below are historical implementation-wave results, not counts for the
+corrected PR head. Native/runtime tests and old financial smoke evidence do not
+substitute for the new real-chain generation driver.
+
+```sh
+python scripts/compute_generation_smoke.py --allow-dev-keys \
+  --url ws://127.0.0.1:19944 --dsn "$COMPUTE_TEST_POSTGRES_DSN" \
+  --root /tmp/flchain-generation-smoke
+```
+
+Run against a newly built disposable Development node, PostgreSQL and the pinned
+local Docker image. The harness funds a job through the actual API handler,
+obtains each role's own signed consent, waits for actual first-contract expiry,
+reuses returned escrow for generation 2 with another dev provider, runs the
+WorkerLoop, and checks unique payment and retained contract history. Artifact
+obligations close only after actual finality; deletion advances a separately
+labelled simulated retention clock. It is neither production nor physical
+multi-host acceptance. A fresh run ID creates isolated PostgreSQL/journal state.
+
 ## Recorded checks (2026-10-31)
 
 | Check | Result |
@@ -91,17 +116,16 @@ without repeating execution or payment (`progressed=0`, `waiting=0`).
 
 ## Deployment boundary
 
-The entire design is not implemented. The later remote transport, scoped grants,
-GPU executor and initial workload adapters are documented and tested separately
-in [COMPUTE_REMOTE.md](COMPUTE_REMOTE.md). Remaining engineering includes scaling
-that bounded transport/storage, broader validated adapters and workload-specific
-verification, qualified multi-GPU DDP/FSDP/checkpoint recovery,
-production governance and lifetime issuance enforcement, benchmarked dispatch
-weights, and complete operational metrics/admission limits. Real multi-host
-failure campaigns, hardware calibration and economic attack/cost measurements
-are additional acceptance work, not substitutes for those missing features.
+The entire design is not accepted for production. Remote transport, sharded
+checkpoints, governance/supply guards and the CPU/GPU executor now have separate
+implementation and test evidence in [COMPUTE_REMOTE.md](COMPUTE_REMOTE.md) and
+the coverage ledger. Remaining work includes broader validated adapters and
+workload-specific verification, actual multi-GPU DDP/FSDP qualification,
+benchmarked dispatch weights and operational scaling. Production policy adoption,
+real multi-host failure campaigns, hardware calibration and economic attack/cost
+measurements remain independent acceptance gates.
 
-Runtime spec 51 / FL protocol 12 append compute pallets at indices 16 and 17.
+Runtime spec 51 / FL protocol 12 append compute pallets at indices 16, 17 and 18.
 All existing FL daemon versions must move together, and source fingerprints need
 fresh calibration. Production admission and incentive spending remain disabled.
 No production deployment, token issuance or environment publication is part of

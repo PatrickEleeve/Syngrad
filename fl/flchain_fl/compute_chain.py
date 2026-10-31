@@ -46,6 +46,19 @@ class ComputeSettlementClient:
     def create_job(self, job, spec_hash, budget_raw):
         return self._submit("create_job", job=hex32(job), spec_hash=hex32(spec_hash), budget=uint(budget_raw,128,"budget_raw"))
 
+    def approve_role_contract(self,job,unit,role,quote_hash,liability):
+        """The client's own role account consents via its signed extrinsic.
+
+        liability is the Unit verifier/arbitrator snapshot, not provider price
+        or provider terms.liability. No third-party signer/Sudo override exists.
+        """
+        if type(role) is not int or role not in (2,3):raise ValueError('role must be verifier2 or arbitrator3')
+        return self._submit('approve_role_contract',job=hex32(job),unit=hex32(unit),role=role,quote_hash=hex32(quote_hash),liability=uint(liability,128,'liability'))
+
+    def withdraw_role_contract(self,job,unit,role,quote_hash,liability):
+        if type(role) is not int or role not in (2,3):raise ValueError('role must be verifier2 or arbitrator3')
+        return self._submit('withdraw_role_contract',job=hex32(job),unit=hex32(unit),role=role,quote_hash=hex32(quote_hash),liability=uint(liability,128,'liability'))
+
     def register_role(self, role):
         if type(role) is not int or role not in (2,3):
             raise ValueError("role must be verifier2 or arbitrator3")

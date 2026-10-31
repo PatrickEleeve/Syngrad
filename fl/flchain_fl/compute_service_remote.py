@@ -780,6 +780,45 @@ class FundedManifestDispatcher:
         ):
             raise PermissionError("output manifest violates funded task policy")
         obligations = self.port.base._obligations(b)
+        if policy.get("protocol_version", 1) == 1:
+            # This ledger is shared by all grant-serving processes. A request-id
+            # cache alone cannot prevent different requests choosing new outputs.
+            store = LocalArtifactStore(Path(self.port.base.artifacts.root))
+            try:
+                store.db.execute(
+                    "CREATE TABLE IF NOT EXISTS output_plans(execution_id TEXT PRIMARY KEY,reservation_id TEXT NOT NULL,manifest_hash TEXT NOT NULL,manifest TEXT NOT NULL,lease_until BIGINT NOT NULL)"
+                )
+                encoded = json.dumps(
+                    asdict(manifest), sort_keys=True, separators=(",", ":")
+                )
+                store.db.execute("BEGIN IMMEDIATE")
+                prior = store.db.execute(
+                    "SELECT reservation_id,manifest_hash,manifest FROM output_plans WHERE execution_id=?",
+                    (assignment["execution_id"],),
+                ).fetchone()
+                if prior and tuple(prior) != (
+                    b.reservation_id,
+                    manifest.manifest_hash,
+                    encoded,
+                ):
+                    raise PermissionError(
+                        "execution already has an immutable output plan"
+                    )
+                store.db.execute(
+                    "INSERT OR IGNORE INTO output_plans VALUES(?,?,?,?,?)",
+                    (
+                        assignment["execution_id"],
+                        b.reservation_id,
+                        manifest.manifest_hash,
+                        encoded,
+                        task["lease_until"],
+                    ),
+                )
+                store.db.commit()
+            finally:
+                if store.db.in_transaction:
+                    store.db.rollback()
+                store.db.close()
         if policy.get("protocol_version", 1) == 2:
             # Persist a single root plan before issuing its grant. Root bytes are
             # uploaded first but never count as a complete accepted checkpoint.
@@ -1074,6 +1113,49 @@ class ConfiguredRemoteBase(ConfiguredOCIPort):
             self.control.db.execute(
                 "CREATE TABLE IF NOT EXISTS service_artifacts(reservation_id TEXT,manifest_hash TEXT,closed INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(reservation_id,manifest_hash))"
             )
+        # Plans precede grants, and therefore survive upload/report loss. Visit
+        # them even after a previous closure: an unexpired PUT can arrive late.
+        v1 = []
+        if self.artifacts.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='output_plans'"
+        ).fetchone():
+            self.artifacts.db.execute(
+                "CREATE TABLE IF NOT EXISTS output_plan_cursor(reservation_id TEXT PRIMARY KEY,value TEXT NOT NULL)"
+            )
+            self.artifacts.db.execute("BEGIN IMMEDIATE")
+            try:
+                prior = self.artifacts.db.execute(
+                    "SELECT value FROM output_plan_cursor WHERE reservation_id=?",
+                    (binding.reservation_id,),
+                ).fetchone()
+                cursor = prior[0] if prior else ""
+                query = "SELECT manifest_hash,execution_id FROM output_plans WHERE reservation_id=? AND execution_id>? ORDER BY execution_id LIMIT 128"
+                v1 = list(
+                    self.artifacts.db.execute(query, (binding.reservation_id, cursor))
+                )
+                if not v1 and cursor:
+                    v1 = list(
+                        self.artifacts.db.execute(query, (binding.reservation_id, ""))
+                    )
+                self.artifacts.db.execute(
+                    "INSERT INTO output_plan_cursor VALUES(?,?) ON CONFLICT(reservation_id) DO UPDATE SET value=excluded.value",
+                    (binding.reservation_id, v1[-1][1] if v1 else ""),
+                )
+                self.artifacts.db.commit()
+            except BaseException:
+                self.artifacts.db.rollback()
+                raise
+        for row in v1:
+            try:
+                self.artifacts.manifest(row[0])
+            except FileNotFoundError:
+                continue
+            tracked = self.control.db.execute(
+                "SELECT 1 FROM service_artifacts WHERE reservation_id=? AND manifest_hash=?",
+                (binding.reservation_id, row[0]),
+            ).fetchone()
+            if not tracked:
+                super()._track_artifact(binding, row[0])
         plans = self._checkpoint_plans(binding)
         # Adopt every uploaded object of incomplete plans as well as complete
         # outputs. Future shard pins are closed from the durable typed plan.
@@ -1101,6 +1183,14 @@ class ConfiguredRemoteBase(ConfiguredOCIPort):
         super()._close_artifacts(binding)
         if not self._related_checkpoint_rights_closed(binding):
             return
+        for row in v1:
+            try:
+                for obligation in self._obligations(binding):
+                    self.artifacts.close_obligation(
+                        row[0], obligation, now=int(self.clock())
+                    )
+            except FileNotFoundError:
+                pass
         roots = {
             row[0]
             for row in self.control.db.execute(
@@ -1139,6 +1229,57 @@ class ConfiguredRemoteBase(ConfiguredOCIPort):
                 )
 
     def maintenance(self):
+        if self.artifacts.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='output_plans'"
+        ).fetchone():
+            self.artifacts.db.execute(
+                "CREATE TABLE IF NOT EXISTS output_plan_visits(execution_id TEXT PRIMARY KEY,visits BIGINT NOT NULL DEFAULT 0)"
+            )
+            self.artifacts.db.execute("BEGIN IMMEDIATE")
+            try:
+                plans = list(
+                    self.artifacts.db.execute(
+                        "SELECT p.execution_id,p.reservation_id FROM output_plans p LEFT JOIN output_plan_visits v ON p.execution_id=v.execution_id ORDER BY COALESCE(v.visits,0),p.execution_id LIMIT 16"
+                    )
+                )
+                for plan in plans:
+                    self.artifacts.db.execute(
+                        "INSERT INTO output_plan_visits VALUES(?,1) ON CONFLICT(execution_id) DO UPDATE SET visits=output_plan_visits.visits+1",
+                        (plan[0],),
+                    )
+                self.artifacts.db.commit()
+            except BaseException:
+                self.artifacts.db.rollback()
+                raise
+            self.artifacts.db.execute(
+                "CREATE TABLE IF NOT EXISTS output_plan_errors(execution_id TEXT PRIMARY KEY,error_type TEXT NOT NULL)"
+            )
+            for plan in plans:
+                try:
+                    binding = self.bindings.get(plan[1])
+                    if binding and self._chain_unit(binding)["state"] in (
+                        "Paid",
+                        "Refunded",
+                    ):
+                        self._close_artifacts(binding)
+                except Exception as exc:
+                    # A failed observation never closes financial duties, and
+                    # must not prevent independent plans making progress. Store
+                    # only its type: RPC errors can contain private credentials.
+                    try:
+                        with self.artifacts.db:
+                            self.artifacts.db.execute(
+                                "INSERT INTO output_plan_errors VALUES(?,?) ON CONFLICT(execution_id) DO UPDATE SET error_type=excluded.error_type",
+                                (plan[0], type(exc).__name__),
+                            )
+                    except Exception:
+                        pass  # Diagnostics cannot interrupt other cleanup.
+                else:
+                    with self.artifacts.db:
+                        self.artifacts.db.execute(
+                            "DELETE FROM output_plan_errors WHERE execution_id=?",
+                            (plan[0],),
+                        )
         if self.artifacts.db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='checkpoint_output_plans'"
         ).fetchone():

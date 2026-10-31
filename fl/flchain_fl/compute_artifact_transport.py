@@ -417,6 +417,23 @@ class ArtifactHandler(BaseHTTPRequestHandler):
             ).fetchone()
             if row is not None and row[0] != binding:
                 store.db.rollback()
+                # Only drain an authenticated, size-checked upload. This lets a
+                # client finish sending and observe the definite HTTP rejection,
+                # without allowing an unbounded slow-body denial of service.
+                if action == "upload":
+                    deadline = time.monotonic() + 2
+                    remaining = length
+                    while remaining and time.monotonic() < deadline:
+                        self.connection.settimeout(
+                            max(0.001, deadline - time.monotonic())
+                        )
+                        try:
+                            part = self.rfile.read(min(CHUNK, remaining))
+                        except (OSError, TimeoutError):
+                            break
+                        if not part:
+                            break
+                        remaining -= len(part)
                 raise PermissionError("nonce reused for different grant")
             store.db.execute(
                 "INSERT OR IGNORE INTO transport_grants VALUES (?,?)",
@@ -638,7 +655,19 @@ class HTTPSArtifactClient:
                     raise ValueError("incomplete upload source")
                 if len(part) > remaining:
                     raise ValueError("upload source exceeds requested read")
-                connection.send(part)
+                try:
+                    connection.send(part)
+                except OSError as send_error:
+                    try:
+                        rejected = connection.getresponse()
+                        rejected.read(MAX_TOKEN_BYTES + 1)
+                    except (OSError, http.client.HTTPException):
+                        raise send_error
+                    if rejected.status in (400, 401, 403, 404, 413):
+                        raise PermissionError(
+                            "artifact upload rejected"
+                        ) from send_error
+                    raise send_error
                 remaining -= len(part)
             response = connection.getresponse()
             body = response.read(MAX_TOKEN_BYTES + 1)

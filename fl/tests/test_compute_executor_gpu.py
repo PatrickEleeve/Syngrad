@@ -322,7 +322,9 @@ def test_allocation_delay_cannot_launch_after_lease_deadline(tmp_path):
     backend._allocate_gpus = delayed
     result = backend.run(spec, lease)
     assert result.status == "EXPIRED"
-    assert not any("run" in command for command in calls)
+    assert not any(
+        any(op in command for op in ("run", "create", "start")) for command in calls
+    )
     assert (
         backend.journal.execute("SELECT COUNT(*) FROM gpu_allocations").fetchone()[0]
         == 0

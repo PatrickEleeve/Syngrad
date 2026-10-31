@@ -1993,7 +1993,7 @@ parameter_types! {
     pub ComputeRiskAccount: AccountId = PalletId(*b"cmp/risk").into_account_truncating();
     pub const ComputeBudgetId: PalletId = PalletId(*b"cmp/budg");
     pub ComputeGamma: sp_runtime::Permill = sp_runtime::Permill::from_parts(250_000);
-    pub ComputeEta: sp_runtime::Permill = sp_runtime::Permill::zero();
+    pub ComputeEta: sp_runtime::Permill = compute_governance::delivery_eta();
 }
 impl pallet_compute_settlement::Config for Runtime {
     type Currency = Balances;
@@ -2006,12 +2006,13 @@ impl pallet_compute_settlement::Config for Runtime {
     type RiskAccount = ComputeRiskAccount;
     type Gamma = ComputeGamma;
     type ValidationLiability = ConstU128<1_000_000_000_000>;
+    type MaxContractDuration = ConstU64<43_200>;
     type EmergencyOrigin = frame_system::EnsureRoot<AccountId>;
     type MaxPause = ConstU64<43_200>;
 }
 impl pallet_compute_economics::Config for Runtime {
     type Currency = Balances;
-    type Policy = ();
+    type Policy = compute_governance::ComputeBudgetPolicy;
     type GovernanceOrigin = frame_system::EnsureRoot<AccountId>;
     type PalletId = ComputeBudgetId;
     type BlocksPerYear = ConstU64<5_256_000>;

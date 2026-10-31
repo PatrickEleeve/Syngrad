@@ -123,12 +123,45 @@ pub enum Action<AccountId> {
         migration: [u8; 32],
         rollback: [u8; 32],
     },
+    /// Commercial review binds immutable job specification and actual paid fees.
+    AttestCommercial {
+        job: [u8; 32],
+        spec_hash: [u8; 32],
+        net_fee: u128,
+        evidence: [u8; 32],
+    },
+    AllocateTeam {
+        beneficiary: AccountId,
+        amount: u128,
+        evidence: [u8; 32],
+    },
+    AttestSession {
+        session: u32,
+        pool: u8,
+        recipients: BoundedVec<(AccountId, u128), ConstU32<64>>,
+        evidence: [u8; 32],
+    },
+    SealDeliveryPeriod {
+        period: u32,
+        jobs: BoundedVec<[u8; 32], ConstU32<64>>,
+        budget: u128,
+        evidence: [u8; 32],
+    },
+    ReconcileEconomicsCommitments {
+        evidence: [u8; 32],
+    },
 }
 impl<AccountId> Action<AccountId> {
     pub fn track(&self) -> Track {
         match self {
             Self::NewOrderParameter { .. } => Track::Ordinary,
-            Self::Budget { .. } | Self::Grant { .. } => Track::Treasury,
+            Self::Budget { .. }
+            | Self::Grant { .. }
+            | Self::AttestCommercial { .. }
+            | Self::AllocateTeam { .. }
+            | Self::AttestSession { .. }
+            | Self::SealDeliveryPeriod { .. }
+            | Self::ReconcileEconomicsCommitments { .. } => Track::Treasury,
             Self::EmergencyPause { .. } | Self::Resume { .. } => Track::Emergency,
             Self::ExtendEmergency { .. } => Track::Recovery,
             Self::UpgradeReview { .. } => Track::Upgrade,
@@ -155,8 +188,12 @@ pub trait GovernanceActions<AccountId> {
     }
     /// Related parties known from adopted project/operator records, snapshotted
     /// together with explicitly disclosed conflicts. Hidden control is not proved.
-    fn related_parties(_action: &Action<AccountId>) -> Vec<AccountId> {
-        Vec::new()
+    fn related_parties(_action: &Action<AccountId>) -> Result<Vec<AccountId>, DispatchError> {
+        Ok(Vec::new())
+    }
+    /// Conservative runtime-specific bound for evidence/related-party reads.
+    fn review_weight(_action: &Action<AccountId>) -> Weight {
+        Weight::zero()
     }
 }
 impl<AccountId> GovernanceActions<AccountId> for () {
@@ -433,11 +470,12 @@ pub mod pallet {
         WrongIncident,
         MissingPreimage,
         WrongPreimage,
+        ActionTooHeavy,
     }
     #[pallet::call]
     impl<T: Config> Pallet<T> {
         #[pallet::call_index(0)]
-        #[pallet::weight(Weight::from_parts(40_000_000, 12_000))]
+        #[pallet::weight(Weight::from_parts(400_000_000, 160_000).saturating_add(T::ActionExecutor::review_weight(action)))]
         pub fn propose(
             origin: OriginFor<T>,
             id: [u8; 32],
@@ -468,14 +506,36 @@ pub mod pallet {
                 );
             }
             Self::validate_action(&action)?;
+            let limits = T::BlockWeights::get();
+            let normal = limits.get(frame_support::dispatch::DispatchClass::Normal);
+            let maximum = normal
+                .max_extrinsic
+                .or(normal.max_total)
+                .unwrap_or(limits.max_block);
+            ensure!(
+                Self::action_execution_weight(&action).all_lte(maximum),
+                Error::<T>::ActionTooHeavy
+            );
             let mut conflicts = declared_conflicts.into_inner();
-            if let Action::Grant { beneficiary, .. } = &action
-                && !conflicts.contains(beneficiary)
-            {
-                conflicts.push(beneficiary.clone());
+            match &action {
+                Action::Grant { beneficiary, .. } | Action::AllocateTeam { beneficiary, .. } => {
+                    if !conflicts.contains(beneficiary) {
+                        conflicts.push(beneficiary.clone());
+                    }
+                }
+                Action::AttestSession { recipients, .. } => {
+                    for (beneficiary, _) in recipients {
+                        if !conflicts.contains(beneficiary) {
+                            conflicts.push(beneficiary.clone());
+                        }
+                    }
+                }
+                _ => {}
             }
-            for who in T::ActionExecutor::related_parties(&action) {
-                if !conflicts.contains(&who) {
+            let council = CouncilMembers::<T>::get();
+            let safety = SafetyMembers::<T>::get();
+            for who in T::ActionExecutor::related_parties(&action)? {
+                if (council.contains(&who) || safety.contains(&who)) && !conflicts.contains(&who) {
                     conflicts.push(who);
                 }
             }
@@ -596,7 +656,7 @@ pub mod pallet {
             Ok(())
         }
         #[pallet::call_index(2)]
-        #[pallet::weight(Weight::from_parts(200_000_000, 32_000))]
+        #[pallet::weight(Pallet::<T>::execution_weight(id))]
         #[frame_support::transactional]
         pub fn execute(origin: OriginFor<T>, id: [u8; 32]) -> DispatchResult {
             let who = ensure_signed(origin)?;
@@ -666,6 +726,21 @@ pub mod pallet {
         }
     }
     impl<T: Config> Pallet<T> {
+        pub fn execution_weight(id: &[u8; 32]) -> Weight {
+            Proposals::<T>::get(id)
+                .map(|p| Self::action_execution_weight(&p.action))
+                .unwrap_or_else(|| {
+                    Self::action_execution_weight(&Action::NewOrderParameter { key: 0, value: 0 })
+                })
+        }
+        pub fn action_execution_weight(action: &Action<T::AccountId>) -> Weight {
+            let review = T::ActionExecutor::review_weight(action);
+            // Execution rechecks parties, then the typed adapter validates the
+            // same evidence before writing. Do not undercharge a nested scan.
+            Weight::from_parts(2_500_000_000, 600_000)
+                .saturating_add(T::DbWeight::get().reads(1))
+                .saturating_add(review.saturating_mul(2))
+        }
         fn execute_proposal(
             who: T::AccountId,
             id: [u8; 32],
@@ -686,6 +761,21 @@ pub mod pallet {
                 !T::ProtectedAccounts::contains(&who) && !p.conflicts.contains(&who),
                 Error::<T>::ConflictOfInterest
             );
+            // The cheap preimage entry must reject business actions before
+            // their potentially larger evidence scan; it cannot be a low-weight
+            // alternate route into a delivery-period review.
+            ensure!(
+                code.is_none() || matches!(&p.action, Action::UpgradeReview { .. }),
+                Error::<T>::WrongPreimage
+            );
+            // Related parties can become known after proposal creation. New
+            // conflicts never acquire authority through an old snapshot.
+            for party in T::ActionExecutor::related_parties(&p.action)? {
+                ensure!(
+                    party != p.proposer && party != who && !p.approvals.contains(&party),
+                    Error::<T>::ConflictOfInterest
+                );
+            }
             match &p.action {
                 Action::UpgradeReview { code_hash, .. } => {
                     let bytes = code.ok_or(Error::<T>::MissingPreimage)?;
@@ -765,6 +855,78 @@ pub mod pallet {
                     *id != [0; 32] && *project != [0; 32] && *milestone != [0; 32],
                     Error::<T>::InvalidEvidence
                 ),
+                Action::SealDeliveryPeriod {
+                    jobs,
+                    budget,
+                    evidence,
+                    ..
+                } => {
+                    ensure!(
+                        !jobs.is_empty() && *budget > 0 && *evidence != [0; 32],
+                        Error::<T>::InvalidEvidence
+                    );
+                    for (i, job) in jobs.iter().enumerate() {
+                        ensure!(
+                            *job != [0; 32] && !jobs[..i].contains(job),
+                            Error::<T>::InvalidEvidence
+                        );
+                    }
+                }
+                Action::ReconcileEconomicsCommitments { evidence } => {
+                    ensure!(*evidence != [0; 32], Error::<T>::InvalidEvidence)
+                }
+                Action::AttestCommercial {
+                    job,
+                    spec_hash,
+                    net_fee,
+                    evidence,
+                } => ensure!(
+                    *job != [0; 32]
+                        && *spec_hash != [0; 32]
+                        && *net_fee > 0
+                        && *evidence != [0; 32],
+                    Error::<T>::InvalidEvidence
+                ),
+                Action::AllocateTeam {
+                    beneficiary,
+                    amount,
+                    evidence,
+                } => {
+                    ensure!(
+                        *amount > 0 && *evidence != [0; 32],
+                        Error::<T>::InvalidEvidence
+                    );
+                    ensure!(
+                        !T::ProtectedAccounts::contains(beneficiary),
+                        Error::<T>::ConflictOfInterest
+                    );
+                }
+                Action::AttestSession {
+                    pool,
+                    recipients,
+                    evidence,
+                    ..
+                } => {
+                    ensure!(
+                        (*pool == 3 || *pool == 6)
+                            && !recipients.is_empty()
+                            && *evidence != [0; 32],
+                        Error::<T>::InvalidEvidence
+                    );
+                    let mut total = 0u128;
+                    for (i, (beneficiary, amount)) in recipients.iter().enumerate() {
+                        ensure!(
+                            *amount > 0
+                                && !recipients[..i].iter().any(|(who, _)| who == beneficiary),
+                            Error::<T>::InvalidEvidence
+                        );
+                        ensure!(
+                            !T::ProtectedAccounts::contains(beneficiary),
+                            Error::<T>::ConflictOfInterest
+                        );
+                        total = total.checked_add(*amount).ok_or(Error::<T>::Overflow)?;
+                    }
+                }
                 Action::UpgradeReview {
                     code_hash,
                     audit,

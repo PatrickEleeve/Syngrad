@@ -409,3 +409,37 @@ def test_checkpoint_root_first_transfer_is_incomplete_until_all_scoped_shards_ar
         assert not remote.cleanup(shard.manifest_hash, now=99999)
     local.db.close()
     remote.db.close()
+
+
+def test_upload_disconnect_without_http_rejection_stays_infrastructure(
+    transport, monkeypatch
+):
+    auth, client, scope, data, m, _, _, _ = transport
+    from flchain_fl.compute_artifact_transport import _grant, _decode
+
+    grant = _grant(_decode(issue(auth, scope, m))[0])
+    failure = ssl.SSLEOFError("connection lost")
+
+    class Disconnected:
+        def putrequest(self, *args):
+            pass
+
+        def putheader(self, *args):
+            pass
+
+        def endheaders(self):
+            pass
+
+        def send(self, part):
+            raise failure
+
+        def getresponse(self):
+            raise http.client.RemoteDisconnected()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(client, "_prepare", lambda *args: (grant, Disconnected(), "/"))
+    with pytest.raises(ssl.SSLEOFError) as exc:
+        client.upload(issue(auth, scope, m), io.BytesIO(data), len(data), scope=scope)
+    assert exc.value is failure

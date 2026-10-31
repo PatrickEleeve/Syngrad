@@ -106,3 +106,20 @@ def test_first_observation_uses_finalized_chain_time_not_rpc_read_time():
     auth=FinalizedAuthorizationReader(rpc,binding_reader=lambda _:binding,clock=lambda:100)(binding.reservation_id)
     assert auth.observed_at==60
     with pytest.raises(PermissionError): auth.require_executable(100,30)
+
+
+def test_scoped_role_consent_uses_only_clients_own_signed_extrinsic():
+    rpc=RPC();role_signer=object();c=ComputeSettlementClient(rpc,role_signer)
+    captured=[]
+    def sign(**kw):captured.append(kw);return kw
+    rpc.create_signed_extrinsic=sign
+    assert c.approve_role_contract(H,H,2,H,17).finalized is False
+    assert c.withdraw_role_contract(H,H,3,H,19).finalized is False
+    assert [item['call_function'] for item in rpc.calls]==['approve_role_contract','withdraw_role_contract']
+    assert rpc.calls[0]['call_params']=={'job':H,'unit':H,'role':2,'quote_hash':H,'liability':17}
+    assert rpc.calls[1]['call_params']['liability']==19
+    assert all(item['keypair'] is role_signer for item in captured)
+    for role in (True,1,4):
+        with pytest.raises(ValueError):c.approve_role_contract(H,H,role,H,17)
+    with pytest.raises(ValueError):c.withdraw_role_contract(H,H,2,H,2**128)
+    assert len(captured)==2

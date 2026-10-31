@@ -246,6 +246,13 @@ def test_actual_rank_failure_or_timeout_terminates_entire_gang(
     assert not (tmp_path / "failed/checkpoint").exists()
     assert not (tmp_path / "failed/result.json").exists()
     assert all(handle.poll() is not None for handle in transport.handles)
+    reports = list((tmp_path / "failed/.control/diagnostics").glob("*/failure.json"))
+    assert len(reports) == 1
+    report = json.loads(reports[0].read_text())
+    assert report["error"] == exception.__name__ and len(report["agents"]) == len(
+        policy.node_ids
+    )
+    assert list(reports[0].parent.glob("node-*.log"))
     journal = GangSessionStore(tmp_path / "failed/.control/gang.sqlite")
     assert journal.db.execute("SELECT COUNT(*) FROM training_nodes").fetchone()[0] == 0
 

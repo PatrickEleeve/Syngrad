@@ -338,6 +338,10 @@ def rank_environment(approval, config):
     environment = dict(spec.environment)
     environment.update(
         OMP_NUM_THREADS="1",
+        OPENBLAS_NUM_THREADS="1",
+        MKL_NUM_THREADS="1",
+        NUMEXPR_NUM_THREADS="1",
+        VECLIB_MAXIMUM_THREADS="1",
         GLOO_SOCKET_IFNAME=approval.policy.interface,
         NCCL_SOCKET_IFNAME=approval.policy.interface,
         NCCL_IB_DISABLE="1",

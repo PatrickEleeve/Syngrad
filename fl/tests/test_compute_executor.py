@@ -67,13 +67,13 @@ def test_timeout_removes_container(tmp_path):
 
     def runner(command, **kwargs):
         calls.append(command)
-        if "run" in command:
+        if "start" in command:
             raise subprocess.TimeoutExpired(command, kwargs["timeout"])
         return SimpleNamespace(returncode=0)
 
     spec, lease, backend = fixture(tmp_path, runner)
     assert backend.run(spec, lease).status == "EXPIRED"
-    assert calls[1][2:4] == ["rm", "--force"]
+    assert calls[2][2:4] == ["rm", "--force"]
 
 
 def test_unique_durable_outputs(tmp_path):
@@ -139,10 +139,118 @@ def test_supervisor_recovers_expired_orphan(tmp_path):
             return SimpleNamespace(stdout="abcdef012345\n")
         if "inspect" in command:
             return SimpleNamespace(
-                stdout=json.dumps([{"Config": {"Labels": {"flchain.deadline": "9"}}}])
+                stdout=json.dumps(
+                    [
+                        {
+                            "Name": "/" + backend.container_name(lease),
+                            "Config": {"Labels": {"flchain.deadline": "9"}},
+                        }
+                    ]
+                )
             )
         return SimpleNamespace(stdout="")
 
     spec, lease, backend = fixture(tmp_path, runner)
     assert backend.reap_expired() == ("abcdef012345",)
-    assert calls[-1][-3:] == ["rm", "--force", "abcdef012345"]
+    assert calls[-1][-3:] == ["rm", "--force", backend.container_name(lease)]
+
+
+def test_cancel_before_create_is_durable_across_backend_restart(tmp_path):
+    calls = []
+
+    def runner(command, **kwargs):
+        calls.append(command)
+        if "rm" in command:
+            raise subprocess.CalledProcessError(1, command)  # no container yet
+        return SimpleNamespace(returncode=0, stdout="")
+
+    spec, lease, backend = fixture(tmp_path, runner)
+    assert backend.cancel(lease).status == "CANCELLED"
+    _, _, replacement = fixture(tmp_path, runner)
+    assert replacement.run(spec, lease).status == "CANCELLED"
+    assert not any(
+        any(op in call for op in ("run", "create", "start")) for call in calls
+    )
+
+
+def test_cancel_during_launch_cannot_claim_absence_as_stop_proof(tmp_path):
+    import threading
+
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def runner(command, **kwargs):
+        calls.append(command)
+        if "start" in command:
+            entered.set()
+            assert release.wait(5)
+        if "rm" in command:
+            raise subprocess.CalledProcessError(1, command)
+        return SimpleNamespace(returncode=0, stdout="")
+
+    spec, lease, backend = fixture(tmp_path, runner)
+    result = []
+    thread = threading.Thread(target=lambda: result.append(backend.run(spec, lease)))
+    thread.start()
+    assert entered.wait(5)
+    assert backend.cancel(lease).status == "INCONCLUSIVE"
+    release.set()
+    thread.join(5)
+    assert result[0].status == "CANCELLED"
+    assert backend.cancel(lease).status == "CANCELLED"
+    assert backend.run(spec, lease).status == "CANCELLED"
+
+
+def test_supervisor_retries_unconfirmed_durable_cancellation(tmp_path):
+    available = [False]
+    calls = []
+
+    def runner(command, **kwargs):
+        calls.append(command)
+        if not available[0]:
+            raise OSError("daemon unavailable")
+        return SimpleNamespace(returncode=0, stdout="")
+
+    spec, lease, backend = fixture(tmp_path, runner)
+    assert backend.cancel(lease).status == "INCONCLUSIVE"
+    available[0] = True
+    _, _, replacement = fixture(tmp_path, runner)
+    replacement.reap_expired()
+    assert (
+        replacement.journal.execute(
+            "SELECT COUNT(*) FROM cancellation_stops"
+        ).fetchone()[0]
+        == 1
+    )
+    before = len(calls)
+    assert replacement.run(spec, lease).status == "CANCELLED"
+    assert replacement.cancel(lease).status == "CANCELLED"
+    assert not any("create" in call or "start" in call for call in calls[before:])
+
+
+def test_cancel_during_create_never_starts_delayed_container(tmp_path):
+    import threading
+
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def runner(command, **kwargs):
+        calls.append(command)
+        if "create" in command:
+            entered.set()
+            assert release.wait(5)
+        if "rm" in command:
+            raise subprocess.CalledProcessError(1, command)  # create not visible
+        return SimpleNamespace(returncode=0, stdout="")
+
+    spec, lease, backend = fixture(tmp_path, runner)
+    results = []
+    thread = threading.Thread(target=lambda: results.append(backend.run(spec, lease)))
+    thread.start()
+    assert entered.wait(5)
+    assert backend.cancel(lease).status == "INCONCLUSIVE"
+    release.set()
+    thread.join(5)
+    assert results[0].status == "CANCELLED"
+    assert any("create" in call for call in calls)
+    assert not any("start" in call or "run" in call for call in calls)
