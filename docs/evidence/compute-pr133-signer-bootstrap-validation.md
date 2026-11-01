@@ -100,3 +100,36 @@ not represented as newly rerun here.
 Retained evidence: [six runtime combinations](compute-pr133-bootstrap/runtime-matrix.json),
 [local relocated-toolchain failure stderr](compute-pr133-bootstrap/relocated-toolchain-before.stderr.txt),
 and [local calibration commands/results](compute-pr133-bootstrap/local-calibration.json).
+
+## Subsequent remote review and calibration budget
+
+The user's review of `d88bc7c5` reports 19 successful checks and one cancelled
+calibration job in run `41252150538`; all three code findings are closed. Both
+Python suites and all 12 wheel builds passed remotely according to that review.
+The remaining acceptance condition is a completed calibration job, including
+campaign tests and both evidence summaries.
+
+The supplied job log places startup-hook entry at 23:23:48 UTC, checkout at
+23:30:18, campaign start at 23:31:09 and cancellation at 23:33:53. This is
+consistent with exhaustion of the former ten-minute job budget, but the log does
+not establish the cancellation cause. Repository comments describe a machine-wide
+lock in the runner startup hook; its implementation/configuration is off-repo
+and was not inspected or changed here. Runner-side diagnosis should correlate
+hook entry, lock acquisition/release and checkout timestamps with the other heavy
+jobs before attributing the delay to lock contention.
+
+The calibration job now has a bounded 25-minute budget, allowing the observed
+roughly 6.5-minute startup delay, campaign's ten-minute step limit, two two-minute
+summary limits and setup headroom. The observed local complete calibration took
+4m43; these are ceilings, not expected execution times. Campaign and E0/E2
+summaries remain sequential success-dependent steps in the same job, preserving
+commands and CPU thread limits without another startup hook. No assertion is
+removed, failure ignored or production code changed.
+
+Validation for this workflow-only follow-up: YAML parse, shell syntax, comparison
+of every calibration command/environment against the prior workflow, and diff
+whitespace checks. Prior full-suite and calibration execution evidence remains
+above; it was not rerun for this timeout/step-label-only change. GitHub API access
+still returns `Forbidden`, so a successful new remote calibration run cannot be
+claimed here. Push triggers the existing PR workflow; merge remains conditional
+on campaign and both summaries completing successfully.

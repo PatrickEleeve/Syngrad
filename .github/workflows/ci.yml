@@ -211,7 +211,10 @@ jobs:
   calibration:
     name: Training + privacy calibration (CPU torch)
     runs-on: [self-hosted, patrick-wsl]
-    timeout-minutes: 10
+    # Run 41252150538 spent ~6m31 before checkout; local calibration takes
+    # ~4m43. Reserve startup/lock wait, the bounded steps below, and setup time.
+    # Cancellation cause is unconfirmed; the runner hook is managed off-repo.
+    timeout-minutes: 25
 
     steps:
       - uses: actions/checkout@v4
@@ -245,15 +248,30 @@ jobs:
             fl/tests/test_rdp_accountant.py::TestSubsampledRdpIsConservative::test_at_least_as_conservative_as_opacus \
             -v
 
-      - name: Local audit campaign controls and public evidence integrity
+      - name: Local audit campaign controls
+        timeout-minutes: 10
         env:
           OMP_NUM_THREADS: "1"
           MKL_NUM_THREADS: "1"
           OPENBLAS_NUM_THREADS: "1"
         run: |
           python -m pytest experiments/audit_campaign/test_campaign.py -q -ra
-          python -m experiments.audit_campaign.summarize reports/audit_campaign_v1/e0-20260910
-          python -m experiments.audit_campaign.summarize reports/audit_campaign_v1/e2-20260910
+
+      - name: Summarize E0 public evidence
+        timeout-minutes: 2
+        env:
+          OMP_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+        run: python -m experiments.audit_campaign.summarize reports/audit_campaign_v1/e0-20260910
+
+      - name: Summarize E2 public evidence
+        timeout-minutes: 2
+        env:
+          OMP_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+        run: python -m experiments.audit_campaign.summarize reports/audit_campaign_v1/e2-20260910
 
   # ─── Privacy PyO3 wheel: production masking / VRF / threshold path ──────────
   # Vector secure aggregation, sr25519 VRF and threshold unmasking need the
