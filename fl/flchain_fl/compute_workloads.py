@@ -797,10 +797,14 @@ def delivery_members(workload_id: str, output_dir: Path) -> dict[str, Path]:
 
 
 def verify_builtin_output(config: dict, input_dir: Path, output_dir: Path) -> dict:
-    """Independent full CPU fixture reexecution only; model runs are inconclusive.
+    """Independent bounded CPU batch or fixed 13M training replay.
 
     This result is evidence for a verifier, not a settlement transaction.
     """
+    if isinstance(config, dict) and config.get("workload") == "byte-lm-train-v1":
+        from .compute_training_verifier import verify_training_output
+
+        return verify_training_output(config, input_dir, output_dir)
     try:
         _, raw = _bound_file(Path(input_dir).resolve(strict=True), config["dataset"])
         actual = json.loads((Path(output_dir) / "result.json").read_text())

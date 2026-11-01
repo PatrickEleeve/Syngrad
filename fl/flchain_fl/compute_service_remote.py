@@ -1457,11 +1457,16 @@ class ConfiguredRemoteBase(ConfiguredOCIPort):
                     or execution["verification"] != "not_performed"
                 ):
                     raise ValueError("execution evidence missing")
-                # Training/inference stay inconclusive without a task-specific
-                # independent verifier. Merely valid checkpoints do not pass.
+                from .compute_training_verifier import POLICY_ID
+
+                # Exact funded workload/policy pairs only. A readable checkpoint
+                # or a worker's self-reported loss is never acceptance evidence.
                 if (
                     params["workload"] == "cpu-batch-v1"
                     and b.spec.verification_policy_id == "cpu-batch-full-v1"
+                ) or (
+                    params["workload"] == "byte-lm-train-v1"
+                    and b.spec.verification_policy_id == POLICY_ID
                 ):
                     result = verify_builtin_output(params, inputs, outputs)
                 else:

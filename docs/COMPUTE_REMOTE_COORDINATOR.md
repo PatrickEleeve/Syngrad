@@ -119,13 +119,42 @@ The durable intent commits before signing, and returned signatures replay exactl
 A private key copy outside this service can bypass the journal; it is not a
 cryptographic prevention of owner equivocation.
 
-The implemented acceptance policy is exactly `cpu-batch-v1` with
+The general integer acceptance policy is `cpu-batch-v1` with
 `cpu-batch-full-v1`: the verifier reads bound inputs and checks complete integer
-reexecution. Unknown policies and byteLM training/inference remain INCONCLUSIVE,
+reexecution. The new opt-in `byte-lm-train-v1` / `byte-lm-13m-replay-v1` pair
+supports only the exact fixture in
+[`byte-lm-13m-train.json`](../fl/examples/compute-workloads/byte-lm-13m-train.json).
+Install PyTorch 2.10.0 on the verifier and provision its bounded CPU replay child
+(8 GiB virtual address limit, 120 seconds). Fund v2 delivery with
+`{"version":2,"max_total_bytes":134217728,"shard_bytes":8388608}` for its
+~103.5 MB checkpoint. All model/optimizer tensors are compared to complete CPU
+reexecution; numerical disagreement abstains. See
+[ADR0070](adr/0070-fixed-byte-lm-training-replay.md) for exact limits and unvalidated
+CUDA/hardware boundaries. Unknown policies and other byteLM configurations remain INCONCLUSIVE,
 even when artifacts and checkpoints are well formed. They execute remotely and
 publish artifacts, but cannot produce paid acceptance without a separately
 reviewed task-specific verifier. No remote result or worker ACK authorizes
 payment. Finalized chain settlement remains authoritative.
+
+To inspect the fixed training evidence locally before deployment, use the
+installed verifier (this command neither signs nor settles):
+
+```bash
+python -m flchain_fl.compute_training_verifier \
+  /path/to/config.json /path/to/inputs /path/to/outputs
+```
+
+Inputs must contain the bound `train.txt`; outputs must contain `result.json`
+and `checkpoint.pt`. Keep the original CUDA config unchanged when verifying a
+CUDA artifact. A PASS only means this fixed result-equivalence policy passed;
+it does not establish GPU provenance or complete experiment A acceptance.
+
+Budget the coordinator lease for both verification and the signing-time replay,
+plus artifact transfer. The default 60-second lease is not a worst-case budget
+for two 120-second verifier calls; for the controlled experiment provision, for
+example, `coordinator_ttl: 600`, with `attempt_ttl <= coordinator_ttl`, and fund
+adequate submission deadlines. This does not extend existing contract deadlines
+or weaken generation/finality checks. A lease/deadline expiry still fails closed.
 
 Tests use a real CPU child process, RemoteWorker, durable queue, HMAC scoped
 artifact grants, output CAS, verifier and signing journal with an explicit chain

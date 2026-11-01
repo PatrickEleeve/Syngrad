@@ -1,0 +1,10 @@
+{
+  "workload": "byte-lm-train-v1",
+  "device": "cuda",
+  "dataset": {
+    "name": "train.txt",
+    "sha256": "7629e8146dde773a12c2a5d0d59dcecaf594bbee8da2ed1ae74a998e29758b70"
+  },
+  "model": {"context": 128, "width": 512, "heads": 8, "layers": 4, "seed": 42},
+  "training": {"steps": 50, "batch_size": 1, "learning_rate": 0.001, "max_grad_norm": 1.0}
+}

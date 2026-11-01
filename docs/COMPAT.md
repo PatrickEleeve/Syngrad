@@ -1,5 +1,16 @@
 # FLChain Interface & Compatibility Inventory
 
+## Fixed byteLM replay policy (ADR 0070)
+
+`byte-lm-13m-replay-v1` is a new opt-in funded policy for the exact 13M fixture.
+It performs independent full CPU replay of CPU/CUDA result artifacts. Numerical
+disagreement remains INCONCLUSIVE pending hardware calibration. Existing policies
+are unchanged. Use existing v2 sharded delivery for the ~103.5 MB checkpoint.
+No wire, receipt, signature/proof domain, descriptor, storage or runtime interface
+changes: retain spec51/FL12, no migration. See
+[ADR0070](adr/0070-fixed-byte-lm-training-replay.md) for the exact contract and
+hardware acceptance boundary.
+
 ## Compute source release: runtime 51 / FL envelope 12
 
 ComputeSettlement, ComputeEconomics and ComputeGovernance append indices 16, 17
