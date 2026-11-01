@@ -38,3 +38,9 @@ PyTorch documents that CPU/GPU results may differ even with identical inputs and
 ## Gate status
 
 Historical CUDA acceptance is INCONCLUSIVE. Real CPU chain settlement, mTLS across hosts and experiments A–D remain NOT_RUN. No signature or payment was issued. CPU unit/composition passes do not override this gate. A GPU reference backend or different numeric contract would require explicit reviewed design, resource limits and its own policy semantics; this evidence does not implement or approve such a change.
+
+## WSL2 regression run
+
+The unchanged e62946d implementation passed **2238 tests with 29 skips**, zero failures/errors, in 295.373 seconds using the isolated CPU-only environment. All six PostgreSQL control-plane tests and all 28 receipt-signer/initialization cases ran and passed, including native sr25519 roundtrip. Skip reasons and exact cases are recorded in `regression-summary.json`; optional privacy, Transformers, Opacus, S3 and opt-in hardware/container coverage remain outside this run. Compared with the cloud run, one extra test skipped because this installed CPython prefix lacks the relocatable shared-library fixture.
+
+Protocol manifest, generated documentation, production-spec structure with the existing seed-policy allowance, and F-class lint passed. Rust and remote CI results are tracked separately and are not implied by this local Python run.
