@@ -1,9 +1,13 @@
 # Fixed training replay: remaining hardware acceptance
 
-The new verifier has local CPU and service-composition tests. The historical
-RTX 3070 output has **not** been verified by this cloud workspace. Experiments
-A–D remain NOT_RUN. A local replay PASS is not chain settlement or proof of GPU
-execution. Numerical disagreement must remain INCONCLUSIVE; do not widen the
+The historical RTX 3070 checkpoint has now been checked on WSL2 with the
+unchanged e62946d candidate. The official verifier returned **INCONCLUSIVE**:
+model weights and loss are within tolerance, but six SGD momentum buffers are
+outside it. A fresh same-GPU diagnostic reproduced the entire historical
+checkpoint byte-for-byte; it is not an accepted CPU-policy observation. See
+[the hardware evidence](evidence/fixed-13m-cuda-replay-2026-11-01/README.md).
+CUDA acceptance is blocked, and experiments A–D remain NOT_RUN. A local replay
+PASS is not chain settlement or proof of GPU execution. Numerical disagreement must remain INCONCLUSIVE; do not widen the
 policy tolerance to pass a single checkpoint.
 
 ## Run against the preserved CUDA output in WSL2

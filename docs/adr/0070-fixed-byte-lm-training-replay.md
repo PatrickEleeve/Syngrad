@@ -89,10 +89,20 @@ Tests cover actual 13M CPU training/replay, fewer executed steps with forged
 metadata, altered bindings, missing evidence, tensor/optimizer corruption,
 timeout abstention, v2 sharded remote delivery, accepted observation, signing and
 receipt retry. Chain authorization, transport and signer in the composition test
-are explicit fixtures. Real CUDA output comparison, mTLS across hosts, PostgreSQL
-deployment, real chain settlement and experiments A–D require hardware acceptance.
-The supplied historical CUDA record is configuration evidence only; its checkpoint
-has not been supplied to this workspace and has not passed this verifier.
+are explicit fixtures. Historical CUDA comparison has been run and remains
+INCONCLUSIVE, as recorded below. Cross-host mTLS, real chain settlement and experiments A–D still require
+hardware acceptance; the diagnostic CUDA replay is not an acceptance verdict.
 The [hardware acceptance runbook](../COMPUTE_TRAINING_REPLAY_ACCEPTANCE.md)
 and `scripts/verify_13m_cuda_baseline.sh` reproduce this candidate against the
 preserved WSL2 checkpoint using an isolated CPU environment and offline Git bundle.
+
+## Historical CUDA observation
+
+WSL2 execution of candidate e62946d returned INCONCLUSIVE for the preserved
+CUDA checkpoint. All 53 model tensors and final loss were within policy, while
+six optimizer momentum buffers exceeded it. A separate fresh same-GPU replay
+reproduced the entire checkpoint byte-for-byte. The tolerance and CPU-only
+acceptance backend remain unchanged; that diagnostic does not authorize a
+receipt. See [hardware evidence](../evidence/fixed-13m-cuda-replay-2026-11-01/README.md).
+The policy has not met the CUDA acceptance gate; do not deploy it as accepted
+GPU training verification.
