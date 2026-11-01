@@ -106,3 +106,10 @@ acceptance backend remain unchanged; that diagnostic does not authorize a
 receipt. See [hardware evidence](../evidence/fixed-13m-cuda-replay-2026-11-01/README.md).
 The policy has not met the CUDA acceptance gate; do not deploy it as accepted
 GPU training verification.
+
+## CUDA follow-up
+
+The preserved RTX 3070 output remains INCONCLUSIVE under this unchanged CPU
+policy because optimizer momentum differs. [ADR0071](0071-cuda-reference-replay.md)
+adds a separately funded CUDA reference policy with the original tolerances and
+full-state checks. It does not retroactively change this v1 verdict.

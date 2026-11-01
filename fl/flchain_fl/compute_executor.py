@@ -947,6 +947,15 @@ class DockerOCIBackend:
         return tuple(removed)
 
     def _cancel_name(self, name):
+        # The shared GPU ledger also contains native CUDA references. Docker
+        # absence cannot establish that a native process stopped. Only its
+        # pidfd supervisor/recovery may release this reserved owner namespace.
+        if name.startswith("cuda-reference-"):
+            return ExecutionResult(
+                "INCONCLUSIVE",
+                None,
+                "native CUDA reference requires process supervision",
+            )
         # Commit before touching Docker: absence is not evidence that a delayed
         # launch cannot still create the container.
         with sqlite3.connect(self.workspace_root / ".execution-journal.sqlite") as db:

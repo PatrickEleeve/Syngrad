@@ -136,6 +136,31 @@ publish artifacts, but cannot produce paid acceptance without a separately
 reviewed task-specific verifier. No remote result or worker ACK authorizes
 payment. Finalized chain settlement remains authoritative.
 
+For preserved CUDA output, explicitly fund `byte-lm-13m-cuda-replay-v2` and add
+this **operator-side service configuration**, never JobSpec/worker parameters:
+
+```json
+{
+  "coordinator_ttl": 600,
+  "resource_lease_seconds": 600,
+  "cuda_reference": {
+    "python": "/absolute/reviewed-cuda-venv/bin/python",
+    "gpu_uuid": "GPU-9fd26de2-4395-06e2-79ad-5617aba4597c",
+    "workspace_root": "/absolute/shared-host-executor-root"
+  }
+}
+```
+
+Use the same canonical workspace root as every managed Docker GPU executor.
+The comparison service runs CPU-only PyTorch 2.10.0; the installed reference
+interpreter must provide PyTorch 2.10.0+cu128, CUDA 12.8 and the selected sm86 GPU.
+No submitted checkpoint enters the GPU process. The existing bounded CPU decoder
+compares all tensors after the independent GPU process exits. v2 requires both
+configured leases at least 600 seconds; fund additional transfer/deadline headroom.
+This is an additive policy, with no automatic CPU fallback or tolerance change.
+See [ADR0071](adr/0071-cuda-reference-replay.md) and the
+[acceptance runbook](COMPUTE_TRAINING_REPLAY_ACCEPTANCE.md).
+
 To inspect the fixed training evidence locally before deployment, use the
 installed verifier (this command neither signs nor settles):
 

@@ -796,7 +796,14 @@ def delivery_members(workload_id: str, output_dir: Path) -> dict[str, Path]:
     return members
 
 
-def verify_builtin_output(config: dict, input_dir: Path, output_dir: Path) -> dict:
+def verify_builtin_output(
+    config: dict,
+    input_dir: Path,
+    output_dir: Path,
+    *,
+    policy_id=None,
+    cuda_reference=None,
+) -> dict:
     """Independent bounded CPU batch or fixed 13M training replay.
 
     This result is evidence for a verifier, not a settlement transaction.
@@ -804,7 +811,15 @@ def verify_builtin_output(config: dict, input_dir: Path, output_dir: Path) -> di
     if isinstance(config, dict) and config.get("workload") == "byte-lm-train-v1":
         from .compute_training_verifier import verify_training_output
 
-        return verify_training_output(config, input_dir, output_dir)
+        from .compute_training_verifier import POLICY_ID
+
+        return verify_training_output(
+            config,
+            input_dir,
+            output_dir,
+            policy_id=policy_id or POLICY_ID,
+            cuda_reference=cuda_reference,
+        )
     try:
         _, raw = _bound_file(Path(input_dir).resolve(strict=True), config["dataset"])
         actual = json.loads((Path(output_dir) / "result.json").read_text())

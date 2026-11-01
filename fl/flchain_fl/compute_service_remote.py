@@ -1457,7 +1457,7 @@ class ConfiguredRemoteBase(ConfiguredOCIPort):
                     or execution["verification"] != "not_performed"
                 ):
                     raise ValueError("execution evidence missing")
-                from .compute_training_verifier import POLICY_ID
+                from .compute_training_verifier import POLICY_ID, CUDA_POLICY_ID
 
                 # Exact funded workload/policy pairs only. A readable checkpoint
                 # or a worker's self-reported loss is never acceptance evidence.
@@ -1466,9 +1466,18 @@ class ConfiguredRemoteBase(ConfiguredOCIPort):
                     and b.spec.verification_policy_id == "cpu-batch-full-v1"
                 ) or (
                     params["workload"] == "byte-lm-train-v1"
-                    and b.spec.verification_policy_id == POLICY_ID
+                    and b.spec.verification_policy_id in (POLICY_ID, CUDA_POLICY_ID)
                 ):
-                    result = verify_builtin_output(params, inputs, outputs)
+                    if b.spec.verification_policy_id == CUDA_POLICY_ID:
+                        result = verify_builtin_output(
+                            params,
+                            inputs,
+                            outputs,
+                            policy_id=CUDA_POLICY_ID,
+                            cuda_reference=getattr(self, "cuda_reference", None),
+                        )
+                    else:
+                        result = verify_builtin_output(params, inputs, outputs)
                 else:
                     result = {
                         "status": "INCONCLUSIVE",
@@ -1531,6 +1540,13 @@ def configured_remote_port(config):
     ):
         raise ValueError(
             "positive TTLs with attempt<=coordinator and resource lease>=attempt required"
+        )
+    if (
+        config.get("cuda_reference") is not None
+        and min(coordinator_ttl, resource_ttl) < 600
+    ):
+        raise ValueError(
+            "CUDA replay requires coordinator and resource leases of at least 600 seconds"
         )
     from substrateinterface import SubstrateInterface, Keypair
     from .chain_client import SubstrateRPCClient
@@ -1638,6 +1654,12 @@ def configured_remote_port(config):
         api_journal_db=config.get("api_journal_db"),
     )
     base.configure_remote(registry, workers, config["unit_workers"])
+    if config.get("cuda_reference") is not None:
+        from .compute_cuda_reference import CUDAReference
+
+        # Local operator configuration only; never accepted from jobs, workload
+        # manifests, worker reports, or unsigned output metadata.
+        base.cuda_reference = CUDAReference(**config["cuda_reference"])
     base.resource_lease_seconds = resource_ttl
     fence = PostgreSQLFenceReader(dsn, clock=clock)
     queue = RemoteTaskQueue(config["queue_db"], clock=clock, fence_check=fence)

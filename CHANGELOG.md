@@ -8,6 +8,13 @@ Version tags use the `vX.Y.Z` format.
 
 ### Fixed training result verification
 
+- Add separately funded `byte-lm-13m-cuda-replay-v2`: supervised, independently
+  seeded CUDA replay compares the complete model, optimizer and loss at the
+  unchanged v1 tolerances. Keep the original CUDA baseline and v1 CPU policy
+  intact. Static operator configuration shares GPU ownership with worker
+  executions and requires at least 600-second leases; unavailable references
+  abstain. See ADR0071 and the hardware acceptance evidence.
+
 - Add opt-in `byte-lm-13m-replay-v1` for the fixed 13M/50-step byteLM fixture:
   bounded independent CPU replay checks all model/optimizer state and result
   bindings before the existing remote observation/signing path. Missing evidence

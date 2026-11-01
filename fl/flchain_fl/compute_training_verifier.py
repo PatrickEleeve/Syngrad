@@ -6,9 +6,12 @@ No worker-supplied code, checkpoint, or optimizer state seeds the reference run.
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 import hashlib
 import json
 import math
+import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -18,6 +21,7 @@ from pathlib import Path
 from .compute_workloads import canonical_digest
 
 POLICY_ID = "byte-lm-13m-replay-v1"
+CUDA_POLICY_ID = "byte-lm-13m-cuda-replay-v2"
 DATASET_SHA256 = "7629e8146dde773a12c2a5d0d59dcecaf594bbee8da2ed1ae74a998e29758b70"
 MODEL = {"context": 128, "width": 512, "heads": 8, "layers": 4, "seed": 42}
 TRAINING = {
@@ -55,26 +59,57 @@ def supports(config):
         return False
 
 
-def verify_training_output(config, input_dir, output_dir):
+def verify_training_output(
+    config, input_dir, output_dir, *, policy_id=POLICY_ID, cuda_reference=None
+):
     """Run the installed verifier in a resource/time-bounded fresh process."""
     if not supports(config):
         return _verdict("INCONCLUSIVE", "unsupported fixed training contract")
+    if policy_id not in (POLICY_ID, CUDA_POLICY_ID):
+        return _verdict("INCONCLUSIVE", "unsupported training verification policy")
+    if policy_id == CUDA_POLICY_ID and config["device"] != "cuda":
+        return _verdict(
+            "INCONCLUSIVE", "CUDA replay policy requires funded CUDA config"
+        )
     try:
-        with tempfile.TemporaryDirectory(prefix="byte-lm-replay-") as temporary:
+        with (
+            tempfile.TemporaryDirectory(prefix="byte-lm-replay-") as temporary,
+            ExitStack() as cleanup,
+        ):
             config_path = Path(temporary) / "config.json"
             config_path.write_text(json.dumps(config, allow_nan=False))
+            command = [
+                sys.executable,
+                "-m",
+                "flchain_fl.compute_training_verifier",
+                str(config_path),
+                str(Path(input_dir).resolve(strict=True)),
+                str(Path(output_dir).resolve(strict=True)),
+            ]
+            process_options = {}
+            if policy_id == CUDA_POLICY_ID:
+                from .compute_cuda_reference import CUDAReference
+
+                if type(cuda_reference) is not CUDAReference:
+                    return _verdict(
+                        "INCONCLUSIVE", "operator CUDA reference configuration required"
+                    )
+                reference = Path(temporary) / "reference"
+                reference.mkdir(mode=0o700)
+                raw = _read_file(input_dir, "train.txt", 149)
+                cuda_reference.replay(raw, reference, timeout=TIMEOUT_SECONDS)
+                descriptor = os.open(
+                    reference, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                )
+                cleanup.callback(os.close, descriptor)
+                command += ["--reference-dir-fd", str(descriptor)]
+                process_options["pass_fds"] = (descriptor,)
             completed = subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "flchain_fl.compute_training_verifier",
-                    str(config_path),
-                    str(Path(input_dir).resolve(strict=True)),
-                    str(Path(output_dir).resolve(strict=True)),
-                ],
+                command,
                 capture_output=True,
                 timeout=TIMEOUT_SECONDS,
                 check=False,
+                **process_options,
             )
             if completed.returncode != 0 or len(completed.stdout) > 4096:
                 return _verdict("INCONCLUSIVE", "training verifier process unavailable")
@@ -87,7 +122,7 @@ def verify_training_output(config, input_dir, output_dir):
             ):
                 raise ValueError("invalid verifier result")
             return result
-    except (OSError, ValueError, TypeError, subprocess.TimeoutExpired):
+    except Exception:  # noqa: BLE001 -- reference infrastructure must abstain
         return _verdict(
             "INCONCLUSIVE", "training verifier or required evidence unavailable"
         )
@@ -146,7 +181,75 @@ def _compare(actual, expected):
         )
 
 
-def _verify(config, input_dir, output_dir):
+def _decode_checkpoint(raw):
+    import io
+    import torch
+
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        entries = archive.infolist()
+        if (
+            len(entries) > 256
+            or sum(e.file_size for e in entries) > MAX_CHECKPOINT_BYTES
+            or any(e.compress_type != zipfile.ZIP_STORED for e in entries)
+        ):
+            raise _MissingEvidence("unsupported checkpoint archive")
+    return torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
+
+
+def _validate_reference(expected, metadata):
+    """Bad local reference evidence is unavailable, never proof of worker fault."""
+    import torch
+    from .pretraining import ByteLM, LMConfig
+
+    try:
+        _compare({k: expected[k] for k in metadata}, metadata)
+        model = ByteLM(LMConfig(**MODEL))
+        parameters = list(model.parameters())
+        if expected.keys() != {
+            "version",
+            "identity",
+            "steps",
+            "cursor",
+            "model",
+            "optimizer",
+        }:
+            raise ValueError("unexpected reference checkpoint fields")
+        if expected["model"].keys() != model.state_dict().keys():
+            raise ValueError("reference model fields unavailable")
+        for name, template in model.state_dict().items():
+            tensor = expected["model"][name]
+            if (
+                type(tensor) is not torch.Tensor
+                or tensor.shape != template.shape
+                or tensor.dtype != template.dtype
+                or not torch.isfinite(tensor).all()
+            ):
+                raise ValueError("reference model invalid")
+        optimizer = expected["optimizer"]
+        groups = torch.optim.SGD(
+            parameters, lr=TRAINING["learning_rate"], momentum=0.9
+        ).state_dict()["param_groups"]
+        _compare(optimizer["param_groups"], groups)
+        if optimizer.keys() != {"state", "param_groups"} or optimizer[
+            "state"
+        ].keys() != set(range(len(parameters))):
+            raise ValueError("reference optimizer fields unavailable")
+        for index, parameter in enumerate(parameters):
+            state = optimizer["state"][index]
+            tensor = state["momentum_buffer"]
+            if (
+                state.keys() != {"momentum_buffer"}
+                or type(tensor) is not torch.Tensor
+                or tensor.shape != parameter.shape
+                or tensor.dtype != parameter.dtype
+                or not torch.isfinite(tensor).all()
+            ):
+                raise ValueError("reference optimizer invalid")
+    except Exception as exc:
+        raise _MissingEvidence("complete CUDA reference unavailable") from exc
+
+
+def _verify(config, input_dir, output_dir, *, prepared_reference=None):
     """Child only: load untrusted tensors after limits, never execute pickle code."""
     if not supports(config):
         return _verdict("INCONCLUSIVE", "unsupported fixed training contract")
@@ -190,19 +293,7 @@ def _verify(config, input_dir, output_dir):
 
         # Read/load the same bytes that were hashed; reject compressed archives
         # and oversized declared storage before weights_only unpickling.
-        import io
-
-        with zipfile.ZipFile(io.BytesIO(checkpoint_bytes)) as archive:
-            entries = archive.infolist()
-            if (
-                len(entries) > 256
-                or sum(e.file_size for e in entries) > MAX_CHECKPOINT_BYTES
-                or any(e.compress_type != zipfile.ZIP_STORED for e in entries)
-            ):
-                return _verdict("INCONCLUSIVE", "unsupported checkpoint archive")
-        saved = torch.load(
-            io.BytesIO(checkpoint_bytes), map_location="cpu", weights_only=True
-        )
+        saved = _decode_checkpoint(checkpoint_bytes)
         del checkpoint_bytes
         if (
             type(saved) is not dict
@@ -226,24 +317,64 @@ def _verify(config, input_dir, output_dir):
         # Always initialize afresh and execute every step from the bound data.
         # The original funded CUDA config remains the result/config binding.
         reference_config = dict(config, device="cpu")
+        device = "cuda" if prepared_reference is not None else "cpu"
         with tempfile.TemporaryDirectory(prefix="byte-lm-reference-") as temporary:
-            reference = Path(temporary)
-            result = run_builtin(reference_config, input_dir, reference)
-            expected = torch.load(
-                reference / "checkpoint.pt", map_location="cpu", weights_only=True
-            )
+            if prepared_reference is None:
+                reference = Path(temporary)
+                result = run_builtin(reference_config, input_dir, reference)
+                expected = torch.load(
+                    reference / "checkpoint.pt", map_location="cpu", weights_only=True
+                )
+            else:
+                if config["device"] != "cuda":
+                    raise _MissingEvidence(
+                        "CUDA reference cannot authorize a CPU contract"
+                    )
+                raw_reference = _read_file(
+                    prepared_reference, "checkpoint.pt", MAX_CHECKPOINT_BYTES
+                )
+                result = json.loads(_read_file(prepared_reference, "result.json", 8192))
+                reference_metadata = dict(
+                    expected_metadata,
+                    checkpoint_sha256=hashlib.sha256(raw_reference).hexdigest(),
+                )
+                if (
+                    type(result) is not dict
+                    or result.keys() != reference_metadata.keys() | {"loss"}
+                    or any(
+                        type(result[k]) is not type(v) or result[k] != v
+                        for k, v in reference_metadata.items()
+                    )
+                    or type(result["loss"]) is not float
+                    or not math.isfinite(result["loss"])
+                ):
+                    raise _MissingEvidence("CUDA reference binding unavailable")
+                expected = _decode_checkpoint(raw_reference)
+                _validate_reference(
+                    expected,
+                    {k: saved[k] for k in ("version", "identity", "steps", "cursor")},
+                )
             _compare(saved, expected)
             if not math.isclose(
                 actual["loss"], result["loss"], rel_tol=RTOL, abs_tol=ATOL
             ):
-                raise _NumericalDisagreement("loss differs from complete CPU replay")
+                raise _NumericalDisagreement(
+                    f"loss differs from complete {device.upper()} replay"
+                )
         return _verdict(
             "PASS",
-            "complete 50-step CPU replay; all model and optimizer tensors within rtol=1e-5, atol=1e-6",
+            f"complete 50-step {device.upper()} replay; all model and optimizer tensors within rtol=1e-5, atol=1e-6",
         )
     except _InvalidEvidence as exc:
         return _verdict("FAIL", str(exc))
     except (_MissingEvidence, _NumericalDisagreement) as exc:
+        if (
+            prepared_reference is not None
+            and str(exc) == "checkpoint differs from complete CPU replay"
+        ):
+            return _verdict(
+                "INCONCLUSIVE", "checkpoint differs from complete CUDA replay"
+            )
         return _verdict("INCONCLUSIVE", str(exc))
     except Exception:  # noqa: BLE001 -- all replay infrastructure failures abstain
         # Decoder, dependency, storage, memory and execution failures cannot
@@ -264,11 +395,28 @@ def main():
             resource.RLIMIT_FSIZE, (MAX_CHECKPOINT_BYTES, MAX_CHECKPOINT_BYTES)
         )
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-        config_path, inputs, outputs = sys.argv[1:]
+        import argparse
+
+        parser = argparse.ArgumentParser()
+        parser.add_argument("config_path")
+        parser.add_argument("inputs")
+        parser.add_argument("outputs")
+        # Internal comparison stage only. Public/service acceptance must call
+        # verify_training_output, which creates its own reference afresh.
+        parser.add_argument("--reference-dir-fd", type=int)
+        args = parser.parse_args()
+        config_path, inputs, outputs = args.config_path, args.inputs, args.outputs
         config = json.loads(
             _read_file(Path(config_path).parent, Path(config_path).name, 8192)
         )
-        result = _verify(config, Path(inputs), Path(outputs))
+        reference = None
+        if args.reference_dir_fd is not None:
+            if not stat.S_ISDIR(os.fstat(args.reference_dir_fd).st_mode):
+                raise ValueError("coordinator reference directory capability required")
+            reference = Path(f"/proc/self/fd/{args.reference_dir_fd}")
+        result = _verify(
+            config, Path(inputs), Path(outputs), prepared_reference=reference
+        )
     except Exception:  # noqa: BLE001 -- child boundary must fail closed
         result = _verdict("INCONCLUSIVE", "bounded training verifier unavailable")
     print(json.dumps(result, sort_keys=True, allow_nan=False))

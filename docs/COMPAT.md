@@ -11,6 +11,16 @@ changes: retain spec51/FL12, no migration. See
 [ADR0070](adr/0070-fixed-byte-lm-training-replay.md) for the exact contract and
 hardware acceptance boundary.
 
+## CUDA reference policy (ADR 0071)
+
+`byte-lm-13m-cuda-replay-v2` is a separate opt-in funded policy for the exact
+CUDA fixture. Full independent CUDA replay retains rtol=1e-5 / atol=1e-6 and
+all optimizer checks. Legacy v1 is not upgraded. Static operator configuration
+selects the trusted interpreter, physical GPU UUID and shared executor journal;
+unknown/unavailable references abstain. No wire/runtime/signature changes:
+retain spec51/FL12. The local executor journal adds `cuda_references`; its shared
+`gpu_allocations` table is unchanged. See [ADR0071](adr/0071-cuda-reference-replay.md).
+
 ## Compute source release: runtime 51 / FL envelope 12
 
 ComputeSettlement, ComputeEconomics and ComputeGovernance append indices 16, 17
