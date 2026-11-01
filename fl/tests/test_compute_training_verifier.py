@@ -102,7 +102,9 @@ def test_fewer_actual_steps_with_forged_metadata_never_passes(baseline, tmp_path
 
     config, inputs, _ = baseline
     short = copy.deepcopy(config)
-    short["training"]["steps"] = 1
+    # Exercise the nearest under-execution case, not just an obviously
+    # untrained model: the provider performs 49 steps but claims all 50.
+    short["training"]["steps"] = 49
     result = run_builtin(short, inputs, tmp_path)
     saved = torch.load(tmp_path / "checkpoint.pt", weights_only=True)
     saved["steps"] = 50
