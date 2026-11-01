@@ -1,0 +1,21 @@
+{
+  "workload": "byte-lm-train-v1",
+  "device": "cpu",
+  "dataset": {
+    "name": "train.txt",
+    "sha256": "7629e8146dde773a12c2a5d0d59dcecaf594bbee8da2ed1ae74a998e29758b70"
+  },
+  "model": {
+    "context": 8,
+    "width": 16,
+    "heads": 2,
+    "layers": 1,
+    "seed": 0
+  },
+  "training": {
+    "steps": 4,
+    "batch_size": 2,
+    "learning_rate": 0.01,
+    "max_grad_norm": 1.0
+  }
+}

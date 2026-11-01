@@ -6,6 +6,97 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Compute PR review corrections
+
+- Retry signer-journal initialization contention within one bounded budget,
+  closing failed connections and preserving atomic provider identity binding and
+  the existing sign-once receipt semantics. Retain spec51/FL12; see ADR0069.
+- Isolate wrong-installation tests from the checkout working directory; make the
+  shared-library fixture use complete private baseline/selected installations and
+  preserve bounded subprocess diagnostics without weakening runtime guards.
+- Declare NumPy for Torch checkpoint serialization, validate the actual byte bridge
+  before native launch, and install CI dependencies into isolated job environments.
+- Protect global tenant/route/request-id identity together with logical admission;
+  fence registration and response completion, preserving the original response
+  and recovery-only behavior for unknown broadcasts. See ADR0068.
+- Persist exact reservation/generation cleanup intent before authorization drain,
+  then recover resource, validation-slot and artifact duties independently of
+  live-contract selection or a newer generation's workflow.
+- Derive native libpython loader paths from the selected interpreter's verified
+  installation and record bounded diagnostics before Torch import, without
+  inheriting ambient loader variables or relaxing restricted imports.
+- Require strictly increasing replacement generations with exact retries,
+  all-history finalized-rights checks and atomic admission; durably deliver adopted
+  bindings across the API/control database boundary.
+- Let resident workers discover accepted replacement bindings, verify finalized
+  terms and requeue a drained task while retaining prior reservation history.
+- Preflight native ranks with their actual Python interpreter and restricted
+  environment, including Torch/backend imports and reviewed code origins. Missing
+  dependencies remain infrastructure failures. Use static rendezvous to preserve
+  authenticated node ranks and checkpoint ownership. Retain spec51/FL12; see ADR0067.
+- Require verifier/arbitrator consent to each exact quote and liability before
+  provider acceptance can lock their collateral; cap the full contract horizon.
+- Make cancellation durable across the OCI launch boundary and retain unconfirmed
+  resource claims. Persist v1 output plans before grants so lost results and late
+  uploads remain discoverable for obligation-aware cleanup.
+- Give replacement generations independent chain units and retain contract,
+  receipt and service-journal history instead of reusing old settlement keys.
+- Keep delayed grants/session awards charged to their approval-year budgets and
+  reserve aggregate commitments across years. Seal funded closed-year delivery
+  allocations before public keepers can settle them.
+- Connect commercial, team, session and sealed-period operations to bounded
+  delayed governance actions while retaining the Sudo ban. Add CI rank diagnostics
+  and a local real-chain timeout/replacement acceptance driver. See ADR0066.
+
+### Compute governance and optional fixed supply
+
+- Append identified-member ComputeGovernance at index 18 with immutable
+  electorate/policy snapshots, multiparty role separation, related-party recusal,
+  per-track live proposal bounds, timelocks, expiry and atomic execution.
+- Add admission-only emergency overlays and delayed recovery; normal settlement
+  exits and previously locked order terms remain available. Exact-hash bounded
+  runtime upgrades use a separate checked execution path.
+- Add one-time, typed fixed-supply adoption only for fresh governed genesis after
+  a complete raw account/reference/issuance audit. Legacy adoption is blocked
+  pending a separate migration. Adoption issues nothing; known mint, raw-storage
+  and privileged bypass routes are filtered, and burns never reopen minting.
+- Keep governance membership/policies and supply adoption disabled by default.
+  Candidate 1B CMP/pool allocations remain unapproved; the entire source bundle
+  remains unreleased runtime51/FL12. See ADR0065 and
+  `docs/COMPUTE_SUPPLY_GOVERNANCE.md` for upgrade-authority and migration limits.
+
+### Remote compute execution
+
+- Add certificate-pinned HTTPS worker pull, durable assignment/result journals,
+  scoped expiring artifact transfers, and a local development PKI generator.
+- Add trusted pinned-image workload registration, CPU batch execution and
+  byte-level language-model training, checkpoint resume and inference. Model
+  execution does not automatically authorize payment or verification PASS.
+- Add explicit NVIDIA GPU UUID allocation, architecture/capability checks and
+  durable device exclusion shared by managed worker processes. Real GPU and
+  cross-host acceptance remain separate validation work.
+- Add immutable provider receipt signing intents and cross-process signature
+  replay protection after authoritative output acceptance.
+- Add a non-root workload image and actual HTTPS/OCI integration harness;
+  see `docs/COMPUTE_REMOTE.md` for limits and configuration.
+
+### Native compute market (development)
+
+- Append native funded compute settlement and budgeting pallets, independent
+  collateral/escrow/dispute balances, signed immutable receipts, bounded disputes,
+  cancellation draining, direct exits and commercially reviewed incentive caps.
+- Add PostgreSQL control/inventory, gang leases, authenticated Job API, immutable
+  artifacts, pinned OCI execution and independent crash-recovery lease reaper.
+- Coordinate runtime51/FL envelope12; production compute and incentive spending
+  remain disabled. See `docs/COMPUTE_DESIGN_COVERAGE.md` for acceptance evidence.
+
+### Local compute development
+
+- Add explicit local trainer registration, from-scratch byte-LM text pretraining
+  with evaluation/checkpoint recovery, and offline resource/topology-aware gang
+  placement planning. These are local foundations, not generic on-chain jobs or
+  production-calibrated model support; see `docs/GENERAL_COMPUTE.md`.
+
 ### Operations
 
 - Calibration gzip artifacts are decompressed in bounded chunks instead of

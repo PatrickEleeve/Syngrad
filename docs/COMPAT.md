@@ -1,10 +1,205 @@
 # FLChain Interface & Compatibility Inventory
 
+## Compute source release: runtime 51 / FL envelope 12
+
+ComputeSettlement, ComputeEconomics and ComputeGovernance append indices 16, 17
+and 18; old pallet and call indices remain intact. Native compute receipt/quote/provider v1
+use separate domain-prefixed fixed SCALE encodings; runtime block heights are
+u64. `protocol/compute-v1-vectors.json` is shared Rust/Python evidence.
+No old payload, threshold-unmask or audit-reveal subprotocol number changes.
+Python clients accept spec51 only; update all daemons together. New compute
+admission is enabled only by the explicit development genesis, not production.
+Production economics policy is zero and issuance is unchanged. No network reset
+or production migration is performed. See ADR0063 and COMPUTE_DESIGN_COVERAGE.
+
+The same unreleased bundle now includes explicit identified-member governance
+and an opt-in, fresh-genesis-only fixed-supply guard (ADR 0065). It retains
+spec51/FL12; this is not a second released interface increment. Governance
+calls 0–5 are propose, approve, execute, cancel, expire and execute_with_preimage.
+The new `FLCHAIN_COMPUTE_GOVERNANCE_V1` domain binds typed actions, evidence,
+recusals and frozen electorate/policy; existing receipt/quote and FL domains do
+not change. Genesis `council_members`, `safety_members` and `track_policies` default
+empty, so no candidate threshold, production electorate or issuance is adopted.
+
+New ComputeGovernance storage holds the fail-closed authority latch, adopted
+track policies, immutable proposal snapshots, total/per-track active counters,
+emergency window/incident ceilings and upgrade/supply approval records. Live
+capacity is bounded per track; terminal records are retained for audit. Typed
+execution preserves existing contract terms and funded budget limits. Exact
+upgrade preimages must match the approved BLAKE2-256 hash and pass checked
+System::set_code; no arbitrary RuntimeCall dispatch is exposed. Once governance
+activates, every Sudo call and raw System code path is filtered. Emergency
+admission is an overlay: resume cannot clear baseline or legacy pauses, and
+settlement exits remain available.
+
+`ComputeSupply` is a protected raw-storage namespace, not pallet index 19.
+`FreshGovernedGenesisV1` records a complete fresh-genesis account/issuance audit;
+`FixedSupplyAdoptionV1` records one exact delayed supply-adoption action. Empty
+governance genesis and legacy upgrades receive no provenance. Existing-network
+adoption is therefore blocked pending a separate reviewed migration; no baseline
+reset/import or production migration is implemented. Adoption mints nothing and
+freezes known mint/forced-issuance entrances; burns never restore mint capacity.
+Raw namespace forgery/deletion is rejected even before adoption. See
+`COMPUTE_SUPPLY_GOVERNANCE.md` for the runtime-composition/upgrade authority limit.
+
+No checked-in production genesis adopts governance or supply. Treat all new
+storage as part of this unreleased source bundle: a live network needs an
+explicit migration or controlled testnet reset and accepted-rights review, not
+an assumption that default genesis initialization reconstructs legacy state.
+
+The historical spec50 baseline below describes the prior interface.
+
+### PR #133 corrections within the unreleased bundle (ADR 0066)
+
+ComputeSettlement appends calls 20 `approve_role_contract` and 21
+`withdraw_role_contract`, each with `(job, unit, role, quote_hash, liability)`.
+`RoleApprovals` binds verifier/arbitrator consent to the offered quote and the
+role's snapshotted liability; `accept` atomically consumes both approvals. Role
+registration alone no longer authorizes any collateral lock. New
+`MaxContractDuration` bounds `arbitrate_by` from reservation time (development
+runtime: 43,200 blocks); existing financial exits remain ungated. Existing
+Contract/Unit/receipt encoding, call indices and old error/event indices remain.
+Previously accepted orders keep their terms and liabilities; this change does
+not retroactively shorten them or fabricate consent. Earlier development chains
+need an accepted-rights inventory and drain/reconciliation or an explicit reset.
+
+Governance Action variants 0–8 retain their encoding. Append 9
+`AttestCommercial`, 10 `AllocateTeam`, 11 `AttestSession`, 12
+`SealDeliveryPeriod`, and 13 `ReconcileEconomicsCommitments`. These use the
+delayed Treasury track and explicit object/evidence/amount commitments with
+bounded recipient/job vectors and conflict checks. Runtime policy remains zero
+outside explicit test configuration; adding an action does not adopt budgets.
+Action-specific conservative weights include bounded underlying unit scans;
+proposals whose execution would exceed normal-block limits are rejected before
+storage. These bounds are not a substitute for production weight benchmarks.
+
+ComputeEconomics adds aggregate commitment accounting and a genesis ledger
+version marker, plus calls 11 `seal_delivery_period` and 12
+`reconcile_commitments`. New storage is `CommitmentLedgerVersion`,
+`TotalCommitted`, `DeliveryPeriods` and `DeliveryAllocations`; existing events
+retain their indices. Earlier development storage without that marker must undergo
+the explicit bounded, evidence-bound commitment reconciliation before new
+commitments or spending; absent totals are never assumed zero. Existing grant
+and session award encodings keep their approval year, which now remains their
+budget year when mature claims cross a calendar boundary. Delivery rewards need
+a sealed closed-year allocation; keeper calls can no longer pick a fresh scaling
+denominator or permanently consume a zero-funded job's eligibility.
+
+The local API preserves generation-1 chain IDs and adopts a domain-separated
+deterministic ID for later generations. Immutable journal mappings retain every
+generation. Legacy bindings/transaction intents with ambiguous reservation
+ownership fail closed for reconciliation, rather than being silently rebound.
+The workflow and chain-write journals retain historical generations separately;
+they never delete chain Units or replay an old generation's receipt into a new
+one. Existing JobSpec and native receipt/quote v1 canonical bytes are unchanged.
+
+V1 artifact grants keep their wire encoding but now require an immutable durable
+execution-output plan before issuance. Cancellation records and launch guards
+are local durable state; all executors on one host must keep sharing the same
+canonical workspace and GPU ledger. See ADR0066 for the threat model, explicit
+governance completeness assumption and remaining hardware acceptance boundaries.
+
+### PR #133 resident replacement correction (ADR 0067)
+
+The same unreleased spec51/FL12 bundle now requires strictly increasing newly
+adopted generations, with exact immutable-binding retries preserved. Admission
+uses a durable per-logical-unit claim to serialize the maximum-generation check,
+every other registered contract's finalized terminal-state checks,
+control-authorization drain and new registration. External checks run without a
+held database writer lock; the claim token fences stale validators at commit.
+Filtering history to lower generations is insufficient. An adopted binding and
+its delivery intent commit together in the API journal. Control ingestion is
+idempotent across the separate control database; pending delivery survives
+restart. Unknown chain broadcasts still require exact finalized reconciliation,
+not another broadcast. Resident deployments configure `api_journal_db` to pump
+the durable source journal continuously; a one-time callback cannot close the
+cross-database crash gap.
+
+Resident services refresh durable binding history and verify each candidate
+against finalized chain terms before authorizing and requeuing it. Terminal
+workflow rows do not suppress higher-generation discovery; old reservation
+receipts and delivery intents remain archived separately. Manual `prepare()` is
+not required to reveal an accepted replacement. Missing finality, a live different
+binding or unresolved older rights continue to block execution.
+
+Native development ranks preflight Torch, the distributed backend and reviewed
+workload code origins using the actual absolute rank interpreter and restricted
+rank environment. User-site and incidental parent import paths are excluded;
+extra dependency roots require operator configuration. Static Torch rendezvous
+preserves the reviewed node/global-rank identity; arrival-order rank reassignment
+would invalidate checkpoint collector and rank-state ownership. Preflight dependency
+failure remains infrastructure failure, never verification PASS or worker FAIL.
+The local admission event ID uses `FLCHAIN_COMPUTE_ADMISSION_V1`; the generated
+capability inventory records that local hash domain. These changes add local
+recovery state without changing JobSpec/quote/receipt bytes, runtime storage or
+dispatch indices. They do not constitute another
+interface bump, production activation, GPU qualification or CI success claim.
+See ADR0067 for the cross-database recovery contract and validation boundaries.
+
+### PR #133 request identity and cleanup recovery (ADR 0068)
+
+The API journal adds `api_request_claims` for the global
+`(tenant, route, client_request_id)` identity. Acquisition is atomic with the
+logical tenant/job/unit claim, so a different job or unit cannot bypass a request
+fingerprint conflict. Registration and completion recheck global ownership;
+completed responses are immutable. Exact unknown-broadcast and legacy pending
+requests remain reconciliation-only, even without a new claim registry. These
+are local journal corrections within spec51/FL12, not a Rust interface change.
+
+Terminal cleanup adds `service_terminal_cleanups`, keyed by exact reservation
+and generation, with an immutable binding/specification snapshot. Intent commits
+before authorization drains; recovery rechecks fresh finalized extinguished
+rights and idempotently releases that scope's resources, service slots and
+artifact duties. Execution still requires a unique live contract. Settlement
+recovery uses persistent exact scope rather than guessing the highest generation
+when authorization is empty. Pending evidence duties remain recoverable even
+after the financial queue settles; old cleanup cannot alter a newer binding.
+Legacy recovery requires exact queue/admission ownership or fails closed.
+
+Native execution derives only verified, already-loaded libpython directories
+within the selected current interpreter's base installation for its loader path;
+it does not copy ambient `LD_LIBRARY_PATH` or `LD_PRELOAD`. Alternate interpreter
+binaries require their own loader installation. Import-free bounded parent/child
+diagnostics precede Torch import, so prefix/import-path differences remain
+observable on failure. Torch workloads explicitly include NumPy 2.3.5 and native
+preflight exercises the real Torch-to-NumPy byte bridge required by checkpoint
+serialization. CI installs into fresh per-job virtual environments. This preserves
+the restricted import boundary and makes no assertion that a particular remote CI failure has been diagnosed or passed.
+
+### PR #133 signer startup and runtime fixtures (ADR 0069)
+
+Receipt signer initialization now applies one bounded monotonic contention budget
+to WAL confirmation, schema creation and provider identity binding. Only SQLite
+BUSY/LOCKED conditions retry with rollback, connection close and reopen; identity
+conflicts and other errors remain failures. The existing receipt domain,
+transactional sign-once intent, payload conflict rejection and signature replay
+semantics do not change. These are local corrections within spec51/FL12 with no
+Rust storage, dispatch or wire-format change. See ADR0069 for fixture isolation
+and evidence limits; local validation does not complete a remote CI job.
+
+Native runtime regression fixtures now isolate their working directory and prove
+which installation was selected before testing rejection. The shared-library
+fixture provides complete baseline/selected private prefixes and preserves
+bounded failure diagnostics, rather than assuming a relocated interpreter's
+compiled toolcache prefix exists. Production origin checks and dependency/NumPy
+bridge checks remain intact. A fixture correction does not establish a historical
+CI failure's cause or convert a cancelled calibration job into completed evidence.
+
+The same unreleased source bundle adds remote worker JSON v1 and the separate
+`FLCHAIN_COMPUTE_ARTIFACT_GRANT_V1` HMAC domain. Native receipt/quote encodings,
+existing JobSpec v1 canonical bytes, runtime storage and call indices are
+unchanged by this addition. A new workload manifest is committed through the
+existing input-hash field before funding. Remote execution reports are unsigned
+evidence; they do not replace verifier decisions or authorize another payment.
+See ADR 0064 and `COMPUTE_REMOTE.md` for deployment boundaries.
+
+
 Baseline snapshot for the production-testnet program (M0). **Every PR that
 changes an interface listed here must update this file in the same commit.**
 
-The current interface boundary is runtime `spec_version` 50 and
-`FL_PROTOCOL_VERSION` 11 (ADR 0061). Python clients support exactly spec 50.
+At that historical baseline, the interface boundary was runtime `spec_version`
+50 and `FL_PROTOCOL_VERSION` 11 (ADR 0061). Its Python clients supported exactly
+spec 50; the current source-release boundary is listed above.
 Production proposals/finalization require nonzero DA commitments; production
 verifiers abstain without verified DA. Vector preparation now requires a
 registered worker's sr25519 signature in binary gRPC metadata, binding genesis
@@ -2081,3 +2276,16 @@ Spec 15 (M6) additions — 7B LoRA data plane + dual-layer DA:
   validation). rustc 1.93.0 ICEs on the runtime WASM build
   (check_mod_deathness); pallet tests run with `SKIP_WASM_BUILD=1`.
 - Python stubs: protobuf gencode 6.31.1; runtime protobuf must be ≥ gencode.
+
+## Local general-compute foundation (ADR 0062)
+
+Adds Python-only local trainer registration, `byte-lm` construction, standalone
+pretraining CLI and offline placement planning. No wire, proof, receipt, SCALE,
+runtime spec or FL protocol change; no migration. New models do not acquire
+production audit eligibility. Existing model builders remain compatible.
+
+The source inventory now includes `model_registry.py` and `pretraining.py`.
+As with other runtime source changes, fingerprints change for existing model
+families too: regenerate declarations and calibrations before upgrading a
+production fleet. This does not add a new runtime-profile schema or model
+identity validation rule.

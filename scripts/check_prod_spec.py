@@ -666,6 +666,24 @@ def check_spec(
                 return None, True
             return encoded == b"\x01", True
 
+        compute_enabled, _ = raw_bool("ComputeSettlement", "Enabled")
+        if compute_enabled is True:
+            violations.append("ComputeSettlement.Enabled must remain false pending compute production approval")
+        governance_active, _ = raw_bool("ComputeGovernance", "GovernanceAuthorityActive")
+        if governance_active is True:
+            violations.append("ComputeGovernance activation requires separate production governance approval")
+        for item in ("CouncilMembers", "SafetyMembers"):
+            raw_members = raw_top.get("0x" + storage_key("ComputeGovernance", item))
+            if raw_members is not None and raw_members != "0x00":
+                violations.append(f"ComputeGovernance.{item} must be empty before production governance approval")
+        policy_prefix = "0x" + storage_key("ComputeGovernance", "AdoptedTrackPolicies")
+        if any(key.startswith(policy_prefix) for key in raw_top):
+            violations.append("ComputeGovernance track policies require separate production governance approval")
+        if "0x" + storage_key("ComputeSupply", "FixedSupplyAdoptionV1") in raw_top:
+            violations.append("ComputeSupply adoption requires reviewed production issuance and migration approval")
+        if "0x" + storage_key("ComputeSupply", "FreshGovernedGenesisV1") in raw_top:
+            violations.append("ComputeSupply genesis provenance requires reviewed production governance approval")
+
         if "0x" + storage_key(*ALLOW_DEMO_KEY) in raw_top:
             violations.append(
                 "raw spec carries FlPow.AllowDemoParams, which runtime spec 44 "
@@ -820,6 +838,12 @@ def check_spec(
     if patch is None:
         raise ValueError("spec has neither genesis.raw.top nor a runtimeGenesis patch")
 
+    compute = patch.get("computeSettlement", {})
+    if not isinstance(compute, dict) or compute.get("enabled", False) is not False:
+        violations.append("computeSettlement.enabled must remain false pending compute production approval")
+    governance = patch.get("computeGovernance", {})
+    if not isinstance(governance, dict) or any(governance.get(key, []) != [] for key in ("councilMembers", "safetyMembers", "trackPolicies")):
+        violations.append("computeGovernance members and policies require separate production governance approval")
     fl_pow = patch.get("flPow") or {}
     aggregation = patch.get("aggregation") or {}
     if not isinstance(fl_pow, dict):

@@ -38,7 +38,7 @@ TASK_REGISTRY_PATH = ROOT / "chain" / "pallets" / "task-registry" / "src" / "lib
 PROD_SPEC_PATH = ROOT / "chain" / "specs" / "production-genesis-patch.json"
 PY_CLIENT_PATH = ROOT / "fl" / "flchain_fl" / "chain_client.py"
 
-DOMAIN_PATTERN = re.compile(rb"FLCHAIN-[A-Z0-9-]+|flchain-[a-z0-9][a-z0-9._-]*")
+DOMAIN_PATTERN = re.compile(rb"FLCHAIN-[A-Z0-9-]+|FLCHAIN_[A-Z0-9_]+_V[0-9]+|flchain-[a-z0-9][a-z0-9._-]*")
 # Repository/document markers may share the FLCHAIN prefix but are not
 # cryptographic domain separators. Keeping this denylist beside the scanner
 # prevents newly tracked tooling from silently becoming part of the public

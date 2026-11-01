@@ -1,0 +1,29 @@
+{
+  "dataset": {
+    "name": "data.txt",
+    "sha256": "fecdea37fb8200d8091d593f17391b00529e2439db584b96dc52f3903a243a0b"
+  },
+  "device": "cpu",
+  "distributed": {
+    "backend": "gloo",
+    "nodes": 2,
+    "parallelism": "ddp",
+    "ranks_per_node": 1,
+    "timeout_seconds": 60,
+    "world_size": 2
+  },
+  "model": {
+    "context": 8,
+    "heads": 2,
+    "layers": 1,
+    "seed": 7,
+    "width": 16
+  },
+  "training": {
+    "batch_size": 2,
+    "learning_rate": 0.01,
+    "max_grad_norm": 1.0,
+    "steps": 12
+  },
+  "workload": "byte-lm-ddp-train-v1"
+}

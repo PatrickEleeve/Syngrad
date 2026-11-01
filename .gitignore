@@ -17,3 +17,7 @@ deploy/
 
 # Research reveals contain raw batches and full model/optimizer snapshots.
 private_artifacts/
+
+# Test diagnostics may contain local paths and must not enter source commits.
+fl/test-results/
+test-results/

@@ -9,8 +9,8 @@ training step. This document specifies both tracks and their interaction.
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
 | Capability | Value |
 |---|---:|
-| Runtime `spec_version` | `50` |
-| FL protocol version | `11` |
+| Runtime `spec_version` | `51` |
+| FL protocol version | `12` |
 | Consensus | `aura, grandpa` |
 | Validator source | `dpos-session` |
 | Audit probability (bps) | `2500` |
@@ -50,11 +50,11 @@ training step. This document specifies both tracks and their interaction.
 | Creator reward escrow accounting | `aggregate-named-reserve-equality` |
 | Creator reward escrow storage | `TaskRegistry.CreatorRewardEscrowTotal` |
 | Commitment profiles | `v1-dev, v2-legacy, v2.1` |
-| Runtime pallets | `System, Balances, TransactionPayment, Sudo, Dpos, TaskRegistry, FlPow, Rewards, Timestamp, Authorship, Session, Historical, Aura, Grandpa, Offences, Aggregation` |
+| Runtime pallets | `System, Balances, TransactionPayment, Sudo, Dpos, TaskRegistry, FlPow, Rewards, Timestamp, Authorship, Session, Historical, Aura, Grandpa, Offences, Aggregation, ComputeSettlement, ComputeEconomics, ComputeGovernance` |
 | Protobuf package | `flchain.v1` |
 | Protobuf `protocol_version` fields | `18` |
 | Protobuf `protocol_version` read defaults | `0` |
-| Python min supported runtime spec | `50` |
+| Python min supported runtime spec | `51` |
 | PoTT required in production | `True` |
 | Payload root required in production | `True` |
 | Default audit policy configured in production | `True` |

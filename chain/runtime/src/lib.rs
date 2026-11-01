@@ -2,9 +2,15 @@
 
 extern crate alloc;
 
+mod compute_governance;
+pub mod compute_supply;
+
 use alloc::string::String;
 use codec::Encode;
 use flchain_aggregation as pallet_aggregation;
+use flchain_compute_economics as pallet_compute_economics;
+use flchain_compute_governance as pallet_compute_governance;
+use flchain_compute_settlement as pallet_compute_settlement;
 use flchain_dpos as pallet_dpos;
 use flchain_fl_pow as pallet_fl_pow;
 use flchain_rewards as pallet_rewards;
@@ -21,7 +27,10 @@ use sp_consensus_aura::sr25519::AuthorityId as AuraId;
 use sp_core::OpaqueMetadata;
 use sp_runtime::{
     ApplyExtrinsicResult, MultiSignature, Perbill, generic, impl_opaque_keys,
-    traits::{BlakeTwo256, Block as BlockT, ConvertInto, IdentifyAccount, OpaqueKeys, Verify},
+    traits::{
+        AccountIdConversion, BlakeTwo256, Block as BlockT, ConvertInto, IdentifyAccount,
+        OpaqueKeys, Verify,
+    },
     transaction_validity::TransactionSource,
 };
 use sp_std::borrow::Cow;
@@ -166,7 +175,8 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // shard expectations, and atomically closes empty rounds on epoch rescue.
     // No storage/SCALE/call or receipt domain change; FL protocol stays 10.
     // 50: DA admission, reserve/reliability gates and verifier liabilities (ADR 0061).
-    spec_version: 50,
+    // 51: isolated native compute settlement and funded economic budgets.
+    spec_version: 51,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 2,
@@ -227,7 +237,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
 /// must refuse each other on the evidence plane.
 /// Protocol 11 adds genesis-bound worker signatures to vector preparation
 /// (ADR 0061). Payload, threshold and receipt subprotocols stay at version 8.
-pub const FL_PROTOCOL_VERSION: u32 = 11;
+pub const FL_PROTOCOL_VERSION: u32 = 12;
 
 /// A one-block post-settlement boundary keeps reward settlement and maturity
 /// independently observable. Audit/challenge finality is enforced before
@@ -311,11 +321,15 @@ construct_runtime!(
         // M2: on-chain aggregation-round state machine (appended to keep
         // existing pallet/call indices stable).
         Aggregation: pallet_aggregation,
+        ComputeSettlement: pallet_compute_settlement,
+        ComputeEconomics: pallet_compute_economics,
+        ComputeGovernance: pallet_compute_governance,
     }
 );
 
 #[derive_impl(frame_system::config_preludes::SolochainDefaultConfig)]
 impl frame_system::Config for Runtime {
+    type BaseCallFilter = compute_supply::FixedSupplyFilter;
     type Block = Block;
     type Version = Version;
     type AccountData = pallet_balances::AccountData<Balance>;
@@ -395,7 +409,8 @@ impl pallet_session::Config for Runtime {
     // The DPoS election is the validator-set source; the historical wrapper
     // notes a merkle root of every session's validator set so GRANDPA
     // key-ownership proofs can reach back `ReportLongevity` blocks.
-    type SessionManager = pallet_session::historical::NoteHistoricalRoot<Runtime, Dpos>;
+    type SessionManager =
+        pallet_session::historical::NoteHistoricalRoot<Runtime, ComputeDposSessionManager>;
     type SessionHandler = <SessionKeys as OpaqueKeys>::KeyTypeIdProviders;
     type Keys = SessionKeys;
     type DisablingStrategy = ();
@@ -1964,6 +1979,186 @@ mod tests {
             ));
             assert!(Aggregation::rounds(0, 0).is_some());
             assert_eq!(Aggregation::rounds(0, 0).unwrap().round_id, 2);
+        });
+    }
+}
+
+// Compute admission is opt-in at genesis; production defaults remain disabled.
+parameter_types! {
+    pub const ComputeEscrowId: PalletId = PalletId(*b"cmp/escr");
+    pub const ComputeBondId: PalletId = PalletId(*b"cmp/bond");
+    pub const ComputeDisputeId: PalletId = PalletId(*b"cmp/disp");
+    pub ComputeRevenueAccount: AccountId = ComputeEconomics::account(pallet_compute_economics::PROTOCOL_REVENUE);
+    pub ComputeValidatorRevenueAccount: AccountId = ComputeEconomics::account(pallet_compute_economics::VALIDATOR_FEES);
+    pub ComputeRiskAccount: AccountId = PalletId(*b"cmp/risk").into_account_truncating();
+    pub const ComputeBudgetId: PalletId = PalletId(*b"cmp/budg");
+    pub ComputeGamma: sp_runtime::Permill = sp_runtime::Permill::from_parts(250_000);
+    pub ComputeEta: sp_runtime::Permill = compute_governance::delivery_eta();
+}
+impl pallet_compute_settlement::Config for Runtime {
+    type Currency = Balances;
+    type Enable = compute_governance::ComputeAdmissionGate;
+    type EscrowId = ComputeEscrowId;
+    type BondId = ComputeBondId;
+    type DisputeId = ComputeDisputeId;
+    type RevenueAccount = ComputeRevenueAccount;
+    type ValidatorRevenueAccount = ComputeValidatorRevenueAccount;
+    type RiskAccount = ComputeRiskAccount;
+    type Gamma = ComputeGamma;
+    type ValidationLiability = ConstU128<1_000_000_000_000>;
+    type MaxContractDuration = ConstU64<43_200>;
+    type EmergencyOrigin = frame_system::EnsureRoot<AccountId>;
+    type MaxPause = ConstU64<43_200>;
+}
+impl pallet_compute_economics::Config for Runtime {
+    type Currency = Balances;
+    type Policy = compute_governance::ComputeBudgetPolicy;
+    type GovernanceOrigin = frame_system::EnsureRoot<AccountId>;
+    type PalletId = ComputeBudgetId;
+    type BlocksPerYear = ConstU64<5_256_000>;
+    type GrantDelay = ConstU64<100_800>;
+    type MaxRecipients = ConstU32<64>;
+    type Eta = ComputeEta;
+    type SettlementEligibility = ComputeDeliveryEligibility;
+    type SessionServiceOrigin = frame_system::EnsureRoot<AccountId>;
+    type SafetyOrigin = frame_system::EnsureRoot<AccountId>;
+    type CompletedSessions = ComputeEconomics;
+    type MaxPauseBlocks = ConstU64<43_200>;
+}
+
+/// Preserve the elected set and historical proofs; record ended membership only.
+pub struct ComputeDposSessionManager;
+impl pallet_session::SessionManager<AccountId> for ComputeDposSessionManager {
+    fn new_session(index: u32) -> Option<Vec<AccountId>> {
+        <Dpos as pallet_session::SessionManager<AccountId>>::new_session(index)
+    }
+    fn start_session(index: u32) {
+        <Dpos as pallet_session::SessionManager<AccountId>>::start_session(index)
+    }
+    fn end_session(index: u32) {
+        ComputeEconomics::record_session_snapshot_or_failure(index, Session::validators());
+        <Dpos as pallet_session::SessionManager<AccountId>>::end_session(index)
+    }
+}
+impl pallet_session::historical::SessionManager<AccountId, ()> for ComputeDposSessionManager {
+    fn new_session(index: u32) -> Option<Vec<(AccountId, ())>> {
+        <Dpos as pallet_session::historical::SessionManager<AccountId, ()>>::new_session(index)
+    }
+    fn start_session(index: u32) {
+        <Dpos as pallet_session::historical::SessionManager<AccountId, ()>>::start_session(index)
+    }
+    fn end_session(index: u32) {
+        ComputeEconomics::record_session_snapshot_or_failure(index, Session::validators());
+        <Dpos as pallet_session::historical::SessionManager<AccountId, ()>>::end_session(index)
+    }
+}
+/// V0 commercial review is explicit; only actually paid protocol fees qualify.
+/// Runtime eta is zero pending an approved policy. Customer funds never subsidize.
+pub struct ComputeDeliveryEligibility;
+impl pallet_compute_economics::DeliveryEligibility<AccountId> for ComputeDeliveryEligibility {
+    fn finalized_reward(
+        job: [u8; 32],
+    ) -> Option<pallet_compute_economics::RewardEvidence<AccountId>> {
+        let job = sp_core::H256::from(job);
+        let fee = ComputeSettlement::eligible_net_fee(job)?;
+        let cap = ComputeEta::get().mul_floor(fee);
+        if cap == 0 {
+            return None;
+        }
+        let mut compute: alloc::collections::BTreeMap<AccountId, u128> = Default::default();
+        let mut audit: alloc::collections::BTreeMap<AccountId, u128> = Default::default();
+        for unit in pallet_compute_settlement::JobUnits::<Runtime>::get(job) {
+            let unit = pallet_compute_settlement::Units::<Runtime>::get(job, unit)?;
+            if unit.state != pallet_compute_settlement::State::Paid {
+                continue;
+            }
+            let map = match unit.terms.service {
+                pallet_compute_settlement::ServiceKind::Compute => &mut compute,
+                pallet_compute_settlement::ServiceKind::Audit => &mut audit,
+                _ => continue,
+            };
+            let entry = map.entry(unit.terms.beneficiary).or_default();
+            *entry = entry.checked_add(unit.terms.price)?;
+        }
+        let mut rewards: alloc::collections::BTreeMap<AccountId, u128> = Default::default();
+        for (roles, parts) in [(compute, 900_000u32), (audit, 100_000u32)] {
+            let total = roles
+                .values()
+                .try_fold(0u128, |sum, v| sum.checked_add(*v))?;
+            if total == 0 {
+                continue;
+            }
+            let pool = sp_runtime::Permill::from_parts(parts).mul_floor(cap);
+            for (who, amount) in roles {
+                let share = sp_runtime::Perquintill::from_rational(amount, total).mul_floor(pool);
+                let entry = rewards.entry(who).or_default();
+                *entry = entry.checked_add(share)?;
+            }
+        }
+        if rewards.len() > 64 {
+            return None;
+        }
+        Some((
+            fee,
+            sp_runtime::Permill::one(),
+            rewards.into_iter().filter(|(_, v)| *v > 0).collect(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod compute_integration_tests {
+    use super::*;
+    use codec::Encode;
+    use pallet_compute_economics::{BudgetPolicy, CompletedSessions, DeliveryEligibility};
+
+    #[test]
+    fn new_compute_indices_preserve_old_runtime_layout() {
+        let call = RuntimeCall::ComputeSettlement(pallet_compute_settlement::Call::refund {
+            job: sp_core::H256::repeat_byte(1),
+        });
+        assert_eq!(call.encode()[0], 16);
+        let call = RuntimeCall::ComputeEconomics(pallet_compute_economics::Call::fund {
+            pool: 0,
+            amount: 1,
+        });
+        assert_eq!(call.encode()[0], 17);
+    }
+
+    #[test]
+    fn compute_accounts_are_separate_and_production_spending_is_disabled() {
+        sp_io::TestExternalities::default().execute_with(|| {
+            assert!(!pallet_compute_settlement::Enabled::<Runtime>::get());
+            assert_eq!(ComputeEta::get(), sp_runtime::Permill::zero());
+            assert_eq!(<() as BudgetPolicy>::principal(0), 0);
+            let accounts = [
+                ComputeSettlement::escrow_account(),
+                ComputeSettlement::bond_account(),
+                ComputeSettlement::dispute_account(),
+                ComputeSettlement::revenue_account(),
+                ComputeValidatorRevenueAccount::get(),
+                ComputeRiskAccount::get(),
+            ];
+            for i in 0..accounts.len() {
+                for j in i + 1..accounts.len() {
+                    assert_ne!(accounts[i], accounts[j]);
+                }
+            }
+            assert_eq!(
+                ComputeSettlement::revenue_account(),
+                ComputeEconomics::account(pallet_compute_economics::PROTOCOL_REVENUE)
+            );
+            assert!(ComputeDeliveryEligibility::finalized_reward([1; 32]).is_none());
+        });
+    }
+
+    #[test]
+    fn failed_session_snapshot_is_visible_and_never_payment_eligible() {
+        sp_io::TestExternalities::default().execute_with(|| {
+            System::set_block_number(1);
+            ComputeEconomics::record_session_snapshot_or_failure(5, Vec::new());
+            assert!(<ComputeEconomics as CompletedSessions<AccountId>>::authorities(5).is_none());
+            assert!(!System::events().is_empty());
         });
     }
 }

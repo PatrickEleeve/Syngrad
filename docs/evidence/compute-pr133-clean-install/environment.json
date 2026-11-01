@@ -1,0 +1,8 @@
+{
+  "executable": "/workspace/pr133-clean-ci-venv/bin/python",
+  "prefix": "/workspace/pr133-clean-ci-venv",
+  "base_prefix": "/opt/codex/runtimes/codex-primary-runtime/dependencies/python",
+  "user_site_enabled": false,
+  "torch": "2.10.0+cpu",
+  "numpy_available": false
+}

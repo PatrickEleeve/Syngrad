@@ -1,0 +1,60 @@
+{
+  "backend": "gloo",
+  "checkpoint_numpy_bridge": "010203",
+  "code": {
+    "flchain_fl.compute_distributed": {
+      "path": "/workspace/FLChain/fl/flchain_fl/compute_distributed.py",
+      "sha256": "61706e0bb9e4b191039f8aeeb8f212fd8404ada926c010f4da5d44b8057dc108"
+    },
+    "flchain_fl.compute_workloads": {
+      "path": "/workspace/FLChain/fl/flchain_fl/compute_workloads.py",
+      "sha256": "e257a50a0e20b5626390bf0e7b0c52012aec23d17175be1df858b9f61836c3f9"
+    },
+    "flchain_fl.pretraining": {
+      "path": "/workspace/FLChain/fl/flchain_fl/pretraining.py",
+      "sha256": "f34874e52be1ebc006caa7f5688cd412806750fc953222faab2cdf17f6478c0f"
+    }
+  },
+  "executable": "/workspace/flchain-venv/bin/python",
+  "interpreter_diagnostics": {
+    "child": {
+      "base_exec_prefix": "/opt/codex/runtimes/codex-primary-runtime/dependencies/python",
+      "base_prefix": "/opt/codex/runtimes/codex-primary-runtime/dependencies/python",
+      "executable": "/workspace/flchain-venv/bin/python",
+      "loaded_libpython": [],
+      "numpy_spec_origin": "/workspace/flchain-venv/lib/python3.12/site-packages/numpy/__init__.py",
+      "prefix": "/workspace/flchain-venv",
+      "sys_path": [
+        "",
+        "/workspace/FLChain/fl",
+        "/opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python312.zip",
+        "/opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12",
+        "/opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12/lib-dynload",
+        "/workspace/flchain-venv/lib/python3.12/site-packages"
+      ],
+      "torch_spec_origin": "/workspace/flchain-venv/lib/python3.12/site-packages/torch/__init__.py"
+    },
+    "parent": {
+      "base_exec_prefix": "/opt/codex/runtimes/codex-primary-runtime/dependencies/python",
+      "base_prefix": "/opt/codex/runtimes/codex-primary-runtime/dependencies/python",
+      "executable": "/workspace/flchain-venv/bin/python",
+      "loaded_libpython": [],
+      "numpy_spec_origin": "/workspace/flchain-venv/lib/python3.12/site-packages/numpy/__init__.py",
+      "prefix": "/workspace/flchain-venv",
+      "sys_path": [
+        "/workspace/FLChain/fl",
+        "/opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python312.zip",
+        "/opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12",
+        "/opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12/lib-dynload",
+        "/workspace/flchain-venv/lib/python3.12/site-packages",
+        "/workspace/FLChain/fl"
+      ],
+      "torch_spec_origin": "/workspace/flchain-venv/lib/python3.12/site-packages/torch/__init__.py"
+    }
+  },
+  "numpy_origin": "/workspace/flchain-venv/lib/python3.12/site-packages/numpy/__init__.py",
+  "numpy_version": "2.5.4",
+  "prefix": "/workspace/flchain-venv",
+  "torch_origin": "/workspace/flchain-venv/lib/python3.12/site-packages/torch/__init__.py",
+  "torch_version": "2.10.0+cpu"
+}

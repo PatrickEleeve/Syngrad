@@ -137,14 +137,14 @@ def test_manifest_declares_the_live_runtime_capabilities():
     } <= set(manifest["receipt_domain_separators"])
 
 
-def test_spec50_runtime_and_python_floor_require_protocol_v11():
+def test_spec51_runtime_and_python_floor_require_protocol_v12():
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     assert (
         manifest["runtime_spec_version"],
         manifest["fl_protocol_version"],
         manifest["python_min_supported_runtime_spec"],
         manifest["python_max_supported_runtime_spec"],
-    ) == (50, 11, 50, 50)
+    ) == (51, 12, 51, 51)
     # ADR 0059: the num_samples step budget is the audit reveal record
     # budget — a per-step batch larger than this could never be revealed.
     assert manifest["fl_pow_max_batch_size_per_step"] == 256
@@ -514,3 +514,11 @@ def test_stale_manifest_fails_closed():
         ROOT / "scripts" / "check_protocol_manifest.py"
     ).read_text(encoding="utf-8")
     assert script.exists()
+
+
+def test_compute_domain_scanner_excludes_environment_variable_names():
+    from scripts.check_protocol_manifest import DOMAIN_PATTERN
+    tokens = DOMAIN_PATTERN.findall(
+        b"FLCHAIN_COMPUTE_RECEIPT_V1 FLCHAIN_COMPUTE_QUOTE_V1 FLCHAIN_EXECUTION_DEVICE"
+    )
+    assert tokens == [b"FLCHAIN_COMPUTE_RECEIPT_V1", b"FLCHAIN_COMPUTE_QUOTE_V1"]

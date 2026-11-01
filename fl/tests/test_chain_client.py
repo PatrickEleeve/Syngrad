@@ -1762,10 +1762,10 @@ def test_rpc_audit_reveal_digest_read_is_finalized_and_commit_shape_is_strict():
         client.commit_audit_reveal_digest(7, "5Worker", 9, 2, b"short")
 
 
-def test_chain_client_requires_runtime_spec_50():
-    # ADR 0061 adds verifier liability storage and signed vector preparation.
-    assert SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION == 50
-    assert SubstrateRPCClient.MAX_SUPPORTED_SPEC_VERSION == 50
+def test_chain_client_requires_runtime_spec_51():
+    # Compute settlement appends pallets at runtime spec 51.
+    assert SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION == 51
+    assert SubstrateRPCClient.MAX_SUPPORTED_SPEC_VERSION == 51
 
 
 def test_skip_empty_task_epoch_composes_flpow_call_20():
@@ -1814,9 +1814,9 @@ def test_in_memory_skip_empty_task_epoch_gates_on_current_epoch_commitments():
 @pytest.mark.parametrize(
     ("spec_version", "error"),
     [
-        (49, "older than"),
-        (50, None),
-        (51, "newer than"),
+        (50, "older than"),
+        (51, None),
+        (52, "newer than"),
     ],
 )
 def test_runtime_capability_enforces_exact_supported_window(

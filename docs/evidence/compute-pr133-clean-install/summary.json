@@ -1,0 +1,60 @@
+{
+  "after": {
+    "fixed_gang_exit": 0,
+    "fixed_gang_passed": 4,
+    "fixed_preflight_exit": 0,
+    "missing_numpy_preflight_exit": 1
+  },
+  "base_prefix": "/opt/codex/runtimes/codex-primary-runtime/dependencies/python",
+  "before": {
+    "failure": "RuntimeError: Numpy is not available",
+    "gang_failed": 2,
+    "gang_passed": 2,
+    "original_preflight_exit": 0
+  },
+  "bridge": "010203",
+  "executable": "/workspace/pr133-clean-ci-venv/bin/python",
+  "installed_workflow": "editable fl[dev,substrate] plus CPU-only torch==2.10.0; then explicit numpy==2.3.5",
+  "numpy_version": "2.3.5",
+  "prefix": "/workspace/pr133-clean-ci-venv",
+  "recorded_at": "2026-10-31T20:48:36.487971+00:00",
+  "retained_files": [
+    "commands.json",
+    "numpy-install-command.json",
+    "environment.json",
+    "preflight-fixed.json",
+    "preflight-missing-numpy.stderr",
+    "gang.xml",
+    "gang-fixed.xml",
+    "runtime-fixed.xml"
+  ],
+  "scope": "Local Python 3.12 fresh venv only; no remote CI, Python 3.11, privacy wheel or GPU claim",
+  "source_sha256": {
+    "fl/flchain_fl/compute_distributed.py": "61706e0bb9e4b191039f8aeeb8f212fd8404ada926c010f4da5d44b8057dc108",
+    "fl/tests/test_compute_distributed.py": "b59ad2fd7ea35839f8b7caafeb0e2db484a54a720ffe44c27dd89786cda46765"
+  },
+  "system_site_packages": false,
+  "text_normalization": {
+    "gang.xml": "Trailing whitespace removed from traceback lines; XML test results unchanged."
+  },
+  "torch_version": "2.10.0+cpu",
+  "user_site_enabled": false,
+  "workspace_artifacts": [
+    "commands.json",
+    "install-1.log",
+    "install-2.log",
+    "freeze.txt",
+    "preflight.json",
+    "preflight.stderr",
+    "gang.log",
+    "gang.xml",
+    "numpy-install-command.json",
+    "install-numpy.log",
+    "preflight-missing-numpy.stderr",
+    "preflight-fixed.json",
+    "gang-fixed.log",
+    "gang-fixed.xml",
+    "freeze-fixed.txt",
+    "runtime-fixed.xml"
+  ]
+}

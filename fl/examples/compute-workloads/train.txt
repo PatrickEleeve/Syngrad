@@ -1,0 +1,2 @@
+A small local corpus teaches the byte model to predict the next byte.
+This fixture runs on CPU and has no claim of model quality or paid acceptance.

@@ -113,11 +113,26 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Create isolated python test environment
+        run: |
+          flchain_ci_venv="$(mktemp -d "$RUNNER_TEMP/flchain-python-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-XXXXXX")"
+          python -m venv "$flchain_ci_venv"
+          echo "$flchain_ci_venv/bin" >> "$GITHUB_PATH"
+          echo "FLCHAIN_CI_PYTHON=$flchain_ci_venv/bin/python" >> "$GITHUB_ENV"
+
       - name: Install dependencies
         # The general suite owns the authenticated Substrate reveal tests.
-        # Torch/Opacus remain isolated in the calibration job below because
-        # their CPU wheels are large.
-        run: pip install -e ".[dev,substrate]"
+        # The real authenticated two-node test requires Torch in this exact
+        # interpreter, including its sanitized rank subprocess environment.
+        run: |
+          python -m pip install --no-user -e ".[dev,substrate]" numpy==2.3.5
+          python -m pip install --no-user --index-url https://download.pytorch.org/whl/cpu torch==2.10.0
+          mkdir -p test-results
+          if ! python -m flchain_fl.compute_distributed preflight-native > test-results/native-preflight.json 2> test-results/native-preflight.stderr; then
+            cat test-results/native-preflight.stderr
+            exit 1
+          fi
+          cat test-results/native-preflight.json
 
       # F-class only (unused imports/variables, broken f-strings): E-class
       # module-level-import placement is intentionally violated by the
@@ -125,7 +140,7 @@ jobs:
       # proto stubs are excluded.
       - name: ruff (F-class lint)
         run: |
-          pip install ruff
+          python -m pip install --no-user ruff
           ruff check --select F --exclude flchain_fl/proto . ../scripts ../simulation
 
       - name: Validate checked-in production genesis policy
@@ -140,10 +155,29 @@ jobs:
         run: python3 ../scripts/update_docs_from_manifest.py --check
 
       - name: pytest (unit + integration, no live services)
+        env:
+          OMP_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+          FLCHAIN_GANG_DIAGNOSTICS_DIR: ${{ github.workspace }}/fl/test-results/compute-gang
         run: |
           python -m pytest tests/ -v \
             --ignore=tests/test_e2e.py \
-            --ignore=tests/test_ipfs_client.py
+            --ignore=tests/test_ipfs_client.py \
+            --junitxml=test-results/python.xml
+
+      - name: Upload Python and bounded gang diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: python-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            fl/test-results/python.xml
+            fl/test-results/compute-gang/
+            fl/test-results/native-preflight.json
+            fl/test-results/native-preflight.stderr
+          if-no-files-found: ignore
+          retention-days: 7
 
   # The core Python job intentionally omits optional Flower. Exercise the
   # adapter against its exact supported API so an abstract-class or wire-type
@@ -171,13 +205,16 @@ jobs:
           python -c "from importlib.metadata import version; v=version('flwr'); assert v.startswith('1.27.'), v"
           python -m pytest contract_tests/test_strategy_flower.py -v
 
-  # The general Python job intentionally stays torch-free. Keep the fleet
-  # calibration harness from being silently import-skipped by exercising its
-  # real CPU re-execution path in a small, explicit job.
+  # The general Python job exercises CPU gang training. This separate job
+  # explicitly installs Opacus and exercises training/privacy calibration and
+  # the fleet audit campaign's real CPU re-execution path.
   calibration:
     name: Training + privacy calibration (CPU torch)
     runs-on: [self-hosted, patrick-wsl]
-    timeout-minutes: 10
+    # Run 41252150538 spent ~6m31 before checkout; local calibration takes
+    # ~4m43. Reserve startup/lock wait, the bounded steps below, and setup time.
+    # Cancellation cause is unconfirmed; the runner hook is managed off-repo.
+    timeout-minutes: 25
 
     steps:
       - uses: actions/checkout@v4
@@ -211,15 +248,30 @@ jobs:
             fl/tests/test_rdp_accountant.py::TestSubsampledRdpIsConservative::test_at_least_as_conservative_as_opacus \
             -v
 
-      - name: Local audit campaign controls and public evidence integrity
+      - name: Local audit campaign controls
+        timeout-minutes: 10
         env:
           OMP_NUM_THREADS: "1"
           MKL_NUM_THREADS: "1"
           OPENBLAS_NUM_THREADS: "1"
         run: |
           python -m pytest experiments/audit_campaign/test_campaign.py -q -ra
-          python -m experiments.audit_campaign.summarize reports/audit_campaign_v1/e0-20260910
-          python -m experiments.audit_campaign.summarize reports/audit_campaign_v1/e2-20260910
+
+      - name: Summarize E0 public evidence
+        timeout-minutes: 2
+        env:
+          OMP_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+        run: python -m experiments.audit_campaign.summarize reports/audit_campaign_v1/e0-20260910
+
+      - name: Summarize E2 public evidence
+        timeout-minutes: 2
+        env:
+          OMP_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+        run: python -m experiments.audit_campaign.summarize reports/audit_campaign_v1/e2-20260910
 
   # ─── Privacy PyO3 wheel: production masking / VRF / threshold path ──────────
   # Vector secure aggregation, sr25519 VRF and threshold unmasking need the
@@ -242,21 +294,55 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Create isolated privacy test environment
+        run: |
+          flchain_ci_venv="$(mktemp -d "$RUNNER_TEMP/flchain-privacy-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-XXXXXX")"
+          python -m venv "$flchain_ci_venv"
+          echo "$flchain_ci_venv/bin" >> "$GITHUB_PATH"
+          echo "FLCHAIN_CI_PYTHON=$flchain_ci_venv/bin/python" >> "$GITHUB_ENV"
+
       - name: Build and install flchain_privacy wheel
         run: |
-          pip install maturin
-          maturin build -m privacy/python/Cargo.toml --release -o dist/
-          pip install --force-reinstall --no-deps dist/flchain_privacy_python-*.whl
+          python -m pip install --no-user maturin
+          maturin build -m privacy/python/Cargo.toml --release -o dist/ --interpreter "$FLCHAIN_CI_PYTHON"
+          python -m pip install --no-user --force-reinstall --no-deps dist/flchain_privacy_python-*.whl
 
       - name: Install FL package
         # substrate: Rust-backed e2e tests register with signed sr25519 keys.
-        run: pip install -e "fl[dev,substrate]"
+        run: |
+          python -m pip install --no-user -e "fl[dev,substrate]" numpy==2.3.5
+          python -m pip install --no-user --index-url https://download.pytorch.org/whl/cpu torch==2.10.0
+          mkdir -p fl/test-results
+          if ! python -m flchain_fl.compute_distributed preflight-native > fl/test-results/native-preflight.json 2> fl/test-results/native-preflight.stderr; then
+            cat fl/test-results/native-preflight.stderr
+            exit 1
+          fi
+          cat fl/test-results/native-preflight.json
 
       - name: pytest (PyO3 bindings + Rust-backed privacy path)
+        env:
+          OMP_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+          FLCHAIN_GANG_DIAGNOSTICS_DIR: ${{ github.workspace }}/fl/test-results/compute-gang
         run: |
           python -m pytest privacy/python/tests/ fl/tests/ -v \
             --ignore=fl/tests/test_e2e.py \
-            --ignore=fl/tests/test_ipfs_client.py
+            --ignore=fl/tests/test_ipfs_client.py \
+            --junitxml=fl/test-results/privacy.xml
+
+      - name: Upload privacy and bounded gang diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: privacy-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            fl/test-results/privacy.xml
+            fl/test-results/compute-gang/
+            fl/test-results/native-preflight.json
+            fl/test-results/native-preflight.stderr
+          if-no-files-found: ignore
+          retention-days: 7
 
   # ─── Phase 4 operations: chaos + convergence ─────────────────────────────────
   phase4-ops:

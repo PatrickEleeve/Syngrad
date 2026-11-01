@@ -17,8 +17,8 @@ worker-chosen scalar and nothing in production verified it after spec 40.
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
 | Capability | Value |
 |---|---:|
-| Runtime `spec_version` | `50` |
-| FL protocol version | `11` |
+| Runtime `spec_version` | `51` |
+| FL protocol version | `12` |
 | Consensus | `aura, grandpa` |
 | Validator source | `dpos-session` |
 | Audit probability (bps) | `2500` |
@@ -58,11 +58,11 @@ worker-chosen scalar and nothing in production verified it after spec 40.
 | Creator reward escrow accounting | `aggregate-named-reserve-equality` |
 | Creator reward escrow storage | `TaskRegistry.CreatorRewardEscrowTotal` |
 | Commitment profiles | `v1-dev, v2-legacy, v2.1` |
-| Runtime pallets | `System, Balances, TransactionPayment, Sudo, Dpos, TaskRegistry, FlPow, Rewards, Timestamp, Authorship, Session, Historical, Aura, Grandpa, Offences, Aggregation` |
+| Runtime pallets | `System, Balances, TransactionPayment, Sudo, Dpos, TaskRegistry, FlPow, Rewards, Timestamp, Authorship, Session, Historical, Aura, Grandpa, Offences, Aggregation, ComputeSettlement, ComputeEconomics, ComputeGovernance` |
 | Protobuf package | `flchain.v1` |
 | Protobuf `protocol_version` fields | `18` |
 | Protobuf `protocol_version` read defaults | `0` |
-| Python min supported runtime spec | `50` |
+| Python min supported runtime spec | `51` |
 | PoTT required in production | `True` |
 | Payload root required in production | `True` |
 | Default audit policy configured in production | `True` |
@@ -607,3 +607,22 @@ worker health probe on top of the earlier non-root and localhost-bind changes.
 See [ARCHITECTURE.md](docs/ARCHITECTURE.md), [PRIVACY.md](docs/PRIVACY.md), [API.md](docs/API.md),
 [DEPLOYMENT_SECURITY.md](docs/DEPLOYMENT_SECURITY.md), and [BENCHMARKING.md](docs/BENCHMARKING.md)
 for the current protocol, interface, deployment, and weights documentation.
+
+## General compute development
+
+The [general compute foundation](docs/GENERAL_COMPUTE.md) includes local
+byte-level language-model pretraining and extensible model registration.
+The development runtime also includes native compute escrow, signed receipts,
+disputes, collateral and funded incentive pools, backed by a PostgreSQL control
+plane and an isolated OCI executor. See the [compute API](docs/COMPUTE_API.md),
+[worker service](docs/COMPUTE_SERVICE.md) and
+[design coverage](docs/COMPUTE_DESIGN_COVERAGE.md). Reproduction commands and
+recorded results are in [compute validation](docs/COMPUTE_VALIDATION.md).
+
+The native settlement integration uses a deterministic CPU batch fixture on a
+local development chain. The [remote compute extension](docs/COMPUTE_REMOTE.md)
+adds HTTPS worker/artifact transport, pinned workload adapters, language-model
+training/resume/inference and explicit GPU device leases. Actual GPU and
+multi-host acceptance, distributed training, arbitrary-model verification and
+production economics still require work. Production compute admission and
+incentive spending remain disabled by default.

@@ -1,0 +1,8 @@
+{
+  "workload": "cpu-batch-v1",
+  "device": "cpu",
+  "dataset": {
+    "name": "numbers.json",
+    "sha256": "9f2d2625704e6182bdec03466c5f0a20cdf9e39a40378f2029be48c15d3fe442"
+  }
+}

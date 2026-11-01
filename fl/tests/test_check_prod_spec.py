@@ -1519,3 +1519,35 @@ def test_raw_spec_operator_sudo_key_passes():
 
     assert violations == []
     assert warnings == []
+
+
+def test_compute_production_admission_remains_disabled():
+    source = json.loads((ROOT / "chain/specs/production-genesis-patch.json").read_text())
+    source["computeSettlement"] = {"enabled": True}
+    errors, _ = check_spec(source, allow_seed_audit_policy=True)
+    assert any("computeSettlement.enabled" in e for e in errors)
+    raw = {"genesis": {"raw": {"top": {
+        "0x" + storage_key("ComputeSettlement", "Enabled"): "0x01"
+    }}}}
+    errors, _ = check_spec(raw, allow_seed_audit_policy=True)
+    assert any("ComputeSettlement.Enabled" in e for e in errors)
+
+
+def test_compute_governance_and_supply_are_not_implicitly_adopted_in_production():
+    source = json.loads((ROOT / 'chain/specs/production-genesis-patch.json').read_text())
+    for key in ('councilMembers', 'safetyMembers', 'trackPolicies'):
+        candidate = json.loads(json.dumps(source))
+        candidate['computeGovernance'][key] = ['unapproved']
+        errors, _ = check_spec(candidate, allow_seed_audit_policy=True)
+        assert any('computeGovernance' in error for error in errors)
+    cases = [
+        (storage_key('ComputeGovernance', 'GovernanceAuthorityActive'), '0x01', 'ComputeGovernance'),
+        (storage_key('ComputeGovernance', 'CouncilMembers'), '0x04' + 'ab' * 32, 'CouncilMembers'),
+        (storage_key('ComputeGovernance', 'AdoptedTrackPolicies') + 'ab' * 17, '0x01', 'track policies'),
+        (storage_key('ComputeSupply', 'FixedSupplyAdoptionV1'), '0x00', 'ComputeSupply'),
+        (storage_key('ComputeSupply', 'FreshGovernedGenesisV1'), '0x00', 'genesis provenance'),
+    ]
+    for key, value, expected in cases:
+        raw = {'genesis': {'raw': {'top': {'0x' + key: value}}}}
+        errors, _ = check_spec(raw, allow_seed_audit_policy=True)
+        assert any(expected in error for error in errors)

@@ -1,0 +1,3 @@
+A tiny byte language model learns from this local fixture only.
+All ranks train one jointly committed model in an approved island.
+Checkpoint recovery preserves optimizer, scheduler, sampler and random state.

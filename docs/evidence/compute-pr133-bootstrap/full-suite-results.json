@@ -1,0 +1,80 @@
+{
+  "base_commit": "e608d3be2d5209198bf71ed608a4612d3a446184",
+  "runs": [
+    {
+      "name": "general-py311",
+      "python": "3.11.17",
+      "cwd": "fl/",
+      "real_postgres_docker_opt_in": false,
+      "summary": "2210 passed, 37 skipped in 162.77s (0:02:42)",
+      "passed": 2210,
+      "failures": 0,
+      "errors": 0,
+      "skips": {
+        "collection skipped": 7,
+        "COMPUTE_TEST_POSTGRES_DSN not configured": 9,
+        "opt-in actual NCCL/FSDP qualification requires allocated GPU execution": 2,
+        "opt-in real GPU acceptance requires FLCHAIN_LIVE_GPU=1": 1,
+        "opt-in managed local Docker fixture": 3,
+        "set FLCHAIN_COMPUTE_REMOTE_SMOKE_IMAGE to an already installed reviewed digest-pinned CPU image": 1,
+        "could not import 'flchain_privacy': No module named 'flchain_privacy'": 2,
+        "needs a CUDA device": 1,
+        "could not import 'transformers': No module named 'transformers'": 9,
+        "could not import 'boto3': No module named 'boto3'": 1,
+        "could not import 'opacus.accountants.analysis.rdp': No module named 'opacus'": 1
+      },
+      "junit_sha256": "1830e084a0671a46b9d793a0be1185db58a5660c74d0dc30be953c7928b84559"
+    },
+    {
+      "name": "general-py312",
+      "python": "3.12.14",
+      "cwd": "fl/",
+      "real_postgres_docker_opt_in": true,
+      "summary": "2225 passed, 23 skipped, 5 warnings in 166.86s (0:02:46)",
+      "passed": 2225,
+      "failures": 0,
+      "errors": 0,
+      "skips": {
+        "collection skipped": 6,
+        "opt-in actual NCCL/FSDP qualification requires allocated GPU execution": 2,
+        "opt-in real GPU acceptance requires FLCHAIN_LIVE_GPU=1": 1,
+        "set FLCHAIN_COMPUTE_REMOTE_SMOKE_IMAGE to an already installed reviewed digest-pinned CPU image": 1,
+        "could not import 'flchain_privacy': No module named 'flchain_privacy'": 2,
+        "needs a CUDA device": 1,
+        "could not import 'transformers': No module named 'transformers'": 9,
+        "could not import 'boto3': No module named 'boto3'": 1
+      },
+      "junit_sha256": "46ddae42ab631a2537bb88a6066c41b9610f3f0ce01c8b5ba674f3684977d9c8"
+    },
+    {
+      "name": "privacy-py311",
+      "python": "3.11.17",
+      "cwd": ".",
+      "real_postgres_docker_opt_in": false,
+      "summary": "========== 2254 passed, 30 skipped, 24 warnings in 164.48s (0:02:44) ===========",
+      "passed": 2254,
+      "failures": 0,
+      "errors": 0,
+      "skips": {
+        "collection skipped": 2,
+        "COMPUTE_TEST_POSTGRES_DSN not configured": 9,
+        "opt-in actual NCCL/FSDP qualification requires allocated GPU execution": 2,
+        "opt-in real GPU acceptance requires FLCHAIN_LIVE_GPU=1": 1,
+        "opt-in managed local Docker fixture": 3,
+        "set FLCHAIN_COMPUTE_REMOTE_SMOKE_IMAGE to an already installed reviewed digest-pinned CPU image": 1,
+        "needs a CUDA device": 1,
+        "could not import 'transformers': No module named 'transformers'": 9,
+        "could not import 'boto3': No module named 'boto3'": 1,
+        "could not import 'opacus.accountants.analysis.rdp': No module named 'opacus'": 1
+      },
+      "junit_sha256": "c9da505d3af81b8d11394ef0ccb51b19deea782884cc6210595fc4116258dacd"
+    }
+  ],
+  "source_sha256": {
+    "fl/flchain_fl/compute_receipt_signer.py": "30da7f2b0b9c8c228be68b4f52fa7ffb6e44d3f62e8c895231168639fa454514",
+    "fl/tests/test_compute_receipt_signer_initialization.py": "3907209791ea184b6e283ee5eb2eda0859a388f61c0c2010bfeb84b04b089670",
+    "fl/tests/test_compute_distributed.py": "43ee285ab58afda8145486ce22a4df27d45bd16e2e7b0170ffd4e268585345e1",
+    "fl/flchain_fl/compute_distributed.py": "61706e0bb9e4b191039f8aeeb8f212fd8404ada926c010f4da5d44b8057dc108"
+  },
+  "boundary": "Local CPU validation; remote macOS wheel/calibration job outcomes unverified. No new live-chain or GPU acceptance run."
+}

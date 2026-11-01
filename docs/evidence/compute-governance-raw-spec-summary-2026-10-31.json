@@ -1,0 +1,43 @@
+{
+  "dev": {
+    "file": "/workspace/flchain-dev-raw-governance-validation.json",
+    "file_sha256": "94ecc46213bf93480f40880fe16ecc91bfc9e8e8bff29f4de23b8c5e4e54d73f",
+    "chain_type": "Development",
+    "storage_cells": 69,
+    "runtime_code_bytes": 3652340,
+    "runtime_code_sha256": "3b9619e96c12fc21b3c8ac16cd8d6147774bb8abc9e463ce6c43b66acccbf567",
+    "compute_enabled": true,
+    "governance_active": false,
+    "supply_adopted": false,
+    "fresh_governed_provenance": false
+  },
+  "production_profile": {
+    "file": "/workspace/flchain-prod-raw-governance-validation.json",
+    "file_sha256": "6bc60e669c619cd8b693b009db7b1d6b00a568582241f819ba9c8f31a97b4d70",
+    "chain_type": "Live",
+    "storage_cells": 75,
+    "runtime_code_bytes": 3652340,
+    "runtime_code_sha256": "3b9619e96c12fc21b3c8ac16cd8d6147774bb8abc9e463ce6c43b66acccbf567",
+    "compute_enabled": false,
+    "governance_active": false,
+    "supply_adopted": false,
+    "fresh_governed_provenance": false
+  },
+  "development_production_negative_control": {
+    "expected_exit": 1,
+    "actual_exit": 1
+  },
+  "fresh_build": {
+    "command": "env -u SKIP_WASM_BUILD cargo build -p flchain-node",
+    "skipped_wasm_build": false,
+    "node_bytes": 237011336,
+    "node_sha256": "4c536aedebd0bcc3894f341c9b4c5106f140d347916f31303244130d5ee2c516",
+    "wasm_bytes": 3652340,
+    "wasm_sha256": "3b9619e96c12fc21b3c8ac16cd8d6147774bb8abc9e463ce6c43b66acccbf567",
+    "initial_failure": "E0277: governance Track/TrackPolicy serde traits gated behind std, required by no_std WASM genesis encoding",
+    "fix": "derive Serialize/Deserialize in no_std too; serde uses alloc/derive with default features disabled",
+    "retry": "passed using existing local toolchain/cache",
+    "post_fix_workspace_tests": 549,
+    "post_fix_clippy": "passed workspace/all-targets -D warnings"
+  }
+}
