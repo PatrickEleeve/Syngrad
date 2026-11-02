@@ -5,6 +5,12 @@ It is an implementation review, not approval of production parameters, issuance,
 deployment, hardware compatibility, or economic security. Existing FL semantics
 and the local compute foundation are separate from the new compute contracts.
 
+The [compute market validation plan](COMPUTE_MARKET_VALIDATION_PLAN.md) adds
+the confirmed fundraising/provider-incentive direction and a bounded experiment
+priority. Its customer-demand, provider-economics and token-utility hypotheses
+are unvalidated; it does not mark any section here complete or supersede the
+physical-host, security, commercial or production-policy acceptance gates.
+
 The subsequent remote execution extension is documented in
 [COMPUTE_REMOTE_DESIGN.md](COMPUTE_REMOTE_DESIGN.md) and
 [COMPUTE_REMOTE.md](COMPUTE_REMOTE.md). It adds implemented mTLS worker transport,
