@@ -1,5 +1,9 @@
 # Historical CUDA checkpoint replay on WSL2
 
+This directory preserves the unchanged **v1** observation and diagnostics. For
+the separately reviewed CUDA v2 policy and new acceptance, see
+[CUDA v2 evidence](../fixed-13m-cuda-v2-2026-11-01/README.md).
+
 The unchanged candidate `e62946d770ab260b81c5cf9329fda34f49e67a45` was run against the preserved RTX 3070 output. The official offline runner returned **INCONCLUSIVE**, not PASS or worker FAIL. No policy constants were changed. This is a deployment blocker for CUDA acceptance under `byte-lm-13m-replay-v1`.
 
 The supplied archive SHA256 was `6ddeaedb3ce34d728a2bea2dbd4e0be044d0f7d63e62cc73eaa3cfd5c4a08da7`. Its internal checksums and exact Git revision were verified before running. The original CUDA config digest stayed `b84a660385b3baffd7e75ee9fe3b812878d9c605beff1706e32d6c20e2bc03e9`.

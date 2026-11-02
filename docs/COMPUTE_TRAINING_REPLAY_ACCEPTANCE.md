@@ -7,7 +7,10 @@ outside it. A fresh same-GPU diagnostic reproduced the entire historical
 checkpoint byte-for-byte; it is not an accepted CPU-policy observation. See
 [the hardware evidence](evidence/fixed-13m-cuda-replay-2026-11-01/README.md).
 That result remains the historical v1 verdict. The separate CUDA v2 policy is
-now implemented without widening tolerance; see the repeatable acceptance below.
+now passes the original checkpoint on the reviewed WSL2 profile without widening
+tolerance; the actual 49-step forgery remains INCONCLUSIVE. See the
+[v2 evidence](evidence/fixed-13m-cuda-v2-2026-11-01/README.md) and repeatable
+acceptance below.
 Experiments A–D remain NOT_RUN. A local replay
 PASS is not chain settlement or proof of GPU execution. Numerical disagreement must remain INCONCLUSIVE; do not widen the
 policy tolerance to pass a single checkpoint.
@@ -86,6 +89,6 @@ proposing another policy or calibration experiment.
 5. Execute experiment A end to end, then scheduling B, two-host cooperation C,
    and recovery D. Record NOT_RUN/FAIL/PASS separately from environment preflight.
 
-The historical package runner below remains v1 and preserves its INCONCLUSIVE
+The historical package runner remains v1 and preserves its INCONCLUSIVE
 CUDA verdict. Current PR/CI and hardware evidence must be checked at their pinned
 commits; neither a passing local replay nor CI completes the deployment gates.

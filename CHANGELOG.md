@@ -19,7 +19,7 @@ Version tags use the `vX.Y.Z` format.
   bounded independent CPU replay checks all model/optimizer state and result
   bindings before the existing remote observation/signing path. Missing evidence
   and numerical disagreement abstain. Existing wire formats and spec51/FL12 stay
-  unchanged; CUDA/two-host settlement acceptance remains outstanding. See ADR0070.
+  unchanged; real two-host chain settlement remains outstanding. See ADR0070.
 - Provide an offline-bundle WSL2 verification runner with historical checkpoint
   checksum validation, isolated CPU dependencies and preserved verdict/provenance
   reports; it never changes the original CUDA baseline or submits receipts.

@@ -1,0 +1,22 @@
+{
+  "policy_id": "byte-lm-13m-cuda-replay-v2",
+  "normal": {
+    "reason": "complete 50-step CUDA replay; all model and optimizer tensors within rtol=1e-5, atol=1e-6",
+    "status": "PASS"
+  },
+  "legacy_v1": {
+    "reason": "checkpoint differs from complete CPU replay",
+    "status": "INCONCLUSIVE"
+  },
+  "actual_49_steps_forged_steps_and_loss": {
+    "reason": "checkpoint differs from complete CUDA replay",
+    "status": "INCONCLUSIVE"
+  },
+  "original_checkpoint_sha256_before": "aaf1f9622f98c94af2c0c76afc130dff0f5b014189e27ed88a2b43bbbe001953",
+  "original_checkpoint_sha256_after": "aaf1f9622f98c94af2c0c76afc130dff0f5b014189e27ed88a2b43bbbe001953",
+  "tolerances_unchanged": {
+    "rtol": 1e-05,
+    "atol": 1e-06
+  },
+  "receipt_or_chain_settlement": "NOT_RUN"
+}
