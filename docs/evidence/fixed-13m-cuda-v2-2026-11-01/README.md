@@ -45,7 +45,7 @@ Docker reaping cannot release native-process ownership based on container absenc
 Untrusted checkpoint decoding remains in the address-space-limited CPU child.
 
 The exact implementation commit passed **2250 tests, with 29 skips and zero
-failures/errors**, in 416.176 seconds. `regression-summary.json` records the
+failures/errors**, in about 416 seconds. `regression-summary.json` records the
 pinned full-suite results and optional
 coverage gaps. PostgreSQL control-plane and native sr25519/signing-journal tests
 run against real dependencies. Explicit unit fixtures additionally cover dispatch
