@@ -46,6 +46,8 @@ jobs:
     # release manifest still requires it. The platform list is computed rather
     # than excluded, because `include` runs after `exclude` and would re-add
     # an excluded platform as a standalone python-less job.
+    # A PR labelled no-macos-rust must never schedule the user's Mac runner.
+    # Release/workflow_call matrices remain complete; this is not Mac validation.
     runs-on: >-
       ${{ fromJSON(
         matrix.platform == 'linux-aarch64' && '"ubuntu-24.04-arm"' ||
@@ -62,6 +64,9 @@ jobs:
         platform: >-
           ${{ fromJSON(inputs.artifact_prefix
             && '["linux-x86_64", "linux-aarch64", "macos-x86_64", "macos-aarch64", "windows-x86_64"]'
+            || (github.event_name == 'pull_request'
+                && contains(github.event.pull_request.labels.*.name, 'no-macos-rust'))
+                && '["linux-x86_64", "windows-x86_64"]'
             || '["linux-x86_64", "macos-x86_64", "macos-aarch64", "windows-x86_64"]') }}
 
     steps:
