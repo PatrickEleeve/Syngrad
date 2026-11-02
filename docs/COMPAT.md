@@ -2320,3 +2320,16 @@ It adds no receipt/wire/storage/runtime fields and changes no numerical toleranc
 See [the two-host deployment guide](COMPUTE_TWO_HOST_DEPLOYMENT.md). The measured
 Mac mini/WSL encrypted path failed the unchanged default bandwidth gate; native
 funded gang deployment is not certified by the controlled SSH training runs.
+
+### 2026-11-02 — separate FL modes and DDP communication budgets
+
+Python/operator-only change: `IslandTrainingPolicy.communication_budget` optionally
+selects workload-bound DDP admission instead of the legacy speed profile. Added
+policy field changes canonical serialized policy digests; regenerate descriptors
+and policy hashes with coordinated controller/agent code, never mix upgraded and
+frozen agents in a gang. Old policies without the field retain speed thresholds;
+old artifacts and CUDA baselines are not rewritten. No chain/protobuf/receipt
+format or numerical tolerance changes. `FLCHAIN_AGGREGATION_MODE` is explicitly
+sync-only on the chain-secure server. The new local sync/async API has its own
+version-1 SQLite journal and no settlement/secure-aggregation claim. See
+[FEDERATED_MODES.md](FEDERATED_MODES.md).

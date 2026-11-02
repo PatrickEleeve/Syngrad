@@ -4023,3 +4023,14 @@ Security-audit remediation (2026-06), one fix per finding:
   native topology qualification failures before launch. No CUDA tolerance or
   public protocol changes. See `docs/COMPUTE_TWO_HOST_DEPLOYMENT.md` for acceptance
   boundaries and the currently unqualified measured two-host network.
+
+### Local FL modes and workload-specific network admission (2026-11-02)
+
+- Audit and document secure synchronous rounds, simulation Flower, local buffered
+  async aggregation and per-step DDP as separate capabilities.
+- Add local durable sync/async model aggregation with pinned schemas/base roots,
+  stale-version bounds, deduplication and atomic restart recovery; reject it in
+  production and on the chain-secure gRPC entry point.
+- Add operator-owned communication/deadline budgets, bound DDP estimates to actual
+  workloads, preserve topology/authorization/checkpoint checks and legacy gang
+  performance profiles. No universal gigabit requirement for FL.

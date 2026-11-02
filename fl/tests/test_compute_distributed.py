@@ -960,3 +960,23 @@ def test_real_torch_preflight_rejects_missing_numpy(isolated_native_python, tmp_
     diagnostic = json.loads(str(failure.value).split("interpreter_diagnostics=", 1)[1])
     assert diagnostic["child"]["torch_spec_origin"]
     assert diagnostic["child"]["numpy_spec_origin"] is None
+
+
+def test_real_gloo_with_task_budget_below_gigabit(tmp_path):
+    from dataclasses import asdict
+    from flchain_fl.training_admission import CommunicationBudget, workload_digest
+
+    root, config, policy = fixture(tmp_path)
+    budget = CommunicationBudget(
+        "ddp",
+        200000,
+        200000,
+        102,
+        1,
+        int(time.time()) + 200,
+        workload_sha256=workload_digest(config),
+    )
+    policy = replace(policy, bandwidth_mbps=10, communication_budget=asdict(budget))
+    result = run_distributed(config, root, tmp_path / "budget-output", policy)
+    assert (tmp_path / "budget-output/checkpoint/checkpoint.pt").is_file()
+    assert result

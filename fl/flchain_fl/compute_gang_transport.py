@@ -221,7 +221,7 @@ class GangRankApproval:
             )
         config = self.descriptor.validate_params(self.manifest.params)
         group = config["distributed"]
-        self.policy.validate(nodes=group["nodes"], now=now)
+        self.policy.validate_training(config, now=now)
         rank_binding = self.policy.rank_bindings(config)
         if (
             self.policy.island_id != auth.island_id

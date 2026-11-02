@@ -448,6 +448,13 @@ for ports, Compose project names (`-p`) and memory notes.
 
 ## Deployment
 
+Training modes have separate admission: ordinary synchronous FL has no gigabit
+requirement; the local experimental engine supports durable synchronous and
+buffered asynchronous weights; Gloo/DDP uses reviewed gang placement plus either
+a legacy performance profile or a workload/deadline communication budget.
+Production secure aggregation remains chain-round synchronous. See
+[mode support, limits and runnable local commands](docs/FEDERATED_MODES.md).
+
 For a local macOS, Linux, or WSL2 deployment, the host helper uses the verified
 v0.5.0 release by default:
 

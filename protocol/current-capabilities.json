@@ -407,6 +407,7 @@
     "flchain-dp-audit-reveal-v3",
     "flchain-dp-seed-v1",
     "flchain-local-dp-beacon",
+    "flchain-local-model-v1",
     "flchain-mask-stream-coord-v1",
     "flchain-mask-stream-v1",
     "flchain-mask-v2",

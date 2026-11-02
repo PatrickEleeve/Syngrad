@@ -32,8 +32,11 @@ fields are rejected. Container identity is checked before and after probing.
    certificate pins, installed descriptor and bounded checkpoint delivery.
    Use the existing agent entry point:
    `python -m flchain_fl.compute_gang_transport serve --config agent.json`.
-5. Measure the actual data-plane topology. Default policy requires RTT <= 5 ms
-   and bandwidth >= 1000 Mbps. Attach the evidence hash and freshness window to
+5. Measure the actual data-plane topology. The legacy gang performance profile
+   requires RTT <= 5 ms and bandwidth >= 1000 Mbps; it is not an FL requirement.
+   For DDP, an operator-owned `communication_budget` can instead qualify the
+   exact workload against measured throughput, latency, execution timeout and
+   lease. See [training modes](FEDERATED_MODES.md). Attach the evidence hash and freshness window to
    the operator policy. A successful TCP connection or runtime probe does not
    qualify that network. WireGuard namespace sharing from an experiment is not
    automatically a reviewed Docker bridge/overlay for the native OCI agents.
@@ -119,7 +122,9 @@ The new preflight passed on both installed Linux containers. The measured encryp
 TCP path reached 761/806 Mbps with maximum sampled RTT 4.13 ms; it **failed** the
 unchanged default 1000 Mbps island requirement. The guarded native entry point
 rejected that measured policy before creating output or starting training.
-Accordingly, native funded two-host gang launch remains blocked on qualified
-network deployment. Do not lower the threshold or claim production readiness from
-this functional evidence. The separate real CPU worker/control restart and
+That archived run remains rejected under its selected performance profile.
+A newly admitted workload-budget profile is a separate execution, not a rewrite
+of that result. Native funded two-host gang deployment still needs reviewed
+network topology and its own end-to-end acceptance; successful budget admission
+is not production readiness. The separate real CPU worker/control restart and
 settlement experiments are not a substitute for this gang deployment check.

@@ -339,6 +339,7 @@ class IslandTrainingPolicy:
     docker_network_driver: str = "bridge"
     docker_network_id: str = ""
     node_data_addresses: tuple[str, ...] = ()
+    communication_budget: dict | None = None
 
     @classmethod
     def parse(cls, value):
@@ -439,7 +440,22 @@ class IslandTrainingPolicy:
         ):
             if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
                 raise ValueError("finite topology measurements required")
-        if (
+        if self.communication_budget is not None:
+            from .training_admission import CommunicationBudget
+
+            budget = CommunicationBudget(**self.communication_budget)
+            if budget.mode != "ddp":
+                raise PermissionError("only DDP budgets can authorize a gang")
+            budget.assess(
+                upload_mbps=self.bandwidth_mbps,
+                download_mbps=self.bandwidth_mbps,
+                rtt_ms=self.rtt_ms,
+                measured_at=self.measured_at,
+                measurement_ttl=self.measurement_ttl,
+                now=now,
+                lease_until=self.gang_expires_at,
+            )
+        elif (
             self.max_rtt_ms <= 0
             or self.min_bandwidth_mbps <= 0
             or self.rtt_ms > self.max_rtt_ms
@@ -518,6 +534,26 @@ class IslandTrainingPolicy:
                 )
         else:
             raise PermissionError("training network scope must be explicitly reviewed")
+        return self
+
+    def validate_training(self, config, *, now):
+        self.validate(nodes=config["distributed"]["nodes"], now=now)
+        if self.communication_budget is not None:
+            from .training_admission import CommunicationBudget
+
+            budget = CommunicationBudget(**self.communication_budget)
+            budget.validate_ddp(config)
+            budget.assess(
+                upload_mbps=self.bandwidth_mbps,
+                download_mbps=self.bandwidth_mbps,
+                rtt_ms=self.rtt_ms,
+                measured_at=self.measured_at,
+                measurement_ttl=self.measurement_ttl,
+                now=now,
+                lease_until=min(
+                    self.gang_expires_at, now + config["distributed"]["timeout_seconds"]
+                ),
+            )
         return self
 
 
@@ -1392,7 +1428,7 @@ def run_distributed(
 
     config = validate_distributed_params(config)
     group = config["distributed"]
-    policy.validate(nodes=group["nodes"], now=int(clock()))
+    policy.validate_training(config, now=int(clock()))
     rank_binding = policy.rank_bindings(config)
     root = Path(input_dir).resolve(strict=True)
     output = Path(output_dir)
