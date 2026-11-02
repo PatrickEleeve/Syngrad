@@ -2310,3 +2310,13 @@ As with other runtime source changes, fingerprints change for existing model
 families too: regenerate declarations and calibrations before upgrading a
 production fleet. This does not add a new runtime-profile schema or model
 identity validation rule.
+
+## Operator CPU gang preflight (2026-11-02)
+
+An optional guarded deployment entry point checks the fixed homogeneous Linux
+amd64 CPU/Gloo profile before using the existing funded mTLS gang transport.
+It adds no receipt/wire/storage/runtime fields and changes no numerical tolerances.
+`PASS_RUNTIME_COMPATIBILITY_ONLY` is not network, training or settlement acceptance.
+See [the two-host deployment guide](COMPUTE_TWO_HOST_DEPLOYMENT.md). The measured
+Mac mini/WSL encrypted path failed the unchanged default bandwidth gate; native
+funded gang deployment is not certified by the controlled SSH training runs.

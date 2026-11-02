@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""Read-only operator preflight, then optional existing funded mTLS gang runner.
+
+Only local operator configuration can select SSH hosts and installed containers.
+No package installation, funding, network changes, or numerical tolerance changes.
+"""
+
+import argparse
+import json
+import re
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+PROFILE = {
+    "system": "Linux",
+    "machine": "x86_64",
+    "python": "3.12.16",
+    "torch": "2.10.0+cpu",
+    "numpy": "2.3.5",
+    "cuda": None,
+    "gloo": True,
+    "cpu_capability": "DEFAULT",
+    "environment": {
+        "GLOO_DEVICE_TRANSPORT": "TCP",
+        "ATEN_CPU_CAPABILITY": "default",
+        "MKL_CBWR": "COMPATIBLE",
+        "OMP_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1",
+        "OPENBLAS_NUM_THREADS": "1",
+    },
+}
+PROBE = """import json,platform,os,hashlib,pathlib,sys
+import torch,numpy
+from flchain_fl import compute_distributed as d
+p=pathlib.Path(d.__file__)
+print(json.dumps({'system':platform.system(),'machine':platform.machine(),
+'python':platform.python_version(),'torch':str(torch.__version__),
+'numpy':str(numpy.__version__),'cuda':torch.version.cuda,'gloo':torch.distributed.is_gloo_available(),
+'cpu_capability':torch.backends.cpu.get_cpu_capability(),
+'environment':{k:os.environ.get(k) for k in ['GLOO_DEVICE_TRANSPORT','ATEN_CPU_CAPABILITY','MKL_CBWR','OMP_NUM_THREADS','MKL_NUM_THREADS','OPENBLAS_NUM_THREADS']},
+'implementation_sha256':hashlib.sha256(p.read_bytes()+p.with_name('pretraining.py').read_bytes()).hexdigest()}))
+"""
+
+
+def validate_report(report, image, source):
+    for key, expected in PROFILE.items():
+        if (
+            key not in report
+            or type(report[key]) is not type(expected)
+            or report[key] != expected
+        ):
+            raise ValueError(
+                f"unsupported CPU runtime field {key}: {report.get(key)!r}; expected {expected!r}"
+            )
+    if report.get("image") != image or report.get("implementation_sha256") != source:
+        raise ValueError("image or implementation pin mismatch")
+
+
+def ssh_command(node, command):
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+@[A-Za-z0-9_.:-]+", node["host"]):
+        raise ValueError("explicit user@host required")
+    known = Path(node["known_hosts"]).expanduser().resolve(strict=True)
+    if (
+        not known.is_file()
+        or type(node.get("port", 22)) is not int
+        or not 1 <= node.get("port", 22) <= 65535
+    ):
+        raise ValueError("invalid pinned SSH endpoint")
+    return [
+        "ssh",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        "ConnectTimeout=8",
+        "-o",
+        "UserKnownHostsFile=" + str(known),
+        "-p",
+        str(node.get("port", 22)),
+        node["host"],
+        shlex.join(command),
+    ]
+
+
+def probe(node, *, runner=subprocess.run):
+    docker = node["docker"]
+    if not docker.startswith("/") or not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", node["container"]
+    ):
+        raise ValueError(
+            "installed absolute Docker path and exact container name required"
+        )
+
+    def call(args):
+        p = runner(
+            ssh_command(node, [docker] + args),
+            capture_output=True,
+            text=True,
+            timeout=35,
+            check=True,
+        )
+        if len(p.stdout) > 65536:
+            raise ValueError("preflight response exceeds bound")
+        return json.loads(p.stdout)
+
+    info = call(["inspect", "--format", "{{json .}}", node["container"]])
+    if info["State"]["Running"] is not True:
+        raise ValueError("installed CPU container is not running")
+    resolved_image = call(
+        ["image", "inspect", "--format", "{{json .Id}}", node["image"]]
+    )
+    if info["Image"] != resolved_image:
+        raise ValueError("installed container differs from immutable image pin")
+    report = call(
+        [
+            "exec",
+            "-e",
+            "PYTHONPATH=" + node["pythonpath"],
+            node["container"],
+            "python",
+            "-B",
+            "-c",
+            PROBE,
+        ]
+    )
+    after = call(["inspect", "--format", "{{json .}}", node["container"]])
+    if (
+        after["Id"] != info["Id"]
+        or after["Image"] != info["Image"]
+        or not after["State"]["Running"]
+    ):
+        raise ValueError("container changed during runtime probe")
+    report["image"] = node["image"]
+    report["resolved_image_id"] = resolved_image
+    report["container_id"] = info["Id"]
+    return report
+
+
+def preflight(config):
+    if config.get("version") != 1 or config.get("profile") != "linux-amd64-cpu-gloo-v1":
+        raise ValueError("explicit supported deployment profile required")
+    nodes = config["nodes"]
+    if not isinstance(nodes, dict) or len(nodes) != 2:
+        raise ValueError("this acceptance profile requires two distinct node IDs")
+    image = config["image"]
+    source = config["implementation_sha256"]
+    if not re.fullmatch(
+        r"(?:[a-z0-9][a-z0-9._:/-]*@)?sha256:[0-9a-f]{64}", image
+    ) or not re.fullmatch(r"[0-9a-f]{64}", source):
+        raise ValueError("immutable image and source pins required")
+    if len(
+        {(n["host"], n.get("port", 22), n["container"]) for n in nodes.values()}
+    ) != len(nodes):
+        raise ValueError("duplicate physical endpoint/container")
+    result = {}
+    for name, node in nodes.items():
+        if node["image"] != image:
+            raise ValueError("mixed images are not admitted")
+        result[name] = probe(node)
+        validate_report(result[name], image, source)
+    return {
+        "status": "PASS_RUNTIME_COMPATIBILITY_ONLY",
+        "profile": config["profile"],
+        "measured_at": int(time.time()),
+        "nodes": result,
+        "scope": "operator SSH runtime inspection; not topology qualification, chain authorization, training or hardware attestation",
+    }
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--config", type=Path, required=True)
+    p.add_argument("--report", type=Path, required=True)
+    p.add_argument("--gang-config", type=Path)
+    p.add_argument("--output", type=Path)
+    args = p.parse_args()
+    if bool(args.gang_config) != bool(args.output):
+        p.error("--gang-config and --output are required together")
+    if args.report.exists():
+        p.error("report already exists; use a fresh evidence path")
+    config = json.loads(args.config.read_text())
+    phase = "runtime_preflight"
+    try:
+        result = preflight(config)
+        if args.gang_config:
+            gang = json.loads(args.gang_config.read_text())
+            if set(gang["nodes"]) != set(config["nodes"]):
+                raise ValueError("runtime probes must cover every funded gang node")
+            if gang["image"].split("@")[-1] != config["image"].split("@")[-1]:
+                raise ValueError("funded gang image differs from preflight image")
+            if gang.get("native_development"):
+                raise ValueError(
+                    "two-host deployment cannot use loopback development runtime"
+                )
+            # Reuse all existing chain, mTLS, lease, topology and checkpoint fences.
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "fl"))
+            from flchain_fl.compute_distributed import IslandTrainingPolicy
+
+            phase = "policy_preflight"
+            policy = IslandTrainingPolicy.parse(gang["policy"])
+            policy.validate(nodes=len(config["nodes"]), now=int(time.time()))
+            result["training"] = "NOT_STARTED"
+            args.report.write_text(json.dumps(result, indent=2) + "\n")
+            from flchain_fl.compute_distributed import run_distributed
+            from flchain_fl.compute_gang_transport import configured_gang_transport
+
+            phase = "funded_native_execution"
+            transport, params, policy = configured_gang_transport(gang)
+            result["result"] = run_distributed(
+                params,
+                Path(gang["input_cache_root"]),
+                args.output,
+                policy,
+                transport=transport,
+            )
+            result["training"] = "COMPLETED_UNVERIFIED"
+        args.report.write_text(json.dumps(result, indent=2) + "\n")
+        print(result["status"])
+    except Exception as exc:
+        args.report.write_text(
+            json.dumps(
+                {
+                    "status": "REJECTED",
+                    "error_type": type(exc).__name__,
+                    "error": str(exc)
+                    if phase != "funded_native_execution"
+                    else "native execution rejected; inspect private service logs",
+                    "phase": phase,
+                    "training": "NOT_ACCEPTED",
+                },
+                indent=2,
+            )
+            + "\n"
+        )
+        if phase == "funded_native_execution":
+            raise SystemExit(
+                "Native deployment rejected; see private service logs"
+            ) from None
+        raise
+
+
+if __name__ == "__main__":
+    main()

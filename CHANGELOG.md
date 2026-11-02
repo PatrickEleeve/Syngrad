@@ -4014,3 +4014,12 @@ Security-audit remediation (2026-06), one fix per finding:
 - `cd fl && uv run pytest` -> `48 passed, 6 skipped`
 - `maturin build -m privacy/python/Cargo.toml --release`
 - `scripts/local_testnet.sh smoke`
+
+### Operator two-host CPU preflight (2026-11-02)
+
+- Add read-only, pinned SSH inspection of the homogeneous Linux amd64 CPU/Gloo
+  runtime and a guarded entry point to the existing funded mTLS gang runner.
+- Reject missing runtime fields, mixed image/source/runtime profiles and unchanged
+  native topology qualification failures before launch. No CUDA tolerance or
+  public protocol changes. See `docs/COMPUTE_TWO_HOST_DEPLOYMENT.md` for acceptance
+  boundaries and the currently unqualified measured two-host network.
