@@ -6,6 +6,13 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Local federated weight transport
+
+- Add opt-in lossless XOR/Zstd packets to local sync/async snapshot and update
+  transfer, with exact base/context/target binding, byte-size-based full fallback,
+  one full retry after receiver cache loss, and unchanged aggregation/replay checks.
+  CPU encoding needs no GPU-specific decompression or Rust build. See ADR0072.
+
 ### Fixed training result verification
 
 - Add separately funded `byte-lm-13m-cuda-replay-v2`: supervised, independently

@@ -1,5 +1,15 @@
 # FLChain Interface & Compatibility Inventory
 
+## Opt-in local weight packet v1 (ADR 0072)
+
+Local sync/async operator APIs and CLI support `flchain-local-weights-v1`
+(`FLWGT01` magic), with authenticated-context/digest binding, lossless XOR+Zstd,
+and full fallback for missing cache or insufficient savings. Existing NPZ CLI
+remains supported. This local file format is not accepted by chain/FL gRPC or
+compute checkpoint-v2 endpoints. Their wire formats, receipt domains, runtime,
+and protocol stay spec51/FL12; no storage migration. See
+[ADR0072](adr/0072-local-weight-delta-transport.md).
+
 ## Fixed byteLM replay policy (ADR 0070)
 
 `byte-lm-13m-replay-v1` is a new opt-in funded policy for the exact 13M fixture.

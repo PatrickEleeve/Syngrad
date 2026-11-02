@@ -20,6 +20,7 @@ flchain-aggregator = "flchain_fl.aggregator:main"
 flchain-ops-health = "flchain_fl.storage_health:main"
 
 [project.optional-dependencies]
+weights = ["numpy==2.3.5", "zstandard>=0.25,<0.26"]
 compute = ["psycopg[binary]>=3.2,<4"]
 torch = ["torch==2.10.0", "numpy==2.3.5"]
 flower = ["flwr>=1.27,<1.28"]
@@ -38,6 +39,7 @@ dev = [
     "pytest>=8.3",
 ]
 all = [
+    "zstandard>=0.25,<0.26",
     "boto3>=1.35.99",
     "cffi>=1.15",
     "cryptography>=40.0",

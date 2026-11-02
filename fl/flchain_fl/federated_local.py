@@ -202,6 +202,37 @@ class LocalFederatedAggregator:
             raise ValueError("journal model integrity mismatch")
         return {"version": row["version"], "root": row["root"], "model": model}
 
+    def snapshot_transfer(self, *, base=None, receiver_roots=()):
+        """Optional lossless encoding for the existing trusted file transport."""
+        from .weight_transport import encode_weights
+
+        snap = self.snapshot()
+        context = {"kind": "snapshot", "version": snap["version"], "root": snap["root"]}
+        packet, info = encode_weights(
+            snap["model"],
+            context=context,
+            base=base,
+            receiver_roots=receiver_roots,
+            limit=self.limit,
+        )
+        return packet, dict(info, context=context)
+
+    def submit_transfer(
+        self, packet, *, expected_sha256, transport_base=None, **update
+    ):
+        from .weight_transport import decode_weights
+
+        # Decoding is lossless only. All original training-base, roster, replay,
+        # staleness and transaction checks remain in submit().
+        model = decode_weights(
+            packet,
+            expected_sha256=expected_sha256,
+            context=dict(update, kind="update"),
+            base=transport_base,
+            limit=self.limit,
+        )
+        return self.submit(**update, model=model)
+
     def _result(self, row):
         version = row["result_version"]
         return {
@@ -365,10 +396,15 @@ def main():
     sub = p.add_subparsers(dest="command", required=True)
     snapshot = sub.add_parser("snapshot")
     snapshot.add_argument("--output", type=Path, required=True)
+    snapshot.add_argument("--transport", action="store_true")
+    snapshot.add_argument("--transport-base", type=Path)
+    snapshot.add_argument("--peer-root", action="append", default=[])
     submit = sub.add_parser("submit")
     submit.add_argument("--update", type=Path, required=True)
     submit.add_argument("--weights", type=Path, required=True)
     submit.add_argument("--network", type=Path, required=True)
+    submit.add_argument("--transport-sha256")
+    submit.add_argument("--transport-base", type=Path)
     args = p.parse_args()
     config = json.loads(args.config.read_text())
 
@@ -380,9 +416,19 @@ def main():
     engine = LocalFederatedAggregator(journal, initial, **config)
     try:
         if args.command == "snapshot":
-            result = engine.snapshot()
-            with args.output.open("xb") as f:
-                f.write(_pack(result.pop("model")))
+            if args.transport:
+                data, result = engine.snapshot_transfer(
+                    base=load(args.transport_base) if args.transport_base else None,
+                    receiver_roots=args.peer_root,
+                )
+            else:
+                if args.transport_base or args.peer_root:
+                    raise ValueError("transport options require --transport")
+                result = engine.snapshot()
+                data = _pack(result.pop("model"))
+            from .weight_transport import publish_file
+
+            publish_file(args.output, data)
         else:
             network = json.loads(args.network.read_text())
             budget = CommunicationBudget(**network["budget"])
@@ -390,7 +436,20 @@ def main():
                 raise PermissionError("network policy aggregation mode mismatch")
             budget.assess(**network["measurement"], now=int(time.time()))
             update = json.loads(args.update.read_text())
-            model = load(args.weights)
+            if args.transport_sha256:
+                from .weight_transport import decode_weights, read_packet
+
+                model = decode_weights(
+                    read_packet(args.weights, engine.limit),
+                    expected_sha256=args.transport_sha256,
+                    context=dict(update, kind="update"),
+                    base=load(args.transport_base) if args.transport_base else None,
+                    limit=engine.limit,
+                )
+            else:
+                if args.transport_base:
+                    raise ValueError("transport base requires packet hash")
+                model = load(args.weights)
             if budget.upload_bytes < sum(
                 a.nbytes for a in model.values()
             ) or budget.download_bytes < sum(a.nbytes for a in initial.values()):

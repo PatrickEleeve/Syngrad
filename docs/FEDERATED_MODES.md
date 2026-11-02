@@ -142,3 +142,36 @@ and Rust/cross-language tests on Linux. This change does **not** certify that wo
 Relevant primary research: [Nguyen et al., buffered asynchronous aggregation](https://proceedings.mlr.press/v151/nguyen22b.html)
 explains why per-update asynchronous aggregation cannot just inherit synchronous
 secure aggregation. The local engine is not that paper's secure protocol.
+
+## Optional lossless weight transfer
+
+Install the `weights` Python extra (NumPy and Zstd; binary wheels are sufficient).
+Both snapshot download and update upload can use XOR+Zstd when the receiver
+advertises an exact cached model root. Missing/mismatched roots or insufficient
+byte savings select a full packet automatically. See [ADR0072](adr/0072-local-weight-delta-transport.md).
+
+```sh
+# Coordinator: --peer-root is a root authenticated from the receiver's cache.
+python -m flchain_fl.federated_local --config config.json snapshot --transport --transport-base cached.npz --peer-root "$receiver_root" --output snapshot.wgt
+# The printed context and packet_sha256 must travel on the authenticated channel.
+python -m flchain_fl.weight_transport decode --input snapshot.wgt --output base.npz --context snapshot-context.json --base cached.npz --sha256 "$snapshot_digest"
+# Worker: update-context.json is update.json plus "kind": "update".
+python -m flchain_fl.weight_transport encode --input trained.npz --base base.npz --peer-root "$coordinator_cached_root" --context update-context.json --output update.wgt
+python -m flchain_fl.federated_local --config config.json submit --update update.json --weights update.wgt --transport-sha256 "$update_digest" --transport-base base.npz --network network.json
+```
+
+Omit encoding `--base` and `--peer-root` for first sync/full fallback; omit decoding
+`--base` / submit `--transport-base` for self-contained full packets. If a receiver
+lost a previously advertised cache, the API returns `MissingTransportBase` without
+journal changes. The high-level `transfer_weights` API retries full exactly once;
+file CLI operators re-encode full under a new output filename with the same update
+context. Never retry integrity or authorization errors as if they were cache misses.
+
+Async updates retain their original **training** `base_version/base_root` even if
+transport uses another shared cached version or full weights. Keep older cached
+files explicitly when advertising them; the SQLite journal keeps old roots, not
+old tensor data. Full fallback does not waive the maximum training staleness.
+Budget the full fallback and any failed delta attempt (API `attempted_wire_bytes`),
+plus framing/channel overhead and compute time; compression does not remove the
+existing conservative full-tensor budget check. The trust/settlement limits of the
+local engine above continue to apply.
