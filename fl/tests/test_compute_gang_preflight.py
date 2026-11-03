@@ -66,7 +66,7 @@ def test_exact_profile_does_not_claim_training_acceptance(monkeypatch):
         "implementation_sha256": SOURCE,
         "nodes": {"one": node, "two": {**node, "host": "worker@host2"}},
     }
-    monkeypatch.setattr(m, "probe", lambda _: report())
+    monkeypatch.setattr(m, "probe", lambda _, **kwargs: report())
     x = m.preflight(config)
     assert x["status"] == "PASS_RUNTIME_COMPATIBILITY_ONLY" and "training" not in x
 
@@ -131,3 +131,90 @@ def test_probe_rejects_container_substitution(tmp_path, mismatch):
 
     with pytest.raises(ValueError):
         m.probe(node, runner=runner)
+
+
+@pytest.mark.parametrize(
+    "daemon,image,permitted",
+    [
+        ({"os": "linux", "arch": "aarch64"}, {"os": "linux", "arch": "amd64"}, False),
+        ({"os": "linux"}, {"os": "linux", "arch": "amd64"}, False),
+        ({"os": "linux", "arch": "x86_64"}, {"os": "linux", "arch": "arm64"}, False),
+        ({"os": "linux", "arch": "x86_64"}, {"os": "linux", "arch": "amd64"}, True),
+    ],
+)
+def test_funded_probe_checks_actual_executor_socket(tmp_path, daemon, image, permitted):
+    import json
+    from types import SimpleNamespace
+
+    known = tmp_path / "known_hosts"
+    known.touch()
+    node = {
+        "host": "worker@vm",
+        "known_hosts": str(known),
+        "docker": "/usr/bin/docker",
+        "container": "probe",
+        "image": IMAGE,
+        "pythonpath": "/opt/flchain",
+    }
+    container = {"Id": "running", "Image": IMAGE, "State": {"Running": True}}
+    responses = iter([daemon, image, container, IMAGE, report(), container])
+    commands = []
+
+    def runner(argv, **kwargs):
+        commands.append(argv[-1])
+        assert argv[-1].startswith(
+            "/usr/bin/docker --host=unix:///var/run/docker.sock "
+        )
+        return SimpleNamespace(stdout=json.dumps(next(responses)))
+
+    if permitted:
+        observed = m.probe(node, runner=runner, funded=True)
+        assert (
+            observed["docker_daemon"] == daemon and observed["image_platform"] == image
+        )
+    else:
+        with pytest.raises(ValueError, match="funded CPU gang requires"):
+            m.probe(node, runner=runner, funded=True)
+        assert not any(" exec " in cmd for cmd in commands)
+
+
+def test_executor_cli_can_reject_before_a_contract_exists(tmp_path, monkeypatch):
+    import json
+
+    config = tmp_path / "runtime.json"
+    report_path = tmp_path / "result.json"
+    node = {"host": "user@mini", "container": "cpu", "image": IMAGE}
+    config.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "profile": "linux-amd64-cpu-gloo-v1",
+                "image": IMAGE,
+                "implementation_sha256": SOURCE,
+                "nodes": {"mini": node, "wsl": {**node, "host": "user@wsl"}},
+            }
+        )
+    )
+
+    def incompatible(node, *, funded):
+        assert funded
+        raise ValueError("incompatible Docker daemon")
+
+    monkeypatch.setattr(m, "probe", incompatible)
+    monkeypatch.setattr(
+        m.sys,
+        "argv",
+        [
+            "preflight",
+            "--config",
+            str(config),
+            "--report",
+            str(report_path),
+            "--check-executor",
+        ],
+    )
+    with pytest.raises(ValueError, match="incompatible Docker daemon"):
+        m.main()
+    result = json.loads(report_path.read_text())
+    assert result["status"] == "REJECTED"
+    assert result["phase"] == "funded_executor_preflight"

@@ -35,6 +35,7 @@ from .compute_distributed import (
     native_rank_environment,
     preflight_native_rank,
     NativeRankDependencyError,
+    collective_timeout_seconds,
     static_rendezvous_timeout,
 )
 from .compute_executor import ExecutionLease, ExecutionResult
@@ -289,6 +290,11 @@ def rank_command(
 ):
     """Only this installed fixed adapter creates executable arguments."""
     group = config["distributed"]
+    rendezvous_wait = collective_timeout_seconds(group)
+    if hasattr(task, "lease_until"):
+        rendezvous_wait = static_rendezvous_timeout(
+            rendezvous_wait, min(policy.gang_expires_at, task.lease_until), time.time()
+        )
     return [
         python,
         "-m",
@@ -310,7 +316,7 @@ def rank_command(
         "--rdzv_id",
         task.session,
         "--rdzv_conf",
-        f"timeout={static_rendezvous_timeout(group['timeout_seconds'], min(policy.gang_expires_at, task.lease_until), time.time()) if hasattr(task, 'lease_until') else group['timeout_seconds']}",
+        f"timeout={rendezvous_wait}",
         "--max_restarts",
         "0",
         "--monitor_interval",

@@ -6,6 +6,13 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### CPU/Gloo deployment
+
+- Add `--check-executor` to inspect each local Docker daemon and pinned image
+  before funding. Funded runs automatically perform these checks.
+- Allow CPU/Gloo jobs to select a shorter communication timeout within their
+  declared execution window. See ADR0073.
+
 ### Local federated weight transport
 
 - Add opt-in lossless XOR/Zstd packets to local sync/async snapshot and update

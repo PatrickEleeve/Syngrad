@@ -1,5 +1,13 @@
 # FLChain Interface & Compatibility Inventory
 
+## CPU/Gloo job timing (ADR 0073)
+
+`byte-lm-ddp-train-v1` accepts the optional `distributed.collective_timeout_seconds`
+for CPU/Gloo. Older executors reject the added field. Existing manifests use
+`timeout_seconds` for both limits. Update the controller and the rank images
+together before submitting a manifest with the option. The workload digest binds
+both limits. The existing runtime and receipt interfaces use spec51/FL12.
+
 ## Opt-in local weight packet v1 (ADR 0072)
 
 Local sync/async operator APIs and CLI support `flchain-local-weights-v1`

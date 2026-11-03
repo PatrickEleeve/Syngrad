@@ -269,6 +269,17 @@ print(json.dumps({'executable': sys.executable, 'prefix': sys.prefix,
     return report
 
 
+def collective_timeout_seconds(group):
+    """Bound rendezvous and process-group waits inside the total execution window."""
+    maximum = group["timeout_seconds"]
+    return _integer(
+        group.get("collective_timeout_seconds", maximum),
+        "collective_timeout_seconds",
+        5,
+        maximum,
+    )
+
+
 def static_rendezvous_timeout(configured, expires_at, now):
     remaining = int(expires_at - now)
     if remaining < 1:
@@ -609,6 +620,7 @@ def validate_distributed_params(
             "parallelism",
             "timeout_seconds",
         ),
+        ("collective_timeout_seconds",),
     )
     nodes = _integer(group["nodes"], "nodes", 1, 16)
     ranks = _integer(group["ranks_per_node"], "ranks_per_node", 1, 8)
@@ -616,6 +628,14 @@ def validate_distributed_params(
     if nodes * ranks != world:
         raise ValueError("world size must exactly match the full node gang")
     _integer(group["timeout_seconds"], "timeout_seconds", 5, 600)
+    if "collective_timeout_seconds" in group:
+        if (
+            device != "cpu"
+            or group["backend"] != "gloo"
+            or group["parallelism"] != "ddp"
+        ):
+            raise ValueError("separate collective timeout requires CPU/Gloo DDP")
+        collective_timeout_seconds(group)
     expected = "fsdp" if workload == "byte-lm-fsdp-train-v1" else "ddp"
     if group["parallelism"] != expected or group["backend"] != (
         "gloo" if device == "cpu" else "nccl"
@@ -1058,7 +1078,7 @@ def _identity(config, policy=None):
         "distributed": {
             key: value
             for key, value in config["distributed"].items()
-            if key != "timeout_seconds"
+            if key not in {"timeout_seconds", "collective_timeout_seconds"}
         },
         "device": config.get("device", "cpu"),
         "precision": "float32",
@@ -1202,7 +1222,7 @@ def _rank_main(config, input_dir, stage, session):
     else:
         device = torch.device("cpu")
     dist.init_process_group(
-        group["backend"], timeout=timedelta(seconds=group["timeout_seconds"])
+        group["backend"], timeout=timedelta(seconds=collective_timeout_seconds(group))
     )
     try:
         _, raw = _bound_file(input_dir, config["dataset"])
@@ -1501,7 +1521,7 @@ def run_distributed(
                 "--rdzv_id",
                 session,
                 "--rdzv_conf",
-                f"timeout={static_rendezvous_timeout(group['timeout_seconds'], policy.gang_expires_at, clock())}",
+                f"timeout={static_rendezvous_timeout(collective_timeout_seconds(group), policy.gang_expires_at, clock())}",
                 "--max_restarts",
                 "0",
                 "--monitor_interval",

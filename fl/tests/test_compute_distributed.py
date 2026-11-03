@@ -76,9 +76,11 @@ def fixture(tmp_path, steps=2, timeout=45):
 def test_real_two_node_gloo_training_resume_globally_consistent(tmp_path):
     torch = pytest.importorskip("torch")
     root, config, policy = fixture(tmp_path, steps=5)
+    config["distributed"]["collective_timeout_seconds"] = 30
     first = run_distributed(config, root, tmp_path / "first", policy)
     checkpoint = tmp_path / "first/checkpoint/checkpoint.pt"
     resume = json.loads(json.dumps(config))
+    del resume["distributed"]["collective_timeout_seconds"]
     resume["training"]["steps"] = 7
     (root / "resume.pt").write_bytes(checkpoint.read_bytes())
     resume["resume"] = {
@@ -980,3 +982,33 @@ def test_real_gloo_with_task_budget_below_gigabit(tmp_path):
     result = run_distributed(config, root, tmp_path / "budget-output", policy)
     assert (tmp_path / "budget-output/checkpoint/checkpoint.pt").is_file()
     assert result
+
+
+@pytest.mark.parametrize("wait", [0, 4, 61, True, 10.5])
+def test_collective_wait_must_fit_valid_execution_window(tmp_path, wait):
+    pytest.importorskip("torch")
+    _, config, _ = fixture(tmp_path, timeout=60)
+    config["distributed"]["collective_timeout_seconds"] = wait
+    with pytest.raises(ValueError, match="collective_timeout_seconds"):
+        validate_distributed_params(config)
+
+
+def test_rank_command_bounds_rendezvous_by_collective_and_lease(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from flchain_fl import compute_gang_transport as transport
+
+    _, config, policy = fixture(tmp_path, timeout=180)
+    clock = int(time.time())
+    monkeypatch.setattr(transport.time, "time", lambda: clock)
+    task = SimpleNamespace(node_rank=0, session="probe", lease_until=clock + 240)
+
+    def wait():
+        args = transport.rank_command(config, policy, task)
+        return args[args.index("--rdzv_conf") + 1]
+
+    assert wait() == "timeout=180"
+    config["distributed"]["collective_timeout_seconds"] = 60
+    assert wait() == "timeout=60"
+    task.lease_until = clock + 12
+    assert wait() == "timeout=12"

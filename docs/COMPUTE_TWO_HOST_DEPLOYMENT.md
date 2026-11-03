@@ -2,9 +2,11 @@
 
 The accepted functional profile is **Linux x86-64, Python 3.12.16, Torch 2.10.0+cpu,
 NumPy 2.3.5, Gloo/TCP**, with the same immutable image and implementation on both
-nodes. An ARM Mac can host this profile through Docker emulation. This does not
-qualify native macOS/Linux Gloo or native ARM64/x86-64 mixed replicas, and makes
-no performance promise for emulation.
+nodes. On an ARM Mac, a Linux amd64 container running under Docker Desktop
+emulation can pass the runtime-only probe. A funded OCI job also requires the
+Docker daemon that will launch the rank to report Linux amd64. For example, an
+x86-64 Linux guest on the Mac can supply a matching daemon. Measure cold start,
+training and checkpoint delivery on that guest before reserving a short job.
 
 `compute_gang_preflight.py` inspects installed containers over pinned SSH before
 optionally calling the existing funded `configured_gang_transport` and
@@ -45,6 +47,14 @@ The controller's environment still needs the existing Python/compute dependencie
 and private DSN selected by `control_dsn_env`. Credentials are not embedded in the
 preflight report. Source/image hashes identify operator-selected software, not
 remote hardware attestation or resistance to a dishonest host administrator.
+
+For a CPU/Gloo DDP job, `distributed.timeout_seconds` bounds the full execution.
+An optional `distributed.collective_timeout_seconds` sets a shorter rendezvous
+and process-group wait. For example, a new job may specify 180 seconds for the
+whole run and 60 seconds for communication. Both values enter the funded
+workload manifest and any workload-specific communication budget. Include cold
+process startup when estimating `compute_seconds` and leave time for collecting
+the checkpoint within the lease.
 
 ## Configuration
 
@@ -96,6 +106,13 @@ the installed image used by the funded gang. The existing agents independently
 recheck their descriptors, chain authorization, resource assignments and fences;
 preflight does not replace these checks.
 
+Before funding, run the local daemon and image checks on every node:
+
+```bash
+python scripts/compute_gang_preflight.py --config runtime.json \
+  --check-executor --report executor-report.json
+```
+
 Run through the guarded native deployment entry point:
 
 ```bash
@@ -103,6 +120,9 @@ python scripts/compute_gang_preflight.py --config runtime.json \
   --report deployment-report.json --gang-config controller.json --output output-new
 ```
 
+For funded execution, the wrapper contacts the same local Docker socket used by
+the rank executor and checks the daemon and pinned image platforms on each node
+before constructing the funded transport. The report records both platforms.
 The wrapper rejects incomplete node coverage, an image mismatch, native loopback
 mode and an unqualified/expired topology before calling the existing transport.
 The original all-node supervision, authenticated bounded checkpoint collection,

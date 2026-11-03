@@ -86,7 +86,7 @@ def ssh_command(node, command):
     ]
 
 
-def probe(node, *, runner=subprocess.run):
+def probe(node, *, runner=subprocess.run, funded=False):
     docker = node["docker"]
     if not docker.startswith("/") or not re.fullmatch(
         r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", node["container"]
@@ -95,9 +95,13 @@ def probe(node, *, runner=subprocess.run):
             "installed absolute Docker path and exact container name required"
         )
 
+    # Funded rank agents always address the local Unix socket. A Docker CLI
+    # context can otherwise inspect a different daemon from the executor.
+    client = [docker, "--host=unix:///var/run/docker.sock"] if funded else [docker]
+
     def call(args):
         p = runner(
-            ssh_command(node, [docker] + args),
+            ssh_command(node, client + args),
             capture_output=True,
             text=True,
             timeout=35,
@@ -106,6 +110,38 @@ def probe(node, *, runner=subprocess.run):
         if len(p.stdout) > 65536:
             raise ValueError("preflight response exceeds bound")
         return json.loads(p.stdout)
+
+    if funded:
+        daemon = call(
+            [
+                "info",
+                "--format",
+                '{"os":{{json .OSType}},"arch":{{json .Architecture}}}',
+            ]
+        )
+        if (
+            not isinstance(daemon, dict)
+            or daemon.get("os") != "linux"
+            or daemon.get("arch") not in ("amd64", "x86_64")
+        ):
+            raise ValueError(
+                "funded CPU gang requires a Linux amd64 Docker daemon on every node"
+            )
+        platform = call(
+            [
+                "image",
+                "inspect",
+                "--format",
+                '{"os":{{json .Os}},"arch":{{json .Architecture}}}',
+                node["image"],
+            ]
+        )
+        if (
+            not isinstance(platform, dict)
+            or platform.get("os") != "linux"
+            or platform.get("arch") not in ("amd64", "x86_64")
+        ):
+            raise ValueError("funded CPU gang requires an installed Linux amd64 image")
 
     info = call(["inspect", "--format", "{{json .}}", node["container"]])
     if info["State"]["Running"] is not True:
@@ -137,10 +173,13 @@ def probe(node, *, runner=subprocess.run):
     report["image"] = node["image"]
     report["resolved_image_id"] = resolved_image
     report["container_id"] = info["Id"]
+    if funded:
+        report["docker_daemon"] = daemon
+        report["image_platform"] = platform
     return report
 
 
-def preflight(config):
+def preflight(config, *, funded=False):
     if config.get("version") != 1 or config.get("profile") != "linux-amd64-cpu-gloo-v1":
         raise ValueError("explicit supported deployment profile required")
     nodes = config["nodes"]
@@ -160,7 +199,7 @@ def preflight(config):
     for name, node in nodes.items():
         if node["image"] != image:
             raise ValueError("mixed images are not admitted")
-        result[name] = probe(node)
+        result[name] = probe(node, funded=funded)
         validate_report(result[name], image, source)
     return {
         "status": "PASS_RUNTIME_COMPATIBILITY_ONLY",
@@ -175,6 +214,11 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--config", type=Path, required=True)
     p.add_argument("--report", type=Path, required=True)
+    p.add_argument(
+        "--check-executor",
+        action="store_true",
+        help="check each local OCI daemon and installed image before funding",
+    )
     p.add_argument("--gang-config", type=Path)
     p.add_argument("--output", type=Path)
     args = p.parse_args()
@@ -183,9 +227,10 @@ def main():
     if args.report.exists():
         p.error("report already exists; use a fresh evidence path")
     config = json.loads(args.config.read_text())
-    phase = "runtime_preflight"
+    check_executor = args.check_executor or args.gang_config is not None
+    phase = "funded_executor_preflight" if check_executor else "runtime_preflight"
     try:
-        result = preflight(config)
+        result = preflight(config, funded=check_executor)
         if args.gang_config:
             gang = json.loads(args.gang_config.read_text())
             if set(gang["nodes"]) != set(config["nodes"]):
