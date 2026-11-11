@@ -1,6 +1,7 @@
 """Actual subprocess death validates the injector, not a live paid workflow."""
 
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -9,6 +10,9 @@ from pathlib import Path
 import pytest
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "compute_fault_worker.py"
+pytestmark = pytest.mark.skipif(
+    os.name != "posix", reason="requires POSIX SIGKILL and directory fsync"
+)
 
 
 @pytest.mark.parametrize(
