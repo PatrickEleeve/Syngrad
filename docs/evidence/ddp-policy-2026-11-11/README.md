@@ -2,7 +2,7 @@
 
 29 focused tests passed on WSL2 Linux x86-64 using actual localhost torchrun
 ranks, full independent 50-step replay, actual 49-step under-execution forged as
-50, tampering/missing-state regressions, real v2 artifact materialization and
+50 (including truthful 50-step metadata with only the 49-step weights/momentum retained; result INCONCLUSIVE), tampering/missing-state regressions, real v2 artifact materialization and
 exact service policy routing. Chain admission in unit tests is an explicit
 fixture; these results are not physical two-host funded settlement.
 

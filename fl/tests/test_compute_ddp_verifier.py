@@ -201,18 +201,27 @@ def test_49_actual_steps_forged_as_50_cannot_pass(actual, tmp_path):
         )
     assert v._verify(short, inputs, tmp_path, identity)["status"] == "PASS"
 
+    import torch
+
+    baseline_output = actual[2]
+    truthful = torch.load(baseline_output / "checkpoint/training.pt", weights_only=True)
+    truthful_result = json.loads((baseline_output / "result.json").read_text())
+
     def forge(t, result):
-        t["state"]["step"] = 50
-        t["state"]["scheduler"]["last_epoch"] = 50
-        for r in t["state"]["ranks"]:
-            r["step"] = 50
-        result["steps"] = 50
-        result["config_sha256"] = canonical_digest(c)
-        for r in result["rank_cursors"]:
-            r["step"] = 50
+        # Grant the attacker even truthful 50-step metadata. Only the actual
+        # 49-step model/momentum tensors remain, so metadata checks alone cannot
+        # make this regression green; the numerical replay must detect it.
+        weights = t["state"]["model"]
+        momentum = t["state"]["optimizer"]["state"]
+        t["state"] = copy.deepcopy(truthful["state"])
+        t["state"]["model"] = weights
+        t["state"]["optimizer"]["state"] = momentum
+        session = result["session"]
+        result.update(copy.deepcopy(truthful_result))
+        result["session"] = session
 
     _rewrite(tmp_path, forge)
-    assert v._verify(c, inputs, tmp_path, identity)["status"] != "PASS"
+    assert v._verify(c, inputs, tmp_path, identity)["status"] == "INCONCLUSIVE"
 
 
 def test_output_cannot_be_rebound_to_other_funded_steps(actual):
