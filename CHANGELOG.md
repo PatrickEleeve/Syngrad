@@ -6,6 +6,16 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Experimental general causal-model execution
+
+- Add an offline, hash-pinned Transformers/safetensors training CLI with explicit
+  single/DDP/FSDP topology, FP32 execution and per-rank evidence. GPT-2 and Llama
+  CPU training regressions pass; multi-GPU hardware acceptance remains NOT_RUN.
+  This runner does not grant paid verification or modify the fixed CUDA policy.
+- Add complete atomic snapshots, strict same-contract resume, fresh-process CPU
+  replay and supervised descendant cleanup. Missing/tampered/incompatible evidence
+  and replay failures abstain; CUDA qualification and paid integration stay gated.
+
 ### Compute fault recovery
 
 - Keep cancelled, not-yet-authorized local units in financial reconciliation

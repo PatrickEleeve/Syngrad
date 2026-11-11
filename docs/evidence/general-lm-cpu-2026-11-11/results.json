@@ -1,0 +1,48 @@
+{
+  "source_sha256": {
+    "fl/flchain_fl/general_lm.py": "4ef4ad97df457ba54006659d8ee1606a92589b0bfb1791c6ee5185b22a298a7b",
+    "fl/flchain_fl/general_lm_checkpoint.py": "2b9a9acdc8be60aeafed3a488c2cc287193abfdd9403a95454a653610bd59a80",
+    "fl/flchain_fl/general_lm_launch.py": "3371abba5c45b5390de4afe270918d140789e88e7e9563ca5b3a587ceb802fa0",
+    "fl/flchain_fl/general_lm_verifier.py": "a7337bdf4ccee4af01f45614a6674691695b1ab5ae1d89013253c5ab32a03faa",
+    "fl/tests/test_general_lm.py": "01ee62a86f7c9548901af5cee77521acbc8077f7502e465529298a8f9aa5862c"
+  },
+  "baseline_unchanged": {
+    "fl/flchain_fl/compute_training_verifier.py": true,
+    "fl/flchain_fl/compute_ddp_verifier.py": true,
+    "fl/flchain_fl/compute_cuda_reference.py": true,
+    "fl/examples/compute-workloads/train.txt": true
+  },
+  "paid_resources_created": false,
+  "mac_rust_compilation": false,
+  "suites": {
+    "mac_general": {
+      "tests": 32,
+      "errors": 0,
+      "failures": 0,
+      "skipped": 3,
+      "passed": 29
+    },
+    "linux_general": {
+      "tests": 32,
+      "errors": 0,
+      "failures": 0,
+      "skipped": 0,
+      "passed": 32
+    },
+    "linux_original_verifiers": {
+      "tests": 51,
+      "errors": 0,
+      "failures": 0,
+      "skipped": 0,
+      "passed": 51
+    }
+  },
+  "scope": "offline CPU single-host acceptance; Linux aarch64 Docker; not two-host or GPU acceptance",
+  "gpu_fsdp_acceptance": "NOT_RUN",
+  "paid_general_model_settlement": "NOT_RUN",
+  "remote_ci": "NOT_RUN",
+  "rtol": 1e-05,
+  "atol": 1e-06,
+  "test_containers": "removed by --rm",
+  "source_archive_sha256": "9fc4e458885142c2f2ae5764802745da77eff574322fc8bf2e7a49a5c7cf6ef1"
+}

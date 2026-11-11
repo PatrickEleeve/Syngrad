@@ -241,6 +241,13 @@ jobs:
             fl/tests/test_verifier_runtime_profile.py \
             -v
 
+      - name: General causal-model replay and crash recovery (CPU only)
+        timeout-minutes: 10
+        run: |
+          pip install --only-binary=:all: 'transformers==4.57.6' 'psutil>=7,<8' 'numpy==2.3.5'
+          python -c "import transformers, psutil, torch; assert not torch.cuda.is_available()"
+          python -m pytest fl/tests/test_general_lm.py -q -ra
+
       - name: Cross-check RDP accounting against Opacus
         run: |
           python -c "from opacus.accountants.analysis.rdp import compute_rdp, get_privacy_spent; assert callable(compute_rdp) and callable(get_privacy_spent)"

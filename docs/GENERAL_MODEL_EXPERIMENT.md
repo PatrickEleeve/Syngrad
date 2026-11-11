@@ -1,0 +1,95 @@
+# General causal-model experiment (not funded)
+
+Install `fl[general-lm]` in a dedicated environment. On macOS use prebuilt wheels
+only. No Rust build is required. Preserve original CUDA artifacts and policies.
+
+Prepare an immutable local model directory with config.json and safetensors
+weights using a supported native Transformers architecture. Prepare a flat
+int64 `tokens.npy` with token IDs from that model's tokenizer. Pin the input:
+
+```python
+import json
+from flchain_fl.general_lm import bundle_manifest, sha256
+spec = {
+    "model_files": bundle_manifest("/models/pinned-model"),
+    "tokens_sha256": sha256("/data/tokens.npy"),
+    "context": 128, "steps": 50, "batch_size": 1,
+    "learning_rate": 0.0001, "max_grad_norm": 1.0, "seed": 42,
+    "device": "cuda", "parallelism": "ddp", "world_size": 2,
+}
+open("general-spec.json", "w").write(json.dumps(spec, indent=2))
+```
+
+On an actual two-GPU Linux machine:
+
+```bash
+export CUBLAS_WORKSPACE_CONFIG=:4096:8
+python -m flchain_fl.general_lm_launch \
+  --spec general-spec.json --model /models/pinned-model \
+  --tokens /data/tokens.npy --output /evidence/new-ddp-run \
+  --checkpoint-every 10 --timeout 600
+```
+
+For FSDP change parallelism to `fsdp` and use a fresh output directory. For local
+CPU validation use `device=cpu`, `parallelism=single`, `world_size=1` and launch
+with the same supervised launcher. It derives rank count from the specification.
+No hidden precision or CPU fallback exists.
+Output directories must not exist; a failed attempt is retained for diagnosis.
+
+Inspect every rank JSON, checkpoint hash and final result.json. A completed run
+is **execution only**, never a signed verification result. Full checkpoints need
+adequate host RAM. Large-model and multi-GPU hardware validation remain NOT_RUN.
+
+Resume a published checkpoint into a fresh output directory using the identical
+specification, initial model bundle, data and runtime:
+
+```bash
+python -m flchain_fl.general_lm_launch \
+  --spec general-spec.json --model /models/pinned-model \
+  --tokens /data/tokens.npy --output /evidence/resumed-run \
+  --resume /evidence/new-ddp-run/step-00000020 --timeout 600
+```
+
+`steps` is the total target, not an extra step count. `--stop-after 20` performs
+a controlled pause with execution=CHECKPOINTED. A hard-killed run may lack a final
+result but earlier committed step directories remain resumable. Never select a
+`.partial` directory. No automatic rollback to a corrupted checkpoint occurs.
+Model, optimizer, RNG and deterministic batch position are restored together.
+For multi-host use, shared storage is still required; checkpoint-v2 integration
+and sharded storage are separate pending work.
+
+Run offline **CPU** verification (single or DDP) against the independently held
+specification and initial model, never a candidate-supplied specification:
+
+```bash
+python -m flchain_fl.general_lm_verifier \
+  --spec general-spec.json --model /models/pinned-model \
+  --tokens /data/tokens.npy --candidate /evidence/resumed-run \
+  --timeout 120 --verdict /evidence/verdict.json
+```
+
+This reruns training from the initial model in fresh processes and compares full
+model/optimizer/step/RNG/loss state. Tolerances are fixed at 1e-5/1e-6. A diagnostic
+PASS does not grant a receipt or payment. CUDA/FSDP verification, missing evidence,
+runtime mismatch and timeouts return INCONCLUSIVE. The existing CUDA verifier is
+unchanged. This is not a hardened untrusted-tenant execution sandbox.
+
+The Python `verify(..., max_bytes=...)` API exposes the operator checkpoint byte
+budget (default 256 MiB); oversized evidence abstains. Resume currently bounds
+the full snapshot at 8 GiB and requires full-state host memory. These are bounded
+CPU development profiles, not a claim of arbitrarily large checkpoint support.
+Earlier experimental outputs without snapshot manifests require a new run; they
+are not silently converted into resumable or verified evidence.
+
+The launcher writes `<output>.launcher/status.json` and training.log. Timeout or
+cancellation cleans the tracked process tree, including separate torchrun rank
+sessions. Partial artifacts are retained for diagnosis; completed checkpoints
+are not deleted. Retry into a fresh directory after fixing the cause.
+
+See [ADR0076](adr/0076-experimental-general-causal-models.md) for current limits
+and the gates before paid integration.
+
+Validation records distinguish macOS single-process tests from Linux single-host
+Gloo tests and actual multi-GPU evidence. No paid VM is used for the CPU tests.
+The original bounded replay subprocess cannot pass on this Mac because RLIMIT_AS
+is rejected; it must be checked in Linux without changing its resource limits.

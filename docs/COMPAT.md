@@ -1,5 +1,13 @@
 # FLChain Interface & Compatibility Inventory
 
+## Experimental general causal-model CLI (ADR0076)
+
+`flchain_fl.general_lm` is an offline diagnostic runner, not a funded workload
+or paid verifier. Experimental full-state snapshots and offline CPU replay add
+no settlement acceptance rights. Its local specification/output is experimental. Existing runtime,
+FL protocol, receipts, transport, fixed CUDA baseline and tolerances are unchanged.
+No migration. See [ADR0076](adr/0076-experimental-general-causal-models.md).
+
 ## Compute transport recovery (ADR0075)
 
 The workflow queue adds nonterminal `draining` for cancelled units awaiting
