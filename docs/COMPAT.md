@@ -1,5 +1,14 @@
 # FLChain Interface & Compatibility Inventory
 
+## Compute transport recovery (ADR0075)
+
+Configured WebSocket compute clients retry only explicitly read-only RPCs, once
+following reconnect. Ambiguous submissions remain journal-reconciled and are not
+automatically replayed. Generated development PKI now includes SKI/AKI; existing
+certificates are unchanged, and newly generated identities require distributing
+new fingerprints. No runtime, receipt, wire, storage or CUDA-policy change.
+See [ADR0075](adr/0075-compute-connection-recovery.md).
+
 ## Bounded CPU DDP replay (ADR0074)
 
 Opt-in `byte-lm-ddp-cpu-replay-v1` covers the fixed two-rank CPU profile,

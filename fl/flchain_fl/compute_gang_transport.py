@@ -1773,7 +1773,11 @@ def _configured_common(config):
 
     if config.get("version") != 2:
         raise ValueError("version-2 operator gang configuration required")
-    rpc = SubstrateInterface(url=config["rpc_url"], ws_options={"timeout": 10})
+    from .compute_rpc import enable_read_reconnect
+
+    rpc = enable_read_reconnect(
+        SubstrateInterface(url=config["rpc_url"], ws_options={"timeout": 10})
+    )
     rpc.init_runtime()
     if hex32(rpc.get_block_hash(0)) != hex32(config["expected_genesis_hash"]):
         raise PermissionError("chain genesis pin mismatch")

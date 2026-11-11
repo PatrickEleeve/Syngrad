@@ -6,6 +6,15 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Compute fault recovery
+
+- Recover stale compute WebSocket reads once without replaying ambiguous
+  submissions; preserve durable journal reconciliation after lease takeover.
+- Generate strict-validation-compatible development certificate chains without
+  disabling TLS verification or peer pins.
+- Archive finalized transaction headers/events before development-state pruning,
+  retaining known transaction outcomes when evidence reads fail. See ADR0075.
+
 ### Bounded funded CPU DDP replay
 
 - Add independent full two-rank CPU replay and exact workload/policy routing;

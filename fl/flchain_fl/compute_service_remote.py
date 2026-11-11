@@ -1572,7 +1572,9 @@ def configured_remote_port(config):
     from substrateinterface import SubstrateInterface, Keypair
     from .chain_client import SubstrateRPCClient
 
-    rpc = SubstrateInterface(url=config["rpc_url"])
+    from .compute_rpc import enable_read_reconnect
+
+    rpc = enable_read_reconnect(SubstrateInterface(url=config["rpc_url"]))
     rpc.init_runtime()
     if hex32(rpc.get_block_hash(0)) != hex32(config["genesis_hash"]):
         raise PermissionError("chain genesis mismatch")
