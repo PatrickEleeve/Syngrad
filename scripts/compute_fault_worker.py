@@ -95,6 +95,10 @@ def main():
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--job", required=True)
     parser.add_argument("--unit", required=True)
+    parser.add_argument(
+        "--owner",
+        help="stable service owner; reuse only after confirming prior process death",
+    )
     parser.add_argument("--allow-dev-keys", action="store_true")
     parser.add_argument("--cut", choices=CUTS)
     parser.add_argument("--marker", type=Path)
@@ -124,6 +128,7 @@ def main():
         loop = WorkerLoop(
             control,
             port,
+            owner=args.owner,
             coordinator_ttl=config["coordinator_ttl"],
             attempt_ttl=config["attempt_ttl"],
         )
