@@ -30,7 +30,9 @@ the same. New paid resources require a new approved budget before provisioning.
 | Dispute timeout | Real customer challenge, arbitrator unavailable until arbitrate_by | No payment and no unsupported worker slashing; dispute deposit and liabilities settled |
 | Arbitration | Real challenge followed by designated arbitrator Pass/non-Pass | Correct contractual maturity/payment/refund, no duplicate challenge or claim effects |
 
-Every case uses a separate job and evidence directory. Do not mutate authoritative
+Every independently funded case uses a separate job and evidence directory;
+a successive multi-cut recovery case explicitly records its shared job scope.
+Do not mutate authoritative
 SQL rows or bypass signing/verification to reach a desired state. For a chain-only
 dispute branch, obtain a normal independently verified receipt first, interrupt
 automatic reconciliation, then use the actual customer/arbitrator extrinsics.
@@ -42,7 +44,7 @@ rewrite deadlines after acceptance to make a timeout pass.
 
 `scripts/compute_fault_worker.py` operates an already configured, dedicated
 single-unit remote/gang job. It retains all actual port authorization gates.
-It supports `output`, `verified`, `signed`, `delivered`, `receipt_pending` and
+It supports `executed`, `output`, `verified`, `signed`, `delivered`, `receipt_pending` and
 `receipt_finalized` cuts. Phase cuts happen before the corresponding queue write;
 method cuts happen after the delegated method returns. A `delivered` marker
 does not assert finality: inspect the actual finalized chain independently.
@@ -63,6 +65,14 @@ coordinator lease before takeover. Never delete the journal or adjust leases to
 force progress. Confirm process/container absence separately, and check the chain
 ledger after recovery; the driver deliberately reports financial acceptance as
 `NOT_CHECKED` even when the workflow reaches `settled`.
+
+The default fresh owner exercises lease-expiry takeover. An explicit `--owner`
+can exercise restart of the same service identity only after independently
+confirming the previous process is dead. Record these as different recovery
+scopes. The `executed` cut is before output CAS, so a bounded retry may run again;
+the `output` cut is after CAS and must not repeat training. Fund enough original
+contract time for lease expiry, any necessary re-execution, both verifier passes,
+and finality; never lengthen accepted terms to repair an experiment.
 
 ## Evidence gate
 

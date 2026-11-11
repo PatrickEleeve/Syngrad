@@ -20,6 +20,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "fl"))
 
 CUTS = (
+    "executed",
     "output",
     "verified",
     "signed",
@@ -73,6 +74,7 @@ def arm_cut(loop, port, *, cut, marker, job, unit):
         loop._phase = phase
     else:
         method = {
+            "executed": "execute",
             "verified": "verify",
             "signed": "receipt_intent",
             "delivered": "deliver_receipt",

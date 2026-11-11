@@ -13,6 +13,47 @@ def plane(tmp_path):
     yield from fixtures.plane.__wrapped__(tmp_path)
 
 
+def test_death_after_execution_before_cas_waits_for_lease_then_retries(plane):
+    db, now, auth, path = plane
+    db.submit_job(spec(), "request")
+    port = Port(db)
+    execute = port.execute
+
+    def crash(*args):
+        execute(*args)
+        raise SystemExit("execution returned but output CAS has not committed")
+
+    port.execute = crash
+    with pytest.raises(SystemExit):
+        WorkerLoop(
+            db, port, owner="first", coordinator_ttl=10, attempt_ttl=3
+        ).run_once()
+    assert db.get_job("job")["units"][0]["output"] is None
+    port.execute = execute
+    reopened = SQLiteControlPlane(
+        path, clock=lambda: now[0], authorization_reader=lambda _: auth[0]
+    )
+    try:
+        port.control = reopened
+        takeover = WorkerLoop(
+            reopened, port, owner="second", coordinator_ttl=10, attempt_ttl=3
+        )
+        now[0] = 105
+        takeover.run_once()
+        assert port.executions == [1]
+        now[0] = 111
+        for _ in range(3):
+            takeover.run_once()
+        assert port.executions == [1, 2]
+        assert port.signatures == 1
+        assert (
+            reopened.db.execute("SELECT phase FROM workflow_queue").fetchone()[0]
+            == "settled"
+        )
+    finally:
+        reopened.close()
+
+
 @pytest.mark.parametrize(
     "boundary",
     ["output", "receipt_pending", "receipt_finalized", "settled"],

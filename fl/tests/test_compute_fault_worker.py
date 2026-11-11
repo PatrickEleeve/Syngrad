@@ -18,6 +18,7 @@ pytestmark = pytest.mark.skipif(
 @pytest.mark.parametrize(
     "cut",
     [
+        "executed",
         "output",
         "receipt_pending",
         "receipt_finalized",
@@ -39,12 +40,12 @@ def effect(*a, **kw):
     with open(effects, "a") as f: f.write("effect\\n")
     return True
 loop = SimpleNamespace(_phase=effect)
-port = SimpleNamespace(verify=effect, receipt_intent=effect, deliver_receipt=effect)
+port = SimpleNamespace(execute=effect, verify=effect, receipt_intent=effect, deliver_receipt=effect)
 m.arm_cut(loop, port, cut=cut, marker=marker, job="job", unit="unit")
 if cut in ("output", "receipt_pending", "receipt_finalized"):
     loop._phase(1, "job", "unit", cut)
 else:
-    method = {"verified":"verify", "signed":"receipt_intent", "delivered":"deliver_receipt"}[cut]
+    method = {"executed":"execute", "verified":"verify", "signed":"receipt_intent", "delivered":"deliver_receipt"}[cut]
     getattr(port, method)("job", "unit")
 """
     argv = [sys.executable, "-c", code, str(SCRIPT), cut, str(marker), str(effects)]
