@@ -1,0 +1,11 @@
+{
+  "utc": 1794394421.693229,
+  "error": "PermissionError: stale coordinator lease at evidence artifact tracking",
+  "cause": "Independent acceptance action constructed a fresh coordinator port without setting its owner/epoch context",
+  "correction": "Confirm original delivered-cut process is absent and systemd reports SIGKILL, read still-unexpired original coordinator owner/epoch, then call port.set_context before independent verification",
+  "lease_extended": false,
+  "sql_rows_rewritten": false,
+  "production_code_changed": false,
+  "same_funded_job": true,
+  "helper_sha256": "f7a7c8a10d4be8b0280697c1b59aace40f873f0305241364c2d0e70d918112c7"
+}

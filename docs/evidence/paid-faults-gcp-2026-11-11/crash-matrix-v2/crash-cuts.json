@@ -1,0 +1,110 @@
+[
+  {
+    "cut": "output",
+    "marker": {
+      "cut": "output",
+      "job": "0x4a222a73ae173012f6d98488aa53281f5fc4f3d4cec41687c004b95a731fa38c",
+      "unit": "unit",
+      "pid": 51990,
+      "utc": 1794389975.7446148
+    },
+    "process_absent": true,
+    "service": {
+      "MainPID": "0",
+      "Result": "signal",
+      "ExecMainCode": "2",
+      "ExecMainStatus": "9",
+      "ActiveState": "failed"
+    }
+  },
+  {
+    "cut": "verified",
+    "marker": {
+      "cut": "verified",
+      "job": "0x4a222a73ae173012f6d98488aa53281f5fc4f3d4cec41687c004b95a731fa38c",
+      "unit": "unit",
+      "pid": 52771,
+      "utc": 1794389996.2236035
+    },
+    "process_absent": true,
+    "service": {
+      "MainPID": "0",
+      "Result": "signal",
+      "ExecMainCode": "2",
+      "ExecMainStatus": "9",
+      "ActiveState": "failed"
+    }
+  },
+  {
+    "cut": "signed",
+    "marker": {
+      "cut": "signed",
+      "job": "0x4a222a73ae173012f6d98488aa53281f5fc4f3d4cec41687c004b95a731fa38c",
+      "unit": "unit",
+      "pid": 53092,
+      "utc": 1794390029.6274996
+    },
+    "process_absent": true,
+    "service": {
+      "MainPID": "0",
+      "Result": "signal",
+      "ExecMainCode": "2",
+      "ExecMainStatus": "9",
+      "ActiveState": "failed"
+    }
+  },
+  {
+    "cut": "receipt_pending",
+    "marker": {
+      "cut": "receipt_pending",
+      "job": "0x4a222a73ae173012f6d98488aa53281f5fc4f3d4cec41687c004b95a731fa38c",
+      "unit": "unit",
+      "pid": 53567,
+      "utc": 1794390053.247192
+    },
+    "process_absent": true,
+    "service": {
+      "MainPID": "0",
+      "Result": "signal",
+      "ExecMainCode": "2",
+      "ExecMainStatus": "9",
+      "ActiveState": "failed"
+    }
+  },
+  {
+    "cut": "delivered",
+    "marker": {
+      "cut": "delivered",
+      "job": "0x4a222a73ae173012f6d98488aa53281f5fc4f3d4cec41687c004b95a731fa38c",
+      "unit": "unit",
+      "pid": 53934,
+      "utc": 1794390086.0851612
+    },
+    "process_absent": true,
+    "service": {
+      "MainPID": "0",
+      "Result": "signal",
+      "ExecMainCode": "2",
+      "ExecMainStatus": "9",
+      "ActiveState": "failed"
+    }
+  },
+  {
+    "cut": "receipt_finalized",
+    "marker": {
+      "cut": "receipt_finalized",
+      "job": "0x4a222a73ae173012f6d98488aa53281f5fc4f3d4cec41687c004b95a731fa38c",
+      "unit": "unit",
+      "pid": 54342,
+      "utc": 1794390115.5966804
+    },
+    "process_absent": true,
+    "service": {
+      "MainPID": "0",
+      "Result": "signal",
+      "ExecMainCode": "2",
+      "ExecMainStatus": "9",
+      "ActiveState": "failed"
+    }
+  }
+]

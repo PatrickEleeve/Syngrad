@@ -1,0 +1,168 @@
+{
+  "status": "PASS_FINANCIAL_RECOVERY",
+  "cuts": [
+    {
+      "cut": "output",
+      "service": {
+        "scope": "prior direct SSH observation lost; marker and process absence checked, no systemd exit record"
+      },
+      "marker": {
+        "cut": "output",
+        "job": "0x2e86a7d66f69cb0493c6d7f2994bc6dfe719522981bea2d2931f306952f9c1f0",
+        "unit": "unit",
+        "pid": 6552,
+        "utc": 1794383503.1849732
+      },
+      "process_absent": true
+    },
+    {
+      "cut": "verified",
+      "service": {
+        "MainPID": "0",
+        "Result": "signal",
+        "ExecMainCode": "2",
+        "ExecMainStatus": "9",
+        "ActiveState": "failed"
+      },
+      "marker": {
+        "cut": "verified",
+        "job": "0x2e86a7d66f69cb0493c6d7f2994bc6dfe719522981bea2d2931f306952f9c1f0",
+        "unit": "unit",
+        "pid": 7319,
+        "utc": 1794383618.2787843
+      },
+      "process_absent": true
+    },
+    {
+      "cut": "signed",
+      "service": {
+        "MainPID": "0",
+        "Result": "signal",
+        "ExecMainCode": "2",
+        "ExecMainStatus": "9",
+        "ActiveState": "failed"
+      },
+      "marker": {
+        "cut": "signed",
+        "job": "0x2e86a7d66f69cb0493c6d7f2994bc6dfe719522981bea2d2931f306952f9c1f0",
+        "unit": "unit",
+        "pid": 7677,
+        "utc": 1794383653.5650547
+      },
+      "process_absent": true
+    },
+    {
+      "cut": "receipt_pending",
+      "service": {
+        "MainPID": "0",
+        "Result": "signal",
+        "ExecMainCode": "2",
+        "ExecMainStatus": "9",
+        "ActiveState": "failed"
+      },
+      "marker": {
+        "cut": "receipt_pending",
+        "job": "0x2e86a7d66f69cb0493c6d7f2994bc6dfe719522981bea2d2931f306952f9c1f0",
+        "unit": "unit",
+        "pid": 8305,
+        "utc": 1794383677.0358496
+      },
+      "process_absent": true
+    },
+    {
+      "cut": "delivered",
+      "service": {
+        "MainPID": "0",
+        "Result": "signal",
+        "ExecMainCode": "2",
+        "ExecMainStatus": "9",
+        "ActiveState": "failed"
+      },
+      "marker": {
+        "cut": "delivered",
+        "job": "0x2e86a7d66f69cb0493c6d7f2994bc6dfe719522981bea2d2931f306952f9c1f0",
+        "unit": "unit",
+        "pid": 8795,
+        "utc": 1794383704.1075528
+      },
+      "process_absent": true
+    },
+    {
+      "cut": "receipt_finalized",
+      "service": {
+        "MainPID": "0",
+        "Result": "signal",
+        "ExecMainCode": "2",
+        "ExecMainStatus": "9",
+        "ActiveState": "failed"
+      },
+      "marker": {
+        "cut": "receipt_finalized",
+        "job": "0x2e86a7d66f69cb0493c6d7f2994bc6dfe719522981bea2d2931f306952f9c1f0",
+        "unit": "unit",
+        "pid": 9348,
+        "utc": 1794383727.9783795
+      },
+      "process_absent": true
+    }
+  ],
+  "final": {
+    "finalized": true,
+    "block_hash": "0x7bcad99b7f31197e36f3a50f4889eb1a754fb2a103b2cf51c05d332945b38e07",
+    "ledger": {
+      "customer": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+      "spec_hash": "0xf4857a747a660c312e9d172c5ca9877193bc9a5d6f08d76001852f4ce8fd1389",
+      "cancelled": true,
+      "protocol_funded": false,
+      "test_job": true,
+      "deposited": 3000000000000,
+      "available": 0,
+      "locked": 0,
+      "pending": 0,
+      "claimable": 0,
+      "withdrawn": 1000000000000,
+      "refunded": 2000000000000
+    },
+    "units": {
+      "0xfb50f7c520b3b831b4c108aafbcd895a64f7ad5349ba74105755edc2f118c78c": {
+        "terms": {
+          "service": "Compute",
+          "maturity": "SuccessOnly",
+          "provider": "14E5nqKAp3oAJcmzgZhUD2RcptBeUBScxKHgJKU4HPNcKVf3",
+          "signing_key": "0xe80827f6ece52dd98aef5ce6d7c0b5a66021a15daaf061c437de9197e56cc153",
+          "beneficiary": "14E5nqKAp3oAJcmzgZhUD2RcptBeUBScxKHgJKU4HPNcKVf3",
+          "verifier": "126TwBzBM4jUEK2gTphmW4oLoBWWnYvPp8hygmduTr4uds57",
+          "arbitrator": "16D2eVuK5SWfwvtFD3gVdBC2nc2BafK31BY6PrbZHBAGew7L",
+          "quote_hash": "0x9445f0b9e1895142335f98cf430e2db8602e5f66b1efe9da0844cb2b9051e77b",
+          "image_digest": "0x97613ff6887c67fedc4873d7ef4001a6cb5d4c2bca0fb64f76ad94e09f85fea0",
+          "input_manifest_hash": "0x97f361b3c13eb6aa661d8198b24e8f7280dfb3b18b289c193e15ea6d9ce3e067",
+          "parent_unit": null,
+          "audit_scope": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "parent_receipt": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "required_audits": 0,
+          "generation": 1,
+          "price": 1000000000000,
+          "liability": 1000000000000,
+          "submit_by": 260,
+          "verify_by": 280,
+          "challenge_period": 2,
+          "arbitrate_by": 300,
+          "challenge_deposit": 1000
+        },
+        "state": "Paid",
+        "receipt_hash": "0x4548d645d2b2c49016dea9a1ec056b6f826b3b2e5992f5137596f72adbefc56e",
+        "outcome": "Pass",
+        "challenge_until": 155,
+        "challenger": null,
+        "verification_evidence": "0x1d379253401b87928bd8911bf539b5b6b235e16290053ad18443aee0641e3087",
+        "challenge_evidence": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "challenge_reason": 0,
+        "arbitration_evidence": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "verifier_liability": 1000000000000,
+        "arbitrator_liability": 1000000000000
+      }
+    }
+  },
+  "remaining_cleanup_audit": "REQUIRED",
+  "scope": "one real funded two-host job, six successive SIGKILL boundaries; same service owner reused only after confirmed process death"
+}

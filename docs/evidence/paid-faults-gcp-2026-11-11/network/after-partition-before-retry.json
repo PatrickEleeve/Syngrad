@@ -1,0 +1,45 @@
+{
+  "utc": 1794395713.244173,
+  "units": [
+    {
+      "unit_id": "unit",
+      "attempt": 1,
+      "epoch": 1,
+      "lease_until": 1794396194,
+      "execution": "running",
+      "artifact": "missing",
+      "verification": "pending",
+      "settlement": "authorized",
+      "output": null
+    }
+  ],
+  "coordinator": [
+    {
+      "id": 1,
+      "owner": "fault-network",
+      "epoch": 1,
+      "expires": 1794396313
+    }
+  ],
+  "leases": [
+    {
+      "reservation_id": "0x35e4e66569769f8a480e8ca1e484aa09caf75c6c7bc945bc3436deddb2fe9baa",
+      "job_id": "0xacdcfcb3fce9590ddf5aa11fcd5daf4cf2635d1499af0188194193025a4f2487",
+      "unit_id": "unit",
+      "request": "{\"architecture\": \"amd64\", \"cpus_per_replica\": 1, \"data_scope\": \"ddp-live\", \"deadline\": 1794397921, \"gpu_memory_mib\": 0, \"gpu_model\": \"\", \"gpus_per_replica\": 0, \"image_digest\": \"sha256:97613ff6887c67fedc4873d7ef4001a6cb5d4c2bca0fb64f76ad94e09f85fea0\", \"island_id\": \"gcp-a\", \"job_id\": \"0xacdcfcb3fce9590ddf5aa11fcd5daf4cf2635d1499af0188194193025a4f2487\", \"maximum_raw\": 1000000000000, \"minimum_trust\": 1, \"provider_id\": \"14E5nqKAp3oAJcmzgZhUD2RcptBeUBScxKHgJKU4HPNcKVf3\", \"ram_mib_per_replica\": 2048, \"region\": \"us-central1\", \"replicas\": 2, \"reservation_id\": \"0x35e4e66569769f8a480e8ca1e484aa09caf75c6c7bc945bc3436deddb2fe9baa\", \"tightly_coupled\": true, \"trust_policy\": \"identified\", \"unit_id\": \"unit\", \"verification_policy\": \"byte-lm-ddp-cpu-replay-v1\"}",
+      "admission": "{\"dispute_capacity_reserved\": true, \"expires_at\": 1794395624, \"funded\": true, \"job_id\": \"0xacdcfcb3fce9590ddf5aa11fcd5daf4cf2635d1499af0188194193025a4f2487\", \"liability_reserved\": true, \"observed_at\": 1794395586, \"provider_id\": \"14E5nqKAp3oAJcmzgZhUD2RcptBeUBScxKHgJKU4HPNcKVf3\", \"quote_accepted\": true, \"quote_hash\": \"0x873c29951c10a210ef9b405d52a61cad472c1d2c1b4d4a8d2b3a26f8e640340f\", \"quote_maximum_raw\": 1000000000000, \"reservation_id\": \"0x35e4e66569769f8a480e8ca1e484aa09caf75c6c7bc945bc3436deddb2fe9baa\", \"resource_until\": 1794397921, \"unit_id\": \"unit\", \"verifier_capacity_reserved\": true}",
+      "assignments": "{\"gcp-a\": 1, \"gcp-b\": 1}",
+      "expires": 1794396194,
+      "released": 0
+    }
+  ],
+  "workflow": [
+    {
+      "phase": "executing",
+      "receipt_id": null,
+      "errors": 1,
+      "last_error": "TimeoutError"
+    }
+  ],
+  "live_case_containers": []
+}

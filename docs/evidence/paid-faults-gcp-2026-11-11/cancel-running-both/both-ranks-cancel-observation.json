@@ -1,0 +1,33 @@
+{
+  "agents": {
+    "flchain-ddp-a": {
+      "utc": 1794391911.652635,
+      "pid": 70449,
+      "task": "sha256:ddb15bf4b37326d61ac4f6743cb1bbce216dd8ac116f79f97ac835e60f5a62c0",
+      "container": "flchain-4c81d29e5c86d5bf3478db8714edcf3a75f9ffa8",
+      "container_pid": 70886,
+      "case": "cancel-running-both",
+      "scope": "real OCI rank process observed before start response; coordinator cancels after both responses"
+    },
+    "flchain-ddp-b": {
+      "utc": 1794391912.7895591,
+      "pid": 19130,
+      "task": "sha256:ddda61dd660c9636d4e555f17544a3117cd5b6660540897a37b4d359c9d079ee",
+      "container": "flchain-ed75fa5b839732619057b08df93913b55b01b8d1",
+      "container_pid": 19294,
+      "case": "cancel-running-both",
+      "scope": "real OCI rank process observed before start response; coordinator cancels after both responses"
+    }
+  },
+  "cancellation": {
+    "node": "gcp-b",
+    "task_id": "sha256:ddda61dd660c9636d4e555f17544a3117cd5b6660540897a37b4d359c9d079ee",
+    "utc": 1794391912.7974281,
+    "both_rank_poll_before_cancel": {
+      "gcp-a": null,
+      "gcp-b": null
+    },
+    "job": "0x07d1f4fdfa1cd8fb73029771921449f4dd59cc8801b95051c327bf10d09996ba",
+    "scope": "actual customer cancellation after both rank start responses"
+  }
+}

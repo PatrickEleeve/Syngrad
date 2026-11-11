@@ -1,0 +1,129 @@
+{
+  "status": "PASS",
+  "utc": 1794396432.298322,
+  "cases": {
+    "crash-matrix-v2": {
+      "job_id": "0x4a222a73ae173012f6d98488aa53281f5fc4f3d4cec41687c004b95a731fa38c",
+      "genesis_hash": "0x13ef516639f60b8a6d546738ffcf918f7dc988fbdc37186fc9c8760070d24b20",
+      "summary_sha256": "727fe9bf412c3960d57bff8858b963308eec04a9d3401837b2366d2f6663fe9a",
+      "expected": "paid"
+    },
+    "negative49": {
+      "job_id": "0x4040bcc98e6597878d3c654c6a490a34facaf75a5d953b2e7db72698249bb5d4",
+      "genesis_hash": "0x13ef516639f60b8a6d546738ffcf918f7dc988fbdc37186fc9c8760070d24b20",
+      "summary_sha256": "aa9d76fb19f761480228029df3fe635e89a5dd79bf7c60ca4be9fa9a98b1dbbd",
+      "expected": "refunded-no-receipt"
+    },
+    "cancel-output": {
+      "job_id": "0xed01f99fb9d3acf4c98dd1bce00c66a36d2cba29c258dc71bbe8a269490f5c3a",
+      "genesis_hash": "0x13ef516639f60b8a6d546738ffcf918f7dc988fbdc37186fc9c8760070d24b20",
+      "summary_sha256": "d7df7afcab47b842f2b8715528e9e4c63aaaba6a53a215001e5492958acc7f9f",
+      "expected": "paid"
+    },
+    "postgres-partition": {
+      "job_id": "0xc0e76f56ffdc9871646793e24ecaa36ef56651f23d965df8dd8314a6a100411d",
+      "genesis_hash": "0x13ef516639f60b8a6d546738ffcf918f7dc988fbdc37186fc9c8760070d24b20",
+      "summary_sha256": "629902146fc1ddfa928ab8a689854cdf60baf8b80b3c6306720e3e0d18fdefb2",
+      "expected": "paid"
+    },
+    "rpc-partition": {
+      "job_id": "0xe992eb95f2d2c0652c238670513481c678b94f62b6e145b0854d648fafe5faa5",
+      "genesis_hash": "0x13ef516639f60b8a6d546738ffcf918f7dc988fbdc37186fc9c8760070d24b20",
+      "summary_sha256": "1833f9f61ec68388a2db5c0b243b88949f489810978c01710b5bdd91f609f930",
+      "expected": "paid"
+    },
+    "start-response": {
+      "job_id": "0x4626228128a41dbc60409f198e1bd393e5b13a901b34415195fd7abb4a31b453",
+      "genesis_hash": "0x13ef516639f60b8a6d546738ffcf918f7dc988fbdc37186fc9c8760070d24b20",
+      "summary_sha256": "1263a42aa08305cc30772905d8d19a937a8523d201a3f0f06dd582786bdd7980",
+      "expected": "paid"
+    },
+    "rank-network": {
+      "job_id": "0xd6ff565e58bc2741bd8f2c903ef5b50b30275074ecba1b0212d574f2d3141682",
+      "genesis_hash": "0x13ef516639f60b8a6d546738ffcf918f7dc988fbdc37186fc9c8760070d24b20",
+      "summary_sha256": "972bcd9c1e8db2f1799fadb032ac4df8d7de39f5dadb0335ffb4b5ad18856fe0",
+      "expected": "paid"
+    },
+    "crash-executed": {
+      "job_id": "0x0245f6d78f335ac520b2c067670b1aa00c27ce2fe145b6b666fe067a5e8b6800",
+      "genesis_hash": "0x13ef516639f60b8a6d546738ffcf918f7dc988fbdc37186fc9c8760070d24b20",
+      "summary_sha256": "f10c95f5d0fd0b69ba50e28c45a88b8ea2f1fbfc79e80383b6c8bd465ddbe718",
+      "expected": "paid"
+    },
+    "cancel-before": {
+      "job_id": "0xb3133cdc04abde22749e3e55083dc8601c66d5abc65a1f20d2260268d0f7a639",
+      "genesis_hash": "0x13ef516639f60b8a6d546738ffcf918f7dc988fbdc37186fc9c8760070d24b20",
+      "summary_sha256": "a10a9c6200ddbb976005f5ac8ab0ef22784fcf136719d0de1aa442c16b11fbdc",
+      "expected": "refunded-no-receipt"
+    },
+    "cancel-running": {
+      "job_id": "0x2934b41d9c2aed08c5ba01e1fc32d639347dd31c3dd414bc042da8931e7fd333",
+      "genesis_hash": "0x13ef516639f60b8a6d546738ffcf918f7dc988fbdc37186fc9c8760070d24b20",
+      "summary_sha256": "21d9650ab310b05843bfba128688f0064798c50cf10bdec2b1b970358186abf8",
+      "expected": "refunded-no-receipt"
+    },
+    "cancel-running-both": {
+      "job_id": "0x07d1f4fdfa1cd8fb73029771921449f4dd59cc8801b95051c327bf10d09996ba",
+      "genesis_hash": "0x13ef516639f60b8a6d546738ffcf918f7dc988fbdc37186fc9c8760070d24b20",
+      "summary_sha256": "60d03229635ea36063d7632674e7a7891d6152eb2034a55c39de0fc31f0833e8",
+      "expected": "refunded-no-receipt"
+    },
+    "invalid-binding": {
+      "job_id": "0x1f7a0b9ee0758e64a96e6268d985e694e9f1f0c8deeee52a42e4cd8ed314f642",
+      "genesis_hash": "0x13ef516639f60b8a6d546738ffcf918f7dc988fbdc37186fc9c8760070d24b20",
+      "summary_sha256": "e3c90c148865a43c615f8320d6f0ad1849a3b7dc59b5b53e8eb4f92d00f3dc7d",
+      "expected": "refunded-no-receipt"
+    },
+    "verify-timeout": {
+      "job_id": "0xd3df3f2e50583ca93263c11c572a7638164cda26e97b1b8cb1ef6012a6b971f1",
+      "genesis_hash": "0x13ef516639f60b8a6d546738ffcf918f7dc988fbdc37186fc9c8760070d24b20",
+      "summary_sha256": "a034d1198ea87f7ff6367c54237cbb0b46978034fb68ae01b40271cd2d7cc6cc",
+      "expected": "refunded-receipt"
+    },
+    "dispute-timeout": {
+      "job_id": "0x3b0248913deeb7f4f7ca1df8331f956ec991daf40f85cc97dd19f70d597ab521",
+      "genesis_hash": "0x13ef516639f60b8a6d546738ffcf918f7dc988fbdc37186fc9c8760070d24b20",
+      "summary_sha256": "0b93c0213d8666c65a953dcd8d9636e4f55b67640b44c0881dbafe1d0cad28cd",
+      "expected": "refunded-receipt"
+    },
+    "arbitrate-pass": {
+      "job_id": "0x745d488152b19305d721abd442bf7a6326e52c118f03187bcb1beb98abd89139",
+      "genesis_hash": "0x13ef516639f60b8a6d546738ffcf918f7dc988fbdc37186fc9c8760070d24b20",
+      "summary_sha256": "981b32caca6f3dd213a8ec5638cc25010a0158dc20f6aae7b6b0f4e2d9d110fe",
+      "expected": "paid"
+    },
+    "arbitrate-inconclusive": {
+      "job_id": "0x1d2724ffbe7d10ec42b5943d1446df9e0ee7ec0dd4c56e5bd864de5a2b271f0f",
+      "genesis_hash": "0x13ef516639f60b8a6d546738ffcf918f7dc988fbdc37186fc9c8760070d24b20",
+      "summary_sha256": "cee6f83ed681e72d208eaf77ab17376b7884a5f83c3f0cd73e7227d5178ce8c9",
+      "expected": "refunded-receipt"
+    },
+    "network": {
+      "job_id": "0xacdcfcb3fce9590ddf5aa11fcd5daf4cf2635d1499af0188194193025a4f2487",
+      "genesis_hash": "0x13ef516639f60b8a6d546738ffcf918f7dc988fbdc37186fc9c8760070d24b20",
+      "summary_sha256": "27deaae89790a313991a9d506dfff589c1dbc74054dec3a1018d72e1183a8003",
+      "expected": "paid"
+    }
+  },
+  "terminal_obligations_checked": true,
+  "all_chain_jobs_checked": 19,
+  "global_resource_checks": {
+    "flchain-ddp-a": {
+      "live_case_containers": [],
+      "only_expected_infrastructure_containers": [
+        "flchain-network-anchor",
+        "flchain-postgres",
+        "flchain-registry"
+      ],
+      "no_fault_iptables_rules": true
+    },
+    "flchain-ddp-b": {
+      "live_case_containers": [],
+      "only_expected_infrastructure_containers": [
+        "flchain-network-anchor"
+      ],
+      "no_fault_iptables_rules": true
+    }
+  },
+  "scope": "bounded CPU/Gloo development-chain fault acceptance; original CUDA baseline and tolerances unchanged"
+}

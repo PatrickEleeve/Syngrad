@@ -1,0 +1,112 @@
+{
+  "status": "PASS",
+  "expected": "refunded-receipt",
+  "final_snapshot": {
+    "finalized": true,
+    "block_hash": "0x095e6fb059a1ebbf932667dfcb16ee43b1d4cebe2bb40de6cb41607ab4f8c1c1",
+    "ledger": {
+      "customer": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+      "spec_hash": "0x4efdee0d1e2b825a503ffb1ef66391efef4b537ec88d4a7fb6c96249500ffed1",
+      "cancelled": true,
+      "protocol_funded": false,
+      "test_job": true,
+      "deposited": 3000000000000,
+      "available": 0,
+      "locked": 0,
+      "pending": 0,
+      "claimable": 0,
+      "withdrawn": 0,
+      "refunded": 3000000000000
+    },
+    "units": {
+      "0x0bb3c3b795f12dad57578df6e979f8f32072f1cf51029802f95c3c9eb1c38b06": {
+        "terms": {
+          "service": "Compute",
+          "maturity": "SuccessOnly",
+          "provider": "14E5nqKAp3oAJcmzgZhUD2RcptBeUBScxKHgJKU4HPNcKVf3",
+          "signing_key": "0xe80827f6ece52dd98aef5ce6d7c0b5a66021a15daaf061c437de9197e56cc153",
+          "beneficiary": "14E5nqKAp3oAJcmzgZhUD2RcptBeUBScxKHgJKU4HPNcKVf3",
+          "verifier": "126TwBzBM4jUEK2gTphmW4oLoBWWnYvPp8hygmduTr4uds57",
+          "arbitrator": "16D2eVuK5SWfwvtFD3gVdBC2nc2BafK31BY6PrbZHBAGew7L",
+          "quote_hash": "0xcb9c09fd45dacc2802e5e789360022457dc2a0ffe9331cc24561881536ac4fb1",
+          "image_digest": "0x97613ff6887c67fedc4873d7ef4001a6cb5d4c2bca0fb64f76ad94e09f85fea0",
+          "input_manifest_hash": "0xf7bbcbe131b4002d37f9e5261af81b1121c11e2b7cba79eacf42f348f71033b3",
+          "parent_unit": null,
+          "audit_scope": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "parent_receipt": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "required_audits": 0,
+          "generation": 1,
+          "price": 1000000000000,
+          "liability": 1000000000000,
+          "submit_by": 3833,
+          "verify_by": 3853,
+          "challenge_period": 20,
+          "arbitrate_by": 3893,
+          "challenge_deposit": 1000
+        },
+        "state": "Refunded",
+        "receipt_hash": "0x9f2f916dda29214d2ccfade567b451a2949231d7783d04ffdd596f00c11d383f",
+        "outcome": "Pass",
+        "challenge_until": 3725,
+        "challenger": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+        "verification_evidence": "0x946b5927588879ae9e6f64c4bd7e88ed463ee08348b9689fa7ef6e183cfd47a6",
+        "challenge_evidence": "0x67e6253bcc8a13b6b07f8276cd25262f1a5990f38be998c065738a77e5fd4e39",
+        "challenge_reason": 0,
+        "arbitration_evidence": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "verifier_liability": 1000000000000,
+        "arbitrator_liability": 1000000000000
+      }
+    }
+  },
+  "liabilities": {
+    "Bob": 0,
+    "Dave": 0,
+    "Eve": 0
+  },
+  "audit": {
+    "receipt_id": "0x9f2f916dda29214d2ccfade567b451a2949231d7783d04ffdd596f00c11d383f",
+    "coordinator": {
+      "owner": "fault-dispute-timeout",
+      "epoch": 1,
+      "expires": 1794395560
+    },
+    "database_cleanup_pass": true,
+    "units": [
+      {
+        "unit_id": "unit",
+        "attempt": 1,
+        "epoch": 1,
+        "output": "sha256:617f777908d25cb4468a88557e12a65d5ee168ca73f509d82024cd9d380ffa0b",
+        "execution": "completed",
+        "artifact": "published",
+        "verification": "accepted",
+        "settlement": "closed"
+      }
+    ],
+    "queue": {
+      "phase": "settled",
+      "receipt_id": "71c349dba2ea540ca9e65713bae10584d1deb48a00b98c18e75f3dd2f7c980ba",
+      "errors": 0,
+      "last_error": null
+    },
+    "unreleased_resource_leases": 0,
+    "service_slots": 0,
+    "cleanup": [
+      {
+        "state": "done"
+      }
+    ],
+    "intents": [
+      {
+        "payload_sha256": "0225e88066d1d545ae79d17db9b4b0854e2eddd8da1fed277dcb00787dcd1b54",
+        "signature": "0c3720f0fd6c4366a9ab30bad6b7ac777f09f204835fc905e22394ce15857f6319af765893b7d70028fa7b0d35a58223c05653807dd1aced383bef4742deea8e"
+      }
+    ],
+    "expected": "refunded-receipt",
+    "container_cleanup": "CHECK_ON_BOTH_HOSTS_SEPARATELY"
+  },
+  "container_cleanup": {
+    "flchain-ddp-a": [],
+    "flchain-ddp-b": []
+  }
+}

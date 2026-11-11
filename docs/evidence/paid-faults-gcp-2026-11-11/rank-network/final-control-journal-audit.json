@@ -1,0 +1,42 @@
+{
+  "receipt_id": "0x25d503377f4816a46bb65738f4179e3fb11927db4824b0304777e66148b4586e",
+  "coordinator": {
+    "owner": "fault-rank-network",
+    "epoch": 1,
+    "expires": 1794390392
+  },
+  "database_cleanup_pass": true,
+  "units": [
+    {
+      "unit_id": "unit",
+      "attempt": 2,
+      "epoch": 1,
+      "output": "sha256:14724cab0a18c466bd894add7e1fd4b7b3d6ca3f4b81dfa4742299a78f1d4aca",
+      "execution": "completed",
+      "artifact": "published",
+      "verification": "accepted",
+      "settlement": "closed"
+    }
+  ],
+  "queue": {
+    "phase": "settled",
+    "receipt_id": "a7dfe23dc178899e3de7c58031ff9fea9b555169eda2ef37370d96659c4780c6",
+    "errors": 1,
+    "last_error": "GangFailure"
+  },
+  "unreleased_resource_leases": 0,
+  "service_slots": 0,
+  "cleanup": [
+    {
+      "state": "done"
+    }
+  ],
+  "intents": [
+    {
+      "payload_sha256": "d5cca863be3d3252e03cf4e764f54dd64ce172c8b27c8617428473268e1a3f9b",
+      "signature": "02898b9418d369c6454008dcf8fcaec862524c546a1dc8a034db7782407085001115b0b45c37d27ca4cadc3a06bdf4975429edcbf28a96627babc37da951e686"
+    }
+  ],
+  "expected": "paid",
+  "container_cleanup": "CHECK_ON_BOTH_HOSTS_SEPARATELY"
+}

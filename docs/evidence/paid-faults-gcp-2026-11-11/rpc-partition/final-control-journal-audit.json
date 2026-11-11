@@ -1,0 +1,42 @@
+{
+  "receipt_id": "0x6371fb0e92eb3229c257e54fefe3c0a18117fdc33e1dee179745332cfdd236fd",
+  "coordinator": {
+    "owner": "fault-rpc-partition",
+    "epoch": 1,
+    "expires": 1794387844
+  },
+  "database_cleanup_pass": true,
+  "units": [
+    {
+      "unit_id": "unit",
+      "attempt": 1,
+      "epoch": 1,
+      "output": "sha256:3a9773f9bc91863e6fba1eed8f6dd2dea8b22f78bfe15973d64eb20d3f198c17",
+      "execution": "completed",
+      "artifact": "published",
+      "verification": "accepted",
+      "settlement": "closed"
+    }
+  ],
+  "queue": {
+    "phase": "settled",
+    "receipt_id": "3b6bb29063cb5d2c11e4cf97d5e8df996f5bc56fea0371b145e404600064a63a",
+    "errors": 0,
+    "last_error": null
+  },
+  "unreleased_resource_leases": 0,
+  "service_slots": 0,
+  "cleanup": [
+    {
+      "state": "done"
+    }
+  ],
+  "intents": [
+    {
+      "payload_sha256": "7b280b47c9efdd6e55eabc8e2f371b1571f09bc1c39f2990509a561858d3536e",
+      "signature": "9c37bfb1e4c739ddf9d28c68df0c9bd61b6d4559229e2cfd07e82c2fd940fb2fb395ed54382a03cf0be8abf69084d1515218ae504becbac54032781900ae1984"
+    }
+  ],
+  "expected": "paid",
+  "container_cleanup": "CHECK_ON_BOTH_HOSTS_SEPARATELY"
+}
