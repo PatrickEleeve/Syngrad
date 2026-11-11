@@ -39,6 +39,14 @@ verification, and the existing signer journal re-verifies before signing. Existi
 receipt domains, quote/input/output/evidence bindings, chain calls and payout
 reconciliation are unchanged. Leases include training plus two replay passes.
 
+Finalized admission freshness and capacity reservation lifetime are distinct.
+`AdmissionObservation.resource_until` is bounded by the contract and both audited
+service-capacity cutoffs. Inventory additionally caps it by the requested lease.
+The cache still expires after 30 seconds, and current authorization/fence checks
+remain required. Older observations without this field retain their shorter
+`expires_at` limit. This prevents a fresh snapshot's cache TTL from silently
+reducing a 1200-second reservation to 30 seconds.
+
 ## Rejected alternatives
 
 - Accepting only loss or completed steps misses forged near-complete execution.
@@ -53,11 +61,17 @@ Tests include actual Linux localhost torchrun followed by independent replay,
 actual 49-step execution forged as 50, tensor/optimizer/scheduler/RNG/rank tampering,
 missing completion/rank files, exact policy dispatch and funded checkpoint-v2
 materialization. Localhost tests are not physical two-machine acceptance.
-The GCP funded two-host run and exact-commit CI are tracked separately in the
-acceptance report; until their evidence exists they remain NOT_RUN.
+The [2026-11-11 GCP report](../evidence/funded-ddp-gcp-2026-11-11/README.md)
+records actual two-host funded CPU DDP, independent verification, signed receipt,
+development-chain settlement, duplicate protection and refund. Startup/failure
+calibrations and offline adversarial replay have separate scopes. Exact-commit CI
+is recorded on PR #134; it is not a physical acceptance result.
 
 ## Compatibility
 
 New policy identifier and optional operator composition only. Existing policies,
 checkpoint-v2 wire format, receipt bytes/domains, spec51/FL12 and chain storage are
-unchanged; no migration. Install the same source on coordinator and both workers.
+unchanged; no chain migration. Use the same reviewed training/identity source and
+matching Torch builds for workers and replay. Record the control-service source
+revision separately from the immutable worker image digest, including any control
+fixes deployed during acceptance. The local admission JSON field is additive.

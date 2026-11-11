@@ -13,6 +13,10 @@ Version tags use the `vX.Y.Z` format.
 - Add configured gang orchestration with actual two-node resource admission,
   existing mTLS/chain/PG fences, v2 output and ordinary signer/settlement gates.
   Existing 13M CUDA baseline and tolerances are unchanged. See ADR0074.
+- Separate capacity reservation horizons from the unchanged 30-second finalized
+  admission cache; fix the gang Substrate RPC constructor keyword. Real GCP
+  two-host 50-step CPU DDP, independent replay, mTLS, signed receipt, development-
+  chain payment, replay protection and refund passed on 2026-11-11.
 
 ### CPU/Gloo deployment
 

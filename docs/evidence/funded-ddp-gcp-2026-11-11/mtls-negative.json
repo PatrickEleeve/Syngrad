@@ -1,0 +1,10 @@
+{
+  "no_client_certificate": {
+    "rejected": true,
+    "exception": "SSLError"
+  },
+  "trusted_CA_but_unregistered_certificate": {
+    "rejected": true,
+    "http_status": 401
+  }
+}

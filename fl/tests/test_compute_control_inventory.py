@@ -160,3 +160,24 @@ def test_finality_rechecks_admission_and_measurements(plane):
     with pytest.raises(Conflict, match="measurements"):
         db.authorize_unit("a", e, "job", "unit", "r")
     assert db.get_job("job")["units"][0]["auth"] is None
+
+
+def test_resource_horizon_does_not_extend_admission_freshness(plane):
+    db, e, inventory, admission = setup(plane)
+    admission[0] = replace(admission[0], expires_at=130, resource_until=180)
+    inventory.reserve_gang("a", e, request(), 90)
+    row = db.db.execute(
+        "SELECT expires FROM resource_leases WHERE reservation_id='r'"
+    ).fetchone()
+    assert row[0] == 180  # Service cutoff, not the 30-second snapshot cache.
+    plane[1][0] = 131
+    with pytest.raises(PermissionError, match="admission required"):
+        inventory.reserve_gang("a", e, request(), 90)
+    admission[0] = replace(admission[0], observed_at=131, expires_at=161)
+    assert inventory.reserve_gang("a", e, request(), 90) == {"node": 2}
+    assert (
+        db.db.execute(
+            "SELECT expires FROM resource_leases WHERE reservation_id='r'"
+        ).fetchone()[0]
+        == 180
+    )

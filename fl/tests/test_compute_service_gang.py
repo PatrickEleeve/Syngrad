@@ -71,3 +71,27 @@ def test_wrong_node_placement_is_released_before_authorization():
     with pytest.raises(PermissionError, match="each approved node once"):
         p.prepare("owner", 1, "job", "unit")
     assert events == ["released"]
+
+
+def test_gang_rpc_constructor_matches_installed_substrate_api(monkeypatch):
+    import inspect
+
+    substrate = pytest.importorskip("substrateinterface")
+    from flchain_fl.compute_gang_transport import _configured_common
+
+    signature = inspect.signature(substrate.SubstrateInterface)
+    observed = []
+
+    class ConstructorReached(Exception):
+        pass
+
+    def checked_constructor(*args, **kwargs):
+        # Bind against the real dependency API without opening a connection.
+        signature.bind(*args, **kwargs)
+        observed.append(kwargs)
+        raise ConstructorReached
+
+    monkeypatch.setattr(substrate, "SubstrateInterface", checked_constructor)
+    with pytest.raises(ConstructorReached):
+        _configured_common({"version": 2, "rpc_url": "ws://127.0.0.1:29945"})
+    assert observed == [{"url": "ws://127.0.0.1:29945", "ws_options": {"timeout": 10}}]

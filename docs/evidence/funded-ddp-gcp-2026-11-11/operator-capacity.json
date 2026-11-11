@@ -1,0 +1,7 @@
+{
+  "per_node_training_share": {
+    "cpus": 1,
+    "ram_mib": 2048
+  },
+  "reason": "reserve remaining measured capacity for independent verifier, chain, PostgreSQL and agents; hardware measurements preserved separately"
+}

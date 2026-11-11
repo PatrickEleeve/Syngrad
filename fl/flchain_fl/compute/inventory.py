@@ -140,6 +140,9 @@ class AdmissionObservation:
     verifier_capacity_reserved: bool
     dispute_capacity_reserved: bool
     quote_accepted: bool
+    # Capacity reservation cutoff, independent of snapshot freshness. Zero
+    # preserves the older observation's conservative expires_at behavior.
+    resource_until: int = 0
 
     def __post_init__(self):
         for name in (
@@ -152,6 +155,9 @@ class AdmissionObservation:
             identifier(getattr(self, name), name)
         for name in ("quote_maximum_raw", "observed_at", "expires_at"):
             integer(getattr(self, name), name)
+        integer(self.resource_until, "resource_until")
+        if self.resource_until and self.resource_until < self.expires_at:
+            raise ValueError("resource cutoff precedes admission expiry")
         for name in (
             "funded",
             "liability_reserved",
@@ -345,7 +351,11 @@ class DurableInventory:
                 )
             placements = plan_placement(request.compute_request(), nodes)
             assignments = {p.node_id: p.replicas for p in placements}
-            expires = min(now + ttl, request.deadline, admission.expires_at)
+            expires = min(
+                now + ttl,
+                request.deadline,
+                admission.resource_until or admission.expires_at,
+            )
             self.control.db.execute(
                 "INSERT INTO resource_leases VALUES(?,?,?,?,?,?,?,0) ON CONFLICT(reservation_id) DO UPDATE SET admission=excluded.admission,assignments=excluded.assignments,expires=excluded.expires,released=0",
                 (

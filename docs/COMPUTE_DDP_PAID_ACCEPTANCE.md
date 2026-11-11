@@ -5,6 +5,11 @@ runbook, not a PASS report. A fresh GCP allocation requires the user's budget
 approval. Preserve original 13M CUDA configuration/checkpoint and tolerances.
 Never build Rust on the user's Mac.
 
+The [2026-11-11 GCP evidence](evidence/funded-ddp-gcp-2026-11-11/README.md)
+records a completed bounded 50-step paid CPU DDP development-chain run. It also
+distinguishes unfunded startup/failure calibration and offline adversarial replay
+from actual on-chain negative-job acceptance.
+
 ## Required composition
 
 Use two actual Linux x86-64 hosts and one identical digest-pinned CPU image.
@@ -31,6 +36,14 @@ not accepted from workers. `native_development` must be absent/false for physica
 acceptance. Keep `coordinator_ttl`, `attempt_ttl` and `resource_lease_seconds` at
 least 600 seconds; 1200 is recommended for the 180-second training limit plus two
 120-second verifier limits and chain finality.
+
+Resource reservations use the minimum of the requested TTL, contract cutoff and
+both audited service-capacity cutoffs. The finalized admission cache still expires
+after 30 seconds; reserving capacity does not extend that cache or authorize new
+work from a stale chain snapshot. Agents independently check current finalized
+authorization and the PostgreSQL attempt fence. Set communication volume and
+exchange estimates for the actual funded step count, and use the scheduler's
+island label consistently in allowed_islands, bindings, profiles and policy.
 
 Start each node with `configured_gang_agent` / `compute_gang_transport serve`, its
 own node identity and TLS server certificate, a pinned coordinator client
