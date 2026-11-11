@@ -104,7 +104,8 @@ never makes an in-memory queue authoritative.
 | `receipt_pending` | Exact canonical receipt and signature are persisted before delivery. Query finalized storage for that exact receipt hash before retrying submission. |
 | `receipt_finalized` | The receipt exists on chain; verification, challenge, maturity and claim obligations may remain. |
 | `settled` | The port confirmed terminal financial rights and drained local/service reservations. |
-| `cancelled` | No authorized execution remained when cancellation closed the local unit. |
+| `draining` | Cancellation stopped new local execution, but the financial port has not confirmed closure. Continue finalized reconciliation across restart. |
+| `cancelled` | An unfunded local unit with no settlement port closed without authorized execution. |
 
 Each pass reads a SQL-bounded work batch (32 units by default), ordered by
 persistent visit count and then job/unit ID. Visit increments commit under the

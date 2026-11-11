@@ -2,6 +2,13 @@
 
 ## Compute transport recovery (ADR0075)
 
+The workflow queue adds nonterminal `draining` for cancelled units awaiting
+financial closure before local execution authorization. Existing text storage
+needs no migration. Update controllers together; old controllers would mark this
+scope terminal too early. The new loop rechecks legacy cancelled cursors with
+a financial port, without manual row edits. The chain contract and payment
+rights are unchanged.
+
 Configured WebSocket compute clients retry only explicitly read-only RPCs, once
 following reconnect. Ambiguous submissions remain journal-reconciled and are not
 automatically replayed. Generated development PKI now includes SKI/AKI; existing

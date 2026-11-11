@@ -8,6 +8,9 @@ Version tags use the `vX.Y.Z` format.
 
 ### Compute fault recovery
 
+- Keep cancelled, not-yet-authorized local units in financial reconciliation
+  until the settlement port confirms closure; do not abandon funded reservations.
+
 - Recover stale compute WebSocket reads once without replaying ambiguous
   submissions; preserve durable journal reconciliation after lease takeover.
 - Generate strict-validation-compatible development certificate chains without

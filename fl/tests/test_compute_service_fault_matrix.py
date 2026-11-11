@@ -135,3 +135,59 @@ def test_nonpass_output_survives_restart_without_signing_or_reexecution(plane, o
         assert row["receipt"] is None
     finally:
         reopened.close()
+
+
+@pytest.mark.parametrize("legacy_cancelled", [False, True])
+@pytest.mark.parametrize("initially_unavailable", [False, True])
+def test_cancel_before_local_authorization_retains_financial_reconciliation(
+    plane, initially_unavailable, legacy_cancelled
+):
+    db, now, auth, path = plane
+    db.submit_job(spec(), "request")
+    db.cancel_job("job")
+    port = Port(db)
+    finalized = [False]
+    reconciliations = []
+
+    def reconcile(job, unit):
+        reconciliations.append((job, unit))
+        if initially_unavailable and not finalized[0]:
+            raise ConnectionError("finalized chain temporarily unavailable")
+        return finalized[0]
+
+    if legacy_cancelled:
+        # Reproduce the old terminal cursor through the existing local-only path.
+        port.reconcile_settlement = None
+        WorkerLoop(
+            db, port, owner="first", coordinator_ttl=10, attempt_ttl=3
+        ).run_once()
+        assert (
+            db.db.execute("SELECT phase FROM workflow_queue").fetchone()[0]
+            == "cancelled"
+        )
+    port.reconcile_settlement = reconcile
+    loop = WorkerLoop(db, port, owner="first", coordinator_ttl=10, attempt_ttl=3)
+    loop.run_once()
+    assert db.db.execute("SELECT phase FROM workflow_queue").fetchone()[0] not in (
+        "settled",
+        "cancelled",
+    )
+    assert port.executions == [] and port.prepare_calls == 0
+    now[0] += 11
+    reopened = SQLiteControlPlane(
+        path, clock=lambda: now[0], authorization_reader=lambda _: auth[0]
+    )
+    try:
+        port.control = reopened
+        finalized[0] = (
+            True  # Explicit fake chain timeout/finalization, not a live proof.
+        )
+        WorkerLoop(reopened, port, owner="takeover").run_once()
+        assert len(reconciliations) == 2
+        assert (
+            reopened.db.execute("SELECT phase FROM workflow_queue").fetchone()[0]
+            == "settled"
+        )
+        assert port.executions == [] and port.signatures == 0
+    finally:
+        reopened.close()

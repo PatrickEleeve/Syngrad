@@ -28,6 +28,15 @@ implicitly. Acceptance drivers persist finalized headers and events immediately,
 before a development node prunes historical state; an archival failure preserves
 the known transaction outcome and fails evidence collection.
 
+Cancellation before local authorization must retain financial reconciliation
+when a settlement port exists. The queue uses nonterminal `draining` until that
+port confirms closure. A missing local authorization is not evidence that a
+chain reservation has no outstanding rights. Purely local unfunded units without
+a settlement port can still become `cancelled`. No new execution is dispatched
+while waiting for financial drain, including after coordinator restart. The
+bounded fair queue scan also rechecks legacy `cancelled` cursors when a financial
+port is installed, so upgrades can recover stranded obligations without SQL edits.
+
 ## Rejected alternatives
 
 Unbounded retries can hide persistent failures. Retrying every RPC may duplicate
