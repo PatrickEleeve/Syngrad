@@ -1,0 +1,28 @@
+[
+  {
+    "host": "flchain-accept-a",
+    "running_containers": [
+      "flchain-network-anchor",
+      "flchain-registry",
+      "flchain-postgres"
+    ],
+    "network_id": "4mx2rcimqv3kxow4o7qpgfysk",
+    "addresses": [
+      "10.254.247.10",
+      "10.254.247.4"
+    ],
+    "workload_addresses_released": true
+  },
+  {
+    "host": "flchain-accept-b",
+    "running_containers": [
+      "flchain-network-anchor"
+    ],
+    "network_id": "4mx2rcimqv3kxow4o7qpgfysk",
+    "addresses": [
+      "10.254.247.11",
+      "10.254.247.5"
+    ],
+    "workload_addresses_released": true
+  }
+]

@@ -1,0 +1,4 @@
+{
+  "client_certificate_required": true,
+  "exception": "SSLError"
+}

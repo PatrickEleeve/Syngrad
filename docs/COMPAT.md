@@ -1,5 +1,15 @@
 # FLChain Interface & Compatibility Inventory
 
+## Bounded CPU DDP replay (ADR0074)
+
+Opt-in `byte-lm-ddp-cpu-replay-v1` covers the fixed two-rank CPU profile,
+1–50 steps, through independent full replay. Optional operator `gang` configuration
+uses existing mTLS agents and checkpoint-v2 delivery. All endpoints need the same
+installed descriptor/source. Existing receipt/chain/wire interfaces remain
+spec51/FL12; no storage migration or CUDA policy/tolerance change. See
+[ADR0074](adr/0074-funded-cpu-ddp-replay.md). Hardware and funded acceptance require
+separately recorded actual runs; unit tests are not that evidence.
+
 ## CPU/Gloo job timing (ADR 0073)
 
 `byte-lm-ddp-train-v1` accepts the optional `distributed.collective_timeout_seconds`

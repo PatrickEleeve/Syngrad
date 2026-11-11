@@ -779,7 +779,11 @@ def delivery_members(workload_id: str, output_dir: Path) -> dict[str, Path]:
     ):
         raise ValueError("globally complete distributed checkpoint required")
     for path in checkpoint.iterdir():
-        if path.name in {"config.json"} or path.suffix == ".log":
+        if (
+            path.name in {"config.json"}
+            or path.suffix == ".log"
+            or re.fullmatch(r"node-[0-9]+-python\.json", path.name)
+        ):
             continue
         if path.is_symlink() or not path.is_file():
             raise ValueError("ordinary committed checkpoint files required")

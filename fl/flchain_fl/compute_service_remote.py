@@ -1402,7 +1402,7 @@ class ConfiguredRemoteBase(ConfiguredOCIPort):
         primary = self.artifacts.read(
             _bare(b.input_manifest_hash), tenant=b.spec.tenant_id, principal="verifier"
         )
-        _, params, files = self.registry.resolve_manifest(primary)
+        descriptor, params, files = self.registry.resolve_manifest(primary)
         result = {
             "status": "INCONCLUSIVE",
             "reason": "required independent workload evidence unavailable",
@@ -1461,7 +1461,23 @@ class ConfiguredRemoteBase(ConfiguredOCIPort):
 
                 # Exact funded workload/policy pairs only. A readable checkpoint
                 # or a worker's self-reported loss is never acceptance evidence.
+                from .compute_ddp_verifier import (
+                    POLICY_ID as DDP_POLICY_ID,
+                    verify_ddp_output,
+                )
+
                 if (
+                    params["workload"] == "byte-lm-ddp-train-v1"
+                    and b.spec.verification_policy_id == DDP_POLICY_ID
+                ):
+                    result = verify_ddp_output(
+                        params,
+                        inputs,
+                        outputs,
+                        descriptor=descriptor,
+                        policy_id=b.spec.verification_policy_id,
+                    )
+                elif (
                     params["workload"] == "cpu-batch-v1"
                     and b.spec.verification_policy_id == "cpu-batch-full-v1"
                 ) or (
@@ -1548,6 +1564,11 @@ def configured_remote_port(config):
         raise ValueError(
             "CUDA replay requires coordinator and resource leases of at least 600 seconds"
         )
+    gang = config.get("gang")
+    if gang is not None and min(coordinator_ttl, attempt_ttl, resource_ttl) < 600:
+        raise ValueError(
+            "DDP execution and replay require leases of at least 600 seconds"
+        )
     from substrateinterface import SubstrateInterface, Keypair
     from .chain_client import SubstrateRPCClient
 
@@ -1604,10 +1625,15 @@ def configured_remote_port(config):
         control, rpc, binding_reader=lambda r: bindings[r], clock=clock, max_age=30
     )
     inventory = DurableInventory(control, admission_reader=admission)
+    from .compute_distributed import IslandTrainingPolicy
+
     registry = builtin_registry(
         config["registry_image"],
         device=config.get("device", "cpu"),
         architecture=job.resource_profile.architecture,
+        distributed_policy=IslandTrainingPolicy.parse(gang["policy"])
+        if gang is not None
+        else None,
     )
     workers = {}
     for name, value in config["workers"].items():
@@ -1663,7 +1689,12 @@ def configured_remote_port(config):
     base.resource_lease_seconds = resource_ttl
     fence = PostgreSQLFenceReader(dsn, clock=clock)
     queue = RemoteTaskQueue(config["queue_db"], clock=clock, fence_check=fence)
-    port = RemoteCoordinatorPort(
+    port_class = RemoteCoordinatorPort
+    if gang is not None:
+        from .compute_service_gang import GangCoordinatorPort
+
+        port_class = GangCoordinatorPort
+    port = port_class(
         control,
         base,
         queue,
@@ -1673,6 +1704,8 @@ def configured_remote_port(config):
         fence_reader=fence,
         coordinator_ttl=coordinator_ttl,
     )
+    if gang is not None:
+        port.configure_gang(gang)
     dispatcher = FundedManifestDispatcher(
         port,
         registry,
