@@ -141,11 +141,12 @@ def run(
     resume=None,
     checkpoint_every=10,
     stop_after=None,
+    checkpoint_version=1,
 ):
     """Produce diagnostic artifacts, not PASS, receipts, or settlement rights.
 
-    Full snapshots include optimizer, cursor and per-rank RNG. Host memory
-    must fit the full state; sharded storage and mixed precision are not claimed.
+    Version 1 gathers full state. Opt-in version 2 saves rank-local parameters,
+    buffers, optimizer and RNG without a full-state gather; topology is fixed.
     """
     spec = validate_spec(spec)
     from .general_lm_checkpoint import (
@@ -155,6 +156,8 @@ def run(
         sync_directory,
     )
 
+    if type(checkpoint_version) is not int or checkpoint_version not in (1, 2):
+        raise ValueError("unsupported checkpoint version")
     if type(checkpoint_every) is not int or checkpoint_every < 1:
         raise ValueError("positive checkpoint interval required")
     if stop_after is not None and (
@@ -291,10 +294,26 @@ def run(
             completed = step + 1
             if completed % checkpoint_every == 0 and completed != end_step:
                 save_snapshot(
-                    output, spec, model, optimizer, completed, loss, device, rank
+                    output,
+                    spec,
+                    model,
+                    optimizer,
+                    completed,
+                    loss,
+                    device,
+                    rank,
+                    version=checkpoint_version,
                 )
         final_snapshot = save_snapshot(
-            output, spec, model, optimizer, completed, loss, device, rank
+            output,
+            spec,
+            model,
+            optimizer,
+            completed,
+            loss,
+            device,
+            rank,
+            version=checkpoint_version,
         )
         rank_info = {
             "rank": rank,
@@ -312,7 +331,13 @@ def run(
         }
         atomic_json(output / f"rank-{rank}.json", rank_info)
         if rank == 0:
-            os.link(final_snapshot / "checkpoint.pt", output / "checkpoint.pt")
+            checkpoint_name = (
+                "checkpoint.pt" if checkpoint_version == 1 else "checkpoint.json"
+            )
+            source_name = (
+                "checkpoint.pt" if checkpoint_version == 1 else "manifest.json"
+            )
+            os.link(final_snapshot / source_name, output / checkpoint_name)
         if distributed:
             dist.barrier()
         if rank == 0:
@@ -362,6 +387,7 @@ def main():
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--checkpoint-every", type=int, default=10)
     parser.add_argument("--stop-after", type=int)
+    parser.add_argument("--checkpoint-version", type=int, choices=(1, 2), default=1)
     args = parser.parse_args()
     run(
         json.loads(args.spec.read_text()),
@@ -371,6 +397,7 @@ def main():
         resume=args.resume,
         checkpoint_every=args.checkpoint_every,
         stop_after=args.stop_after,
+        checkpoint_version=args.checkpoint_version,
     )
 
 

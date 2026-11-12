@@ -23,7 +23,10 @@ def launch(
     resume=None,
     checkpoint_every=10,
     stop_after=None,
+    checkpoint_version=1,
 ):
+    if type(checkpoint_version) is not int or checkpoint_version not in (1, 2):
+        raise ValueError("unsupported checkpoint version")
     spec_path, output = Path(spec_path).resolve(), Path(output).absolute()
     spec = validate_spec(json.loads(spec_path.read_text()))
     if output.exists() or output.is_symlink():
@@ -56,6 +59,8 @@ def launch(
         str(output),
         "--checkpoint-every",
         str(checkpoint_every),
+        "--checkpoint-version",
+        str(checkpoint_version),
     ]
     if resume is not None:
         command += ["--resume", str(Path(resume).absolute())]
@@ -103,6 +108,7 @@ def main():
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--checkpoint-every", type=int, default=10)
     parser.add_argument("--stop-after", type=int)
+    parser.add_argument("--checkpoint-version", type=int, choices=(1, 2), default=1)
     args = parser.parse_args()
     result = launch(
         args.spec,
@@ -113,6 +119,7 @@ def main():
         resume=args.resume,
         checkpoint_every=args.checkpoint_every,
         stop_after=args.stop_after,
+        checkpoint_version=args.checkpoint_version,
     )
     print(json.dumps(result))
     raise SystemExit(0 if result["execution"] in ("COMPLETED", "CHECKPOINTED") else 1)

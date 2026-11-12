@@ -57,8 +57,14 @@ a controlled pause with execution=CHECKPOINTED. A hard-killed run may lack a fin
 result but earlier committed step directories remain resumable. Never select a
 `.partial` directory. No automatic rollback to a corrupted checkpoint occurs.
 Model, optimizer, RNG and deterministic batch position are restored together.
-For multi-host use, shared storage is still required; checkpoint-v2 integration
-and sharded storage are separate pending work.
+Use `--checkpoint-version 2` on both initial and resumed launches for rank-local
+snapshots. FSDP saves local parameter/Adam shards without a full-state gather;
+DDP saves per-rank replicas. The exact topology/wrapping/source must match.
+A snapshot has `state-N.pt`, `rank-N.pt`, manifest.json; the output root has
+checkpoint.json. Shared storage remains required during multi-host collective
+save. After publication, `general_lm_settlement.publish_output` can transfer the
+complete snapshot using existing checkpoint-v2 CAS. FSDP v2 hardware validation
+is NOT_RUN; the earlier GPU report covers full-state v1 only.
 
 Run offline **CPU** verification (single or DDP) against the independently held
 specification and initial model, never a candidate-supplied specification:
@@ -77,8 +83,9 @@ runtime mismatch and timeouts return INCONCLUSIVE. The existing CUDA verifier is
 unchanged. This is not a hardened untrusted-tenant execution sandbox.
 
 The Python `verify(..., max_bytes=...)` API exposes the operator checkpoint byte
-budget (default 256 MiB); oversized evidence abstains. Resume currently bounds
-the full snapshot at 8 GiB and requires full-state host memory. These are bounded
+budget (default 256 MiB); oversized evidence abstains. Resume bounds
+the total snapshot at 8 GiB for either format. V1 requires full-state host memory;
+v2 loads rank-local state, but initial model loading is still full per rank. These are bounded
 CPU development profiles, not a claim of arbitrarily large checkpoint support.
 Earlier experimental outputs without snapshot manifests require a new run; they
 are not silently converted into resumable or verified evidence.
@@ -107,3 +114,10 @@ python -m flchain_fl.general_lm_capacity --parameters 7000000000 \
 These are FP32 state lower bounds, not peak-memory measurements. A small model
 returns REQUIRES_MEASUREMENT, never a capacity PASS. See
 [ADR0077](adr/0077-general-model-capacity-and-paid-gates.md) for remaining gates.
+
+Development receipt integration is available as `GeneralModelReceiptAdapter`.
+It is explicitly CPU/local-dev only and requires operator-bound receipt terms,
+attempt, CAS root and fresh finalized authorization callbacks. It reuses the
+existing signer journal and settlement delivery, without changing receipt bytes
+or installing a generic paid workload. See [ADR0078](adr/0078-rank-local-checkpoints-and-development-receipts.md)
+for the interface, recovery contract and remaining live-chain/GPU gates.

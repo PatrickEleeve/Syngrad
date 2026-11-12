@@ -1,6 +1,9 @@
 # ADR 0077: Capacity bounds and general-model paid integration gates
 
-Status: offline capacity lower-bound tool implemented; paid integration design only.
+Status: offline capacity lower-bound tool implemented. ADR0078 implements opt-in
+rank-local snapshots and a CPU/local-dev receipt adapter; production admission
+and live-chain generic settlement remain unqualified. The table below records
+the original staging plan; see ADR0078 for the implemented subset.
 No new funded policy, receipt format or runtime/storage version is introduced.
 
 ## Invariant

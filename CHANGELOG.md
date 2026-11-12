@@ -6,11 +6,22 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Rank-local checkpoints and development receipt adapter
+
+- Add opt-in per-rank model/Adam/RNG snapshots, strict same-layout recovery and
+  full fresh replay across all rank files. Preserve v1 default and byte/tolerance
+  limits; FSDP v2 hardware qualification remains NOT_RUN.
+- Bind complete v2 outputs and attempts through existing checkpoint CAS to CPU
+  development replay, durable sr25519 receipts and ordinary settlement delivery.
+  Add corrupt/partial/forged-step and lost-response/duplicate-signing regressions.
+  New live-chain generic settlement and production admission remain gated.
+
 ### Experimental general causal-model execution
 
 - Add an offline, hash-pinned Transformers/safetensors training CLI with explicit
   single/DDP/FSDP topology, FP32 execution and per-rank evidence. GPT-2 and Llama
-  CPU training regressions pass; multi-GPU hardware acceptance remains NOT_RUN.
+  CPU training regressions pass; tiny full-state dual-3090 qualification is recorded
+  under docs/evidence/dual-gpu-2026-11-12; large-model acceptance remains NOT_RUN.
   This runner does not grant paid verification or modify the fixed CUDA policy.
 - Add complete atomic snapshots, strict same-contract resume, fresh-process CPU
   replay and supervised descendant cleanup. Missing/tampered/incompatible evidence

@@ -1,5 +1,15 @@
 # FLChain Interface & Compatibility Inventory
 
+## Rank-local experimental checkpoints (ADR0078)
+
+Explicit `--checkpoint-version 2` adds per-rank tensor/optimizer files and a
+`checkpoint.json` root instead of full `checkpoint.pt`; v1 remains the default.
+Resume requires identical source/runtime/spec/topology; no automatic migration
+of historical source fingerprints or resharding. Existing checkpoint-v2 CAS,
+receipt v1 bytes/domains and runtime spec51/FL12 remain unchanged. The CPU-only
+local-dev receipt adapter is not a funded-registry entry. See
+[ADR0078](adr/0078-rank-local-checkpoints-and-development-receipts.md).
+
 ## Experimental general causal-model CLI (ADR0076)
 
 `flchain_fl.general_lm` is an offline diagnostic runner, not a funded workload

@@ -23,6 +23,7 @@ def runtime_identity():
         "numpy": np.__version__,
         "runner": sha256(Path(__file__).with_name("general_lm.py")),
         "checkpoint": sha256(__file__),
+        "shards": sha256(Path(__file__).with_name("general_lm_shards.py")),
     }
 
 
@@ -62,14 +63,15 @@ def read_snapshot(path, spec, *, max_bytes=8 * 1024**3):
     manifest = json.loads(manifest_path.read_text())
     if (
         set(manifest) != {"version", "spec", "step", "runtime", "files"}
-        or manifest["version"] != 1
+        or type(manifest["version"]) is not int
+        or manifest["version"] not in (1, 2)
     ):
         raise ValueError("unknown snapshot format")
     if manifest["spec"] != spec or manifest["runtime"] != runtime_identity():
         raise ValueError("snapshot contract/runtime mismatch")
     if type(manifest["step"]) is not int or not 1 <= manifest["step"] <= spec["steps"]:
         raise ValueError("invalid snapshot step")
-    names = {"checkpoint.pt"} | {f"rank-{r}.pt" for r in range(spec["world_size"])}
+    names = snapshot_files(spec, manifest["version"])
     if set(manifest["files"]) != names or {p.name for p in path.iterdir()} != names | {
         "manifest.json"
     }:
@@ -87,12 +89,25 @@ def read_snapshot(path, spec, *, max_bytes=8 * 1024**3):
     return manifest
 
 
-def save_snapshot(output, spec, model, optimizer, step, loss, device, rank):
+def snapshot_files(spec, version):
+    states = (
+        {"checkpoint.pt"}
+        if version == 1
+        else {f"state-{r}.pt" for r in range(spec["world_size"])}
+    )
+    return states | {f"rank-{r}.pt" for r in range(spec["world_size"])}
+
+
+def save_snapshot(
+    output, spec, model, optimizer, step, loss, device, rank, *, version=1
+):
     import numpy as np
     import torch
     import torch.distributed as dist
     from .general_lm import sha256
 
+    if type(version) is not int or version not in (1, 2):
+        raise ValueError("unsupported checkpoint version")
     world = spec["world_size"]
     stage = Path(output) / f"step-{step:08d}.partial"
     destination = Path(output) / f"step-{step:08d}"
@@ -100,7 +115,14 @@ def save_snapshot(output, spec, model, optimizer, step, loss, device, rank):
         stage.mkdir(exist_ok=False)
     if world > 1:
         dist.barrier()
-    if spec["parallelism"] == "fsdp":
+    if version == 2:
+        from .general_lm_shards import local_state
+
+        torch.save(
+            local_state(model, optimizer, spec, step, rank), stage / f"state-{rank}.pt"
+        )
+        sync_file(stage / f"state-{rank}.pt")
+    elif spec["parallelism"] == "fsdp":
         from torch.distributed.fsdp import (
             FullyShardedDataParallel as FSDP,
             StateDictType,
@@ -118,7 +140,7 @@ def save_snapshot(output, spec, model, optimizer, step, loss, device, rank):
     elif rank == 0:
         weights = (model.module if world > 1 else model).state_dict()
         optim = optimizer.state_dict()
-    if rank == 0:
+    if rank == 0 and version == 1:
         torch.save(
             {"model": weights, "optimizer": optim, "spec": spec, "step": step},
             stage / "checkpoint.pt",
@@ -153,7 +175,7 @@ def save_snapshot(output, spec, model, optimizer, step, loss, device, rank):
         atomic_json(
             stage / "manifest.json",
             {
-                "version": 1,
+                "version": version,
                 "spec": spec,
                 "step": step,
                 "runtime": runtime_identity(),
@@ -174,16 +196,24 @@ def restore_snapshot(path, spec, model, optimizer, device, rank):
 
     manifest = read_snapshot(path, spec)
     path = Path(path)
-    state = torch.load(path / "checkpoint.pt", map_location="cpu", weights_only=True)
+    state_name = "checkpoint.pt" if manifest["version"] == 1 else f"state-{rank}.pt"
+    state = torch.load(path / state_name, map_location="cpu", weights_only=True)
     local = torch.load(path / f"rank-{rank}.pt", map_location="cpu", weights_only=True)
     if (
-        state["spec"] != spec
+        type(state["step"]) is not int
+        or type(local["step"]) is not int
+        or type(local["rank"]) is not int
+        or state["spec"] != spec
         or state["step"] != manifest["step"]
         or local["step"] != state["step"]
         or local["rank"] != rank
     ):
         raise ValueError("snapshot step/rank binding mismatch")
-    if spec["parallelism"] == "fsdp":
+    if manifest["version"] == 2:
+        from .general_lm_shards import restore_local
+
+        restore_local(state, model, optimizer, spec, rank)
+    elif spec["parallelism"] == "fsdp":
         from torch.distributed.fsdp import (
             FullyShardedDataParallel as FSDP,
             StateDictType,

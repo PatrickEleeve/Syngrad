@@ -190,7 +190,8 @@ def completed_snapshot(output, spec, max_bytes):
     manifest = read_snapshot(snapshot, spec, max_bytes=max_bytes)
     if manifest["step"] != spec["steps"]:
         raise ValueError("incomplete training")
-    names = {"checkpoint.pt"} | {f"rank-{r}.json" for r in range(spec["world_size"])}
+    checkpoint_name = "checkpoint.pt" if manifest["version"] == 1 else "checkpoint.json"
+    names = {checkpoint_name} | {f"rank-{r}.json" for r in range(spec["world_size"])}
     if set(result["artifacts"]) != names:
         raise ValueError("result artifact set mismatch")
     for name in names:
@@ -202,17 +203,23 @@ def completed_snapshot(output, spec, max_bytes):
             or sha256(path) != result["artifacts"][name]
         ):
             raise ValueError("result artifact digest/size mismatch")
-    if sha256(output / "checkpoint.pt") != manifest["files"]["checkpoint.pt"]:
+    expected_digest = (
+        manifest["files"]["checkpoint.pt"]
+        if manifest["version"] == 1
+        else sha256(snapshot / "manifest.json")
+    )
+    if sha256(output / checkpoint_name) != expected_digest:
         raise ValueError("result/snapshot checkpoint mismatch")
     return snapshot
 
 
 def _worker(request):
     import torch
-    from .general_lm_checkpoint import runtime_identity
+    from .general_lm_checkpoint import runtime_identity, read_snapshot, snapshot_files
 
     spec = request["spec"]
     candidate = completed_snapshot(request["candidate"], spec, request["max_bytes"])
+    version = read_snapshot(candidate, spec, max_bytes=request["max_bytes"])["version"]
     reference = Path(request["reference"])
     spec_path = reference.parent / "spec.json"
     spec_path.write_text(json.dumps(spec))
@@ -239,6 +246,8 @@ def _worker(request):
         str(reference),
         "--checkpoint-every",
         str(spec["steps"]),
+        "--checkpoint-version",
+        str(version),
     ]
     env = execution_environment()
     for key in (
@@ -259,7 +268,7 @@ def _worker(request):
     if proc.returncode:
         return verdict("INCONCLUSIVE", "independent replay infrastructure unavailable")
     reference_snapshot = completed_snapshot(reference, spec, request["max_bytes"])
-    for name in ["checkpoint.pt", *[f"rank-{r}.pt" for r in range(spec["world_size"])]]:
+    for name in sorted(snapshot_files(spec, version)):
         actual = torch.load(
             candidate / name, map_location="cpu", weights_only=True, mmap=True
         )
