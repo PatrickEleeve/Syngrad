@@ -1,6 +1,8 @@
 # ADR 0076: Offline general causal-model execution
 
-Status: experimental implementation; GPU hardware acceptance NOT_RUN.
+Status: experimental implementation; tiny GPT2/Llama two-GPU acceptance passed
+on 2026-11-12. Large-model capacity and funded general-model settlement NOT_RUN.
+See [evidence](../evidence/dual-gpu-2026-11-12/README.md) and [next gates](0077-general-model-capacity-and-paid-gates.md).
 
 ## Invariant and threat model
 
@@ -59,7 +61,7 @@ Current saves gather full model and optimizer state onto rank-zero host RAM.
 Initial model loading also requires host RAM for the full model. Tensor/pipeline
 parallelism, LoRA, BF16/FP16, sharded checkpoint storage and paid settlement
 are not implemented here. Full-state checkpoint resume is implemented, including
-the FSDP load branch (GPU validation remains NOT_RUN). DDP needs the entire
+the FSDP load branch (tiny dual-GPU validation passed; large-model validation remains NOT_RUN). DDP needs the entire
 model/training state on each GPU. FSDP architecture-specific wrapping and tied
 weight behavior still need real hardware acceptance. Multiple hosts require a
 shared output filesystem in this harness; checkpoint-v2 transport is not yet

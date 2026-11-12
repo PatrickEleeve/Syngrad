@@ -1,0 +1,7 @@
+{
+  "backup_stopped_pids": [
+    90694,
+    90695
+  ],
+  "primary_guard_exited": true
+}

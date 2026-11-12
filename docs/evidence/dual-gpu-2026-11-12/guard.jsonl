@@ -1,0 +1,7 @@
+{"at": "2026-11-12T07:09:16.056950+00:00", "event": "armed", "instance_id": 60322383, "label": "flchain-dual3090-run-20261112T070915Z", "deadline_epoch": 1794472755.552538, "budget": {"offer_id": 53433772, "hourly_usd": "0.49111111111111116", "max_lifetime_seconds": 5400, "transfer_reserve_usd": "0.072916666666666662", "total_with_reserves_usd": "1.4323611111111111920", "total_cap_usd": "3", "created_instance": false}}
+{"at": "2026-11-12T07:10:02.055079+00:00", "event": "api_error", "error_type": "HTTPError"}
+{"at": "2026-11-12T07:12:18.286037+00:00", "event": "api_error", "error_type": "HTTPError"}
+{"at": "2026-11-12T07:13:18.744673+00:00", "event": "api_error", "error_type": "HTTPError"}
+{"at": "2026-11-12T07:13:49.062598+00:00", "event": "api_error", "error_type": "HTTPError"}
+{"at": "2026-11-12T07:21:23.937107+00:00", "event": "delete_requested", "evidence_collected": true}
+{"at": "2026-11-12T07:21:39.052153+00:00", "event": "absence_verified"}

@@ -38,7 +38,9 @@ Output directories must not exist; a failed attempt is retained for diagnosis.
 
 Inspect every rank JSON, checkpoint hash and final result.json. A completed run
 is **execution only**, never a signed verification result. Full checkpoints need
-adequate host RAM. Large-model and multi-GPU hardware validation remain NOT_RUN.
+adequate host RAM. Tiny GPT2/Llama two-RTX-3090 DDP/FSDP qualification passed 20/20 checks;
+see [hardware evidence](evidence/dual-gpu-2026-11-12/README.md). Large-model
+capacity and funded general-model settlement remain NOT_RUN.
 
 Resume a published checkpoint into a fresh output directory using the identical
 specification, initial model bundle, data and runtime:
@@ -93,3 +95,15 @@ Validation records distinguish macOS single-process tests from Linux single-host
 Gloo tests and actual multi-GPU evidence. No paid VM is used for the CPU tests.
 The original bounded replay subprocess cannot pass on this Mac because RLIMIT_AS
 is rejected; it must be checked in Linux without changing its resource limits.
+
+Offline capacity planning (no model allocation, no paid admission):
+
+```bash
+python -m flchain_fl.general_lm_capacity --parameters 7000000000 \
+  --world-size 2 --parallelism fsdp --gpu-bytes 25769803776 \
+  --host-bytes 137438953472
+```
+
+These are FP32 state lower bounds, not peak-memory measurements. A small model
+returns REQUIRES_MEASUREMENT, never a capacity PASS. See
+[ADR0077](adr/0077-general-model-capacity-and-paid-gates.md) for remaining gates.
