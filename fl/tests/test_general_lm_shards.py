@@ -358,3 +358,124 @@ def test_v2_optimizer_corruption_rejected_before_model_mutation(
     with pytest.raises(ValueError, match="optimizer"):
         restore_local(state, model, optimizer, spec, 0)
     assert compare(original, dict(model.named_parameters()))
+
+
+def _fsdp_cpu_worker():
+    """Actual FSDP/Gloo API exercise, not a CUDA qualification/profile."""
+    import os
+    import random
+    from datetime import timedelta
+    from functools import partial
+    from pathlib import Path
+    import numpy as np
+    import torch.distributed as dist
+    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+    from torch.distributed.fsdp.wrap import size_based_auto_wrap_policy
+    from flchain_fl.general_lm_checkpoint import save_snapshot, restore_snapshot
+
+    rank = int(os.environ["RANK"])
+    output, resume, stop = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", timeout=timedelta(seconds=30))
+    try:
+        torch.manual_seed(17)
+        model = FSDP(
+            torch.nn.Sequential(
+                torch.nn.Linear(7, 11), torch.nn.Dropout(0.1), torch.nn.Linear(11, 3)
+            ),
+            device_id=torch.device("cpu"),
+            use_orig_params=True,
+            auto_wrap_policy=partial(size_based_auto_wrap_policy, min_num_params=32),
+        )
+        optimizer = torch.optim.AdamW(
+            model.parameters(), lr=0.001, weight_decay=0.0, foreach=False
+        )
+        # Deliberately not a general_lm.validate_spec-admissible paid/CUDA profile.
+        spec = {
+            "world_size": 2,
+            "steps": 6,
+            "parallelism": "fsdp",
+            "device": "cpu",
+            "test_profile": "nested-linear-fsdp-cpu-v1",
+        }
+        torch.manual_seed(31 + rank)
+        np.random.seed(31 + rank)
+        random.seed(31 + rank)
+        step = 0
+        if resume != "-":
+            step, _ = restore_snapshot(
+                resume, spec, model, optimizer, torch.device("cpu"), rank
+            )
+        for step in range(step, stop):
+            optimizer.zero_grad(set_to_none=True)
+            loss = model(torch.randn(2, 7)).square().mean()
+            loss.backward()
+            model.clip_grad_norm_(1.0)
+            optimizer.step()
+        if rank == 0:
+            output.mkdir()
+        dist.barrier()
+        save_snapshot(
+            output,
+            spec,
+            model,
+            optimizer,
+            stop,
+            loss,
+            torch.device("cpu"),
+            rank,
+            version=2,
+        )
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="actual FSDP CPU surrogate requires Linux/Gloo"
+)
+def test_actual_fsdp_local_views_resume_without_full_state_gather(tmp_path):
+    from pathlib import Path
+    from flchain_fl.general_lm_verifier import supervised, execution_environment
+
+    script = tmp_path / "worker.py"
+    script.write_text(
+        "from test_general_lm_shards import _fsdp_cpu_worker\n_fsdp_cpu_worker()\n"
+    )
+    env = execution_environment()
+    env["PYTHONPATH"] = (
+        str(Path(__file__).parent) + ":" + str(Path(__file__).parents[1])
+    )
+    for name, resume, stop in (
+        ("reference", "-", 6),
+        ("paused", "-", 3),
+        ("resumed", str(tmp_path / "paused/step-00000003"), 6),
+    ):
+        code = supervised(
+            [
+                sys.executable,
+                "-m",
+                "torch.distributed.run",
+                "--standalone",
+                "--nnodes=1",
+                "--nproc-per-node=2",
+                "--max-restarts=0",
+                str(script),
+                str(tmp_path / name),
+                resume,
+                str(stop),
+            ],
+            tmp_path / f"{name}.log",
+            timeout=90,
+            env=env,
+        )
+        assert code == 0, (tmp_path / f"{name}.log").read_text()
+    for rank in range(2):
+        for name in (f"state-{rank}.pt", f"rank-{rank}.pt"):
+            actual = torch.load(
+                tmp_path / "resumed/step-00000006" / name, weights_only=True
+            )
+            expected = torch.load(
+                tmp_path / "reference/step-00000006" / name, weights_only=True
+            )
+            assert compare(expected, actual)
+    assert not (tmp_path / "resumed/step-00000006/checkpoint.pt").exists()

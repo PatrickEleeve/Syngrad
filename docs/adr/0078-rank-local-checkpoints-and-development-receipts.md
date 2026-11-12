@@ -72,7 +72,8 @@ owned by ordinary settlement cleanup; no early evidence deletion is added.
 
 Tests cover GPT2/Llama v2 resume with optimizer/RNG/cursor, corrupt/missing/extra/
 unpublished shards, runtime/budget/layout/rank mismatch, disk-write interruption,
-49-as-50 forgery, Linux two-rank Gloo resume/replay, CAS materialization, real
+49-as-50 forgery, Linux two-rank Gloo resume/replay, a nested two-rank FSDP
+CPU/Gloo local-view recovery surrogate (not a CUDA profile), CAS materialization, real
 sr25519 journal signing, stale-attempt rejection, conflicting charge, restart
 and lost settlement response. The chain transport in the new receipt regression
 is a test replacement; existing `ConfiguredOCIPort.deliver_receipt` runs, but
