@@ -15,7 +15,8 @@ import tempfile
 
 from .compute_checkpoint_store import (
     CheckpointMetadata,
-    checkpoint_from_bytes,
+    _load_checkpoint,
+    pin_checkpoint_obligations,
     materialize_checkpoint,
     publish_checkpoint,
 )
@@ -150,10 +151,16 @@ class GeneralModelReceiptAdapter:
         )
 
     def verification(self):
-        raw = self.store.read(
-            self.output_hash, tenant=self.tenant, principal="verifier"
+        manifest = _load_checkpoint(
+            self.store, self.output_hash, self.tenant, "verifier"
         )
-        manifest = checkpoint_from_bytes(raw)
+        pin_checkpoint_obligations(
+            self.store,
+            self.output_hash,
+            ("settlement",),
+            tenant=self.tenant,
+            principal="verifier",
+        )
         if (
             manifest.metadata != _metadata(self.spec)
             or sum(f.size for f in manifest.files) > MAX_BYTES

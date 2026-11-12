@@ -273,6 +273,25 @@ def test_bound_cas_real_sr25519_journal_and_lost_settlement_response(fixture, tm
     stale.close()
     with pytest.raises(ValueError, match="GPU settlement"):
         GeneralModelReceiptAdapter(**dict(kwargs, spec=dict(spec, device="cuda")))
+    raw = store.read(published.manifest_hash, tenant="tenant", principal="verifier")
+    wrong = store.publish(
+        raw,
+        tenant="tenant",
+        readers=("verifier",),
+        obligations=("settlement",),
+        retain_until=9999999999,
+        safety_period=60,
+    )
+    invalid = GeneralModelReceiptAdapter(
+        **dict(
+            kwargs,
+            output_hash=wrong.manifest_hash,
+            journal_path=tmp_path / "wrong-root.sqlite",
+        )
+    )
+    with pytest.raises(ValueError, match="checkpoint v2 root"):
+        invalid.verification()
+    invalid.close()
     store.db.close()
 
 
