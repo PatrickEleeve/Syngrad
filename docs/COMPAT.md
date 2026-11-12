@@ -1,5 +1,14 @@
 # FLChain Interface & Compatibility Inventory
 
+## Finalized general-model development authorization (ADR0079)
+
+Adds a CPU local-dev signing gate over finalized job/unit terms and the durable
+attempt/publication fence. A native CPU development-chain acceptance script uses
+existing receipt v1, checkpoint-v2 CAS and settlement calls, including terminal
+cleanup. No runtime, storage, receipt domain, FL protocol, tolerance or funded
+workload registry change. Not a generic production admission policy. See
+[ADR0079](adr/0079-finalized-general-model-settlement.md).
+
 ## Rank-local experimental checkpoints (ADR0078)
 
 Explicit `--checkpoint-version 2` adds per-rank tensor/optimizer files and a

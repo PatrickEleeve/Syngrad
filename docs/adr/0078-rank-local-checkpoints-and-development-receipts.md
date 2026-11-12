@@ -1,7 +1,8 @@
 # ADR 0078: Rank-local checkpoints and development receipt integration
 
-Status: implemented for CPU regression; FSDP v2 hardware and live-chain generic
-settlement NOT_RUN. No paid machines were provisioned for this change.
+Status: implemented for CPU regression; FSDP v2 hardware NOT_RUN. Subsequent
+real CPU development-chain settlement is recorded in [ADR0079](0079-finalized-general-model-settlement.md).
+No paid machines were provisioned for these CPU changes.
 
 ## Invariants and scope
 
@@ -78,7 +79,8 @@ sr25519 journal signing, stale-attempt rejection, conflicting charge, restart
 and lost settlement response. The chain transport in the new receipt regression
 is a test replacement; existing `ConfiguredOCIPort.deliver_receipt` runs, but
 this is not finalized chain payment/claim evidence. Existing journal/settlement
-regressions also run. New generic production dispatch, live-chain fault matrix,
+regressions also run. See ADR0079 for the subsequent real finalized chain campaign.
+New generic production dispatch, full live-chain fault matrix,
 CUDA/FSDP v2 qualification and peak-memory measurement remain separate gates.
 
 ## Rejected alternatives and compatibility

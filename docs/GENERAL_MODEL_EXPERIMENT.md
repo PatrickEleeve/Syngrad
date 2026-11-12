@@ -40,7 +40,8 @@ Inspect every rank JSON, checkpoint hash and final result.json. A completed run
 is **execution only**, never a signed verification result. Full checkpoints need
 adequate host RAM. Tiny GPT2/Llama two-RTX-3090 DDP/FSDP qualification passed 20/20 checks;
 see [hardware evidence](evidence/dual-gpu-2026-11-12/README.md). Large-model
-capacity and funded general-model settlement remain NOT_RUN.
+capacity and production general-model admission remain NOT_RUN. CPU
+development-chain settlement has a separate [acceptance report](evidence/general-model-settlement-2026-11-12/README.md).
 
 Resume a published checkpoint into a fresh output directory using the identical
 specification, initial model bundle, data and runtime:
@@ -120,4 +121,17 @@ It is explicitly CPU/local-dev only and requires operator-bound receipt terms,
 attempt, CAS root and fresh finalized authorization callbacks. It reuses the
 existing signer journal and settlement delivery, without changing receipt bytes
 or installing a generic paid workload. See [ADR0078](adr/0078-rank-local-checkpoints-and-development-receipts.md)
-for the interface, recovery contract and remaining live-chain/GPU gates.
+for the interface and recovery contract. [ADR0079](adr/0079-finalized-general-model-settlement.md)
+adds concrete finalized authorization and a real development-chain driver:
+
+```bash
+PYTHONPATH=fl python scripts/general_lm_chain_smoke.py --allow-dev-keys \
+  --url ws://127.0.0.1:29946 --root /evidence/new-general-settlement \
+  --max-seconds 1200
+```
+
+Use an isolated, already-running Development node with public development keys.
+This driver sends funded development transactions and preserves evidence on error;
+its deadline does not cancel existing chain payment rights. Keep the node alive
+for reconciliation. See the report for successful claims, refunds, duplicate
+protection and the remaining production/GPU boundaries.

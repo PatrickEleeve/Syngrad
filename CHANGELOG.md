@@ -6,6 +6,16 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Finalized general-model development settlement
+
+- Add a concrete CPU development signing gate binding finalized chain terms to
+  accepted CAS output and the current durable attempt, including lease expiry
+  during slow RPC reads. Add contract substitution/cancel/takeover regressions.
+- Add a real finalized development-chain driver for resumed GPT2/Llama CPU DDP,
+  fresh replay, journal restart, single claim, full/partial refunds, duplicate
+  receipt/payment protection and terminal control/artifact cleanup. See ADR0079.
+  Production generic admission and GPU/FSDP v2 qualification remain separate gates.
+
 ### Rank-local checkpoints and development receipt adapter
 
 - Add opt-in per-rank model/Adam/RNG snapshots, strict same-layout recovery and
@@ -14,7 +24,8 @@ Version tags use the `vX.Y.Z` format.
 - Bind complete v2 outputs and attempts through existing checkpoint CAS to CPU
   development replay, durable sr25519 receipts and ordinary settlement delivery.
   Add corrupt/partial/forged-step and lost-response/duplicate-signing regressions.
-  New live-chain generic settlement and production admission remain gated.
+  Real CPU development-chain settlement is covered by ADR0079; production
+  admission remains gated.
 
 ### Experimental general causal-model execution
 

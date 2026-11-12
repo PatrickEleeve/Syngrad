@@ -266,3 +266,91 @@ class GeneralModelReceiptAdapter:
 
     def close(self):
         self.journal.close()
+
+
+class FinalizedGeneralModelAuthorization:
+    """Concrete signing gate joining finalized terms to the durable attempt fence.
+
+    The reader is the existing FinalizedAuthorizationReader. The control plane
+    owns current attempts, publication and acceptance; neither comes from a worker.
+    All contract fields are read at the reader's single finalized block.
+    """
+
+    def __init__(self, *, rpc, control, contract, owner, epoch, clock):
+        self.rpc, self.control, self.contract = rpc, control, contract
+        self.owner, self.epoch, self.clock = owner, epoch, clock
+
+    def __call__(self, receipt, attempt):
+        from .compute_protocol import account_id_bytes
+
+        try:
+            b = self.contract
+            if (
+                b.spec.verification_policy_id != POLICY
+                or receipt.job_id != account_id_bytes(b.spec.job_id)
+                or receipt.unit_id != account_id_bytes(b.chain_unit_id)
+                or receipt.reservation_id != account_id_bytes(b.reservation_id)
+                or receipt.generation != b.generation
+                or receipt.nonce != 0
+                or receipt.usage_counter != 0
+                or type(attempt) is not int
+                or attempt < 1
+            ):
+                return False
+            now = int(self.clock())
+            auth = self.control.authorization_reader(b.reservation_id)
+            auth.require_executable(now, self.control.max_finality_age)
+            head = auth.finalized_block_hash
+            unit = self.rpc.query(
+                "ComputeSettlement",
+                "Units",
+                params=[b.spec.job_id, b.chain_unit_id],
+                block_hash=head,
+            ).value
+            job = self.rpc.query(
+                "ComputeSettlement", "Jobs", params=[b.spec.job_id], block_hash=head
+            ).value
+            terms = unit["terms"]
+            if job["cancelled"] or unit["state"] != "Reserved":
+                return False
+            if (
+                receipt.genesis_hash,
+                receipt.provider_key,
+                receipt.quote_hash,
+                receipt.image_digest,
+                receipt.input_manifest_hash,
+                receipt.charge_raw,
+            ) != (
+                account_id_bytes(self.rpc.get_block_hash(0)),
+                account_id_bytes(terms["signing_key"]),
+                account_id_bytes(terms["quote_hash"]),
+                account_id_bytes(terms["image_digest"]),
+                account_id_bytes(terms["input_manifest_hash"]),
+                int(terms["price"]),
+            ):
+                return False
+            with self.control._tx():
+                self.control._fence(self.owner, self.epoch)
+                self.control._observe_finality(auth)
+                # RPC reads can cross the execution lease boundary. Recheck
+                # against the current clock under the durable signing fence.
+                now = int(self.clock())
+                auth.require_executable(now, self.control.max_finality_age)
+                row = self.control._unit(b.spec.job_id, b.unit_id)
+                local_job = self.control.db.execute(
+                    "SELECT state FROM jobs WHERE job_id=?", (b.spec.job_id,)
+                ).fetchone()
+                current = json.loads(row["auth"]) if row["auth"] else {}
+                return (
+                    local_job["state"] == "active"
+                    and row["epoch"] == self.epoch
+                    and row["attempt"] == attempt
+                    and row["lease_until"] > now
+                    and current.get("reservation_id") == b.reservation_id
+                    and current.get("generation") == b.generation
+                    and row["artifact"] == "published"
+                    and row["verification"] == "accepted"
+                    and row["output"] == "sha256:" + receipt.output_manifest_hash.hex()
+                )
+        except Exception:
+            return False
