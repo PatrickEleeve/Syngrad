@@ -6,6 +6,15 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### General-model settlement fault acceptance
+
+- Extend the real CPU development-chain driver with signer-process SIGKILL and
+  journal recovery, cancellation preserving Pending payment rights, dispute to
+  Inconclusive refund, and Reserved cancellation/real-block expiry.
+- Require exact rejection errors, conserved ledgers and terminal local cleanup;
+  preserve production admission, receipt formats and numerical tolerances.
+  See ADR0080 and the source-pinned fault evidence.
+
 ### Finalized general-model development settlement
 
 - Add a concrete CPU development signing gate binding finalized chain terms to

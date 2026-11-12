@@ -1,5 +1,13 @@
 # FLChain Interface & Compatibility Inventory
 
+## General-model development fault driver (ADR0080)
+
+`general_lm_chain_smoke.py --suite faults` adds opt-in destructive process-fault
+injection confined to its own signer child and private development jobs. Default
+baseline cases remain available. No library, chain, receipt, registry, snapshot
+format, tolerance or migration change. The private signing helper is not a
+public service or production admission path.
+
 ## Finalized general-model development authorization (ADR0079)
 
 Adds a CPU local-dev signing gate over finalized job/unit terms and the durable

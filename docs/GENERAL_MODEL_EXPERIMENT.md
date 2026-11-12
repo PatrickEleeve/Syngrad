@@ -135,3 +135,9 @@ This driver sends funded development transactions and preserves evidence on erro
 its deadline does not cancel existing chain payment rights. Keep the node alive
 for reconciliation. See the report for successful claims, refunds, duplicate
 protection and the remaining production/GPU boundaries.
+
+Use `--suite faults` with a fresh evidence directory and `--max-seconds 1800`
+for signer SIGKILL, cancel-Pending, dispute/Inconclusive and cancel-Reserved
+expiry acceptance. These are actual development-chain transactions; cancellation
+does not immediately revoke signed payment rights. See
+[ADR0080](adr/0080-general-model-settlement-faults.md) for expected transitions.

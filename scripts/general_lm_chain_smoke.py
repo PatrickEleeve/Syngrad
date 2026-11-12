@@ -6,11 +6,12 @@ SQLite fencing and real sr25519; no mocked chain, Docker/GPU or production claim
 """
 
 import argparse
-from dataclasses import replace
+from dataclasses import asdict, replace
 import hashlib
 import json
 from pathlib import Path
 import signal
+import subprocess
 import sys
 import time
 import uuid
@@ -25,6 +26,7 @@ def main():
     parser.add_argument("--url", default="ws://127.0.0.1:29946")
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--max-seconds", type=int, default=1200)
+    parser.add_argument("--suite", choices=("baseline", "faults"), default="baseline")
     args = parser.parse_args()
     if not args.allow_dev_keys or not args.url.startswith("ws://127.0.0.1:"):
         parser.error("explicit dev-key opt-in and loopback RPC required")
@@ -115,6 +117,7 @@ def main():
         p.name: sha256(p)
         for p in (
             Path(__file__),
+            Path(__file__).with_name("general_lm_sign_once.py"),
             *Path(__file__)
             .resolve()
             .parents[1]
@@ -168,13 +171,13 @@ def main():
         save()
         return snap
 
-    def expect_dispatch_error(action, label):
+    def expect_dispatch_error(action, label, expected="InvalidState"):
         try:
             action()
         except RuntimeError as exc:
-            assert "finalized dispatch failure:" in str(exc) and "InvalidState" in str(
+            assert "finalized dispatch failure:" in str(exc) and expected in str(exc), (
                 exc
-            ), exc
+            )
             report["transactions"][-1]["expected_failure"] = label
             save()
         else:
@@ -206,12 +209,24 @@ def main():
         if int(query("Bonds", [bob.ss58_address])) < 10 * price:
             provider.bond(10 * price)
 
-        for architecture, outcome in (
-            ("gpt2", "Pass"),
-            ("llama", "Pass"),
-            ("gpt2", "Inconclusive"),
-        ):
-            name = architecture + "-" + outcome.lower()
+        cases = (
+            (
+                ("gpt2", "Pass", "baseline"),
+                ("llama", "Pass", "baseline"),
+                ("gpt2", "Inconclusive", "baseline"),
+            )
+            if args.suite == "baseline"
+            else (
+                ("gpt2", "Pass", "signer-sigkill"),
+                ("llama", "Pass", "cancel-pending"),
+                ("gpt2", "Inconclusive", "dispute"),
+                ("gpt2", "Inconclusive", "cancel-reserved-expiry"),
+            )
+        )
+        for architecture, outcome, fault in cases:
+            name = (
+                architecture + "-" + (outcome.lower() if fault == "baseline" else fault)
+            )
             work = root / name
             work.mkdir()
             case = {"name": name, "status": "RUNNING", "snapshots": []}
@@ -307,9 +322,9 @@ def main():
                 generation=1,
                 price=price,
                 liability=price,
-                submit_by=start + 200,
+                submit_by=start + (90 if fault == "cancel-reserved-expiry" else 200),
                 verify_by=start + 240,
-                challenge_period=2,
+                challenge_period=20 if fault == "dispute" else 2,
                 arbitrate_by=start + 280,
                 challenge_deposit=1000,
             )
@@ -450,66 +465,178 @@ def main():
             )
             assert authorization(verified, attempt) is True
             assert authorization(verified, attempt + 1) is False
-            intent = adapter.receipt_intent()
-            atomic_json(work / "receipt-intent.json", intent)
+            if fault == "signer-sigkill":
+                adapter.close()
+                atomic_json(
+                    work / "sign-request.json",
+                    {
+                        "url": args.url,
+                        "contract": asdict(contract),
+                        "owner": owner,
+                        "epoch": epoch,
+                        "training": training,
+                        "receipt": template.to_dict(),
+                        "attempt": attempt,
+                        "output_hash": output.manifest_hash,
+                    },
+                )
+                with (work / "sign-child.log").open("wb") as log:
+                    child = subprocess.Popen(
+                        [
+                            sys.executable,
+                            str(Path(__file__).with_name("general_lm_sign_once.py")),
+                            "--allow-dev-keys",
+                            "--request",
+                            str(work / "sign-request.json"),
+                        ],
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                        start_new_session=True,
+                    )
+                    try:
+                        deadline = time.monotonic() + 220
+                        while not (work / "receipt-intent.json").exists():
+                            if child.poll() is not None:
+                                raise RuntimeError(
+                                    "signing child exited before durable intent"
+                                )
+                            if time.monotonic() > deadline:
+                                raise TimeoutError("signing child deadline")
+                            time.sleep(0.1)
+                        child.kill()
+                        assert child.wait(timeout=10) == -signal.SIGKILL
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
+                            child.wait(timeout=10)
+                case["signer_crash"] = {
+                    "pid": child.pid,
+                    "returncode": child.returncode,
+                    "boundary": "journal committed; no receipt submitted",
+                }
+                assert query("Units", [job, unit])["state"] == "Reserved"
+                adapter = GeneralModelReceiptAdapter(**kwargs)
+                intent = json.loads((work / "receipt-intent.json").read_text())
+            else:
+                intent = adapter.receipt_intent()
+                atomic_json(work / "receipt-intent.json", intent)
             receipt = ComputeReceipt.from_dict(intent["receipt"])
             assert receipt.verify_signature(
                 bytes.fromhex(intent["signature"][2:]), verify_sr25519
             )
-            assert adapter.deliver_receipt(intent)
-            # Discard the delivery acknowledgement, reconstruct the durable signer,
-            # and replay the persisted intent against actual finalized storage.
-            adapter.close()
-            sends = len(report["transactions"])
-            adapter = GeneralModelReceiptAdapter(**kwargs)
-            assert adapter.deliver_receipt(
-                json.loads((work / "receipt-intent.json").read_text())
-            )
-            assert len(report["transactions"]) == sends
-            try:
-                adapter.journal.sign(replace(receipt, charge_raw=price + 1))
-            except ReceiptConflictError:
-                pass
-            else:
-                raise AssertionError("conflicting payment signed")
-            case["journal_intents"] = adapter.journal._db.execute(
-                "SELECT count(*) FROM intents"
-            ).fetchone()[0]
-            assert case["journal_intents"] == 1
-            before = snapshot(case, "pending", job, unit)
-            relayer.submit_receipt(receipt, bytes.fromhex(intent["signature"][2:]))
-            assert (
-                snapshot(case, "duplicate-pending", job, unit)["ledger"]
-                == before["ledger"]
-            )
-            expect_dispatch_error(
-                lambda: provider.claim(job, unit), "claim before settlement"
-            )
-            if outcome == "Inconclusive":
-                timed = verify(
-                    training,
-                    work / "model",
-                    work / "tokens.npy",
-                    work / "output",
-                    timeout=0.001,
+            if fault == "cancel-reserved-expiry":
+                customer.cancel(job)
+                control.cancel_job(job)
+                assert control.get_job(job)["state"] == "draining"
+                assert authorization(receipt, attempt) is False
+                customer.refund(job)
+                cancelled = snapshot(case, "cancelled-reserved", job, unit)
+                assert cancelled["ledger"]["locked"] == price
+                assert cancelled["ledger"]["refunded"] == 2 * price
+                expect_dispatch_error(
+                    lambda: relayer.finalize(job, unit), "early expiry", "Deadline"
                 )
-                assert timed["status"] == "INCONCLUSIVE"
-                timeout_report = store.publish(
-                    canonical(timed),
-                    tenant="general-dev",
-                    readers=("verifier",),
-                    obligations=("settlement",),
-                    retain_until=int(time.time()) + 3600,
-                    safety_period=60,
+                wait_after(terms["submit_by"])
+                expect_dispatch_error(
+                    lambda: relayer.submit_receipt(
+                        receipt, bytes.fromhex(intent["signature"][2:])
+                    ),
+                    "late signed receipt",
+                    "Deadline",
                 )
-                evidence = "0x" + timeout_report.manifest_hash
-                case["verifier_timeout"] = timed
+                relayer.finalize(job, unit)
+                case["journal_intents"] = adapter.journal._db.execute(
+                    "SELECT count(*) FROM intents"
+                ).fetchone()[0]
+                assert case["journal_intents"] == 1
             else:
-                assert adapter.verification() == receipt
-                evidence = "0x" + receipt.evidence_hash.hex()
-            validator.verify(job, unit, outcome, evidence)
-            wait_after(query("Units", [job, unit])["challenge_until"])
-            relayer.finalize(job, unit)
+                assert adapter.deliver_receipt(intent)
+                # Discard the delivery acknowledgement, reconstruct the durable signer,
+                # and replay the persisted intent against actual finalized storage.
+                adapter.close()
+                sends = len(report["transactions"])
+                adapter = GeneralModelReceiptAdapter(**kwargs)
+                assert adapter.deliver_receipt(
+                    json.loads((work / "receipt-intent.json").read_text())
+                )
+                assert len(report["transactions"]) == sends
+                try:
+                    adapter.journal.sign(replace(receipt, charge_raw=price + 1))
+                except ReceiptConflictError:
+                    pass
+                else:
+                    raise AssertionError("conflicting payment signed")
+                case["journal_intents"] = adapter.journal._db.execute(
+                    "SELECT count(*) FROM intents"
+                ).fetchone()[0]
+                assert case["journal_intents"] == 1
+                before = snapshot(case, "pending", job, unit)
+                relayer.submit_receipt(receipt, bytes.fromhex(intent["signature"][2:]))
+                assert (
+                    snapshot(case, "duplicate-pending", job, unit)["ledger"]
+                    == before["ledger"]
+                )
+                expect_dispatch_error(
+                    lambda: provider.claim(job, unit), "claim before settlement"
+                )
+                if fault == "cancel-pending":
+                    customer.cancel(job)
+                    control.cancel_job(job)
+                    assert control.get_job(job)["state"] == "draining"
+                    assert authorization(receipt, attempt) is False
+                    customer.refund(job)
+                    cancelled = snapshot(case, "cancelled-pending", job, unit)
+                    assert cancelled["ledger"]["pending"] == price
+                    assert cancelled["ledger"]["refunded"] == 2 * price
+                    try:
+                        control.drain_unit(owner, epoch, job, "train")
+                    except Exception as exc:
+                        from flchain_fl.compute import Conflict
+
+                        assert isinstance(exc, Conflict)
+                    else:
+                        raise AssertionError(
+                            "cancel prematurely drained live payment rights"
+                        )
+                if outcome == "Inconclusive":
+                    timed = verify(
+                        training,
+                        work / "model",
+                        work / "tokens.npy",
+                        work / "output",
+                        timeout=0.001,
+                    )
+                    assert timed["status"] == "INCONCLUSIVE"
+                    timeout_report = store.publish(
+                        canonical(timed),
+                        tenant="general-dev",
+                        readers=("verifier",),
+                        obligations=("settlement",),
+                        retain_until=int(time.time()) + 3600,
+                        safety_period=60,
+                    )
+                    evidence = "0x" + timeout_report.manifest_hash
+                    case["verifier_timeout"] = timed
+                else:
+                    assert adapter.verification() == receipt
+                    evidence = "0x" + receipt.evidence_hash.hex()
+                if fault == "dispute":
+                    validator.verify(
+                        job, unit, "Pass", "0x" + receipt.evidence_hash.hex()
+                    )
+                    customer.challenge(job, unit, 0, evidence)
+                    assert (
+                        snapshot(case, "disputed", job, unit)["units"][unit]["state"]
+                        == "Disputed"
+                    )
+                    expect_dispatch_error(
+                        lambda: provider.claim(job, unit), "claim during dispute"
+                    )
+                    arbitrator.arbitrate(job, unit, "Inconclusive", evidence)
+                else:
+                    validator.verify(job, unit, outcome, evidence)
+                    wait_after(query("Units", [job, unit])["challenge_until"])
+                    relayer.finalize(job, unit)
             settled = snapshot(case, "settled", job, unit)
             if outcome == "Pass":
                 assert settled["units"][unit]["state"] == "Claimable"
@@ -582,6 +709,9 @@ def main():
                 and local["settlement"] == "closed"
             )
             assert int(local["spent_raw"]) == expected_paid
+            if fault.startswith("cancel-"):
+                assert control.get_job(job)["state"] == "closed"
+                case["cancelled_job_state"] = "closed"
             close_checkpoint_obligation(
                 store,
                 output.manifest_hash,

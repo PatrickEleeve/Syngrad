@@ -2,8 +2,9 @@
 
 Status: offline capacity lower-bound tool implemented. ADR0078 implements opt-in
 rank-local snapshots and a CPU/local-dev receipt adapter; production admission
-and live-chain generic settlement remain unqualified. The table below records
-the original staging plan; see ADR0078 for the implemented subset.
+and generic GPU settlement remain unqualified. ADR0079 records actual CPU
+development-chain claims/refunds; ADR0080 extends its fault acceptance. The table
+below records the original staging plan; see ADR0078–0080 for implemented subsets.
 No new funded policy, receipt format or runtime/storage version is introduced.
 
 ## Invariant
