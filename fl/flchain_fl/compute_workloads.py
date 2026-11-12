@@ -148,6 +148,9 @@ class WorkloadDescriptor:
             _keys(params, (), self.parameter_names)
         return json.loads(json.dumps(params, sort_keys=True, allow_nan=False))
 
+    def validate_manifest(self, manifest):
+        """Additional operator-installed input binding checks, if required."""
+
     def execution_spec(
         self,
         *,
@@ -268,14 +271,20 @@ class WorkloadRegistry:
     def resolve_manifest(self, raw: bytes, *, expected_hash: str | None = None):
         manifest = WorkloadManifest.parse(raw, expected_hash=expected_hash)
         descriptor = self.resolve_task(manifest.workload)
+        descriptor.validate_manifest(manifest)
         return descriptor, manifest.params, manifest.files
 
 
 def builtin_registry(
-    image: str, *, device="cpu", architecture=None, distributed_policy=None
+    image: str,
+    *,
+    device="cpu",
+    architecture=None,
+    distributed_policy=None,
+    general_profiles=(),
 ) -> WorkloadRegistry:
     """Image digest is operator supplied after build; no fabricated default pin."""
-    return WorkloadRegistry(
+    registry = WorkloadRegistry(
         WorkloadDescriptor(
             name,
             image,
@@ -315,6 +324,14 @@ def builtin_registry(
         and (name not in _DISTRIBUTED or distributed_policy is not None)
         and (name != "byte-lm-fsdp-train-v1" or device == "cuda")
     )
+    if general_profiles:
+        if device != "cpu":
+            raise ValueError("general service profiles require qualified CPU execution")
+        from .compute_general_model import installed_descriptor
+
+        for profile in general_profiles:
+            registry.register(installed_descriptor(image, profile, architecture))
+    return registry
 
 
 def _hex_digest(value):

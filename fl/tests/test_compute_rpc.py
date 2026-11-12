@@ -91,3 +91,48 @@ def test_non_connection_error_is_not_retried():
     with pytest.raises(ValueError):
         transport.rpc_request({"method": "state_getStorage"})
     assert transport.connections == 0
+
+
+@pytest.mark.parametrize(
+    "method,expected_calls",
+    [("chain_getFinalizedHead", 2), ("author_submitExtrinsic", 1)],
+)
+def test_empty_websocket_frame_recovers_reads_without_replaying_mutations(
+    method, expected_calls
+):
+    import json
+
+    transport = Transport(failures=0)
+    original = transport.rpc_request
+    seen = []
+
+    def request(payload, result_handler=None):
+        seen.append(payload)
+        if len(seen) == 1:
+            json.loads("")
+        return original(payload, result_handler)
+
+    transport.rpc_request = request
+    enable_read_reconnect(SimpleNamespace(transport=transport))
+    if expected_calls == 1:
+        with pytest.raises(json.JSONDecodeError):
+            transport.rpc_request({"method": method})
+    else:
+        assert transport.rpc_request({"method": method})["result"] == "finalized-head"
+    assert len(seen) == expected_calls
+    assert transport.connections == 1
+
+
+def test_nonempty_malformed_json_is_not_retried():
+    import json
+
+    transport = Transport()
+
+    def invalid(*args, **kwargs):
+        json.loads("bad response")
+
+    transport.rpc_request = invalid
+    enable_read_reconnect(SimpleNamespace(transport=transport))
+    with pytest.raises(json.JSONDecodeError):
+        transport.rpc_request({"method": "chain_getFinalizedHead"})
+    assert transport.connections == 0

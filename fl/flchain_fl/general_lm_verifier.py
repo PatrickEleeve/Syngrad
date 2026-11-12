@@ -229,6 +229,7 @@ def _worker(request):
             "-m",
             "torch.distributed.run",
             "--standalone",
+            "--local-addr=127.0.0.1",
             "--nnodes=1",
             f"--nproc-per-node={spec['world_size']}",
             "--max-restarts=0",

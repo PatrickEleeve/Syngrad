@@ -6,6 +6,15 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### General CPU configured service
+
+- Add opt-in pinned model profiles, exact manifest/resource admission and bounded
+  rank-local delivery to the remote service and worker.
+- Add independent same-image OCI replay and dedicated-journal expiry recovery;
+  reuse existing mTLS grants, durable signatures and finalized settlement.
+- Add a real PostgreSQL/mTLS/OCI development-chain acceptance driver. Original
+  CUDA baseline, tolerances and receipt/runtime protocols remain unchanged.
+
 ### General-model settlement fault acceptance
 
 - Extend the real CPU development-chain driver with signer-process SIGKILL and

@@ -550,6 +550,9 @@ class RemoteCoordinatorPort:
     def close(self):
         for journal in self.journals:
             journal.close()
+        reference = getattr(self.base, "general_reference", None)
+        if reference is not None:
+            reference.close()
         self.queue.close()
 
 
@@ -618,6 +621,15 @@ class FundedManifestDispatcher:
                 total_input += source.size
         if total_input > self.max_input_bytes:
             raise PermissionError("funded input exceeds operator aggregate quota")
+        from .compute_general_model import GeneralModelDescriptor
+
+        if (
+            isinstance(descriptor, GeneralModelDescriptor)
+            and total_input > descriptor.profile["max_bytes"]
+        ):
+            raise PermissionError(
+                "funded input exceeds installed general profile quota"
+            )
         if (
             b.spec.image_digest != "sha256:" + descriptor.image.split("@sha256:")[1]
             or "sha256:" + primary not in b.spec.inputs
@@ -1231,6 +1243,9 @@ class ConfiguredRemoteBase(ConfiguredOCIPort):
         return True
 
     def maintenance(self):
+        reference = getattr(self, "general_reference", None)
+        if reference is not None:
+            reference.recover()
         if self.artifacts.db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='output_plans'"
         ).fetchone():
@@ -1332,6 +1347,25 @@ class ConfiguredRemoteBase(ConfiguredOCIPort):
             principal="verifier",
         )
         descriptor, _, _ = self.registry.resolve_manifest(raw)
+        from .compute_general_model import (
+            GeneralModelDescriptor,
+            POLICY_ID as GENERAL_POLICY,
+        )
+
+        if isinstance(descriptor, GeneralModelDescriptor):
+            profile = descriptor.profile
+            resource = binding.spec.resource_profile
+            if (
+                binding.spec.verification_policy_id != GENERAL_POLICY
+                or resource.architecture != "amd64"
+                or resource.cpus != profile["cpus"]
+                or resource.ram_mib != profile["memory_mib"]
+                or resource.gpu_count != 0
+                or getattr(self, "general_reference", None) is None
+            ):
+                raise PermissionError(
+                    "general model requires installed replay and exact funded resources/policy"
+                )
         if (
             binding.spec.image_digest
             != "sha256:" + descriptor.image.split("@sha256:")[1]
@@ -1466,7 +1500,20 @@ class ConfiguredRemoteBase(ConfiguredOCIPort):
                     verify_ddp_output,
                 )
 
+                from .compute_general_model import (
+                    GeneralModelDescriptor,
+                    POLICY_ID as GENERAL_POLICY,
+                )
+
                 if (
+                    isinstance(descriptor, GeneralModelDescriptor)
+                    and b.spec.verification_policy_id == GENERAL_POLICY
+                ):
+                    self._require_compute(b)
+                    result = self.general_reference.verify(
+                        descriptor, inputs, outputs, deadline=b.submit_until
+                    )
+                elif (
                     params["workload"] == "byte-lm-ddp-train-v1"
                     and b.spec.verification_policy_id == DDP_POLICY_ID
                 ):
@@ -1565,6 +1612,15 @@ def configured_remote_port(config):
             "CUDA replay requires coordinator and resource leases of at least 600 seconds"
         )
     gang = config.get("gang")
+    general_profiles = config.get("general_profiles", ())
+    if general_profiles:
+        from .compute_general_model import validate_profile
+
+        budget = max(2 * validate_profile(p)["seconds"] + 120 for p in general_profiles)
+        if min(coordinator_ttl, attempt_ttl, resource_ttl) < budget:
+            raise ValueError(
+                "general training and OCI replay require complete execution/settlement lease budget"
+            )
     if gang is not None and min(coordinator_ttl, attempt_ttl, resource_ttl) < 600:
         raise ValueError(
             "DDP execution and replay require leases of at least 600 seconds"
@@ -1633,6 +1689,7 @@ def configured_remote_port(config):
         config["registry_image"],
         device=config.get("device", "cpu"),
         architecture=job.resource_profile.architecture,
+        general_profiles=general_profiles,
         distributed_policy=IslandTrainingPolicy.parse(gang["policy"])
         if gang is not None
         else None,
@@ -1689,6 +1746,18 @@ def configured_remote_port(config):
         # manifests, worker reports, or unsigned output metadata.
         base.cuda_reference = CUDAReference(**config["cuda_reference"])
     base.resource_lease_seconds = resource_ttl
+    if general_profiles:
+        from .compute_executor import DockerCapabilities, DockerOCIBackend
+        from .compute_general_model import OCIReference
+
+        reference_root = Path(config["general_reference_workspace"]).resolve()
+        reference_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        base.general_reference = OCIReference(
+            DockerOCIBackend(
+                DockerCapabilities.probe(admitted_provider=True),
+                workspace_root=reference_root,
+            )
+        )
     fence = PostgreSQLFenceReader(dsn, clock=clock)
     queue = RemoteTaskQueue(config["queue_db"], clock=clock, fence_check=fence)
     port_class = RemoteCoordinatorPort

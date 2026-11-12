@@ -1,0 +1,7 @@
+[
+  [
+    "settled",
+    "{\"receipt\":{\"charge_raw\":1000000000000,\"evidence_hash\":\"0xda35785cc922e9e0ccef923426d510fa96fd7011495fe4571e41b74c1ea52d6b\",\"generation\":1,\"genesis_hash\":\"0x13ef516639f60b8a6d546738ffcf918f7dc988fbdc37186fc9c8760070d24b20\",\"image_digest\":\"0x7a08b1cad0808f72e910dffa6e082beb2d64a20cb8e57b5bc801fb7544869bb4\",\"input_manifest_hash\":\"0xda896273a85cb260c59b688ed5ecf5b38aba5af95040f904209b9e5183c09c1a\",\"job_id\":\"0x097851e4b6bc45ebdcbe6fe33256931c271395655e76c13a29c50e84c7d32dc3\",\"nonce\":0,\"output_manifest_hash\":\"0x632d0e1cd8852d8afb326d611c0c69bc610f28bfa3835dadc816f34aef57de14\",\"provider_key\":\"0xe80827f6ece52dd98aef5ce6d7c0b5a66021a15daaf061c437de9197e56cc153\",\"quote_hash\":\"0x055329dee81854dff0b4b86bb2dddc06b07f39533f58e03117f227824743f58d\",\"reservation_id\":\"0xc6411d87fe5b6288abca358c7fbf1e9e21b2de710c9a151f45c8b96dc603b75f\",\"unit_id\":\"0x90e656fb366bc586c89f1a461683d61dc5b31b260495e9878a0dabfb9bc2f5f1\",\"usage_counter\":0},\"receipt_id\":\"0xa2cb77ae28072024880a038d33f1c75013e2c9257e48431c82d9bd73d9fdc23d\",\"signature\":\"0x965e243fc025033b75ae6c9c65f46f04d18fdd306307465ba8743f3cc23ef101b979f0747a1fcd2c18e4f8dc97f97299c008617bc9cf8d895602fa29ef1e478a\"}",
+    "b7aab3421b50cf5ed06dbd32385cce2e6897f83b82cf69da3da0812841dda87d"
+  ]
+]

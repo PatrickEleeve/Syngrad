@@ -1,5 +1,16 @@
 # FLChain Interface & Compatibility Inventory
 
+## Opt-in general CPU configured service (ADR0081)
+
+`general_profiles` adds operator-installed exact model/input/resource descriptors
+to the existing registry. The new service policy uses isolated same-image CPU
+replay and existing checkpoint-v2, mTLS, signer and settlement interfaces. Both
+worker and coordinator must install identical profiles and image pins. The
+coordinator additionally requires `general_reference_workspace` and sufficient
+leases for training plus replay. Absent profiles remain inadmissible. No runtime,
+receipt, FL protocol, historical descriptor or tolerance change. See
+[ADR0081](adr/0081-general-model-configured-service.md) for the bounded scope.
+
 ## General-model development fault driver (ADR0080)
 
 `general_lm_chain_smoke.py --suite faults` adds opt-in destructive process-fault

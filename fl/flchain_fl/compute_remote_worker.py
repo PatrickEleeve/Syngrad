@@ -568,6 +568,14 @@ class RemoteWorker:
         return descriptor, inputs, outputs
 
     def _output_paths(self, outputs, workload_id):
+        from .compute_general_model import GeneralModelDescriptor
+
+        if workload_id is not None and workload_id.startswith("general-lm-"):
+            descriptor = self.registry.resolve(workload_id)
+            if isinstance(descriptor, GeneralModelDescriptor):
+                from .compute_general_model import delivery_members as general_members
+
+                return general_members(outputs, descriptor)
         if workload_id in ("byte-lm-ddp-train-v1", "byte-lm-fsdp-train-v1"):
             selected = delivery_members(workload_id, outputs)
             for path in selected.values():
@@ -1165,6 +1173,7 @@ def configured_worker(config):
         config["registry_image"],
         device=config.get("device", "cpu"),
         architecture=config.get("architecture"),
+        general_profiles=config.get("general_profiles", ()),
     )
     root = Path(config["workspace_root"]).resolve()
     root.mkdir(parents=True, exist_ok=True, mode=0o700)

@@ -1,0 +1,19 @@
+{
+  "status": "PASS",
+  "stopped": [
+    {
+      "kind": "node-watchdog.pid",
+      "pid": 137944,
+      "live_remaining": 0
+    },
+    {
+      "kind": "docker-watchdog.pid",
+      "pid": 137945,
+      "live_remaining": 0
+    }
+  ],
+  "remaining_managed_containers": [],
+  "paid_resources_created": false,
+  "mac_rust_compilation": false,
+  "driver_sha256": "15630b9a760d07e99883ae304f8f8c39e7bd77a0d60590caf0b0403861e64d7b"
+}

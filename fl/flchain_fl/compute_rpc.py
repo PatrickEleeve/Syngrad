@@ -5,6 +5,7 @@ on chain. The existing durable transaction journal reconciles those outcomes.
 HTTP transports and injected non-WebSocket test adapters are unchanged.
 """
 
+import json
 import threading
 
 READ_METHODS = frozenset(
@@ -64,7 +65,12 @@ def enable_read_reconnect(rpc):
         with lock:
             try:
                 return request(payload, result_handler=result_handler)
-            except connection_errors:
+            except (*connection_errors, json.JSONDecodeError) as exc:
+                # Some SDK versions decode recv()=="" on a closed WebSocket
+                # before reporting connection loss. Malformed nonempty JSON is
+                # still a protocol error, never a reconnect success shortcut.
+                if isinstance(exc, json.JSONDecodeError) and exc.doc != "":
+                    raise
                 if (
                     payload.get("method") not in READ_METHODS
                     or result_handler is not None
