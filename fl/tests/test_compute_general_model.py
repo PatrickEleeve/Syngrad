@@ -314,7 +314,7 @@ def test_gpu_deployment_pins_separate_reference_endpoints(profile, tmp_path, mon
                ("GPU-22222222-2222-2222-2222-222222222222",))
     policy = IslandTrainingPolicy("island", ("a", "b"), ("island", "island"),
                                   "gang", 1000, 1, 1000, 1, 2000, "a" * 64,
-                                  node_gpu_devices=devices)
+                                  node_gpu_devices=devices, docker_network_id="a" * 24)
     plan = {"policy": asdict(policy), "node_rpc_url": "ws://10.88.0.1:29947",
             "control_allowed_cidrs": ["10.88.0.0/24"],
             "nodes": {node: {"gpu_devices": devices[i], "gpu_model": "RTX 3090",
@@ -326,6 +326,10 @@ def test_gpu_deployment_pins_separate_reference_endpoints(profile, tmp_path, mon
     updated = configure_gpu_service(config, plan, tmp_path, gpu, {"job": {}, "bindings": [{}]}, "provider")
     assert updated["device"] == "cuda" and len(updated["workers"]) == 2
     for node in policy.node_ids:
+        measured = updated["workers"][node]["profile"]
+        assert measured["fabric"] == policy.docker_network_id
+        assert measured["topology_measured_at"] == policy.measured_at
+        assert measured["topology_ttl"] == policy.measurement_ttl
         a, b = updated["gang"]["nodes"][node], updated["gang"]["reference_nodes"][node]
         assert a["origin"] != b["origin"]
         assert a["server_sha256"] != b["server_sha256"]
@@ -383,3 +387,54 @@ def test_unqualified_gpu_service_cannot_enable_controlled_network(profile):
     with pytest.raises(PermissionError, match="local-dev only"):
         configured_remote_port({"version": 1, "deployment": "controlled-network",
                                 "general_gpu_profiles": [profile]})
+
+
+@pytest.mark.parametrize("tamper", [False, True])
+def test_gpu_agent_stages_verified_bytes_before_executor(profile, tmp_path, tamper):
+    """Exercise the actual staging branch; authorization is a unit-test fixture."""
+    import hashlib
+    import sqlite3
+    import threading
+    import time
+    from types import SimpleNamespace
+    from flchain_fl.compute_general_gpu import installed_descriptor as gpu_descriptor
+    from flchain_fl.compute_gang_transport import GangNodeAPI
+
+    gpu = copy.deepcopy(profile)
+    gpu["spec"].update(device="cuda", parallelism="ddp", world_size=2)
+    source = tmp_path / "source"
+    (source / "model").mkdir(parents=True)
+    content = b"bound model bytes"
+    (source / "model/weights.safetensors").write_bytes(content if not tamper else b"changed")
+    task = SimpleNamespace(task_id="sha256:" + "a" * 64, identity={}, lease_until=time.time() + 60)
+    approval = SimpleNamespace(
+        descriptor=gpu_descriptor(IMAGE, gpu, "amd64"), input_dir=source,
+        manifest=SimpleNamespace(files={"model/weights.safetensors": {"sha256": hashlib.sha256(content).hexdigest()}}),
+        validate=lambda *_: {}, lease=object(),
+    )
+    calls = []
+    def execute(task, approval, inputs, outputs, record):
+        staged = inputs / "model/weights.safetensors"
+        assert staged.read_bytes() == content
+        assert staged.stat().st_mode & 0o777 == 0o444
+        assert staged.parent.stat().st_mode & 0o777 == 0o755
+        calls.append(True)
+        return SimpleNamespace(status="COMPLETED", returncode=0)
+    api = object.__new__(GangNodeAPI)
+    api.root = tmp_path / "agent"
+    api.clock = time.time
+    api.lock = threading.RLock()
+    api.fence_check = lambda _: True
+    api.runtime = SimpleNamespace(run=execute)
+    api.db = sqlite3.connect(":memory:", check_same_thread=False)
+    api.db.row_factory = sqlite3.Row
+    api.db.execute("CREATE TABLE ranks(id TEXT,state TEXT,identity TEXT,exit_code INTEGER)")
+    api.db.execute("INSERT INTO ranks VALUES(?,'intent',NULL,NULL)", (task.task_id,))
+    api.db.commit()
+    try:
+        api._run(task, approval)
+        row = api.db.execute("SELECT state,exit_code FROM ranks").fetchone()
+        assert tuple(row) == (("failed", 125) if tamper else ("completed", 0))
+        assert calls == ([] if tamper else [True])
+    finally:
+        api.db.close()

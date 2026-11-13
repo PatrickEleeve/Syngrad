@@ -32,6 +32,8 @@ def main():
     parser.add_argument("--url", default="ws://127.0.0.1:29947")
     parser.add_argument("--model", choices=["gpt2", "llama"], default="gpt2")
     parser.add_argument("--max-seconds", type=int, default=1200)
+    parser.add_argument("--lease-seconds", type=int, default=1200)
+    parser.add_argument("--submit-blocks", type=int, default=300)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--remote-port", type=int, default=31447)
     parser.add_argument("--artifact-port", type=int, default=31448)
@@ -42,6 +44,8 @@ def main():
         parser.error("explicit development keys and loopback chain required")
     if (
         args.max_seconds <= 0
+        or args.lease_seconds <= 0
+        or args.submit_blocks <= 0
         or not all(
             1 <= port <= 65535 for port in (args.remote_port, args.artifact_port)
         )
@@ -114,6 +118,7 @@ def main():
         report["status"] = "RUNNING"
     for port_number in (args.remote_port, args.artifact_port):
         with socket.socket() as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             probe.bind(("127.0.0.1", port_number))
 
     def save():
@@ -185,7 +190,7 @@ def main():
                     client.register_role(role)
                 if int(query("Bonds", [account.ss58_address])) < 10 * price:
                     client.bond(10 * price)
-            island = gpu_policy.island_id if gpu_plan else h("general-service-island")
+            island = gpu_plan["island_hash"] if gpu_plan else h("general-service-island")
             operator = h("general-service-operator")
             if query("Providers", [bob.ss58_address]) is None:
                 payload = provider_registration_payload(
@@ -250,7 +255,7 @@ def main():
             )
             descriptor = registry.resolve(profile["id"])
             image_hash = args.image.split("@")[1]
-            cutoff = int(time.time()) + 1200
+            cutoff = int(time.time()) + args.lease_seconds
             artifacts = LocalArtifactStore(root / "artifacts")
             common = dict(
                 tenant="general-service",
@@ -304,7 +309,7 @@ def main():
                 ("sha256:" + primary.manifest_hash,),
                 "builtin-result-v1",
                 ResourceProfile(2, 4096, 1, 20000) if gpu_plan else ResourceProfile(2, 4096),
-                ("local",),
+                (gpu_policy.island_id,) if gpu_plan else ("local",),
                 "identified",
                 3 * price,
                 "drain",
@@ -338,10 +343,10 @@ def main():
                 generation=1,
                 price=price,
                 liability=price,
-                submit_by=height + 300,
-                verify_by=height + 340,
+                submit_by=height + args.submit_blocks,
+                verify_by=height + args.submit_blocks + 40,
                 challenge_period=2,
-                arbitrate_by=height + 380,
+                arbitrate_by=height + args.submit_blocks + 80,
                 challenge_deposit=1000,
             )
             terms["quote_hash"] = canonical_quote_hash(genesis, job_id, unit, terms)
@@ -361,7 +366,7 @@ def main():
                 1,
                 terms["quote_hash"],
                 terms["input_manifest_hash"],
-                "local",
+                gpu_policy.island_id if gpu_plan else "local",
                 island,
                 cutoff,
             )
@@ -564,16 +569,23 @@ def main():
         if not gpu_plan:
             thread = threading.Thread(target=work)
             thread.start()
-        loop = WorkerLoop(control, port, coordinator_ttl=600, attempt_ttl=600)
+        owner_file = private / "controller-owner.txt"
+        owner = owner_file.read_text().strip() if args.resume and owner_file.exists() else None
+        loop = WorkerLoop(control, port, owner=owner, coordinator_ttl=600, attempt_ttl=600)
+        owner_file.write_text(loop.owner)
+        previous = control.db.execute(
+            "SELECT errors FROM workflow_queue WHERE job_id=?", (job_id,)
+        ).fetchone()
+        previous_errors = previous[0] if previous else 0
         while time.time() < cutoff:
             loop.run_once()
             row = control.db.execute(
-                "SELECT phase,last_error FROM workflow_queue WHERE job_id=?", (job_id,)
+                "SELECT phase,last_error,errors FROM workflow_queue WHERE job_id=?", (job_id,)
             ).fetchone()
             report["workflow"] = dict(row) if row else None
             save()
             print(json.dumps(report["workflow"]), flush=True)
-            if row and row["last_error"]:
+            if row and row["last_error"] and row["errors"] > previous_errors:
                 raise AssertionError("service stage failed: " + row["last_error"])
             state = query("Units", [job_id, unit])["state"]
             if state == "Paid" and row and row["phase"] == "settled":

@@ -11,7 +11,11 @@ Version tags use the `vX.Y.Z` format.
 - Add private rank checkpoint exchange, distinct replay mTLS gangs and immutable
   reference binding through existing delivery and settlement interfaces.
 - Restrict the unqualified adapter to local-dev; missing/tampered replay abstains.
-  Physical GPU service acceptance remains NOT_RUN after infrastructure failures.
+  Two physical RTX 3090 hosts passed tiny GPT-2 training/replay, checkpoint restore,
+  mTLS/OCI signing and Development-chain payment; five failed cases fully refunded.
+  Forged 49-as-50 CUDA output abstained; duplicate payment and cleanup audits passed.
+- Fix verified-byte input staging, measured fabric metadata and resumable deployment
+  budgets. Document internal overlay anchors and GPU control-container stability.
 - Preserve fixed CUDA baseline, numerical tolerances and chain/receipt protocols.
 
 ### General CPU configured service

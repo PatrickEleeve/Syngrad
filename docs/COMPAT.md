@@ -3,7 +3,8 @@
 ## Experimental two-host general GPU service (ADR0082)
 
 Adds opt-in local-dev GPU profiles and separate replay endpoints; controlled-network
-activation remains rejected pending physical qualification. Existing gang v2,
+activation remains rejected despite the bounded tiny GPT-2 physical development
+service PASS. Large-model capacity and injected crash recovery remain unqualified. Existing gang v2,
 checkpoint delivery, receipt domains and chain runtime are unchanged. General-model
 snapshot runtime identity now includes the rank exchange module: old snapshots
 must use their original source; no silent cross-source restore or migration.

@@ -769,11 +769,13 @@ class GangNodeAPI:
             if isinstance(approval.descriptor, GeneralGPUDescriptor):
                 for name, item in approval.manifest.files.items():
                     check_staging()
-                    source = _bound_file(approval.input_dir, {"name": name, "sha256": item["sha256"]})
+                    _, raw = _bound_file(approval.input_dir, {"name": name, "sha256": item["sha256"]})
                     destination = inputs / name
                     destination.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
-                    import shutil
-                    shutil.copyfile(source, destination)
+                    for parent in destination.relative_to(inputs).parents:
+                        if str(parent) != ".":
+                            (inputs / parent).chmod(0o755)
+                    destination.write_bytes(raw)
                     destination.chmod(0o444)
             for field in ("dataset", "resume"):
                 if field not in config:
@@ -1286,7 +1288,9 @@ class GangHTTPSClient:
                 raise ValueError("rank response bound")
             result = json.loads(raw)
             if response.status != 200:
-                raise PermissionError("authenticated rank request rejected")
+                raise PermissionError(
+                    f"authenticated rank request rejected (HTTP {response.status})"
+                )
             if result.get("version") != 2:
                 raise ValueError("rank response version mismatch")
             return result

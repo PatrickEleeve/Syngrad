@@ -2,6 +2,8 @@
 ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
 USER root
+RUN python -m venv --without-pip --system-site-packages /opt/flchain-venv
+ENV PATH=/opt/flchain-venv/bin:$PATH
 COPY docker/requirements.general-cpu.lock /opt/flchain-build/general.lock
 COPY wheels /opt/flchain-build/wheels
 RUN python -m pip install --no-index --only-binary=:all: --require-hashes \

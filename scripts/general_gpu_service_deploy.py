@@ -35,9 +35,11 @@ def configure_gpu_service(config, plan, root, profile, contracts, provider):
                              profile["memory_mib"], 1, hardware["gpu_model"], hardware["gpu_memory_mib"],
                              "local", 1, (POLICY_ID,), ("general-service",),
                              (config["registry_image"].split("@")[1],),
-                             policy.measured_at, policy.measurement_ttl)
-        workers[node] = {"tls_sha256": config["workers"]["worker-a"]["tls_sha256"],
-                         "profile": asdict(worker), "gpu_devices": hardware["gpu_devices"],
+                             policy.measured_at, policy.measurement_ttl,
+                             fabric=policy.docker_network_id,
+                             topology_measured_at=policy.measured_at,
+                             topology_ttl=policy.measurement_ttl)
+        workers[node] = {"profile": asdict(worker), "gpu_devices": hardware["gpu_devices"],
                          "gpu_model": hardware["gpu_model"]}
         for purpose, port in (("training", 32441), ("reference", 32442)):
             pki = root / "private" / f"gpu-{purpose}-{node}"
