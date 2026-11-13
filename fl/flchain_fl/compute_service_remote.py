@@ -1352,7 +1352,19 @@ class ConfiguredRemoteBase(ConfiguredOCIPort):
             POLICY_ID as GENERAL_POLICY,
         )
 
-        if isinstance(descriptor, GeneralModelDescriptor):
+        from .compute_general_gpu import GeneralGPUDescriptor, POLICY_ID as GPU_POLICY
+        if isinstance(descriptor, GeneralGPUDescriptor):
+            profile = descriptor.profile
+            resource = binding.spec.resource_profile
+            if (binding.spec.verification_policy_id != GPU_POLICY
+                or resource.architecture != "amd64"
+                or resource.cpus != profile["cpus"]
+                or resource.ram_mib != profile["memory_mib"]
+                or resource.gpu_count != 1
+                or resource.gpu_memory_mib <= 0
+                or getattr(self, "general_gpu_reference", None) is None):
+                raise PermissionError("exact installed GPU gang/replay resources required")
+        elif isinstance(descriptor, GeneralModelDescriptor):
             profile = descriptor.profile
             resource = binding.spec.resource_profile
             if (
@@ -1505,7 +1517,10 @@ class ConfiguredRemoteBase(ConfiguredOCIPort):
                     POLICY_ID as GENERAL_POLICY,
                 )
 
-                if (
+                from .compute_general_gpu import GeneralGPUDescriptor, POLICY_ID as GPU_POLICY
+                if isinstance(descriptor, GeneralGPUDescriptor) and b.spec.verification_policy_id == GPU_POLICY:
+                    result = self.general_gpu_reference.verify(b, descriptor, outputs)
+                elif (
                     isinstance(descriptor, GeneralModelDescriptor)
                     and b.spec.verification_policy_id == GENERAL_POLICY
                 ):
@@ -1612,6 +1627,16 @@ def configured_remote_port(config):
             "CUDA replay requires coordinator and resource leases of at least 600 seconds"
         )
     gang = config.get("gang")
+    general_gpu_profiles = config.get("general_gpu_profiles", ())
+    if general_gpu_profiles:
+        if config["deployment"] != "local-dev":
+            raise PermissionError("general GPU service is not yet physically qualified; local-dev only")
+        from .compute_general_gpu import gpu_profile
+        if gang is None or config.get("device") != "cuda":
+            raise ValueError("general GPU admission requires configured CUDA gang")
+        budget = max(2 * gpu_profile(p)["seconds"] + 120 for p in general_gpu_profiles)
+        if min(coordinator_ttl, attempt_ttl, resource_ttl) < budget:
+            raise ValueError("GPU lease must cover training, replay and settlement")
     general_profiles = config.get("general_profiles", ())
     if general_profiles:
         from .compute_general_model import validate_profile
@@ -1690,6 +1715,7 @@ def configured_remote_port(config):
         device=config.get("device", "cpu"),
         architecture=job.resource_profile.architecture,
         general_profiles=general_profiles,
+        general_gpu_profiles=general_gpu_profiles,
         distributed_policy=IslandTrainingPolicy.parse(gang["policy"])
         if gang is not None
         else None,
@@ -1758,6 +1784,9 @@ def configured_remote_port(config):
                 workspace_root=reference_root,
             )
         )
+    if general_gpu_profiles:
+        from .compute_general_gpu_service import GPUReferenceStore
+        base.general_gpu_reference = GPUReferenceStore(config["general_gpu_reference_workspace"])
     fence = PostgreSQLFenceReader(dsn, clock=clock)
     queue = RemoteTaskQueue(config["queue_db"], clock=clock, fence_check=fence)
     port_class = RemoteCoordinatorPort
@@ -1765,6 +1794,10 @@ def configured_remote_port(config):
         from .compute_service_gang import GangCoordinatorPort
 
         port_class = GangCoordinatorPort
+        if general_gpu_profiles:
+            from .compute_general_gpu_service import GeneralGPUCoordinatorPort
+            port_class = GeneralGPUCoordinatorPort
+            gang = dict(gang, general_gpu_profiles=general_gpu_profiles)
     port = port_class(
         control,
         base,

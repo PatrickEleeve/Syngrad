@@ -214,8 +214,7 @@ def completed_snapshot(output, spec, max_bytes):
 
 
 def _worker(request):
-    import torch
-    from .general_lm_checkpoint import runtime_identity, read_snapshot, snapshot_files
+    from .general_lm_checkpoint import read_snapshot
 
     spec = request["spec"]
     candidate = completed_snapshot(request["candidate"], spec, request["max_bytes"])
@@ -268,7 +267,22 @@ def _worker(request):
         )
     if proc.returncode:
         return verdict("INCONCLUSIVE", "independent replay infrastructure unavailable")
-    reference_snapshot = completed_snapshot(reference, spec, request["max_bytes"])
+    return compare_completed(spec, request["candidate"], reference, max_bytes=request["max_bytes"])
+
+
+def compare_completed(spec, candidate_output, reference, *, max_bytes=256 * 1024**2):
+    """Compare a separately supervised trusted replay; never authorizes payment.
+
+    The caller must establish fresh reference provenance. A worker-provided
+    reference directory must never be passed here by a paid verifier.
+    """
+    import torch
+    from .general_lm_checkpoint import runtime_identity, read_snapshot, snapshot_files
+
+    candidate = completed_snapshot(candidate_output, spec, max_bytes)
+    version = read_snapshot(candidate, spec, max_bytes=max_bytes)["version"]
+    reference = Path(reference)
+    reference_snapshot = completed_snapshot(reference, spec, max_bytes)
     for name in sorted(snapshot_files(spec, version)):
         actual = torch.load(
             candidate / name, map_location="cpu", weights_only=True, mmap=True
@@ -281,7 +295,7 @@ def _worker(request):
     runtime = runtime_identity()
     for rank in range(spec["world_size"]):
         info = json.loads(
-            (Path(request["candidate"]) / f"rank-{rank}.json").read_text()
+            (Path(candidate_output) / f"rank-{rank}.json").read_text()
         )
         expected = json.loads((reference / f"rank-{rank}.json").read_text())
         if (
@@ -289,7 +303,7 @@ def _worker(request):
             or info["implementation_sha256"] != runtime["runner"]
         ):
             return verdict("INCONCLUSIVE", "rank evidence differs from replay")
-    return verdict("PASS", "complete same-runtime CPU replay matches; diagnostic only")
+    return verdict("PASS", "complete same-runtime replay matches; diagnostic only")
 
 
 def verify(spec, model, tokens, candidate, *, timeout=120, max_bytes=256 * 1024**2):

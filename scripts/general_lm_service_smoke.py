@@ -35,7 +35,9 @@ def main():
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--remote-port", type=int, default=31447)
     parser.add_argument("--artifact-port", type=int, default=31448)
+    parser.add_argument("--gpu-island", type=Path, help="installed measured two-host GPU deployment plan")
     args = parser.parse_args()
+    gpu_plan = json.loads(args.gpu_island.read_text()) if args.gpu_island else None
     if not args.allow_dev_keys or not args.url.startswith("ws://127.0.0.1:"):
         parser.error("explicit development keys and loopback chain required")
     if (
@@ -78,6 +80,11 @@ def main():
         canonical_digest,
     )
     from flchain_fl.compute_general_model import POLICY_ID, MAX_BYTES
+    if gpu_plan:
+        from flchain_fl.compute_general_gpu import POLICY_ID
+        from flchain_fl.compute_distributed import IslandTrainingPolicy
+        from general_gpu_service_deploy import configure_gpu_service
+        gpu_policy = IslandTrainingPolicy.parse(gpu_plan["policy"])
     from flchain_fl.general_lm import bundle_manifest, sha256
 
     os.umask(0o077)
@@ -94,6 +101,8 @@ def main():
         "checks": {},
     }
 
+    if gpu_plan:
+        report["scope"] = "two physical Linux GPU hosts, one CUDA DDP rank per host, isolated reference replay, Development-chain settlement"
     if args.resume:
         report = json.loads((root / "result.json").read_text())
         report.setdefault("resumes", []).append(
@@ -176,7 +185,7 @@ def main():
                     client.register_role(role)
                 if int(query("Bonds", [account.ss58_address])) < 10 * price:
                     client.bond(10 * price)
-            island = h("general-service-island")
+            island = gpu_policy.island_id if gpu_plan else h("general-service-island")
             operator = h("general-service-operator")
             if query("Providers", [bob.ss58_address]) is None:
                 payload = provider_registration_payload(
@@ -221,12 +230,12 @@ def main():
                 learning_rate=0.001,
                 max_grad_norm=1.0,
                 seed=7,
-                device="cpu",
+                device="cuda" if gpu_plan else "cpu",
                 parallelism="ddp",
                 world_size=2,
             )
             profile = dict(
-                id="general-lm-tiny-" + args.model + "-v1",
+                id="general-lm-tiny-" + args.model + ("-gpu-v1" if gpu_plan else "-v1"),
                 spec=training,
                 cpus=2,
                 memory_mib=4096,
@@ -234,7 +243,10 @@ def main():
                 max_bytes=MAX_BYTES,
             )
             registry = builtin_registry(
-                args.image, architecture="amd64", general_profiles=[profile]
+                args.image, architecture="amd64", device="cuda" if gpu_plan else "cpu",
+                general_profiles=[] if gpu_plan else [profile],
+                general_gpu_profiles=[profile] if gpu_plan else [],
+                distributed_policy=gpu_policy if gpu_plan else None
             )
             descriptor = registry.resolve(profile["id"])
             image_hash = args.image.split("@")[1]
@@ -258,15 +270,16 @@ def main():
                     "manifest_hash": item.manifest_hash,
                     "sha256": item.content_sha256,
                 }
+            submitted = {"workload": profile["id"], "profile": canonical_digest(profile)}
+            if gpu_plan:
+                from flchain_fl.compute_general_gpu import parameters
+                submitted = parameters(profile)
             manifest = WorkloadManifest(
                 {
                     "id": profile["id"],
                     "version": 1,
                     "digest": descriptor.digest,
-                    "params": {
-                        "workload": profile["id"],
-                        "profile": canonical_digest(profile),
-                    },
+                    "params": submitted,
                 },
                 files,
                 delivery={
@@ -290,7 +303,7 @@ def main():
                 image_hash,
                 ("sha256:" + primary.manifest_hash,),
                 "builtin-result-v1",
-                ResourceProfile(2, 4096),
+                ResourceProfile(2, 4096, 1, 20000) if gpu_plan else ResourceProfile(2, 4096),
                 ("local",),
                 "identified",
                 3 * price,
@@ -473,6 +486,14 @@ def main():
                 artifact_url=f"https://localhost:{args.artifact_port}",
             )
             (private / "coordinator.json").write_text(json.dumps(config))
+        if gpu_plan:
+            config = configure_gpu_service(config, gpu_plan, root, profile, contracts, bob.ss58_address)
+            (private / "coordinator.json").write_text(json.dumps(config))
+            (root / "agents-ready-request.json").write_text(json.dumps({"root": str(root), "cutoff": cutoff}))
+            while not (root / "agents-ready.json").exists():
+                if time.time() >= cutoff - 450:
+                    raise TimeoutError("GPU agents not ready with full replay lease remaining")
+                time.sleep(1)
         control, port = configured_remote_port(config)
         for server in (port.remote_server, port.artifact_server):
             threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -540,8 +561,9 @@ def main():
                 if remote is not None:
                     remote.close()
 
-        thread = threading.Thread(target=work)
-        thread.start()
+        if not gpu_plan:
+            thread = threading.Thread(target=work)
+            thread.start()
         loop = WorkerLoop(control, port, coordinator_ttl=600, attempt_ttl=600)
         while time.time() < cutoff:
             loop.run_once()

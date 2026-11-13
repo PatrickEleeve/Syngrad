@@ -264,3 +264,122 @@ def test_service_lease_must_cover_execution_and_reference(profile):
                 "resource_lease_seconds": 200,
             }
         )
+
+
+def test_gpu_registry_is_separate_and_exact(profile):
+    from flchain_fl.compute_general_gpu import installed_descriptor as gpu_descriptor, parameters
+    gpu = copy.deepcopy(profile)
+    gpu["spec"].update(device="cuda", parallelism="ddp", world_size=2)
+    with pytest.raises(ValueError, match="CPU"):
+        validate_profile(gpu)
+    with pytest.raises(ValueError, match="CUDA island"):
+        builtin_registry(IMAGE, device="cuda", architecture="amd64", general_gpu_profiles=[gpu])
+    descriptor = gpu_descriptor(IMAGE, gpu, "amd64")
+    params = parameters(gpu)
+    assert descriptor.validate_params(params) == params
+    bad = copy.deepcopy(params)
+    bad["distributed"]["nodes"] = 1
+    with pytest.raises(ValueError, match="installed"):
+        descriptor.validate_params(bad)
+    with pytest.raises(PermissionError, match="fenced gang"):
+        descriptor.execution_spec()
+    changed = copy.deepcopy(gpu)
+    changed["spec"]["learning_rate"] *= 2
+    assert gpu_descriptor(IMAGE, changed, "amd64").digest != descriptor.digest
+
+
+def test_gpu_reference_missing_cannot_pass(profile, tmp_path):
+    from types import SimpleNamespace
+    from flchain_fl.compute_general_gpu import installed_descriptor as gpu_descriptor
+    from flchain_fl.compute_general_gpu_service import GPUReferenceStore
+    gpu = copy.deepcopy(profile)
+    gpu["spec"].update(device="cuda", parallelism="ddp", world_size=2)
+    store = GPUReferenceStore(tmp_path / "references")
+    binding = SimpleNamespace(reservation_id="0x" + "1" * 64, input_manifest_hash="0x" + "2" * 64)
+    assert store.verify(binding, gpu_descriptor(IMAGE, gpu, "amd64"), tmp_path)["status"] == "INCONCLUSIVE"
+
+
+def test_gpu_deployment_pins_separate_reference_endpoints(profile, tmp_path, monkeypatch):
+    import sys
+    from pathlib import Path
+    from dataclasses import asdict
+    from flchain_fl.compute_distributed import IslandTrainingPolicy
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+    from general_gpu_service_deploy import configure_gpu_service
+    monkeypatch.setenv("GENERAL_SERVICE_CASE_DSN", "postgresql://localhost/example")
+    (tmp_path / "private").mkdir()
+    gpu = copy.deepcopy(profile)
+    gpu["spec"].update(device="cuda", parallelism="ddp", world_size=2)
+    devices = (("GPU-11111111-1111-1111-1111-111111111111",),
+               ("GPU-22222222-2222-2222-2222-222222222222",))
+    policy = IslandTrainingPolicy("island", ("a", "b"), ("island", "island"),
+                                  "gang", 1000, 1, 1000, 1, 2000, "a" * 64,
+                                  node_gpu_devices=devices)
+    plan = {"policy": asdict(policy), "node_rpc_url": "ws://10.88.0.1:29947",
+            "control_allowed_cidrs": ["10.88.0.0/24"],
+            "nodes": {node: {"gpu_devices": devices[i], "gpu_model": "RTX 3090",
+                             "gpu_memory_mib": 24000, "control_address": f"10.88.0.{i+1}"}
+                      for i, node in enumerate(policy.node_ids)}}
+    config = {"registry_image": IMAGE, "genesis_hash": "0x" + "1" * 64,
+              "expected_spec_version": 51, "rpc_url": "ws://127.0.0.1:29947",
+              "workers": {"worker-a": {"tls_sha256": "2" * 64}}}
+    updated = configure_gpu_service(config, plan, tmp_path, gpu, {"job": {}, "bindings": [{}]}, "provider")
+    assert updated["device"] == "cuda" and len(updated["workers"]) == 2
+    for node in policy.node_ids:
+        a, b = updated["gang"]["nodes"][node], updated["gang"]["reference_nodes"][node]
+        assert a["origin"] != b["origin"]
+        assert a["server_sha256"] != b["server_sha256"]
+        assert a["client_key_file"] != b["client_key_file"]
+
+
+@pytest.mark.parametrize("mutation", ["manifest", "descriptor", "reservation", "bytes", "symlink", "missing", "truncated"])
+def test_gpu_reference_mutations_never_reach_comparison(profile, tmp_path, monkeypatch, mutation):
+    import json
+    from types import SimpleNamespace
+    from flchain_fl.compute_general_gpu import installed_descriptor as gpu_descriptor, output_names
+    from flchain_fl.compute_general_gpu_service import GPUReferenceStore
+    from flchain_fl import general_lm_verifier
+
+    gpu = copy.deepcopy(profile)
+    gpu["spec"].update(device="cuda", parallelism="ddp", world_size=2)
+    descriptor = gpu_descriptor(IMAGE, gpu, "amd64")
+    store = GPUReferenceStore(tmp_path / "references")
+    reference = store.root / "attempt-1"
+    for name in output_names(descriptor):
+        path = reference / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"bound-reference")
+    binding = SimpleNamespace(reservation_id="0x" + "1" * 64, input_manifest_hash="0x" + "2" * 64)
+    store.record(binding, descriptor, reference, 1)
+    record_path = store.root / ("1" * 64 + ".json")
+    record = json.loads(record_path.read_text())
+    member = reference / sorted(output_names(descriptor))[0]
+    if mutation in ("manifest", "descriptor", "reservation"):
+        record[mutation] = "substituted"
+        record_path.write_text(json.dumps(record))
+    elif mutation == "bytes":
+        member.write_bytes(b"tampered")
+    elif mutation == "symlink":
+        target = tmp_path / "outside"
+        target.write_bytes(member.read_bytes())
+        member.unlink()
+        member.symlink_to(target)
+    elif mutation == "missing":
+        member.unlink()
+    else:
+        record_path.write_text("{")
+    def forbidden(*args, **kwargs):
+        pytest.fail("untrusted reference reached numeric comparison")
+    monkeypatch.setattr(general_lm_verifier, "compare_completed", forbidden)
+    assert store.verify(binding, descriptor, tmp_path)["status"] == "INCONCLUSIVE"
+    if mutation not in ("missing",):
+        with pytest.raises(FileExistsError):
+            # An existing receipt reference cannot silently be replaced.
+            store.record(binding, descriptor, reference, 2)
+
+
+def test_unqualified_gpu_service_cannot_enable_controlled_network(profile):
+    from flchain_fl.compute_service_remote import configured_remote_port
+    with pytest.raises(PermissionError, match="local-dev only"):
+        configured_remote_port({"version": 1, "deployment": "controlled-network",
+                                "general_gpu_profiles": [profile]})

@@ -37,7 +37,7 @@ def test_wrong_node_placement_is_released_before_authorization():
     p.gang_policy = SimpleNamespace(node_ids=("a", "b"))
     p.set_context = lambda *_: None
     spec = SimpleNamespace(
-        resource_profile=SimpleNamespace(architecture="amd64", cpus=1, ram_mib=1024),
+        resource_profile=SimpleNamespace(architecture="amd64", cpus=1, ram_mib=1024, gpu_count=0, gpu_memory_mib=0),
         verification_policy_id="byte-lm-ddp-cpu-replay-v1",
         tenant_id="tenant",
         image_digest="sha256:" + "a" * 64,

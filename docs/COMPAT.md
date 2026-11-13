@@ -1,5 +1,15 @@
 # FLChain Interface & Compatibility Inventory
 
+## Experimental two-host general GPU service (ADR0082)
+
+Adds opt-in local-dev GPU profiles and separate replay endpoints; controlled-network
+activation remains rejected pending physical qualification. Existing gang v2,
+checkpoint delivery, receipt domains and chain runtime are unchanged. General-model
+snapshot runtime identity now includes the rank exchange module: old snapshots
+must use their original source; no silent cross-source restore or migration.
+Original fixed CUDA files and numerical tolerances are unchanged. See
+[ADR0082](adr/0082-general-two-host-gpu-candidate.md).
+
 ## Opt-in general CPU configured service (ADR0081)
 
 `general_profiles` adds operator-installed exact model/input/resource descriptors

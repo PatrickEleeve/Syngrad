@@ -24,6 +24,7 @@ def runtime_identity():
         "runner": sha256(Path(__file__).with_name("general_lm.py")),
         "checkpoint": sha256(__file__),
         "shards": sha256(Path(__file__).with_name("general_lm_shards.py")),
+        "exchange": sha256(Path(__file__).with_name("general_lm_exchange.py")),
     }
 
 
@@ -99,7 +100,7 @@ def snapshot_files(spec, version):
 
 
 def save_snapshot(
-    output, spec, model, optimizer, step, loss, device, rank, *, version=1
+    output, spec, model, optimizer, step, loss, device, rank, *, version=1, isolated=False
 ):
     import numpy as np
     import torch
@@ -111,7 +112,9 @@ def save_snapshot(
     world = spec["world_size"]
     stage = Path(output) / f"step-{step:08d}.partial"
     destination = Path(output) / f"step-{step:08d}"
-    if rank == 0:
+    if isolated and (version != 2 or int(os.environ.get("LOCAL_WORLD_SIZE", "1")) != 1):
+        raise ValueError("isolated snapshots require v2 and one rank per host")
+    if rank == 0 or isolated:
         stage.mkdir(exist_ok=False)
     if world > 1:
         dist.barrier()
@@ -170,7 +173,11 @@ def save_snapshot(
     sync_file(stage / f"rank-{rank}.pt")
     if world > 1:
         dist.barrier()
-    if rank == 0:
+    if isolated:
+        from .general_lm_exchange import exchange_files
+
+        exchange_files(stage, {r: (f"state-{r}.pt", f"rank-{r}.pt") for r in range(world)}, device)
+    if rank == 0 or isolated:
         files = {p.name: sha256(p) for p in stage.iterdir()}
         atomic_json(
             stage / "manifest.json",

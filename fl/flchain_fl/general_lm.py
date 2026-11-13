@@ -142,6 +142,7 @@ def run(
     checkpoint_every=10,
     stop_after=None,
     checkpoint_version=1,
+    isolated_outputs=False,
 ):
     """Produce diagnostic artifacts, not PASS, receipts, or settlement rights.
 
@@ -149,6 +150,8 @@ def run(
     buffers, optimizer and RNG without a full-state gather; topology is fixed.
     """
     spec = validate_spec(spec)
+    if type(isolated_outputs) is not bool or (isolated_outputs and checkpoint_version != 2):
+        raise ValueError("isolated outputs require explicit v2 snapshot mode")
     from .general_lm_checkpoint import (
         atomic_json,
         save_snapshot,
@@ -208,7 +211,7 @@ def run(
         )
     owns_output = False
     try:
-        if rank == 0:
+        if rank == 0 or isolated_outputs:
             output.mkdir(parents=True, exist_ok=False)
             owns_output = True
         if distributed:
@@ -303,6 +306,7 @@ def run(
                     device,
                     rank,
                     version=checkpoint_version,
+                    isolated=isolated_outputs,
                 )
         final_snapshot = save_snapshot(
             output,
@@ -314,6 +318,7 @@ def run(
             device,
             rank,
             version=checkpoint_version,
+            isolated=isolated_outputs,
         )
         rank_info = {
             "rank": rank,
@@ -330,7 +335,11 @@ def run(
             "implementation_sha256": sha256(__file__),
         }
         atomic_json(output / f"rank-{rank}.json", rank_info)
-        if rank == 0:
+        if isolated_outputs:
+            from .general_lm_exchange import exchange_files
+
+            exchange_files(output, {r: (f"rank-{r}.json",) for r in range(world)}, device)
+        if rank == 0 or isolated_outputs:
             checkpoint_name = (
                 "checkpoint.pt" if checkpoint_version == 1 else "checkpoint.json"
             )
@@ -340,7 +349,7 @@ def run(
             os.link(final_snapshot / source_name, output / checkpoint_name)
         if distributed:
             dist.barrier()
-        if rank == 0:
+        if rank == 0 or isolated_outputs:
             artifacts = {
                 p.name: sha256(p) for p in sorted(output.iterdir()) if p.is_file()
             }
@@ -388,6 +397,7 @@ def main():
     parser.add_argument("--checkpoint-every", type=int, default=10)
     parser.add_argument("--stop-after", type=int)
     parser.add_argument("--checkpoint-version", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--isolated-outputs", action="store_true")
     args = parser.parse_args()
     run(
         json.loads(args.spec.read_text()),
@@ -398,6 +408,7 @@ def main():
         checkpoint_every=args.checkpoint_every,
         stop_after=args.stop_after,
         checkpoint_version=args.checkpoint_version,
+        isolated_outputs=args.isolated_outputs,
     )
 
 

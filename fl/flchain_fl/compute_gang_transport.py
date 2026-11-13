@@ -295,7 +295,7 @@ def rank_command(
         rendezvous_wait = static_rendezvous_timeout(
             rendezvous_wait, min(policy.gang_expires_at, task.lease_until), time.time()
         )
-    return [
+    command = [
         python,
         "-m",
         "torch.distributed.run",
@@ -334,6 +334,10 @@ def rank_command(
         task.session,
     ]
 
+    if config["workload"].startswith("general-lm-"):
+        command = command[:command.index("--module") + 1] + ["flchain_fl.compute_general_gpu"]
+    return command
+
 
 def rank_environment(approval, config):
     spec = approval.descriptor
@@ -370,8 +374,11 @@ class DockerGangRankRuntime:
 
     kind = "oci"
 
-    def __init__(self, backend):
+    def __init__(self, backend, *, general_mode="replay"):
+        if general_mode not in ("replay", "resume"):
+            raise ValueError("installed general execution mode required")
         self.backend = backend
+        self.general_mode = general_mode
 
     def run(self, task, approval, inputs, outputs, record):
         from .compute_executor import ExecutionSpec, PrivateIslandNetwork
@@ -398,6 +405,10 @@ class DockerGangRankRuntime:
             raise PermissionError(
                 "multi-node OCI rank agents require a reviewed private-island network"
             )
+        environment = rank_environment(approval, config)
+        from .compute_general_gpu import GeneralGPUDescriptor
+        if isinstance(approval.descriptor, GeneralGPUDescriptor):
+            environment["FLCHAIN_GENERAL_RUN_MODE"] = self.general_mode
         spec = ExecutionSpec(
             approval.descriptor.image,
             tuple(rank_command(config, approval.policy, task)),
@@ -410,7 +421,7 @@ class DockerGangRankRuntime:
             gpu_devices=approval.lease.gpu_devices,
             gpu_memory_mib=approval.lease.gpu_memory_mib,
             gpu_model=approval.lease.gpu_model,
-            environment=tuple(sorted(rank_environment(approval, config).items())),
+            environment=tuple(sorted(environment.items())),
             network_policy=network,
         )
         record(
@@ -754,6 +765,16 @@ class GangNodeAPI:
             outputs.chmod(0o777)
             (outputs / "candidate").mkdir(mode=0o777)
             (outputs / "candidate").chmod(0o777)
+            from .compute_general_gpu import GeneralGPUDescriptor
+            if isinstance(approval.descriptor, GeneralGPUDescriptor):
+                for name, item in approval.manifest.files.items():
+                    check_staging()
+                    source = _bound_file(approval.input_dir, {"name": name, "sha256": item["sha256"]})
+                    destination = inputs / name
+                    destination.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+                    import shutil
+                    shutil.copyfile(source, destination)
+                    destination.chmod(0o444)
             for field in ("dataset", "resume"):
                 if field not in config:
                     continue
@@ -1057,6 +1078,10 @@ class GangNodeAPI:
         expected = {"candidate.json", "training.pt"} | {
             f"rank-{rank}.pt" for rank in range(task.world_size)
         }
+        from .compute_general_gpu import GeneralGPUDescriptor, output_names
+        descriptor = getattr(self.authorizer, "descriptor", None)
+        if isinstance(descriptor, GeneralGPUDescriptor):
+            expected = output_names(descriptor)
         access = self.db.execute(
             "SELECT expires FROM rank_access WHERE task_id=?", (task.task_id,)
         ).fetchone()
@@ -1071,7 +1096,7 @@ class GangNodeAPI:
         total = 0
         for name in sorted(expected):
             path = root / name
-            if path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
+            if path.is_symlink() or path.resolve() != path or not path.is_file() or path.stat().st_nlink != 1:
                 raise ValueError("ordinary rank checkpoint file required")
             size = path.stat().st_size
             total += size
@@ -1540,6 +1565,9 @@ class HTTPSIslandGangTransport:
         expected = {"training.pt", "candidate.json"} | {
             f"rank-{rank}.pt" for rank in range(world)
         }
+        from .compute_general_gpu import GeneralGPUDescriptor, output_names
+        if isinstance(self.descriptor, GeneralGPUDescriptor):
+            expected = output_names(self.descriptor)
         if (
             type(files) is not list
             or {item.get("name") for item in files} != expected
@@ -1562,6 +1590,7 @@ class HTTPSIslandGangTransport:
             if total > self.maximum:
                 raise ValueError("checkpoint aggregate exceeds contract")
             path = stage / name
+            path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("xb") as output:
                 offset = 0
                 hasher = hashlib.sha256()
@@ -1814,6 +1843,7 @@ def _configured_common(config):
         device=config["device"],
         architecture=job.resource_profile.architecture,
         distributed_policy=policy,
+        general_gpu_profiles=config.get("general_gpu_profiles", ()),
     )
     descriptor = registry.resolve_task(manifest.workload)
     if "sha256:" + config["image"].split("sha256:")[1] != job.image_digest:
@@ -1869,7 +1899,7 @@ def configured_gang_agent(config):
         backend=backend,
         node_id=node,
     )
-    runtime = DockerGangRankRuntime(backend)
+    runtime = DockerGangRankRuntime(backend, general_mode=config.get("general_mode", "replay"))
     if config.get("native_development") is True:
         if (
             rpc.rpc_request("system_chainType", [])["result"] != "Development"

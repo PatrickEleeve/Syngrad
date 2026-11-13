@@ -1,0 +1,12 @@
+# Operator-only image, not the untrusted training executor image.
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+USER root
+COPY service-wheels /opt/flchain-build/service-wheels
+COPY docker/general-service.lock /opt/flchain-build/service.lock
+RUN python -m pip install --no-index --only-binary=:all: --require-hashes \
+    --find-links=/opt/flchain-build/service-wheels -r /opt/flchain-build/service.lock \
+    && rm -rf /opt/flchain-build/service-wheels
+COPY scripts /opt/flchain/scripts
+RUN chmod -R a+rX /opt/flchain/scripts
+ENV PYTHONPATH=/opt/flchain

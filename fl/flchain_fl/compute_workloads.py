@@ -282,6 +282,7 @@ def builtin_registry(
     architecture=None,
     distributed_policy=None,
     general_profiles=(),
+    general_gpu_profiles=(),
 ) -> WorkloadRegistry:
     """Image digest is operator supplied after build; no fabricated default pin."""
     registry = WorkloadRegistry(
@@ -331,6 +332,12 @@ def builtin_registry(
 
         for profile in general_profiles:
             registry.register(installed_descriptor(image, profile, architecture))
+    if general_gpu_profiles:
+        if device != "cuda" or distributed_policy is None:
+            raise ValueError("general GPU profiles require explicit CUDA island")
+        from .compute_general_gpu import installed_descriptor as gpu_descriptor
+        for profile in general_gpu_profiles:
+            registry.register(gpu_descriptor(image, profile, architecture))
     return registry
 
 

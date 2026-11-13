@@ -6,6 +6,14 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Experimental general two-host GPU candidate
+
+- Add private rank checkpoint exchange, distinct replay mTLS gangs and immutable
+  reference binding through existing delivery and settlement interfaces.
+- Restrict the unqualified adapter to local-dev; missing/tampered replay abstains.
+  Physical GPU service acceptance remains NOT_RUN after infrastructure failures.
+- Preserve fixed CUDA baseline, numerical tolerances and chain/receipt protocols.
+
 ### General CPU configured service
 
 - Add opt-in pinned model profiles, exact manifest/resource admission and bounded

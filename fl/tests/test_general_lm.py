@@ -427,3 +427,61 @@ def test_torchrun_peer_failure_terminates_waiting_rank(tmp_path):
             )
         except psutil.NoSuchProcess:
             pass
+
+
+def test_private_rank_directories_resume_and_replay(fixture, tmp_path):
+    """Separate filesystems simulated by disjoint roots; not physical hosts."""
+    import socket
+    from flchain_fl.general_lm_verifier import execution_environment
+
+    model, tokens, spec = fixture
+    spec = dict(spec, world_size=2, parallelism="ddp", steps=4)
+    spec_path = tmp_path / "spec.json"
+    spec_path.write_text(json.dumps(spec))
+
+    def ranks(name, *, resume=None, stop=None):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        processes, logs, paths = [], [], []
+        try:
+            for rank in range(2):
+                output = tmp_path / f"{name}-{rank}"
+                paths.append(output)
+                command = [sys.executable, "-m", "flchain_fl.general_lm",
+                           "--spec", str(spec_path), "--model", str(model),
+                           "--tokens", str(tokens), "--output", str(output),
+                           "--checkpoint-version", "2", "--checkpoint-every", "2",
+                           "--isolated-outputs"]
+                if resume is not None:
+                    command += ["--resume", str(resume[rank] / "step-00000002")]
+                if stop is not None:
+                    command += ["--stop-after", str(stop)]
+                env = execution_environment()
+                env.update(RANK=str(rank), WORLD_SIZE="2", LOCAL_RANK="0",
+                           LOCAL_WORLD_SIZE="1", MASTER_ADDR="127.0.0.1",
+                           MASTER_PORT=str(port), GLOO_SOCKET_IFNAME="lo")
+                stream = (tmp_path / f"{name}-{rank}.log").open("wb")
+                logs.append(stream)
+                processes.append(subprocess.Popen(command, env=env, stdout=stream,
+                                                  stderr=subprocess.STDOUT))
+            for rank, proc in enumerate(processes):
+                assert proc.wait(timeout=60) == 0, (tmp_path / f"{name}-{rank}.log").read_text()
+        finally:
+            for proc in processes:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=10)
+            for stream in logs:
+                stream.close()
+        return paths
+
+    interrupted = ranks("partial", stop=2)
+    for path in interrupted:
+        manifest = read_snapshot(path / "step-00000002", spec)
+        assert manifest["step"] == 2
+        assert json.loads((path / "result.json").read_text())["execution"] == "CHECKPOINTED"
+    restored = ranks("restored", resume=interrupted)
+    for name in ("manifest.json", "state-0.pt", "state-1.pt", "rank-0.pt", "rank-1.pt"):
+        assert sha256(restored[0] / "step-00000004" / name) == sha256(restored[1] / "step-00000004" / name)
+    assert verify(spec, model, tokens, restored[0], timeout=60)["status"] == "PASS"
