@@ -389,7 +389,7 @@ def _valid_calibrated_profile_env(tmp_path: Path) -> dict[str, str]:
     }
     manifest = {
         "artifact": "flchain-pott-calibration-manifest",
-        "schema_version": 1,
+        "schema_version": 2,
         "production_eligible": True,
         "blockers": [],
         "model_runtime_fingerprint": runtime_profile_fingerprint(runtime_profile),
@@ -397,9 +397,9 @@ def _valid_calibrated_profile_env(tmp_path: Path) -> dict[str, str]:
         "epsilon": "0.125",
         "epsilon_quantized": 125,
         "epsilon_scale": 3,
-        "min_reexecuted_steps": 3,
+        "min_reexecuted_steps": 5,
         "training_steps_per_round": 50,
-        "audited_steps_per_round": 3,
+        "audited_steps_per_round": 5,
         "runtime_profile": runtime_profile,
     }
     manifest["calibration_manifest_sha256"] = hashlib.sha256(

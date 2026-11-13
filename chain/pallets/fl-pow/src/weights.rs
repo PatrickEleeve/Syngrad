@@ -148,12 +148,13 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
         // reserve read/slash — three extra reads and four extra writes.
         T::DbWeight::get()
             .reads_writes(
-                10u64.saturating_add(n.saturating_mul(4)),
-                15u64.saturating_add(n.saturating_mul(3)),
+                30u64.saturating_add(n.saturating_mul(4)),
+                35u64.saturating_add(n.saturating_mul(3)),
             )
             .saturating_add(Weight::from_parts(
-                50_000_000u64.saturating_add(n.saturating_mul(5_000_000)),
-                8u64.saturating_mul(1024)
+                100_000_000u64.saturating_add(n.saturating_mul(5_000_000)),
+                32u64
+                    .saturating_mul(1024)
                     .saturating_add(n.saturating_mul(256)),
             ))
             // Spec 50: reserve eligibility and bounded verifier liability accounting.

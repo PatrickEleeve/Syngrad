@@ -74,6 +74,7 @@ impl pallet_task_registry::Config for Test {
     type EconomicSafetyMarginX100 = ConstU32<300>;
     type AuditProbabilityBps = ConstU16<2_500>;
     type AuditFailureSlashBps = ConstU16<1_000>;
+    type MaxRewardPerCommitment = frame_support::traits::ConstU128<1>;
     type AllowUnpricedTasks = frame_support::traits::ConstBool<true>;
     type MinAggregatorBond = ConstU128<5_000>;
     type DefaultUnbondingDelayBlocks = frame_support::traits::ConstU64<0>;
@@ -88,7 +89,29 @@ frame_support::parameter_types! {
     pub static FlProtocolVersionForTest: u32 = 1;
 }
 
+std::thread_local! {
+    static ANOMALY_REQUESTS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+    static ANOMALY_VERDICTS: std::cell::RefCell<Vec<(u64, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+pub struct MockAnomalyAudit;
+impl crate::AnomalyAuditProvider<u64> for MockAnomalyAudit {
+    fn request(_: u64, _: u32, _: u16, worker: &u64) -> bool {
+        ANOMALY_REQUESTS.with(|r| r.borrow_mut().push(*worker));
+        true
+    }
+    fn verdict(_: u64, _: u32, _: u16, worker: &u64) -> Option<bool> {
+        ANOMALY_VERDICTS.with(|r| {
+            r.borrow()
+                .iter()
+                .find(|(w, _)| w == worker)
+                .map(|(_, v)| *v)
+        })
+    }
+}
+
 impl crate::Config for Test {
+    type AnomalyAudit = MockAnomalyAudit;
+    type AnomalyAuditTimeoutBlocks = ConstU32<100>;
     type FlProtocolVersion = FlProtocolVersionForTest;
     type MaxAttemptsPerRound = ConstU32<3>;
     type PhaseTimeoutBlocks = ConstU32<10>;
@@ -322,6 +345,8 @@ fn task_params(
 }
 
 fn new_test_ext() -> sp_io::TestExternalities {
+    ANOMALY_REQUESTS.with(|r| r.borrow_mut().clear());
+    ANOMALY_VERDICTS.with(|r| r.borrow_mut().clear());
     FlProtocolVersionForTest::set(1);
     clear_mock_commitments();
     set_committee(&COMMITTEE_MEMBERS);
@@ -5749,8 +5774,38 @@ fn s6a_scores_the_cohort_and_flags_a_coordinate_wise_outlier() {
 
         assert_eq!(
             Aggregation::round_excluded(task, 0).map(|v| v.to_vec()),
-            Some(vec![6]),
+            None,
         );
+        assert!(Aggregation::round_audit_pending(task, 0));
+        assert_eq!(
+            Aggregation::rounds(task, 0).unwrap().phase,
+            RoundPhase::SeedFinalized
+        );
+        ANOMALY_REQUESTS.with(|r| assert_eq!(*r.borrow(), vec![1, 2, 3, 4, 5, 6]));
+        // No deadline reset / duplicate requests when the leader retries.
+        let deadline = Aggregation::rounds(task, 0).unwrap().phase_deadline;
+        assert_ok!(Aggregation::close_openings(
+            RuntimeOrigin::signed(leader),
+            task,
+            vec![]
+        ));
+        assert_eq!(
+            Aggregation::rounds(task, 0).unwrap().phase_deadline,
+            deadline
+        );
+        ANOMALY_REQUESTS.with(|r| assert_eq!(r.borrow().len(), 6));
+        // All but one passing is not enough. An arbitrary caller can poll.
+        ANOMALY_VERDICTS.with(|r| *r.borrow_mut() = (1..6).map(|w| (w, true)).collect());
+        assert_ok!(Aggregation::crank_round(RuntimeOrigin::signed(99), task));
+        assert!(Aggregation::round_audit_pending(task, 0));
+        ANOMALY_VERDICTS.with(|r| r.borrow_mut().push((6, true)));
+        assert_ok!(Aggregation::crank_round(RuntimeOrigin::signed(99), task));
+        assert!(!Aggregation::round_audit_pending(task, 0));
+        assert_eq!(
+            Aggregation::rounds(task, 0).unwrap().phase,
+            RoundPhase::OpeningsVerified
+        );
+        assert_eq!(Aggregation::round_excluded(task, 0).unwrap().len(), 0);
         // OBSERVE-ONLY: the flagged worker is still in the participant set.
         // If this ever changes without S6b's data-plane work, the aggregate
         // and the on-chain sketch check disagree and every round fails.
@@ -5981,5 +6036,68 @@ fn security_production_rejects_zero_da_commitment() {
             crate::Error::<Test>::DataAvailabilityCommitmentRequired
         );
         assert!(Aggregation::rounds(task, 0).unwrap().proposal.is_none());
+    });
+}
+
+#[test]
+fn anomaly_unverifiable_or_failed_closes_without_leader_penalty_or_retry() {
+    for failed in [false, true] {
+        new_test_ext().execute_with(|| {
+            let task = setup_v2_task();
+            let epoch = TaskRegistry::tasks(task).unwrap().epoch;
+            let vector = worker_vector(vec![1; 8], 1);
+            register_v2_commitment(task, epoch, info_for(1, &vector));
+            let leader = run_to_seed_finalized(task);
+            crate::RoundParticipants::<Test>::insert(
+                task,
+                0,
+                frame_support::BoundedVec::<u64, ConstU32<8>>::try_from(vec![1]).unwrap(),
+            );
+            crate::RoundAuditPending::<Test>::insert(task, 0, true);
+            let before = aggregator_bond(leader);
+            if failed {
+                ANOMALY_VERDICTS.with(|r| r.borrow_mut().push((1, false)));
+            } else {
+                System::set_block_number(Aggregation::rounds(task, 0).unwrap().phase_deadline + 1);
+            }
+            assert_ok!(Aggregation::crank_round(RuntimeOrigin::signed(99), task));
+            let round = Aggregation::rounds(task, 0).unwrap();
+            assert_eq!(round.phase, RoundPhase::Closed);
+            assert_eq!(round.attempt, 1);
+            assert_eq!(aggregator_bond(leader), before);
+            assert!(Aggregation::canonical_checkpoint(task, 0).is_none());
+            assert!(Aggregation::aborted_audit_epoch(task, epoch));
+        });
+    }
+}
+
+#[test]
+fn delivery_timeout_after_cleared_evidence_is_not_leader_misconduct() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        let epoch = TaskRegistry::tasks(task).unwrap().epoch;
+        let vector = worker_vector(vec![1; 8], 1);
+        register_v2_commitment(task, epoch, info_for(1, &vector));
+        let leader = run_to_seed_finalized(task);
+        assert_ok!(Aggregation::submit_openings(
+            RuntimeOrigin::signed(1),
+            task,
+            bounded_openings(openings_for(task, &vector))
+        ));
+        assert_ok!(Aggregation::close_openings(
+            RuntimeOrigin::signed(leader),
+            task,
+            vec![]
+        ));
+        crate::RoundAuditPending::<Test>::insert(task, 0, false);
+        let before = aggregator_bond(leader);
+        System::set_block_number(Aggregation::rounds(task, 0).unwrap().phase_deadline + 1);
+        assert_ok!(Aggregation::crank_round(RuntimeOrigin::signed(99), task));
+        assert_eq!(
+            Aggregation::rounds(task, 0).unwrap().phase,
+            RoundPhase::Closed
+        );
+        assert_eq!(aggregator_bond(leader), before);
+        assert!(Aggregation::aborted_audit_epoch(task, epoch));
     });
 }

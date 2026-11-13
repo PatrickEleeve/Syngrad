@@ -1586,8 +1586,8 @@ def check_calibration_provenance(
 
     if manifest.get("artifact") != CALIBRATION_MANIFEST_ARTIFACT:
         violations.append("calibration manifest has the wrong artifact type")
-    if manifest.get("schema_version") != CALIBRATION_ARTIFACT_SCHEMA_VERSION:
-        violations.append("calibration manifest schema_version must be 1")
+    if manifest.get("schema_version") != 2:
+        violations.append("calibration manifest schema_version must be 2")
     if manifest.get("production_eligible") is not True:
         violations.append("calibration manifest must set production_eligible=true")
     if manifest.get("blockers") != []:

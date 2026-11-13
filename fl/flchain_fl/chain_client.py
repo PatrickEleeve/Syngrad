@@ -452,7 +452,7 @@ class InMemoryChainClient:
         ] = {}
         self.audit_reveal_digests: dict[bytes, bytes] = {}
         self._audit_reveal_digest_lock = threading.Lock()
-        self.audited_steps_per_round = 3
+        self.audited_steps_per_round = 5
         self.genesis_hash = hashlib.blake2b(
             b"FLCHAIN-IN-MEMORY-GENESIS-V1", digest_size=32
         ).digest()
@@ -1906,11 +1906,11 @@ class SubstrateRPCClient:
     #: Spec 49 bootstraps finalized V2 preparation from an assigned cohort
     #: and atomically retires empty rounds on epoch rescue (ADR 0060).
     #: Runtime and clients must upgrade together; FL protocol remains 10.
-    MIN_SUPPORTED_SPEC_VERSION = 51
+    MIN_SUPPORTED_SPEC_VERSION = 52
     #: Newer runtimes may change DP-policy bounds or commitment semantics.
     #: Refuse unknown versions until this client has been reviewed against
     #: their capability manifest.
-    MAX_SUPPORTED_SPEC_VERSION = 51
+    MAX_SUPPORTED_SPEC_VERSION = 52
 
     def _check_runtime_capability(self) -> None:
         mode = normalize_deployment_mode(os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local"))
@@ -3706,7 +3706,7 @@ class SubstrateRPCClient:
                     self._constant(
                         "FlPow",
                         "AuditedStepsPerRound",
-                        default=3,
+                        default=5,
                         block_hash=finalized_hash,
                         required=True,
                     )
@@ -3801,7 +3801,7 @@ class SubstrateRPCClient:
         num_leaves = int(num_leaves)
         if num_leaves <= 0:
             return None
-        count = int(self._constant("FlPow", "AuditedStepsPerRound", default=3))
+        count = int(self._constant("FlPow", "AuditedStepsPerRound", default=5))
         return derive_audit_steps(bytes(_hash32_bytes(beacon)), num_leaves, count)
 
     def audit_beacon_for(

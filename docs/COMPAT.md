@@ -1,5 +1,21 @@
 # FLChain Interface & Compatibility Inventory
 
+## Mathematical review candidate: runtime 52 / FL protocol 13
+
+See [ADR 0070](adr/0070-math-review-economic-and-statistical-boundaries.md).
+Python accepts spec52 only. MissingAuditReveal appends SlashReason index 7;
+existing enum indices and call indices stay intact. RoundAuditPending and
+AbortedAuditEpochs are additive storage. MAD only requests cohort-wide audits;
+final evidence gates aggregation and aborted epochs do not settle.
+Three uniform audit anchors plus a contiguous window now require five distinct
+openings. FL13 changes RoundContext bindings and step selection; the separate
+V5 reveal envelope's subprotocol version 8 remains unchanged. Calibration
+report/candidate/manifest schema is 2; old calibrations must be regenerated.
+Cohort floors remain 3/5, capacities 64. Drain outstanding audits, contributions
+and rounds before upgrade, or explicitly reset the development chain. Upgrade
+all daemons and regenerate fingerprints/calibration together. No network
+migration, reset, deployment or hardware-fleet certification was performed.
+
 ## Compute source release: runtime 51 / FL envelope 12
 
 ComputeSettlement, ComputeEconomics and ComputeGovernance append indices 16, 17

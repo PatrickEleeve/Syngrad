@@ -6,6 +6,24 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Mathematical review (runtime 52 / FL 13)
+
+- Share attributable reveal-miss and failed-audit offence escalation without
+  manufacturing a fraud verdict; include unearned rewards in economic admission.
+- Pay the funded neutral base before reliability/performance discounts, and
+  normalize alignment against own magnitude with a cohort floor.
+- Make MAD trigger cohort-wide audits only. Freeze aggregation until final
+  evidence; abort unresolved/failed rounds without statistical slashing or
+  individual mask recovery. Explicitly withhold aborted-epoch rewards.
+- Preserve three uniform audit anchors and add a continuous three-step replay
+  window using five authenticated openings; bound branching and raw disclosure.
+- Calibrate the same rollout metric on warmed/scaled or exact model/optimizer
+  checkpoints; bind regimes and require new schema-2 calibration evidence.
+- Preserve false-positive targets: reputation helper, Shapley utility and
+  cohort size/capacity defaults. Partial replay is not full training proof.
+- See ADR 0070 and MATH_REVIEW_2026-11-12 for verified claims and rollout limits.
+
+
 ### Compute PR review corrections
 
 - Retry signer-journal initialization contention within one bounded budget,

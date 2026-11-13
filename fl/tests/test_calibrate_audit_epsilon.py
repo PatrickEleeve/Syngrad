@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import json
 import hashlib
+import json
+import math
 import os
 import stat
 import subprocess
@@ -204,11 +205,11 @@ def _fit_candidate(calibration: dict, *, rounds: int = 2995) -> dict:
     )
 
 
-def test_report_reveal_capacity_accepts_85_and_rejects_86():
-    accepted = _fake_report(phase="calibration", rounds=10, batch_size=85)
+def test_report_reveal_capacity_accepts_51_and_rejects_52():
+    accepted = _fake_report(phase="calibration", rounds=10, batch_size=51)
     cal.validate_report(accepted)
 
-    rejected = _fake_report(phase="calibration", rounds=10, batch_size=86)
+    rejected = _fake_report(phase="calibration", rounds=10, batch_size=52)
     with pytest.raises(cal.ArtifactError, match="transcript reveal limit"):
         cal.validate_report(rejected)
 
@@ -651,7 +652,7 @@ def test_candidate_freeze_and_heldout_finalization_emit_chain_policy():
         [calibration, validation],
         candidate=candidate,
         epsilon_scale=6,
-        min_reexecuted_steps=3,
+        min_reexecuted_steps=5,
         confidence=0.95,
         max_fp=0.001,
         independent_validation_attested=True,
@@ -670,7 +671,7 @@ def test_candidate_freeze_and_heldout_finalization_emit_chain_policy():
         [calibration, validation],
         candidate=candidate,
         epsilon_scale=6,
-        min_reexecuted_steps=3,
+        min_reexecuted_steps=5,
         confidence=0.95,
         max_fp=0.001,
         independent_validation_attested=True,
@@ -708,7 +709,7 @@ def test_finalization_rejects_unbound_or_duplicate_validation_trials():
         [calibration, first, second],
         candidate=candidate,
         epsilon_scale=6,
-        min_reexecuted_steps=3,
+        min_reexecuted_steps=5,
         confidence=0.95,
         max_fp=0.001,
         independent_validation_attested=True,
@@ -804,7 +805,7 @@ def test_validation_plan_requires_every_round_in_each_environment_stratum():
         [calibration_ab, calibration_ba, validation_ab, validation_ba],
         candidate=candidate,
         epsilon_scale=6,
-        min_reexecuted_steps=3,
+        min_reexecuted_steps=5,
         confidence=0.95,
         max_fp=0.001,
         independent_validation_attested=True,
@@ -829,7 +830,7 @@ def test_validation_plan_requires_every_round_in_each_environment_stratum():
         [calibration_ab, calibration_ba, validation_ab, missing_one],
         candidate=candidate,
         epsilon_scale=6,
-        min_reexecuted_steps=3,
+        min_reexecuted_steps=5,
         confidence=0.95,
         max_fp=0.001,
         independent_validation_attested=True,
@@ -892,7 +893,7 @@ def test_same_environment_bidirectional_hosts_share_one_partitioned_stratum():
         [calibration_ab, calibration_ba, validation_ab, validation_ba],
         candidate=candidate,
         epsilon_scale=6,
-        min_reexecuted_steps=3,
+        min_reexecuted_steps=5,
         confidence=0.95,
         max_fp=0.001,
         independent_validation_attested=True,
@@ -915,7 +916,7 @@ def test_same_environment_bidirectional_hosts_share_one_partitioned_stratum():
         [calibration_ab, calibration_ba, duplicate_full, duplicate_full],
         candidate=candidate,
         epsilon_scale=6,
-        min_reexecuted_steps=3,
+        min_reexecuted_steps=5,
         confidence=0.95,
         max_fp=0.001,
         independent_validation_attested=True,
@@ -941,7 +942,7 @@ def test_finalization_rejects_runtime_invalid_or_weakened_statistical_policy():
             [calibration, validation],
             candidate=candidate,
             epsilon_scale=6,
-            min_reexecuted_steps=4,
+            min_reexecuted_steps=6,
             confidence=0.95,
             max_fp=0.001,
             independent_validation_attested=True,
@@ -1017,7 +1018,7 @@ def test_finalizer_rederives_epsilon_from_calibration_reports():
         [calibration, validation],
         candidate=candidate,
         epsilon_scale=6,
-        min_reexecuted_steps=3,
+        min_reexecuted_steps=5,
         confidence=0.95,
         max_fp=0.001,
         independent_validation_attested=True,
@@ -1092,9 +1093,9 @@ def test_cli_artifact_chain_writes_ineligible_tombstone_for_small_corpus(tmp_pat
         "--rounds",
         "1",
         "--steps",
-        "4",
+        "8",
         "--audited-steps",
-        "3",
+        "5",
         "--batch-size",
         "4",
         "--emit-reveals",
@@ -1136,9 +1137,9 @@ def test_cli_artifact_chain_writes_ineligible_tombstone_for_small_corpus(tmp_pat
         "--round-offset",
         "100",
         "--steps",
-        "4",
+        "8",
         "--audited-steps",
-        "3",
+        "5",
         "--batch-size",
         "4",
         "--candidate",
@@ -1167,7 +1168,7 @@ def test_cli_artifact_chain_writes_ineligible_tombstone_for_small_corpus(tmp_pat
         "--epsilon-ceiling",
         "0.001",
         "--min-reexecuted-steps",
-        "3",
+        "5",
         "--attest-independent-validation",
         "--attest-production-profile-scope",
         "--manifest-out",
@@ -1238,3 +1239,72 @@ def test_momentum_calibration_measures_the_combined_deviation():
     deviations = cal.audit(shifted)
     lr = first["hyper_params"]["learning_rate"]
     assert max(deviations) == pytest.approx(lr * 1.0)
+
+
+def test_state_regime_validates_and_defaults():
+    assert cal._state_regime({}) == {"warmup_steps": 0, "parameter_scale": 1.0}
+    for regime in (
+        {"warmup_steps": -1, "parameter_scale": 1},
+        {"warmup_steps": True, "parameter_scale": 1},
+        {"warmup_steps": 0, "parameter_scale": float("nan")},
+        {"warmup_steps": 0, "parameter_scale": 0},
+    ):
+        with pytest.raises(cal.ArtifactError):
+            cal._state_regime({"state_regime": regime})
+
+
+def test_emit_replays_warmed_scaled_state_without_claiming_general_coverage():
+    _torch()
+    bundle = cal.emit(**EMIT_KW, warmup_steps=4, parameter_scale=10.0)
+    assert bundle["state_regime"] == {"warmup_steps": 4, "parameter_scale": 10.0}
+    cal.validate_bundle(bundle)
+    deviations = cal.audit(bundle)
+    assert len(deviations) == EMIT_KW["rounds"] * EMIT_KW["steps"]
+    assert all(math.isfinite(value) for value in deviations)
+
+
+def test_candidate_cannot_pool_distinct_state_regimes():
+    initial = _fake_report(phase="calibration", rounds=10)
+    warmed = _fake_report(phase="calibration", rounds=10, emit_id="worker-c")
+    warmed["state_regime"] = {"warmup_steps": 100, "parameter_scale": 10.0}
+    warmed = cal._attach_digest(warmed, "report_sha256")
+    candidate = cal.fit_calibration_candidate(
+        [initial, warmed], epsilon_scale=6, epsilon_ceiling="0.001",
+        validation_rounds=2995, validation_round_offset=0,
+        validation_confidence=0.95, validation_max_fp=0.001,
+    )
+    assert not candidate["selection_ready"]
+    assert any("state regimes differ" in item for item in candidate["blockers"])
+
+
+def test_validation_cannot_change_frozen_state_regime():
+    calibration = _fake_report(phase="calibration", rounds=10)
+    candidate = _fit_candidate(calibration)
+    validation = _fake_report(
+        phase="validation", rounds=2995,
+        candidate_sha256=candidate["candidate_sha256"],
+    )
+    validation["state_regime"] = {"warmup_steps": 100, "parameter_scale": 10.0}
+    validation = cal._attach_digest(validation, "report_sha256")
+    manifest, policy = cal.finalize_reports(
+        [calibration, validation], candidate=candidate, epsilon_scale=6,
+        min_reexecuted_steps=5, confidence=0.95, max_fp=0.001,
+        independent_validation_attested=True, production_profile_scope_attested=True,
+        epsilon_ceiling="0.001",
+    )
+    assert policy is None
+    assert any("state regime" in item for item in manifest["blockers"])
+
+
+def test_checkpoint_campaign_binds_trained_model_and_optimizer(tmp_path):
+    torch = _torch()
+    trainer = cal.build("demo", EMIT_KW["batch_size"], EMIT_KW["max_grad_norm"])
+    trainer.train_steps(4)
+    checkpoint = tmp_path / "trained.pt"
+    torch.save({"model_state_dict": trainer.model.state_dict(), "optimizer_state_dict": trainer.optimizer.state_dict()}, checkpoint)
+    bundle = cal.emit(**EMIT_KW, checkpoint=checkpoint)
+    assert bundle["state_regime"]["checkpoint_sha256"] == hashlib.sha256(checkpoint.read_bytes()).hexdigest()
+    assert all(math.isfinite(value) for value in cal.audit(bundle))
+    torch.save({"model_state_dict": trainer.model.state_dict()}, checkpoint)
+    with pytest.raises(cal.ArtifactError, match="optimizer_state_dict"):
+        cal.emit(**EMIT_KW, checkpoint=checkpoint)

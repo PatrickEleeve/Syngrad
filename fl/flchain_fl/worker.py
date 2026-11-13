@@ -7765,6 +7765,13 @@ def main() -> int:
         its chain openings, because the exclusion set the aggregator is
         waiting for cannot be computed until every participant has opened.
         Never raises — a failed pass is retried on the next tick."""
+        # Evidence-triggered audits may be scheduled while the data plane
+        # waits for this very audit. Publish without waiting for seed release.
+        if audit_reveal_store is not None:
+            try:
+                worker.publish_selected_audit_reveals(audit_reveal_store)
+            except Exception as exc:  # noqa: BLE001 - retry on the next tick
+                print(json.dumps({"event": "audit_reveal_pump_error", "error": str(exc)[:200]}), flush=True)
         if chain_openings is None:
             return
         try:

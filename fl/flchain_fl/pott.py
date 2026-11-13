@@ -810,6 +810,18 @@ def derive_audit_steps(beacon: bytes, num_leaves: int, count: int) -> list[int]:
         counter += 1
         if counter > 4 * num_leaves + 64:  # pathological guard
             break
+    if wanted >= 5:
+        selected = picked[: wanted - 2]
+        start = min(picked[0], int(num_leaves) - 3)
+        for index in range(start, start + 3):
+            if index not in selected:
+                selected.append(index)
+        for index in picked:
+            if len(selected) == wanted:
+                break
+            if index not in selected:
+                selected.append(index)
+        picked = selected
     return sorted(picked)
 
 

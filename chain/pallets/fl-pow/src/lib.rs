@@ -91,6 +91,13 @@ pub trait FlPowObserver<AccountId> {
         passed: bool,
     );
 
+    /// Apply sanctions for an attributable missing reveal (not a fraud verdict).
+    /// Return true when the observer applied the shared offence schedule;
+    /// otherwise fl-pow applies its configured bond-only fallback.
+    fn on_audit_reveal_missed(_epoch: u32, _worker: &AccountId) -> bool {
+        false
+    }
+
     /// An audit closed without enough revealed votes to establish either
     /// PASS or FAIL. Downstream settlement must treat the contribution as
     /// non-payable, but must not apply worker-fault slashing.
@@ -228,6 +235,27 @@ pub fn audit_step_indices(beacon: &[u8; 32], num_leaves: u32, count: u32) -> Vec
         if counter > num_leaves.saturating_mul(4).saturating_add(64) {
             break; // pathological guard, mirrors the Python
         }
+    }
+    // Protocol 13: preserve the first count-2 uniform anchors, then include
+    // a three-step contiguous replay window at the first anchor. Fill any
+    // overlaps from the original draws so the disclosure budget stays exact.
+    if wanted >= 5 {
+        let mut selected = picked[..wanted - 2].to_vec();
+        let start = picked[0].min(num_leaves - 3);
+        for index in start..start + 3 {
+            if !selected.contains(&index) {
+                selected.push(index);
+            }
+        }
+        for index in picked {
+            if selected.len() == wanted {
+                break;
+            }
+            if !selected.contains(&index) {
+                selected.push(index);
+            }
+        }
+        picked = selected;
     }
     picked.sort_unstable();
     picked
@@ -527,13 +555,9 @@ pub mod pallet {
         /// sent its own `commit_audit_reveal` inside the committee's commit
         /// window, which that close call has already proved shut.
         ///
-        /// Deliberately far below the audit-FAIL slash: a missing digest
-        /// proves only silence, not that a reveal would have failed
-        /// re-execution. The constant exists to make silence cost
-        /// something — repeated misses accumulate in `MissedAuditReveals`
-        /// and drag the reliability EMA — without turning a one-off crash
-        /// into a fraud penalty. Setting it to `0` disables the bond
-        /// component (counter and reliability still apply).
+        /// Bond-only fallback for observers without a shared offence ledger.
+        /// Production rewards handles the miss with its AuditFailure-equivalent
+        /// schedule and shared SlashCount, while keeping an INCONCLUSIVE verdict.
         #[pallet::constant]
         type MissedAuditRevealSlashBps: Get<u32>;
 
@@ -930,6 +954,12 @@ pub mod pallet {
         ValueQuery,
     >;
 
+    /// An inconclusive audit is terminal for this immutable commitment scope.
+    /// Keep its tombstone until the owning verified commitment is pruned.
+    #[pallet::storage]
+    pub type InconclusiveAuditKeys<T: Config> =
+        StorageMap<_, Blake2_128Concat, [u8; 32], (), OptionQuery>;
+
     #[pallet::storage]
     pub type EpochSubmissionRange<T: Config> = StorageDoubleMap<
         _,
@@ -1078,7 +1108,7 @@ pub mod pallet {
     ///
     /// A saturating `u32`: deliberately cumulative rather than decaying,
     /// because what matters is the total pattern (a worker whose miss count
-    /// keeps climbing is burning bond at `MissedAuditRevealSlashBps` per
+    /// keeps climbing is paying the observer's shared offence schedule per
     /// audited miss AND sinking its reliability EMA). Decay lives in the
     /// reliability score itself, which `note_worker_audit` moves back up on
     /// later passing audits; this map stays the operator-visible evidence
@@ -1282,8 +1312,8 @@ pub mod pallet {
         /// spec 47: an audit closed INCONCLUSIVE because the audited worker
         /// never committed its `AuditRevealDigests` entry inside the
         /// committee's commit window — the attributable half of an
-        /// inconclusive close. The miss was charged with the small
-        /// `MissedAuditRevealSlashBps` bond slash plus a reliability
+        /// inconclusive close. The miss uses the observer's shared offence
+        /// schedule (or configured bond fallback) plus a reliability
         /// decrement; `misses` is the worker's cumulative
         /// `MissedAuditReveals` count after this close. Still not a FAIL:
         /// no re-execution evidence exists either way.
@@ -2014,10 +2044,14 @@ pub mod pallet {
                                 && audit.epoch == commitment.epoch
                                 && audit.shard_index == commitment.shard_index
                         });
-                        base_pending
+                        let retained = base_pending
                             || AuditVoteDeadlines::<T>::contains_key(key)
                             || SettledAuditVotes::<T>::contains_key(key)
-                            || AuditChallenges::<T>::contains_key(key)
+                            || AuditChallenges::<T>::contains_key(key);
+                        if !retained {
+                            InconclusiveAuditKeys::<T>::remove(key);
+                        }
+                        retained
                     });
 
                     let mut indexes = Vec::new();
@@ -2713,6 +2747,7 @@ pub mod pallet {
                     AuditPolicySnapshots::<T>::remove(key);
                     AuditRevealDigests::<T>::remove(key);
                     InconclusiveAudits::<T>::mutate(|count| *count = count.saturating_add(1));
+                    InconclusiveAuditKeys::<T>::insert(key, ());
                     // An inconclusive audit is terminal, not retryable: the
                     // deadline and committee are already gone and no path
                     // re-draws them. Leaving the request in `PendingAudits`
@@ -2720,27 +2755,21 @@ pub mod pallet {
                     // audit slots until later audits start being dropped.
                     T::CommitmentObserver::on_audit_inconclusive(task_id, epoch, &worker);
                     if reveal_missing {
-                        // spec 47: silence was free — a selected worker
-                        // could withhold its reveal forever, absorb an
-                        // INCONCLUSIVE that only withheld this round's
-                        // reward, and repeat at zero bond risk. The miss is
-                        // attributable by construction (only the worker can
-                        // write the digest, and the whole write window is
-                        // provably shut here), so charge it as a MISS:
-                        // cumulative counter, one reliability decrement,
-                        // and the deliberately small
-                        // `MissedAuditRevealSlashBps` bond slash —
-                        // strictly below the audit-FAIL penalty, because
-                        // absence of evidence proves silence, never fraud.
+                        // Absence of a digest is attributable non-performance,
+                        // not evidence of fraudulent training. Price it through
+                        // the same offence counter as a failed audit so silence
+                        // cannot buy a cheaper sanction.
                         let misses = MissedAuditReveals::<T>::mutate(&worker, |count| {
                             *count = count.saturating_add(1);
                             *count
                         });
                         flchain_task_registry::Pallet::<T>::note_worker_audit(&worker, false);
-                        flchain_task_registry::Pallet::<T>::slash_worker_bond(
-                            &worker,
-                            T::MissedAuditRevealSlashBps::get(),
-                        );
+                        if !T::CommitmentObserver::on_audit_reveal_missed(epoch, &worker) {
+                            flchain_task_registry::Pallet::<T>::slash_worker_bond(
+                                &worker,
+                                T::MissedAuditRevealSlashBps::get(),
+                            );
+                        }
                         Self::deposit_event(Event::AuditRevealMissed {
                             task_id,
                             worker: worker.clone(),
@@ -3995,6 +4024,69 @@ pub mod pallet {
         ///   undrained audit queue rejected honest submissions outright.
         /// * **Never silent** — a dropped audit emits `AuditDropped`, so a
         ///   task whose effective audit rate has fallen to zero is visible.
+        /// Force a post-commitment audit from an on-chain anomaly gate. Reuse
+        /// final/pending evidence; never redraw a verdict or reset a deadline.
+        #[frame_support::transactional]
+        pub fn request_anomaly_audit(
+            task_id: flchain_task_registry::TaskId,
+            worker: &T::AccountId,
+            epoch: u32,
+            shard_index: u16,
+        ) -> DispatchResult {
+            let key = super::audit_key(task_id, worker, epoch, shard_index);
+            // Do not resurrect a terminal abstention with a new beacon under
+            // an already-published worker envelope / disclosure journal key.
+            if InconclusiveAuditKeys::<T>::contains_key(key) {
+                return Ok(());
+            }
+            if AuditResults::<T>::get(task_id)
+                .iter()
+                .any(|r| &r.worker == worker && r.epoch == epoch && r.shard_index == shard_index)
+                || PendingAudits::<T>::get(task_id).iter().any(|r| {
+                    &r.worker == worker && r.epoch == epoch && r.shard_index == shard_index
+                })
+            {
+                return Ok(());
+            }
+            let commitment = VerifiedCommitments::<T>::get(task_id)
+                .into_iter()
+                .find(|c| &c.worker == worker && c.epoch == epoch && c.shard_index == shard_index)
+                .ok_or(Error::<T>::TranscriptMetaMissing)?;
+            let num_leaves = commitment
+                .transcript_meta
+                .ok_or(Error::<T>::TranscriptMetaMissing)?
+                .num_leaves;
+            let now = frame_system::Pallet::<T>::block_number().saturated_into::<u64>();
+            ensure!(
+                Self::schedule_audit(task_id, worker, epoch, shard_index, 0, now),
+                Error::<T>::TooManyPendingAudits
+            );
+            Self::queue_audit_selection(
+                now.saturating_add(T::AuditEntropyDelayBlocks::get().max(1) as u64),
+                AuditSelectionOf::<T> {
+                    worker: worker.clone(),
+                    task_id,
+                    epoch,
+                    shard_index,
+                    vrf_pre_output: commitment.vrf_output.pre_output,
+                    submitted_at: now,
+                    num_leaves,
+                },
+            )
+        }
+
+        pub fn final_audit_verdict(
+            task_id: flchain_task_registry::TaskId,
+            worker: &T::AccountId,
+            epoch: u32,
+            shard_index: u16,
+        ) -> Option<bool> {
+            AuditResults::<T>::get(task_id)
+                .iter()
+                .find(|r| &r.worker == worker && r.epoch == epoch && r.shard_index == shard_index)
+                .map(|r| r.passed)
+        }
+
         pub(crate) fn schedule_audit(
             task_id: flchain_task_registry::TaskId,
             worker: &T::AccountId,

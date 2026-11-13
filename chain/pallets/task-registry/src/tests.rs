@@ -128,6 +128,7 @@ impl crate::Config for Test {
     type EconomicSafetyMarginX100 = ConstU32<300>;
     type AuditProbabilityBps = ConstU16<2_500>;
     type AuditFailureSlashBps = ConstU16<1_000>;
+    type MaxRewardPerCommitment = TestMaxReward;
     type AllowUnpricedTasks = frame_support::traits::ConstBool<true>;
     type MinAggregatorBond = ConstU128<5_000>;
     type DefaultUnbondingDelayBlocks = frame_support::traits::ConstU64<0>;
@@ -3139,5 +3140,38 @@ fn security_underbonded_verifier_is_ineligible_until_replenished() {
             &1,
             &FINGERPRINT_A
         ));
+    });
+}
+
+frame_support::parameter_types! { pub static TestMaxReward: u128 = 1; }
+
+#[test]
+fn reward_only_cheating_is_rejected_and_overflow_fails_closed() {
+    new_test_ext().execute_with(|| {
+        TestMaxReward::set(12); // 3 * 0.75 * 12 = 27 exceeds expected penalty 25.
+        assert_noop!(
+            TaskRegistry::create_task(RuntimeOrigin::signed(CREATOR), priced_params(1), BUDGET),
+            crate::Error::<Test>::InsufficientBondForRoundCost
+        );
+        TestMaxReward::set(11);
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::signed(CREATOR),
+            priced_params(1),
+            BUDGET
+        ));
+        TestMaxReward::set(u128::MAX);
+        assert_noop!(
+            TaskRegistry::create_task(RuntimeOrigin::signed(CREATOR), priced_params(1), BUDGET),
+            crate::Error::<Test>::InsufficientBondForRoundCost
+        );
+        TestMaxReward::set(1);
+        assert_noop!(
+            TaskRegistry::create_task(
+                RuntimeOrigin::signed(CREATOR),
+                priced_params(u128::MAX),
+                BUDGET
+            ),
+            crate::Error::<Test>::InsufficientBondForRoundCost
+        );
     });
 }

@@ -213,7 +213,7 @@ for shard in $(seq 0 19); do
     --model mnist-cnn \
     --rounds 400 \
     --steps "$FLCHAIN_CAL_TRAIN_STEPS" \
-    --audited-steps 3 \
+    --audited-steps 5 \
     --shard-count 20 \
     --shard-index "$shard" \
     --emit-reveals "$FLCHAIN_CAL_DIR/private/calibration/a-${shard}.json.gz"
@@ -281,7 +281,7 @@ for shard in $(seq 0 99); do
     --rounds "$FLCHAIN_VALIDATION_ROUNDS" \
     --round-offset "$FLCHAIN_VALIDATION_OFFSET" \
     --steps "$FLCHAIN_CAL_TRAIN_STEPS" \
-    --audited-steps 3 \
+    --audited-steps 5 \
     --shard-count 100 \
     --shard-index "$shard" \
     --emit-reveals "$FLCHAIN_CAL_DIR/private/validation/a-${shard}.json.gz"
@@ -324,7 +324,7 @@ flchain_calibrate \
   --epsilon-ceiling "$FLCHAIN_EPSILON_CEILING" \
   --confidence 0.95 \
   --max-fp 0.001 \
-  --min-reexecuted-steps 3 \
+  --min-reexecuted-steps 5 \
   --attest-independent-validation \
   --attest-production-profile-scope \
   --manifest-out "$FLCHAIN_CAL_DIR/calibration-manifest.json" \
@@ -622,3 +622,24 @@ temporary CPU hosts only for calibration; use three small VMs only for the
 final WAN/finality/failure soak. Until that campaign, the multi-host release
 bundle, adaptive-`k` scope and deployment host/data assumptions are resolved
 and archived, fleet calibration remains a launch gate.
+
+
+## FL13 state and rollout coverage
+
+Runtime 52 audits five distinct steps: the original three uniform anchors plus
+a three-step continuous replay window. Calibrate this exact predicate using
+schema-2 reports, frozen epsilon candidates and manifests. The five correlated
+openings are not five uniform independent probes. The raw-record limit remains
+256 per round (batch size at most 51 for this profile).
+
+Use a separate campaign for each state regime. `--warmup-steps N` runs honest
+synthetic training before measurement; `--parameter-scale S` stresses trainable
+state magnitude. `--checkpoint /private/trained.pt` restores a weights-only
+PyTorch mapping with exactly `model_state_dict` and `optimizer_state_dict`.
+It must match the selected model and contain only authorized public/synthetic
+training state. The exact file SHA-256 is bound into the candidate and all
+validation reports. Repeat the SAME options and checkpoint for calibration and
+held-out emit phases, on each host; changing regimes requires a new candidate.
+These knobs do not certify a late-training state range without measurements.
+The fleet wrapper defaults to five audited steps; checkpoint/regime campaigns
+use the direct emitter commands above with those additional options.

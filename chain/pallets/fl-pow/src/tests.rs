@@ -87,6 +87,7 @@ impl flchain_task_registry::Config for Test {
     type EconomicSafetyMarginX100 = ConstU32<300>;
     type AuditProbabilityBps = ConstU16<2_500>;
     type AuditFailureSlashBps = ConstU16<1_000>;
+    type MaxRewardPerCommitment = frame_support::traits::ConstU128<1>;
     type AllowUnpricedTasks = frame_support::traits::ConstBool<true>;
     type MinAggregatorBond = frame_support::traits::ConstU128<5_000>;
     type DefaultUnbondingDelayBlocks = frame_support::traits::ConstU64<0>;
@@ -135,7 +136,7 @@ impl crate::Config for Test {
     // spec 47: same 500bps the production runtime wires — half the audit
     // FAIL rate, so silence stays strictly cheaper than a proven fraud
     // verdict but is no longer free.
-    type MissedAuditRevealSlashBps = ConstU32<500>;
+    type MissedAuditRevealSlashBps = ConstU32<1_000>;
     type MaxVerifiedCommitmentsPerTask = ConstU32<64>;
     type MinTrainSteps = ConstU32<50>;
     type MaxTrainSteps = ConstU32<500>;
@@ -3384,7 +3385,7 @@ fn a_missing_reveal_digest_is_an_attributable_worker_miss_not_free_silence() {
     // withhold its reveal forever, absorb the withheld reward, and repeat.
     // The digest is the worker's own extrinsic inside a window this call
     // has already proved closed, so its absence is attributable: it costs
-    // a small bond slash, a reliability decrement, and accumulates in
+    // a bond slash, a reliability decrement, and accumulates in
     // `MissedAuditReveals`. It still must NOT become a FAIL — no
     // re-execution ever ran, so no evidence for either verdict exists.
     new_test_ext().execute_with(|| {
@@ -3432,8 +3433,8 @@ fn a_missing_reveal_digest_is_an_attributable_worker_miss_not_free_silence() {
         assert_eq!(FlPow::missed_audit_reveals(WORKER), 1);
         assert_eq!(
             named_worker_reserve(WORKER),
-            bond_before - bond_before / 20,
-            "MissedAuditRevealSlashBps (500bps) of the reserved bond burned"
+            bond_before - bond_before / 10,
+            "MissedAuditRevealSlashBps (1000bps) of the reserved bond burned"
         );
         assert!(
             TaskRegistry::worker_capabilities(WORKER)
@@ -3503,6 +3504,11 @@ fn a_present_digest_with_no_quorum_stays_a_pure_inconclusive() {
             0
         ));
 
+        // A later MAD alarm must not start another audit under this key.
+        assert_ok!(FlPow::request_anomaly_audit(0, &WORKER, 1, 0));
+        assert!(FlPow::pending_audits(0).is_empty());
+        assert_eq!(FlPow::pending_selections_by_task(0), 0);
+        assert!(crate::InconclusiveAuditKeys::<Test>::contains_key(key));
         assert_eq!(FlPow::inconclusive_audits(), 1);
         assert_eq!(
             FlPow::missed_audit_reveals(WORKER),
@@ -3567,9 +3573,9 @@ fn repeated_reveal_misses_accumulate_across_audits() {
         assert_eq!(FlPow::missed_audit_reveals(WORKER), 2);
         assert_eq!(FlPow::inconclusive_audits(), 2);
         let bond_after_two = named_worker_reserve(WORKER);
-        // Each miss takes 5% of the remainder: 1000 -> 950 -> 903 (integer
-        // Perbill floor on the second slash).
-        assert!(bond_after_two < bond_at_start - bond_at_start / 20);
+        // The standalone observer fallback takes 10% each time: 1000 -> 900 -> 810.
+        // Production rewards additionally shares the offence escalation.
+        assert!(bond_after_two < bond_at_start - bond_at_start / 10);
         assert_eq!(
             TaskRegistry::worker_capabilities(WORKER)
                 .expect("registered")
@@ -4922,5 +4928,58 @@ fn security_verifier_exit_waits_for_all_audits_after_delay() {
         assert_ok!(TaskRegistry::claim_unbonded_verifier(
             RuntimeOrigin::signed(verifier)
         ));
+    });
+}
+
+#[test]
+fn rollout_selection_keeps_three_uniform_anchors_and_adds_a_window() {
+    for byte in 0..=255u8 {
+        let beacon = [byte; 32];
+        let anchors = crate::audit_step_indices(&beacon, 50, 3);
+        let selected = crate::audit_step_indices(&beacon, 50, 5);
+        assert_eq!(selected.len(), 5);
+        assert!(anchors.iter().all(|i| selected.contains(i)));
+        assert!(
+            selected
+                .iter()
+                .any(|i| selected.contains(&(i + 1)) && selected.contains(&(i + 2)))
+        );
+    }
+    assert_eq!(
+        crate::audit_step_indices(&[1; 32], 50, 5),
+        vec![20, 23, 34, 35, 36]
+    );
+    assert_eq!(
+        crate::audit_step_indices(&[0xab; 32], 500, 5),
+        vec![192, 193, 194, 358, 479]
+    );
+}
+
+#[test]
+fn forced_anomaly_audit_is_delayed_idempotent_and_scope_bound() {
+    new_test_ext().execute_with(|| {
+        let vrf_pair = test_vrf_keypair();
+        setup_worker1_v1_task(&vrf_pair);
+        let mut commitment = worker1_shard0_commitment(&vrf_pair);
+        commitment.transcript_meta = Some(valid_transcript_meta(commitment.num_steps));
+        // The internal entry point only accepts existing verified commitments.
+        assert!(FlPow::request_anomaly_audit(0, &1, 1, 0).is_err());
+        crate::VerifiedCommitments::<Test>::mutate(0, |entries| {
+            entries.try_push(commitment).unwrap()
+        });
+        System::set_block_number(10);
+        assert_ok!(FlPow::request_anomaly_audit(0, &1, 1, 0));
+        assert!(FlPow::has_unresolved_audit_work(1, &1));
+        assert!(FlPow::audit_steps_for(0, &1, 1, 0).is_none());
+        assert_ok!(FlPow::request_anomaly_audit(0, &1, 1, 0));
+        assert_eq!(FlPow::pending_audits(0).len(), 1);
+        assert_eq!(FlPow::pending_selections_by_task(0), 1);
+        System::set_block_number(11);
+        let _ = <FlPow as Hooks<u64>>::on_initialize(11);
+        assert!(FlPow::audit_steps_for(0, &1, 1, 0).is_some());
+        assert_eq!(FlPow::pending_selections_by_task(0), 0);
+        // A pinned beacon and a pending vote are not final passing evidence.
+        assert_eq!(FlPow::final_audit_verdict(0, &1, 1, 0), None);
+        assert_eq!(FlPow::final_audit_verdict(0, &1, 2, 0), None);
     });
 }

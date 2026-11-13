@@ -176,7 +176,8 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // No storage/SCALE/call or receipt domain change; FL protocol stays 10.
     // 50: DA admission, reserve/reliability gates and verifier liabilities (ADR 0061).
     // 51: isolated native compute settlement and funded economic budgets.
-    spec_version: 51,
+    // 52: shared audit-miss sanctions, economic/quality/alignment corrections (ADR 0070).
+    spec_version: 52,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 2,
@@ -237,7 +238,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
 /// must refuse each other on the evidence plane.
 /// Protocol 11 adds genesis-bound worker signatures to vector preparation
 /// (ADR 0061). Payload, threshold and receipt subprotocols stay at version 8.
-pub const FL_PROTOCOL_VERSION: u32 = 12;
+pub const FL_PROTOCOL_VERSION: u32 = 13;
 
 /// A one-block post-settlement boundary keeps reward settlement and maturity
 /// independently observable. Audit/challenge finality is enforced before
@@ -256,7 +257,7 @@ pub const TASK_COMPLETION_COOLDOWN_BLOCKS: u64 = 1_400;
 /// Exported so the node's chain-spec parser and generated capability manifest
 /// validate an injected policy against the exact runtime limit instead of a
 /// duplicated literal.
-pub const AUDITED_STEPS_PER_ROUND: u32 = 3;
+pub const AUDITED_STEPS_PER_ROUND: u32 = 5;
 
 #[cfg(feature = "std")]
 pub fn native_version() -> sp_version::NativeVersion {
@@ -599,6 +600,7 @@ impl pallet_task_registry::Config for Runtime {
     type EconomicSafetyMarginX100 = ConstU32<300>;
     type AuditProbabilityBps = ConstU16<2_500>;
     type AuditFailureSlashBps = ConstU16<1_000>;
+    type MaxRewardPerCommitment = <Runtime as pallet_rewards::Config>::BaseRewardPerCommitment;
     // MED-4: STRICT default. Unpriced tasks (expected_round_cost = 0) are
     // rejected unless genesis explicitly sets `allowUnpricedTasks: true` —
     // dev/local chain specs do that; `scripts/check_prod_spec.py` fails a
@@ -711,7 +713,30 @@ impl pallet_aggregation::LeaderSignatureVerifier<AccountId> for Sr25519LeaderSig
     }
 }
 
+pub struct EvidenceDrivenAudit;
+impl pallet_aggregation::AnomalyAuditProvider<AccountId> for EvidenceDrivenAudit {
+    fn request(
+        task: pallet_task_registry::TaskId,
+        epoch: u32,
+        shard: u16,
+        worker: &AccountId,
+    ) -> bool {
+        FlPow::request_anomaly_audit(task, worker, epoch, shard).is_ok()
+    }
+    fn verdict(
+        task: pallet_task_registry::TaskId,
+        epoch: u32,
+        shard: u16,
+        worker: &AccountId,
+    ) -> Option<bool> {
+        FlPow::final_audit_verdict(task, worker, epoch, shard)
+    }
+}
+
 impl pallet_aggregation::Config for Runtime {
+    type AnomalyAudit = EvidenceDrivenAudit;
+    // Includes delayed entropy, base vote, challenge window and second vote.
+    type AnomalyAuditTimeoutBlocks = ConstU32<1600>;
     // The FL application-protocol version is part of every RoundContext
     // domain separator.
     type FlProtocolVersion = ConstU32<FL_PROTOCOL_VERSION>;
@@ -750,7 +775,7 @@ impl pallet_aggregation::Config for Runtime {
     // Merkle depth 40 supports committed vectors of up to 2^40 coordinates.
     type MaxOpeningProofDepth = ConstU32<40>;
     type MaxOpeningSaltBytes = ConstU32<64>;
-    // Aligned with fl-pow's MaxVerifiedCommitmentsPerTask.
+    // Per-shard participant cap; the commitment cap also covers other shards.
     type MaxRoundParticipants = ConstU32<64>;
     // crank_round clears RoundOpenings up to this many entries; keep it
     // >= max(MaxRoundParticipants, MaxVerifiedCommitmentsPerTask).
@@ -759,16 +784,15 @@ impl pallet_aggregation::Config for Runtime {
     // (task-registry MaxCrtPrimes) — the per-epoch ledger must not fill up
     // after the first shard's participants (Codex P2).
     type MaxAlignmentEntriesPerEpoch = ConstU32<1024>;
-    // S6a robust outlier statistic (docs/FLPOW_SECURITY.md S6). OBSERVE-ONLY:
-    // flagged workers are published but still fold into the aggregate.
+    // S6 statistical flags request evidence for the whole cohort. They never
+    // authorize individual dropout recovery or establish malicious behavior.
     // 3.5 MAD is the conventional robust-z cutoff; a worker must exceed it on
     // more than 20% of the opened coordinates, because a couple of genuinely
     // large coordinates is normal and only a broad pattern is Byzantine.
     type OutlierTauX100 = ConstU32<350>;
     type OutlierCoordBudgetBps = ConstU16<2_000>;
     type OutlierMadFloorBps = ConstU16<100>;
-    // Median/MAD are not estimators below ~5 samples, so smaller cohorts are
-    // left UNSCORED rather than scored badly.
+    // Smaller cohorts remain unscored; this does not establish honest ownership.
     type MinRobustCohort = ConstU32<5>;
     // S5: clamp one coordinate at 4x the cohort's median magnitude, so a
     // single spike cannot buy an alignment score.
@@ -902,12 +926,9 @@ impl pallet_fl_pow::Config for Runtime {
     type FailedChallengeSlashBps = ConstU32<1_000>;
     type WrongVerdictSlashBps = ConstU32<2_000>;
     type MissedRevealSlashBps = ConstU32<500>;
-    // spec 47: worker-side counterpart — an audited worker that never
-    // commits its reveal digest inside the committee's commit window is
-    // charged 5% of its remaining bond per miss (ADR 0058). Half the
-    // audit-FAIL rate keeps silence strictly cheaper than a proven FAIL
-    // while ending the zero-cost cheat; ~20 audited misses drain the bond.
-    type MissedAuditRevealSlashBps = ConstU32<500>;
+    // Spec 52: production rewards applies the shared offence schedule.
+    // This 10% fallback also prevents a cheaper miss in standalone observers.
+    type MissedAuditRevealSlashBps = ConstU32<1_000>;
     type MaxAuditVotes = ConstU32<32>;
     // Epochs settle quickly (operator loop); keep 2 rounds of history before
     // permissionless pruning may reclaim the bounded buffers.
@@ -941,11 +962,13 @@ impl pallet_fl_pow::Config for Runtime {
 pub struct AggregationRoundFinalized;
 impl pallet_rewards::RoundFinalizedProvider for AggregationRoundFinalized {
     fn is_finalized(task_id: pallet_task_registry::TaskId, epoch: u32) -> bool {
-        Aggregation::is_epoch_round_finalized(task_id, epoch)
+        !Aggregation::aborted_audit_epoch(task_id, epoch)
+            && Aggregation::is_epoch_round_finalized(task_id, epoch)
     }
 
     fn is_terminal_failure(task_id: pallet_task_registry::TaskId, epoch: u32) -> bool {
-        Aggregation::is_epoch_round_terminal_failure(task_id, epoch)
+        Aggregation::aborted_audit_epoch(task_id, epoch)
+            || Aggregation::is_epoch_round_terminal_failure(task_id, epoch)
     }
 }
 
@@ -2159,6 +2182,26 @@ mod compute_integration_tests {
             ComputeEconomics::record_session_snapshot_or_failure(5, Vec::new());
             assert!(<ComputeEconomics as CompletedSessions<AccountId>>::authorities(5).is_none());
             assert!(!System::events().is_empty());
+        });
+    }
+}
+
+#[cfg(test)]
+mod anomaly_settlement_tests {
+    use super::*;
+    use pallet_rewards::RoundFinalizedProvider;
+    #[test]
+    fn aborted_anomaly_overrides_even_a_completed_epoch_barrier() {
+        sp_io::TestExternalities::default().execute_with(|| {
+            pallet_aggregation::FinalizedEpochRounds::<Runtime>::insert(
+                7u64,
+                1u32,
+                frame_support::BoundedVec::default(),
+            );
+            assert!(AggregationRoundFinalized::is_finalized(7, 1));
+            pallet_aggregation::AbortedAuditEpochs::<Runtime>::insert(7u64, 1u32, true);
+            assert!(!AggregationRoundFinalized::is_finalized(7, 1));
+            assert!(AggregationRoundFinalized::is_terminal_failure(7, 1));
         });
     }
 }

@@ -66,6 +66,8 @@ from flchain_fl.runtime_profile import (  # noqa: E402
 from flchain_fl.transcript_audit import (  # noqa: E402
     MAX_AUDIT_RECORDS_PER_ROUND,
     default_epsilon,
+    audit_rollout_windows,
+    continuous_rollout_deviation,
 )
 
 
@@ -82,9 +84,9 @@ POLICY_ARTIFACT = "flchain-pott-audit-policy-candidate"
 #: layout, and each step's `hyper_params` carry `pott_version` and
 #: `frozen_root`, so replay restores exactly what the production auditor does.
 BUNDLE_SCHEMA_VERSION = 4
-REPORT_SCHEMA_VERSION = 1
-CANDIDATE_SCHEMA_VERSION = 1
-MANIFEST_SCHEMA_VERSION = 1
+REPORT_SCHEMA_VERSION = 2
+CANDIDATE_SCHEMA_VERSION = 2
+MANIFEST_SCHEMA_VERSION = 2
 POLICY_SCHEMA_VERSION = 1
 MAX_EPSILON_SCALE = 18
 DEFAULT_CONFIDENCE = 0.95
@@ -621,6 +623,31 @@ def _selected_round_indices(
     return selected
 
 
+def _state_regime(artifact: dict[str, Any]) -> dict[str, Any]:
+    """State-distribution scope, independent of the kernel fingerprint."""
+    if not isinstance(artifact, dict):
+        raise ArtifactError("calibration artifact must be an object")
+    regime = artifact.get("state_regime", {"warmup_steps": 0, "parameter_scale": 1.0})
+    if not isinstance(regime, dict) or set(regime) not in ({"warmup_steps", "parameter_scale"}, {"warmup_steps", "parameter_scale", "checkpoint_sha256"}):
+        raise ArtifactError("invalid calibration state_regime")
+    warmup, scale = regime["warmup_steps"], regime["parameter_scale"]
+    if type(warmup) is not int or not 0 <= warmup <= 100_000:
+        raise ArtifactError("warmup_steps must be in 0..100000")
+    if type(scale) not in (int, float) or not math.isfinite(scale) or scale <= 0:
+        raise ArtifactError("parameter_scale must be finite and positive")
+    result = {"warmup_steps": warmup, "parameter_scale": float(scale)}
+    if "checkpoint_sha256" in regime:
+        digest = regime["checkpoint_sha256"]
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ArtifactError("checkpoint_sha256 must be a SHA-256 digest")
+        result["checkpoint_sha256"] = digest
+    return result
+
+
+def _canonical_state_regime(artifact: dict[str, Any]) -> bytes:
+    return canonical_json_bytes(_state_regime(artifact))
+
+
 def emit(
     *,
     model_name: str,
@@ -636,6 +663,9 @@ def emit(
     shard_index: int = 0,
     shard_count: int = 1,
     data_classification: str = "synthetic",
+    warmup_steps: int = 0,
+    parameter_scale: float = 1.0,
+    checkpoint: Path | None = None,
     audited_steps: int | None = None,
     lora_base: LoraBase | None = None,
 ) -> dict[str, Any]:
@@ -644,6 +674,12 @@ def emit(
     from flchain_fl.pott import TranscriptRecorder, dataset_root, hyper_hash, state_hash
     from flchain_fl.trainer import LocalTrainer
 
+    regime = _state_regime(
+        {"state_regime": {"warmup_steps": warmup_steps, "parameter_scale": parameter_scale}}
+    )
+    checkpoint_bytes = None if checkpoint is None else Path(checkpoint).read_bytes()
+    if checkpoint_bytes is not None:
+        regime["checkpoint_sha256"] = hashlib.sha256(checkpoint_bytes).hexdigest()
     model_name = _normalise_model_name(model_name)
     if steps <= 0 or steps > MAX_TRAINING_STEPS or batch_size <= 0:
         raise ValueError(
@@ -675,6 +711,25 @@ def emit(
     profile: dict[str, Any] | None = None
     for round_index in round_indices:
         trainer = build(model_name, batch_size, max_grad_norm, lora_base=lora_base)
+        if checkpoint_bytes is not None:
+            import torch
+            saved = torch.load(io.BytesIO(checkpoint_bytes), map_location=next(trainer.model.parameters()).device, weights_only=True)
+            if not isinstance(saved, dict) or set(saved) != {"model_state_dict", "optimizer_state_dict"}:
+                raise ArtifactError("checkpoint requires model_state_dict and optimizer_state_dict")
+            trainer.model.load_state_dict(saved["model_state_dict"], strict=True)
+            trainer.optimizer.load_state_dict(saved["optimizer_state_dict"])
+            # Check both states before recording even the first transition.
+            LocalTrainer._ensure_finite_optimizer_state(trainer.optimizer)
+            if any(not torch.isfinite(value).all() for value in trainer.model.state_dict().values()):
+                raise ArtifactError("checkpoint model state is not finite")
+        if regime["parameter_scale"] != 1.0:
+            import torch
+            with torch.no_grad():
+                for parameter in trainer.model.parameters():
+                    if parameter.requires_grad:
+                        parameter.mul_(regime["parameter_scale"])
+        if regime["warmup_steps"]:
+            trainer.train_steps(regime["warmup_steps"])
         if profile is None:
             profile = _runtime_profile(
                 trainer,
@@ -772,6 +827,7 @@ def emit(
     host = _host_fingerprint(host_id)
     bundle: dict[str, Any] = {
         "artifact": BUNDLE_ARTIFACT,
+        "state_regime": regime,
         "schema_version": BUNDLE_SCHEMA_VERSION,
         "campaign_id": campaign_id,
         "phase": phase,
@@ -897,6 +953,7 @@ def _finite_number(value: Any, *, field: str) -> float:
 
 
 def validate_bundle(bundle: dict[str, Any]) -> None:
+    _state_regime(bundle)
     if bundle.get("artifact") != BUNDLE_ARTIFACT:
         raise ArtifactError("not an FLChain PoTT reveal bundle")
     if bundle.get("schema_version") != BUNDLE_SCHEMA_VERSION:
@@ -1279,6 +1336,32 @@ def _audit_with_context(
         except Exception as exc:  # noqa: BLE001 - infrastructure -> inconclusive
             observation["reason"] = f"{type(exc).__name__}: {str(exc)[:120]}"
         observations.append(observation)
+    if int(bundle["steps_per_round"]) >= 5:
+        by_round: dict[int, dict[int, dict[str, Any]]] = {}
+        for entry in bundle["steps"]:
+            by_round.setdefault(int(entry["round"]), {})[int(entry["index"])] = entry
+        observed = {(int(item["round"]), int(item["step"])): item for item in observations}
+        for round_index, entries in by_round.items():
+            windows = audit_rollout_windows(list(entries))
+            if not windows:
+                raise ArtifactError("calibration selection lacks a continuous window")
+            for window in windows:
+                target = observed[(round_index, window[-1])]
+                if any(observed[(round_index, step)]["status"] != "measured" for step in window):
+                    target["status"] = "inconclusive"
+                    target["reason"] = "a rollout step could not be replayed"
+                    continue
+                try:
+                    decoded = [dict(entries[step], batch=[
+                        _decode_record(record) for record in entries[step]["batch"]
+                    ]) for step in window]
+                    drift = continuous_rollout_deviation(reexecutor, decoded, decoded[0]["hyper_params"])
+                    target["deviation"] = max(float(target["deviation"]), drift)
+                    target["rollout_deviation"] = drift
+                except Exception as exc:
+                    target["status"] = "inconclusive"
+                    target["deviation"] = None
+                    target["reason"] = f"continuous rollout unavailable: {str(exc)[:100]}"
     return observations, local_profile, audit_host, local_fingerprint
 
 
@@ -1577,6 +1660,7 @@ def validate_report(report: dict[str, Any]) -> None:
     therefore recomputes round outcomes and statistics from step observations
     instead of trusting editable booleans such as ``false_positive``.
     """
+    _state_regime(report)
     if report.get("artifact") != REPORT_ARTIFACT:
         raise ArtifactError("not an FLChain audit report")
     if report.get("schema_version") != REPORT_SCHEMA_VERSION:
@@ -1897,6 +1981,8 @@ def build_audit_report(
     validation_epsilon_text: str | None = None
     if phase == "validation" and candidate is not None:
         validate_candidate(candidate)
+        if _state_regime(candidate) != _state_regime(bundle):
+            raise ArtifactError("epsilon candidate calibration state regime mismatch")
         if not candidate.get("selection_ready"):
             raise ArtifactError("epsilon candidate did not pass calibration selection")
         if candidate.get("campaign_id") != bundle.get("campaign_id"):
@@ -2015,6 +2101,7 @@ def build_audit_report(
     runtime_compatible = bundle["model_runtime_fingerprint"] == local_fingerprint
     report: dict[str, Any] = {
         "artifact": REPORT_ARTIFACT,
+        "state_regime": _state_regime(bundle),
         "schema_version": REPORT_SCHEMA_VERSION,
         "campaign_id": bundle["campaign_id"],
         "phase": phase,
@@ -2097,6 +2184,7 @@ def _load_verified_report(path: str | Path) -> dict[str, Any]:
 
 
 def validate_candidate(candidate: dict[str, Any]) -> None:
+    _state_regime(candidate)
     if candidate.get("artifact") != CANDIDATE_ARTIFACT:
         raise ArtifactError("not an FLChain epsilon candidate")
     if candidate.get("schema_version") != CANDIDATE_SCHEMA_VERSION:
@@ -2227,6 +2315,9 @@ def fit_calibration_candidate(
                 "production numerical environment"
             )
 
+    regimes = {_canonical_state_regime(report) for report in reports}
+    if len(regimes) > 1:
+        blockers.append("calibration state regimes differ; use separate campaigns")
     report_hashes = [report["report_sha256"] for report in reports]
     if len(report_hashes) != len(set(report_hashes)):
         blockers.append("duplicate calibration report hash")
@@ -2332,6 +2423,7 @@ def fit_calibration_candidate(
     blockers = list(dict.fromkeys(blockers))
     candidate: dict[str, Any] = {
         "artifact": CANDIDATE_ARTIFACT,
+        "state_regime": _state_regime(reports[0]) if reports else _state_regime({}),
         "schema_version": CANDIDATE_SCHEMA_VERSION,
         "campaign_id": next(iter(campaigns)) if len(campaigns) == 1 else None,
         "model": next(iter(models)) if len(models) == 1 else None,
@@ -2450,6 +2542,8 @@ def finalize_reports(
             "not operator-attested"
         )
 
+    if any(_state_regime(report) != _state_regime(candidate) for report in reports):
+        blockers.append("report state regime does not match the frozen candidate")
     frozen_candidate = candidate
     calibration_hashes = sorted(report["report_sha256"] for report in calibration)
     if candidate.get("calibration_reports") != calibration_hashes:
@@ -2706,6 +2800,7 @@ def finalize_reports(
             next(iter(fingerprints)) if len(fingerprints) == 1 else None
         ),
         "runtime_profile": reports[0].get("runtime_profile"),
+        "state_regime": _state_regime(candidate),
         "training_steps_per_round": frozen_candidate.get("training_steps_per_round"),
         "audited_steps_per_round": frozen_candidate.get("audited_steps_per_round"),
         "validation_plan": plan,
@@ -2830,9 +2925,19 @@ def main() -> int:
     parser.add_argument(
         "--audited-steps",
         type=int,
-        default=3,
+        default=CURRENT_AUDITED_STEPS_PER_ROUND,
         help="production-equivalent sampled steps persisted per round",
     )
+    parser.add_argument(
+        "--warmup-steps", type=int, default=0,
+        help="synthetic training steps before the measured trajectory",
+    )
+    parser.add_argument(
+        "--parameter-scale", type=float, default=1.0,
+        help="scale trainable initial parameters to stress state magnitude",
+    )
+    parser.add_argument("--checkpoint", type=Path,
+                        help="public/synthetic model + optimizer checkpoint; exact SHA-256 binds the campaign")
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--max-grad-norm", type=float, default=10.0)
     parser.add_argument("--scale-log2", type=int, default=DEFAULT_SCALE_LOG2)
@@ -2895,7 +3000,7 @@ def main() -> int:
         type=_positive_float,
         help="pre-committed maximum epsilon that preserves detection sensitivity",
     )
-    parser.add_argument("--min-reexecuted-steps", type=int, default=3)
+    parser.add_argument("--min-reexecuted-steps", type=int, default=CURRENT_AUDITED_STEPS_PER_ROUND)
     parser.add_argument("--report-out", metavar="PATH")
     parser.add_argument("--candidate-out", metavar="PATH")
     parser.add_argument("--manifest-out", metavar="PATH")
@@ -2956,6 +3061,9 @@ def main() -> int:
                 shard_index=args.shard_index,
                 shard_count=args.shard_count,
                 data_classification=args.data_classification,
+                warmup_steps=args.warmup_steps,
+            checkpoint=args.checkpoint,
+                parameter_scale=args.parameter_scale,
                 audited_steps=args.audited_steps,
                 lora_base=lora_base,
             )
@@ -3088,6 +3196,9 @@ def main() -> int:
             host_id=args.host_id,
             audited_steps=args.audited_steps,
             lora_base=lora_base,
+            warmup_steps=args.warmup_steps,
+            checkpoint=args.checkpoint,
+            parameter_scale=args.parameter_scale,
         )
         report = summarise(deviations, scale_log2=args.scale_log2, margin=args.margin)
         report.update(
@@ -3097,6 +3208,10 @@ def main() -> int:
                 "training_steps_per_round": args.steps,
                 "steps_per_round": args.audited_steps,
                 "single_machine": True,
+                "state_regime": {
+                    "warmup_steps": args.warmup_steps,
+                    "parameter_scale": args.parameter_scale,
+                },
                 "note": (
                     "development-only selection sample; production requires "
                     "cross-host calibration plus disjoint held-out validation"

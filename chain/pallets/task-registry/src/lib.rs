@@ -313,6 +313,10 @@ pub mod pallet {
         #[pallet::constant]
         type AuditFailureSlashBps: Get<u16>;
 
+        /// Maximum funded payout per commitment; wired to rewards in runtime.
+        #[pallet::constant]
+        type MaxRewardPerCommitment: Get<u128>;
+
         /// S8: permit tasks that declare no round cost. Dev/testnet only —
         /// production genesis must set this false, and
         /// `scripts/check_prod_spec.py` asserts it, because an unpriced task
@@ -2176,15 +2180,26 @@ pub mod pallet {
                 return Ok(());
             }
             let bond: u128 = T::MinWorkerBond::get().saturated_into();
-            // bond·P·f/10^8 >= λ_x100·C/100
-            //   <=> bond·P·f·100 >= λ_x100·C·10^8
-            let deterrent = bond
-                .saturating_mul(T::AuditProbabilityBps::get() as u128)
-                .saturating_mul(T::AuditFailureSlashBps::get() as u128)
-                .saturating_mul(100);
-            let required = (T::EconomicSafetyMarginX100::get() as u128)
-                .saturating_mul(expected_round_cost)
-                .saturating_mul(100_000_000);
+            let probability = u128::from(T::AuditProbabilityBps::get());
+            let slash = u128::from(T::AuditFailureSlashBps::get());
+            ensure!(
+                probability <= 10_000 && slash <= 10_000,
+                Error::<T>::InsufficientBondForRoundCost
+            );
+            let checked = || -> Option<(u128, u128)> {
+                let deterrent = bond
+                    .checked_mul(probability)?
+                    .checked_mul(slash)?
+                    .checked_mul(100)?;
+                let cost = expected_round_cost.checked_mul(10_000)?;
+                let reward = T::MaxRewardPerCommitment::get().checked_mul(10_000 - probability)?;
+                let required = u128::from(T::EconomicSafetyMarginX100::get())
+                    .checked_mul(cost.max(reward))?
+                    .checked_mul(10_000)?;
+                Some((deterrent, required))
+            };
+            let (deterrent, required) =
+                checked().ok_or(Error::<T>::InsufficientBondForRoundCost)?;
             ensure!(
                 deterrent >= required,
                 Error::<T>::InsufficientBondForRoundCost
