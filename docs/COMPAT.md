@@ -2305,3 +2305,20 @@ As with other runtime source changes, fingerprints change for existing model
 families too: regenerate declarations and calibrations before upgrading a
 production fleet. This does not add a new runtime-profile schema or model
 identity validation rule.
+
+
+Follow-up review: terminal INCONCLUSIVE audits retain `InconclusiveAuditKeys`
+until the owning verified commitment is pruned. Statistical requests cannot
+resurrect an immutable audit scope with a new beacon. Every terminal close
+following the evidence gate marks the task epoch non-payable, including a bad
+leader proposal; independent leader misconduct remains punishable without
+framing workers. The calibration reporter clears numeric deviations on an
+inconclusive rollout and records the exact checkpoint regime in local reports.
+These remain part of the unreleased spec52 / FL13 candidate and require the
+same drain/reset upgrade discipline.
+
+Spec52 integration follow-up: the existing retry_audit_committee call now also
+closes committee-unavailable audits at the fixed request-time entropy + vote +
+challenge horizon, returning collateral without worker punishment and retaining
+a terminal INCONCLUSIVE key. The wire/call index is unchanged; live spec51
+audits still require the documented drain/reset migration discipline.

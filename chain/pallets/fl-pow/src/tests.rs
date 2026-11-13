@@ -5159,3 +5159,52 @@ fn audit_outcomes_release_or_forfeit_collateral() {
         );
     });
 }
+
+#[test]
+fn unavailable_committee_timeout_releases_collateral_without_worker_fault() {
+    new_test_ext().execute_with(|| {
+        setup_worker1_v1_task(&test_vrf_keypair());
+        System::set_block_number(1);
+        crate::DelegateFallbackClosed::<Test>::put(true);
+        let free = Balances::free_balance(1);
+        let bond = Balances::reserved_balance(1);
+        assert_ok!(FlPow::lock_commitment_collateral(0, &1, 1, 0));
+        assert!(collateral_reserved(1) > 0);
+        assert!(FlPow::schedule_audit(0, &1, 1, 0, 0, 1));
+        let key = crate::audit_key(0, &1u64, 1, 0);
+        crate::AuditBeacons::<Test>::insert(key, ([0x33; 32], 50));
+        // Mock horizon: request 1 + entropy 1 + vote 20 + challenge 50.
+        System::set_block_number(71);
+        assert_ok!(FlPow::retry_audit_committee(
+            RuntimeOrigin::signed(99),
+            0,
+            1,
+            1,
+            0
+        ));
+        assert_eq!(FlPow::pending_audits(0).len(), 1);
+        assert!(collateral_reserved(1) > 0);
+        System::set_block_number(72);
+        assert_ok!(FlPow::retry_audit_committee(
+            RuntimeOrigin::signed(99),
+            0,
+            1,
+            1,
+            0
+        ));
+        assert!(FlPow::pending_audits(0).is_empty());
+        assert_eq!(FlPow::unresolved_audits_by_epoch_worker(1, 1), 0);
+        assert_eq!(collateral_reserved(1), 0);
+        assert_eq!(Balances::free_balance(1), free);
+        assert_eq!(Balances::reserved_balance(1), bond);
+        assert_eq!(FlPow::missed_audit_reveals(1), 0);
+        assert!(crate::InconclusiveAuditKeys::<Test>::contains_key(key));
+        assert!(FlPow::audit_results(0).is_empty());
+        assert_ok!(FlPow::request_anomaly_audit(0, &1, 1, 0));
+        assert!(FlPow::pending_audits(0).is_empty());
+        assert_noop!(
+            FlPow::retry_audit_committee(RuntimeOrigin::signed(99), 0, 1, 1, 0),
+            crate::Error::<Test>::AuditNotFound
+        );
+    });
+}

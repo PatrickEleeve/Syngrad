@@ -4301,7 +4301,7 @@ class SubstrateRPCClient:
     def retry_audit_committee(
         self, task_id: int, worker: str, epoch: int, shard_index: int
     ) -> str:
-        """Permissionlessly retry a missing base-audit committee draw.
+        """Retry a missing committee, or close it INCONCLUSIVE after its fixed timeout.
 
         Runtime spec 33 keeps an audit pending when its delayed selection
         cannot draw the minimum committee. Call 18 may be submitted by any

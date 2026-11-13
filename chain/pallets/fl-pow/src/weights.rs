@@ -239,7 +239,7 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
             // Includes the O(1) provisional-verdict/challenge guards and the
             // second read that loads (rather than merely checks) the frozen
             // beacon used for sampling.
-            .reads_writes(14, 5)
+            .reads_writes(24, 18)
             .saturating_add(Weight::from_parts(
                 75_000_000u64.saturating_add(n.saturating_mul(250_000)),
                 8u64.saturating_mul(1024)

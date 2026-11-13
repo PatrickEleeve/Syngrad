@@ -4270,6 +4270,14 @@ pub mod pallet {
                 // No retry possible: the round closes without an aggregate.
                 let task_epoch =
                     flchain_task_registry::Pallet::<T>::tasks(task_id).map(|task| task.epoch);
+                // Every terminal path after an evidence gate must abstain at
+                // settlement, including an independently proven bad leader
+                // proposal. A leader offence is not missing worker evidence.
+                if RoundAuditPending::<T>::contains_key(task_id, shard_index)
+                    && let Some(epoch) = task_epoch
+                {
+                    AbortedAuditEpochs::<T>::insert(task_id, epoch, true);
+                }
                 RoundOutcomes::<T>::insert(
                     (task_id, shard_index, state.round_id),
                     RoundOutcomeOf::<T> {

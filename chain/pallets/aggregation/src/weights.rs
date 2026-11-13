@@ -139,7 +139,7 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
         // (flat conservative bound of MAX_ASSUMED_OPENERS pending real
         // benchmarks), plus survivor/dropped set reconciliation.
         T::DbWeight::get()
-            .reads_writes(6 + 12 * MAX_ASSUMED_OPENERS, 5 + 10 * MAX_ASSUMED_OPENERS)
+            .reads_writes(6 + 24 * MAX_ASSUMED_OPENERS, 5 + 12 * MAX_ASSUMED_OPENERS)
             .saturating_add(Weight::from_parts(
                 MAX_ASSUMED_OPENERS.saturating_mul(200_000_000),
                 2 * 1024 * 1024,

@@ -1349,6 +1349,7 @@ def _audit_with_context(
                 target = observed[(round_index, window[-1])]
                 if any(observed[(round_index, step)]["status"] != "measured" for step in window):
                     target["status"] = "inconclusive"
+                    target["deviation"] = None
                     target["reason"] = "a rollout step could not be replayed"
                     continue
                 try:
@@ -3184,7 +3185,7 @@ def main() -> int:
             _print_json(manifest)
             return 0 if manifest["production_eligible"] else 1
 
-        deviations = measure(
+        measured_bundle = emit(
             model_name=args.model,
             rounds=args.rounds,
             steps=args.steps,
@@ -3200,6 +3201,7 @@ def main() -> int:
             checkpoint=args.checkpoint,
             parameter_scale=args.parameter_scale,
         )
+        deviations = audit(measured_bundle, lora_base=lora_base)
         report = summarise(deviations, scale_log2=args.scale_log2, margin=args.margin)
         report.update(
             {
@@ -3208,10 +3210,7 @@ def main() -> int:
                 "training_steps_per_round": args.steps,
                 "steps_per_round": args.audited_steps,
                 "single_machine": True,
-                "state_regime": {
-                    "warmup_steps": args.warmup_steps,
-                    "parameter_scale": args.parameter_scale,
-                },
+                "state_regime": _state_regime(measured_bundle),
                 "note": (
                     "development-only selection sample; production requires "
                     "cross-host calibration plus disjoint held-out validation"

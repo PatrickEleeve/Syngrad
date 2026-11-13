@@ -19,7 +19,8 @@ The first supported campaign is intentionally narrow:
 - `demo`, `demo-v2`, or `mnist-cnn`, using the repository's deterministic synthetic
   fixture for calibration;
 - a full production-length training trajectory `k`, with only the runtime's
-  three beacon-selected steps `m=3` retained and re-executed.
+  five authenticated openings, preserving three uniform anchors and a
+  continuous three-step replay window (FL13).
 
 The image computes the runtime fingerprint from the model, Python/PyTorch
 build, numerical settings and actual replay source. Production verifiers
@@ -41,13 +42,12 @@ run/approve a campaign design covering the intended adaptive range. The
 current chain has no consensus flag that freezes adaptive difficulty, so this
 is a documented launch assumption rather than a hidden claim.
 
-Each trial currently constructs a fresh trainer before its `k`-step
-trajectory. It therefore does not establish the numerical spread of later
-global checkpoints or rebased model states in the long-running worker daemon.
-Do not use `--attest-production-profile-scope` unless the launch lifecycle is
-actually restricted to that calibrated fresh-state profile. Otherwise extend
-the harness/campaign with representative checkpoint inputs first; this remains
-an explicit evidence gap rather than something a hash can solve.
+Each trial constructs a trainer, optionally restores an exact model/optimizer
+checkpoint, and optionally warms/scales its state before the measured
+trajectory. The state regime (including checkpoint SHA-256) is bound into
+calibration and validation. This does not establish coverage of all later
+checkpoints or rebased states. Do not attest production scope until the actual
+launch state distribution and adaptive difficulty range are represented.
 
 Max-pool windows whose top two inputs are within a few float32 ulps can pick
 a different winner on hosts with different SIMD kernels. Replay enumerates

@@ -3087,6 +3087,7 @@ pub mod pallet {
         #[pallet::weight(<T as Config>::WeightInfo::retry_audit_committee(
             <T as flchain_task_registry::Config>::MaxVerifiers::get(),
         ))]
+        #[frame_support::transactional]
         pub fn retry_audit_committee(
             origin: OriginFor<T>,
             task_id: flchain_task_registry::TaskId,
@@ -3095,10 +3096,14 @@ pub mod pallet {
             shard_index: u16,
         ) -> DispatchResult {
             ensure_signed(origin)?;
-            let pending = PendingAudits::<T>::get(task_id).iter().any(|entry| {
-                entry.worker == worker && entry.epoch == epoch && entry.shard_index == shard_index
-            });
-            ensure!(pending, Error::<T>::AuditNotFound);
+            let pending = PendingAudits::<T>::get(task_id)
+                .into_iter()
+                .find(|entry| {
+                    entry.worker == worker
+                        && entry.epoch == epoch
+                        && entry.shard_index == shard_index
+                })
+                .ok_or(Error::<T>::AuditNotFound)?;
 
             let key = super::audit_key(task_id, &worker, epoch, shard_index);
             ensure!(
@@ -3126,6 +3131,34 @@ pub mod pallet {
                 AuditPolicySnapshots::<T>::contains_key(key),
                 Error::<T>::AuditPolicyNotFound
             );
+
+            // Bound infrastructure-only waiting by one entropy + vote +
+            // challenge horizon from the original request. Retrying cannot
+            // move this deadline. Never treat absent verifiers as worker fault.
+            let timeout = pending
+                .requested_at
+                .saturating_add(T::AuditEntropyDelayBlocks::get().max(1) as u64)
+                .saturating_add(T::AuditVoteDeadlineBlocks::get().max(1) as u64)
+                .saturating_add(T::ChallengeWindowBlocks::get() as u64);
+            let now = frame_system::Pallet::<T>::block_number().saturated_into::<u64>();
+            if now >= timeout {
+                AuditBeacons::<T>::remove(key);
+                AuditPolicySnapshots::<T>::remove(key);
+                AuditRevealDigests::<T>::remove(key);
+                InconclusiveAudits::<T>::mutate(|count| *count = count.saturating_add(1));
+                InconclusiveAuditKeys::<T>::insert(key, ());
+                T::CommitmentObserver::on_audit_inconclusive(task_id, epoch, &worker);
+                Self::settle_commitment_collateral(key, false);
+                Self::remove_pending_audit(task_id, &worker, epoch, shard_index)?;
+                Self::deposit_event(Event::AuditInconclusive {
+                    task_id,
+                    worker,
+                    epoch,
+                    shard_index,
+                    revealed: 0,
+                });
+                return Ok(());
+            }
 
             // `false` is intentionally not an extrinsic error: rolling the
             // transaction back would also erase the coverage event. Pending

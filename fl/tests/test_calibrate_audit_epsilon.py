@@ -1308,3 +1308,21 @@ def test_checkpoint_campaign_binds_trained_model_and_optimizer(tmp_path):
     torch.save({"model_state_dict": trainer.model.state_dict()}, checkpoint)
     with pytest.raises(cal.ArtifactError, match="optimizer_state_dict"):
         cal.emit(**EMIT_KW, checkpoint=checkpoint)
+
+
+def test_unavailable_rollout_input_produces_valid_inconclusive_report(monkeypatch):
+    import flchain_fl.transcript_audit as replay
+    bundle = cal.emit(**dict(EMIT_KW, rounds=1, steps=8, audited_steps=5))
+    window = cal.audit_rollout_windows([entry["index"] for entry in bundle["steps"]])[0]
+    unavailable = next(entry for entry in bundle["steps"] if entry["index"] == window[0])
+    original = replay.recompute_candidates_with_optimizer
+    def interrupted(*args, **kwargs):
+        if kwargs["state_before"] == unavailable["state_before"]:
+            raise RuntimeError("injected backend outage")
+        return original(*args, **kwargs)
+    monkeypatch.setattr(replay, "recompute_candidates_with_optimizer", interrupted)
+    report = cal.build_audit_report(bundle, audit_host_id="host-b", margin=1.5, evaluation_epsilon=None, confidence=0.95, max_fp=0.001)
+    cal.validate_report(report)
+    end = next(item for item in report["step_observations"] if item["step"] == window[-1])
+    assert end["status"] == "inconclusive"
+    assert end["deviation"] is None

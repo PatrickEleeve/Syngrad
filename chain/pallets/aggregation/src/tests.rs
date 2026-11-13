@@ -6101,3 +6101,41 @@ fn delivery_timeout_after_cleared_evidence_is_not_leader_misconduct() {
         assert!(Aggregation::aborted_audit_epoch(task, epoch));
     });
 }
+
+#[test]
+fn bad_proposal_after_evidence_does_not_frame_workers() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        let epoch = TaskRegistry::tasks(task).unwrap().epoch;
+        let vector = worker_vector(vec![1; 8], 1);
+        register_v2_commitment(task, epoch, info_for(1, &vector));
+        let leader = run_to_seed_finalized(task);
+        assert_ok!(Aggregation::submit_openings(
+            RuntimeOrigin::signed(1),
+            task,
+            bounded_openings(openings_for(task, &vector))
+        ));
+        assert_ok!(Aggregation::close_openings(
+            RuntimeOrigin::signed(leader),
+            task,
+            vec![]
+        ));
+        crate::RoundAuditPending::<Test>::insert(task, 0, false);
+        let before = aggregator_bond(leader);
+        assert_ok!(Aggregation::propose_aggregate(
+            RuntimeOrigin::signed(leader),
+            task,
+            [1; 32],
+            [2; 32],
+            [9; 32],
+            b"bad-proposal".to_vec(),
+            [4; 32]
+        ));
+        assert_eq!(
+            Aggregation::rounds(task, 0).unwrap().phase,
+            RoundPhase::Closed
+        );
+        assert!(aggregator_bond(leader) < before);
+        assert!(Aggregation::aborted_audit_epoch(task, epoch));
+    });
+}
