@@ -556,9 +556,7 @@ def main():
             remote = None
             try:
                 remote = configured_worker(wc)
-                while not stop.is_set():
-                    remote.run_once()
-                    stop.wait(0.2)
+                remote.run_forever(poll_seconds=0.2, stop=stop)
             except Exception as exc:
                 report["worker_error"] = repr(exc)
                 save()
