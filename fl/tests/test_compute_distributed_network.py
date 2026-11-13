@@ -197,6 +197,12 @@ def test_rank_bootstrap_uses_approved_ip_and_never_container_hostname():
         config, policy, SimpleNamespace(node_rank=1, session="1" * 32)
     )
     assert loopback[loopback.index("--local_addr") + 1] == "127.0.0.1"
+    assert loopback[loopback.index("--module") + 1] == "flchain_fl.compute_distributed"
+    generic = rank_command(
+        dict(config, workload="general-lm-tiny-gpt2-gpu-v1"), policy,
+        SimpleNamespace(node_rank=1, session="1" * 32),
+    )
+    assert generic[generic.index("--module") + 1:] == ["flchain_fl.compute_general_gpu"]
     private = replace(
         policy,
         rendezvous_address="10.45.0.2",

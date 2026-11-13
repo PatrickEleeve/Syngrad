@@ -334,7 +334,7 @@ def rank_command(
         task.session,
     ]
 
-    if config["workload"].startswith("general-lm-"):
+    if config.get("workload", "").startswith("general-lm-"):
         command = command[:command.index("--module") + 1] + ["flchain_fl.compute_general_gpu"]
     return command
 
