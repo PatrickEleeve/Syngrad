@@ -1,0 +1,8 @@
+{
+  "status": "PASS",
+  "job": "0xeae4dbb0f4290a5bfc22670eb9206eda266207cada327748569379885b597ad7",
+  "unit": "0xbb925bbca6093e3b649f0fe42c853992d43a5fcb719fc1ba23a236a9102f8cef",
+  "partial_checkpoint_rejected": true,
+  "error": "snapshot rank/file set mismatch",
+  "signer_journal_absent": true
+}

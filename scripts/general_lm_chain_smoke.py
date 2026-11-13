@@ -8,6 +8,7 @@ SQLite fencing and real sr25519; no mocked chain, Docker/GPU or production claim
 import argparse
 from dataclasses import asdict, replace
 import hashlib
+import http.client
 import json
 from pathlib import Path
 import signal
@@ -26,12 +27,24 @@ def main():
     parser.add_argument("--url", default="ws://127.0.0.1:29946")
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--max-seconds", type=int, default=1200)
-    parser.add_argument("--suite", choices=("baseline", "faults"), default="baseline")
+    parser.add_argument(
+        "--suite",
+        choices=("baseline", "faults", "wan", "wan-outage"),
+        default="baseline",
+    )
+    parser.add_argument(
+        "--wan-plan",
+        type=Path,
+        help="installed private checkpoint relay plan; required for wan suite",
+    )
     args = parser.parse_args()
     if not args.allow_dev_keys or not args.url.startswith("ws://127.0.0.1:"):
         parser.error("explicit dev-key opt-in and loopback RPC required")
     if args.max_seconds <= 0:
         parser.error("positive wall-clock budget required")
+    if args.suite.startswith("wan") != (args.wan_plan is not None):
+        parser.error("wan suite and installed --wan-plan must be used together")
+    wan_plan = json.loads(args.wan_plan.read_text()) if args.wan_plan else None
 
     def timed_out(*_):
         raise TimeoutError("live settlement campaign deadline reached")
@@ -86,12 +99,18 @@ def main():
         "cases": [],
         "scope": "native CPU, two local Gloo ranks, real finalized Development chain; no GPU/production qualification",
     }
+    if wan_plan:
+        report["scope"] = (
+            "native CPU training and fresh replay on WSL; actual checkpoint bytes cross Mac relay over household WAN with TCP cuts; finalized Development-chain payment, not WAN DDP or production OCI acceptance"
+        )
 
     def save():
         atomic_json(root / "result.json", report)
 
     save()
-    rpc = SubstrateInterface(url=args.url)
+    from flchain_fl.compute_rpc import enable_read_reconnect
+
+    rpc = enable_read_reconnect(SubstrateInterface(url=args.url))
     original = rpc.rpc_request
 
     def normalized(method, params, *a, **kw):
@@ -110,8 +129,16 @@ def main():
     rpc.init_runtime()
     genesis = rpc.get_block_hash(0)
     report["genesis"] = genesis
-    report["runtime"] = rpc.rpc_request("state_getRuntimeVersion", [])["result"]
-    code = rpc.rpc_request("state_getStorage", ["0x3a636f6465", genesis])["result"]
+    # A reused development node may have pruned genesis state. Bind runtime
+    # provenance to one current finalized block, while retaining genesis identity.
+    runtime_block = rpc.get_chain_finalised_head()
+    report["runtime_block"] = runtime_block
+    report["runtime"] = rpc.rpc_request("state_getRuntimeVersion", [runtime_block])[
+        "result"
+    ]
+    code = rpc.rpc_request("state_getStorage", ["0x3a636f6465", runtime_block])[
+        "result"
+    ]
     report["runtime_wasm_sha256"] = hashlib.sha256(bytes.fromhex(code[2:])).hexdigest()
     report["source"] = {
         p.name: sha256(p)
@@ -210,7 +237,9 @@ def main():
             provider.bond(10 * price)
 
         cases = (
-            (
+            (("gpt2", "Pass", "wan-recover"), ("gpt2", "Inconclusive", "wan-outage"))
+            if args.suite == "wan"
+            else (
                 ("gpt2", "Pass", "baseline"),
                 ("llama", "Pass", "baseline"),
                 ("gpt2", "Inconclusive", "baseline"),
@@ -223,6 +252,8 @@ def main():
                 ("gpt2", "Inconclusive", "cancel-reserved-expiry"),
             )
         )
+        if args.suite == "wan-outage":
+            cases = (("gpt2", "Inconclusive", "wan-outage"),)
         for architecture, outcome, fault in cases:
             name = (
                 architecture + "-" + (outcome.lower() if fault == "baseline" else fault)
@@ -322,7 +353,8 @@ def main():
                 generation=1,
                 price=price,
                 liability=price,
-                submit_by=start + (90 if fault == "cancel-reserved-expiry" else 200),
+                submit_by=start
+                + (90 if fault in ("cancel-reserved-expiry", "wan-outage") else 200),
                 verify_by=start + 240,
                 challenge_period=20 if fault == "dispute" else 2,
                 arbitrate_by=start + 280,
@@ -365,9 +397,48 @@ def main():
             epoch = control.acquire_coordinator(owner, 1200)
             control.authorize_unit(owner, epoch, job, "train", contract.reservation_id)
             attempt = control.start_attempt(owner, epoch, job, "train", 600)
+            network_failed = False
+
+            def network_fence():
+                control._fence(owner, epoch)
+                row = control._unit(job, "train")
+                if row["attempt"] != attempt or row["lease_until"] <= time.time():
+                    raise PermissionError("checkpoint attempt fence expired")
+
+            def cross_network(source, destination, permanent=False):
+                from general_lm_wan_transfer import transfer
+
+                evidence = transfer(
+                    source,
+                    destination,
+                    plan=wan_plan,
+                    identity={
+                        "job": job,
+                        "unit": unit,
+                        "reservation": contract.reservation_id,
+                        "attempt": attempt,
+                        "generation": 1,
+                        "epoch": epoch,
+                    },
+                    fence=network_fence,
+                    lease_until=min(
+                        contract.submit_until,
+                        control._unit(job, "train")["lease_until"],
+                    ),
+                    permanent=permanent,
+                )
+                case.setdefault("network_transfers", []).append(evidence)
+                save()
+                return evidence
+
             for directory, resume, stop in (
                 ("paused", None, 20),
-                ("output", work / "paused/step-00000020", None),
+                (
+                    "output",
+                    work
+                    / ("received-midpoint" if wan_plan else "paused/step-00000020"),
+                    None,
+                ),
             ):
                 status = launch(
                     work / "spec.json",
@@ -382,6 +453,105 @@ def main():
                 assert status["execution"] == (
                     "CHECKPOINTED" if stop else "COMPLETED"
                 ), status
+                if wan_plan and stop:
+                    try:
+                        evidence = cross_network(
+                            work / "paused/step-00000020",
+                            work / "received-midpoint",
+                            fault == "wan-outage",
+                        )
+                        if fault == "wan-outage":
+                            raise AssertionError(
+                                "persistent fault unexpectedly recovered"
+                            )
+                        assert evidence["retries"] > 0, (
+                            "required TCP interruption was not observed"
+                        )
+                    except (
+                        ConnectionError,
+                        TimeoutError,
+                        http.client.IncompleteRead,
+                    ):
+                        if fault != "wan-outage":
+                            raise
+                        failure = json.loads(
+                            (work / "received-midpoint.transfer.json").read_text()
+                        )
+                        assert failure["retries"] == 3
+                        case["network_failure"] = failure
+                        assert not (work / "signer.sqlite").exists()
+                        assert control._unit(job, "train")["output"] is None
+                        case["receipt_created"] = False
+                        customer.cancel(job)
+                        control.cancel_job(job)
+                        customer.refund(job)
+                        expect_dispatch_error(
+                            lambda: provider.claim(job, unit), "claim without receipt"
+                        )
+                        wait_after(terms["submit_by"])
+                        relayer.finalize(job, unit)
+                        customer.refund(job)
+                        final = snapshot(case, "network-outage-refunded", job, unit)
+                        assert final["units"][unit]["state"] == "Refunded"
+                        assert (
+                            final["ledger"]["withdrawn"] == 0
+                            and final["ledger"]["refunded"] == 3 * price
+                        )
+                        expect_dispatch_error(
+                            lambda: provider.claim(job, unit),
+                            "claim after network refund",
+                        )
+                        customer.refund(job)
+                        assert (
+                            snapshot(case, "repeat-refund", job, unit)["ledger"]
+                            == final["ledger"]
+                        )
+                        control.drain_unit(
+                            owner,
+                            epoch,
+                            job,
+                            "train",
+                            expected_reservation_id=contract.reservation_id,
+                            expected_generation=1,
+                        )
+                        local = dict(control._unit(job, "train"))
+                        assert local["auth"] is None and local["lease_until"] == 0
+                        assert (
+                            local["settlement"] == "closed"
+                            and int(local["spent_raw"]) == 0
+                        )
+                        case["local_terminal"] = {
+                            k: local[k]
+                            for k in ("auth", "lease_until", "settlement", "spent_raw")
+                        }
+                        for identifier, obligation in list(
+                            store.db.execute(
+                                "SELECT artifact,obligation FROM obligations"
+                            )
+                        ):
+                            store.close_obligation(
+                                identifier, obligation, now=int(time.time())
+                            )
+                        case.update(
+                            status="PASS",
+                            paid_raw=0,
+                            refunded_raw=3 * price,
+                            remaining_artifact_obligations=0,
+                        )
+                        control.close()
+                        store.db.close()
+                        save()
+                        network_failed = True
+                        break
+            if network_failed:
+                print(name + " PASS", flush=True)
+                continue
+            if wan_plan:
+                cross_network(work / "output", work / "received-output")
+                # No local checkpoint fallback: the signer/replay must consume
+                # the exact fully received output after the WAN transfer.
+                (work / "output").rename(work / "source-output")
+                (work / "received-output").rename(work / "output")
             template = ComputeReceipt(
                 genesis,
                 job,
@@ -449,6 +619,22 @@ def main():
             )
             adapter = GeneralModelReceiptAdapter(**kwargs)
             verified = adapter.verification()
+            if wan_plan:
+                case["resumed_step"] = json.loads(
+                    (work / "received-midpoint/manifest.json").read_text()
+                )["step"]
+                assert case["resumed_step"] == 20
+                case["independent_verification"] = json.loads(
+                    store.read(
+                        verified.evidence_hash.hex(),
+                        tenant="general-dev",
+                        principal="verifier",
+                    )
+                )
+                assert (
+                    case["independent_verification"]["verification"]["status"] == "PASS"
+                )
+                save()
             control.verify_output(
                 owner,
                 epoch,
@@ -463,7 +649,33 @@ def main():
                     "accepted",
                 ),
             )
-            assert authorization(verified, attempt) is True
+            authorization_trace = []
+            if wan_plan:
+                rpc.transport.close()
+                case["rpc_socket_closed_before_signing"] = True
+                save()
+
+            def trace_authorization(frame, event, arg):
+                if frame.f_code.co_filename.endswith("general_lm_settlement.py"):
+                    if event == "exception":
+                        authorization_trace.append(
+                            {"line": frame.f_lineno, "error": str(arg[1])}
+                        )
+                    elif event == "return" and arg is False:
+                        authorization_trace.append(
+                            {"line": frame.f_lineno, "returned": False}
+                        )
+                return trace_authorization
+
+            sys.settrace(trace_authorization)
+            try:
+                accepted = authorization(verified, attempt)
+            finally:
+                sys.settrace(None)
+            if not accepted:
+                case["authorization_diagnostic"] = authorization_trace
+                save()
+            assert accepted is True
             assert authorization(verified, attempt + 1) is False
             if fault == "signer-sigkill":
                 adapter.close()

@@ -95,9 +95,11 @@ records the campaign against the unchanged baseline modules:
   claims fail with `InvalidState` and repeated refunds leave the ledger unchanged.
 
 Overall status remains **PARTIAL**, because these are separate bounded tests.
-The same NAT-faulted training attempt through independent replay, receipt signing
-and payment, real two-household CGNAT/relay routes, and the production secure FL
-round under WAN faults remain **NOT_RUN**. Production asynchronous FL settlement
+A later [coupled native CPU WAN campaign](WAN_PAID_TASK_ACCEPTANCE.md) now verifies
+one actual faulted checkpoint/recovery task through independent replay, receipt
+signing and payment, plus an outage/refund task. This does not qualify the OCI
+production service path, real two-household CGNAT/relay routes, or a production
+secure FL round under WAN faults; those remain **NOT_RUN**. Production asynchronous FL settlement
 is **unsupported**, not a passing or merely skipped payment test. No new paid
 instances were created; original CUDA settings and numerical tolerances were
 unchanged and no Rust was compiled on Mac.
