@@ -6,13 +6,13 @@ import json
 import os
 from pathlib import Path
 import signal
-import socket
 import subprocess
 import sys
 import threading
 import time
 
 import pytest
+from network_ports import reserved_rendezvous_port as free_port
 
 from flchain_fl.compute_distributed import (
     GangFailure,
@@ -23,12 +23,6 @@ from flchain_fl.compute_distributed import (
     run_distributed,
     validate_distributed_params,
 )
-
-
-def free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
 
 
 def fixture(tmp_path, steps=2, timeout=45):

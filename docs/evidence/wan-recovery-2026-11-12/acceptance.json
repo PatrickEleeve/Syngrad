@@ -74,5 +74,12 @@
     "wsl_restart": false,
     "runner_labels_changed": false
   },
-  "public_text_normalization": "Trailing whitespace removed from text counter/qdisc outputs; original bytes retained in local archive"
+  "public_text_normalization": "Trailing whitespace and terminal blank lines removed from text evidence; original bytes retained in local archive",
+  "ci_port_regression": {
+    "initial_candidate_ci": "13/14 jobs passed; one reverse-start fixture EADDRINUSE failure",
+    "unit_tests_passed": 2,
+    "parallel_pytest_processes": 2,
+    "tests_passed_per_process": 2,
+    "runtime_or_tolerance_changes": false
+  }
 }

@@ -101,3 +101,13 @@ round under WAN faults remain **NOT_RUN**. Production asynchronous FL settlement
 is **unsupported**, not a passing or merely skipped payment test. No new paid
 instances were created; original CUDA settings and numerical tolerances were
 unchanged and no Rust was compiled on Mac.
+
+The first candidate's full CI exposed an existing reverse-start fixture race:
+rank zero could not bind its rendezvous port (`EADDRINUSE`) before training.
+The socket owner was not captured, but the fixture selected and immediately
+released a port from the outgoing ephemeral pool. Tests now choose ports outside
+that pool and retain per-user advisory reservations across concurrent pytest
+processes. Two concurrent Linux processes each passed reverse startup and real
+TCP-cut recovery; two allocator tests passed. This changes test infrastructure
+only, without relaxing production timeouts, CUDA settings or verifier tolerances.
+[Failure and regression evidence](evidence/wan-recovery-2026-11-12/ci-port-regression/).
