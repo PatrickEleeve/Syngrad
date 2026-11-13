@@ -1283,14 +1283,22 @@ class GangHTTPSClient:
                 headers={"Content-Type": "application/json"},
             )
             response = connection.getresponse()
-            raw = response.read(CHUNK_BYTES * 2 + 65536)
-            if len(raw) >= CHUNK_BYTES * 2 + 65536:
-                raise ValueError("rank response bound")
-            result = json.loads(raw)
             if response.status != 200:
                 raise PermissionError(
                     f"authenticated rank request rejected (HTTP {response.status})"
                 )
+            expected_length = response.length
+            if expected_length is not None and expected_length >= CHUNK_BYTES * 2 + 65536:
+                raise ValueError("rank response bound")
+            raw = response.read(CHUNK_BYTES * 2 + 65536)
+            if len(raw) >= CHUNK_BYTES * 2 + 65536:
+                raise ValueError("rank response bound")
+            # HTTPResponse.read(amt) does not raise IncompleteRead on a
+            # premature EOF. Distinguish truncation from a complete invalid
+            # JSON response without treating protocol errors as retryable.
+            if expected_length is not None and len(raw) < expected_length:
+                raise http.client.IncompleteRead(b"", expected_length - len(raw))
+            result = json.loads(raw)
             if result.get("version") != 2:
                 raise ValueError("rank response version mismatch")
             return result
@@ -1553,11 +1561,43 @@ class HTTPSIslandGangTransport:
             identity.get("task"),
         )
 
+    def _checkpoint_read(self, client, route, body, retries):
+        """Retry only immutable reads, with one shared collection retry budget.
+
+        A lost response never authorizes another launch or payment. Each attempt
+        rechecks the coordinator fence and original lease; a response arriving
+        after expiry is discarded even when its bytes are valid.
+        """
+        while True:
+            self.check_fence()
+            if time.time() >= self.lease_until:
+                raise TimeoutError("checkpoint collection lease expired")
+            try:
+                result = client.post(route, body)
+            except (ConnectionError, TimeoutError, http.client.IncompleteRead) as exc:
+                if retries[0] >= 3:
+                    raise
+                retries[0] += 1
+                # No TLS/authentication, JSON, digest or protocol error retry.
+                # Backoff is shared across members; large checkpoints cannot
+                # multiply the outage budget by their number of chunks.
+                delay = 0.25 * 2 ** (retries[0] - 1)
+                self.check_fence()
+                if time.time() + delay >= self.lease_until:
+                    raise TimeoutError("checkpoint collection lease expired") from exc
+                time.sleep(delay)
+                continue
+            self.check_fence()
+            if time.time() >= self.lease_until:
+                raise TimeoutError("checkpoint collection lease expired")
+            return result
+
     def collect(self, node_id, stage):
         handle = self.handles[node_id]
         client = self.clients[node_id]
-        result = client.post(
-            "/v2/gang/manifest", {"version": 2, "task_id": handle.task_id}
+        retries = [0]
+        result = self._checkpoint_read(
+            client, "/v2/gang/manifest", {"version": 2, "task_id": handle.task_id}, retries
         )
         if (
             result.get("task_id") != handle.task_id
@@ -1599,7 +1639,8 @@ class HTTPSIslandGangTransport:
                 offset = 0
                 hasher = hashlib.sha256()
                 while offset < size:
-                    chunk = client.post(
+                    chunk = self._checkpoint_read(
+                        client,
                         "/v2/gang/read",
                         {
                             "version": 2,
@@ -1608,6 +1649,7 @@ class HTTPSIslandGangTransport:
                             "offset": offset,
                             "length": min(CHUNK_BYTES, size - offset),
                         },
+                        retries,
                     )
                     raw = base64.b64decode(chunk.get("data", ""), validate=True)
                     if (

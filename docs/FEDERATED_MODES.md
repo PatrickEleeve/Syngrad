@@ -1,5 +1,9 @@
 # Federated aggregation and distributed training admission
 
+For household/NAT reachability, bounded disconnect recovery, payment boundaries
+and the distinction between measured and emulated evidence, see
+[WAN network acceptance](WAN_NETWORK_ACCEPTANCE.md).
+
 ## Implementation audit (2026-11-02)
 
 | Path | Implementation | Network / correctness boundary |

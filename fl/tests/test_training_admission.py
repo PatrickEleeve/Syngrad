@@ -147,3 +147,39 @@ def test_federated_mode_never_reads_island_policy(monkeypatch):
         lambda *a, **kw: pytest.fail("FL must not use gang admission"),
     )
     AggregatorWorkerService()
+
+
+@pytest.mark.parametrize(
+    "scope,cidrs,address",
+    [
+        ("public", (), "8.8.8.8"),
+        ("private-island", ("0.0.0.0/0",), "8.8.8.8"),
+        ("private-island", ("10.0.0.0/24",), "192.168.1.2"),
+    ],
+)
+def test_slow_link_budget_never_grants_unreviewed_nat_or_public_fabric(
+    scope, cidrs, address
+):
+    c, _, p = fixture()
+    changed = replace(
+        p,
+        network_scope=scope,
+        allowed_private_cidrs=cidrs,
+        rendezvous_address=address,
+        node_data_addresses=(address, "10.0.0.2"),
+        docker_network="reviewed-fixture",
+        interface="eth0",
+    )
+    with pytest.raises(PermissionError):
+        changed.validate_training(c, now=101)
+
+
+def test_household_asymmetry_uses_upload_budget_and_full_fallback():
+    # A high advertised download rate cannot hide a saturated household uplink.
+    b = CommunicationBudget("federated-sync", 10**7, 10**6, 4, 10, 200)
+    assert (
+        assess(b, upload_mbps=3, download_mbps=100)["status"]
+        == "ADMITTED_ESTIMATE_ONLY"
+    )
+    with pytest.raises(PermissionError, match="budget needs"):
+        assess(b, upload_mbps=0.5, download_mbps=1000)

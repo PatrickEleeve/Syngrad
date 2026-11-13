@@ -1,0 +1,78 @@
+{
+  "status": "PARTIAL",
+  "scope": "bounded network recovery and separate development-chain settlement; not full household WAN acceptance",
+  "base_commit": "bfd4724654861397761715278239eb46d5d66260",
+  "transport_sha256": "7eaa6f583b046e7f9785a79f2ab6274c102cd6240d5749bfd2be3041d43b1abf",
+  "linux_kernel": "6.6.87.2-microsoft-standard-WSL2 x86_64",
+  "operator_image_id": "sha256:aee1387d86507081ac65660f0872435f62266f30d04e1033665bc10f7aea38a8",
+  "tests": {
+    "focused_before_format": {
+      "passed": 54
+    },
+    "admission_round_signer_rpc": {
+      "passed": 63
+    },
+    "final_checkpoint_and_admission": {
+      "passed": 31
+    },
+    "netem_logical_agents": {
+      "passed": 5,
+      "delay_ms_per_egress": 75,
+      "rate_mbps": 10,
+      "authorization_and_measurements": "fixtures"
+    }
+  },
+  "emulated_nat": {
+    "status": "PASS",
+    "scope": "emulated NAT, synthetic payload, actual v2 collector and mTLS; no training or payment",
+    "bytes": 600000,
+    "seconds": 7.423027381068096,
+    "verification": "UNVERIFIED"
+  },
+  "emulated_nat_with_disconnect": {
+    "status": "PASS",
+    "scope": "emulated NAT, synthetic payload, actual v2 collector and mTLS; no training or payment",
+    "bytes": 600000,
+    "seconds": 17.974851361941546,
+    "verification": "UNVERIFIED",
+    "repeated_read_requests": 1,
+    "router_fault_injected": true
+  },
+  "chain_faults": {
+    "status": "PASS",
+    "cases": 4,
+    "finalized_transactions": 66,
+    "paid_raw": 2000000000000,
+    "refunded_raw": 10000000000000,
+    "escrow_obligation": 0,
+    "role_liabilities": {
+      "126TwBzBM4jUEK2gTphmW4oLoBWWnYvPp8hygmduTr4uds57": 0,
+      "14E5nqKAp3oAJcmzgZhUD2RcptBeUBScxKHgJKU4HPNcKVf3": 0,
+      "16D2eVuK5SWfwvtFD3gVdBC2nc2BafK31BY6PrbZHBAGew7L": 0
+    }
+  },
+  "chain_socket_reconnect": {
+    "status": "PASS",
+    "cases": 4,
+    "actual_socket_closes": 8,
+    "finalized_transactions": 8,
+    "duplicate_claim": "InvalidState",
+    "repeat_refund": "NO_CHANGE"
+  },
+  "not_run": [
+    "two physical household connections / real CGNAT and relay",
+    "same NAT-faulted training attempt through independent verification, signed receipt and payment",
+    "production secure FL round under the injected WAN faults"
+  ],
+  "unsupported": [
+    "production asynchronous FL settlement"
+  ],
+  "constraints": {
+    "cuda_baseline_and_tolerances_unchanged": true,
+    "mac_rust_compilation": false,
+    "paid_instances_created": 0,
+    "wsl_restart": false,
+    "runner_labels_changed": false
+  },
+  "public_text_normalization": "Trailing whitespace removed from text counter/qdisc outputs; original bytes retained in local archive"
+}

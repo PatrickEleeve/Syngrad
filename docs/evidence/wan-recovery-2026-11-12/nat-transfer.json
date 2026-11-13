@@ -1,0 +1,7 @@
+{
+  "status": "PASS",
+  "scope": "emulated NAT, synthetic payload, actual v2 collector and mTLS; no training or payment",
+  "bytes": 600000,
+  "seconds": 7.423027381068096,
+  "verification": "UNVERIFIED"
+}
