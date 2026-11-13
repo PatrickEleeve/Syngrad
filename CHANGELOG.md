@@ -21,6 +21,9 @@ Version tags use the `vX.Y.Z` format.
   checkpoints; bind regimes and require new schema-2 calibration evidence.
 - Preserve false-positive targets: reputation helper, Shapley utility and
   cohort size/capacity defaults. Partial replay is not full training proof.
+- Reserve per-commitment audit collateral, forfeited only by that commitment's
+  own final FAIL or missing reveal, so concurrency cannot dilute deterrence.
+  Selections without an audit slot withhold their contribution.
 - See ADR 0070 and MATH_REVIEW_2026-11-12 for verified claims and rollout limits.
 
 

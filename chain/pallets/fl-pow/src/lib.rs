@@ -1121,6 +1121,18 @@ pub mod pallet {
     pub type MissedAuditReveals<T: Config> =
         StorageMap<_, Blake2_128Concat, T::AccountId, u32, ValueQuery>;
 
+    /// Per-commitment audit collateral, keyed by `audit_key`, reserved under
+    /// `COMMITMENT_COLLATERAL_ID` until that commitment's own audit fate is
+    /// final. `take` on every exit makes release/forfeit happen exactly once.
+    #[pallet::storage]
+    #[pallet::getter(fn commitment_collateral_of)]
+    pub type CommitmentCollaterals<T: Config> = StorageMap<
+        _,
+        Blake2_128Concat,
+        [u8; 32],
+        (T::AccountId, flchain_task_registry::BalanceOf<T>),
+    >;
+
     #[pallet::event]
     #[pallet::generate_deposit(pub(super) fn deposit_event)]
     pub enum Event<T: Config> {
@@ -1324,6 +1336,21 @@ pub mod pallet {
             shard_index: u16,
             misses: u32,
         },
+        CommitmentCollateralLocked {
+            worker: T::AccountId,
+            key: [u8; 32],
+            amount: flchain_task_registry::BalanceOf<T>,
+        },
+        CommitmentCollateralReleased {
+            worker: T::AccountId,
+            key: [u8; 32],
+            amount: flchain_task_registry::BalanceOf<T>,
+        },
+        CommitmentCollateralForfeited {
+            worker: T::AccountId,
+            key: [u8; 32],
+            amount: flchain_task_registry::BalanceOf<T>,
+        },
     }
 
     #[pallet::error]
@@ -1514,6 +1541,9 @@ pub mod pallet {
         /// claim `n_records` samples while training tiny batches.
         NumSamplesExceedsStepBudget,
         WorkerBondInsufficient,
+        /// The worker's free balance cannot earmark this commitment's audit
+        /// collateral, or the task's collateral is unknown or overflows.
+        InsufficientCommitmentCollateral,
     }
 
     #[pallet::genesis_config]
@@ -1793,6 +1823,13 @@ pub mod pallet {
                     submission_block,
                 );
             }
+
+            Self::lock_commitment_collateral(
+                commitment.task_id,
+                &who,
+                commitment.epoch,
+                commitment.shard_index,
+            )?;
 
             let delay = T::AuditEntropyDelayBlocks::get().max(1) as u64;
             let resolve_at = submission_block.saturating_add(delay);
@@ -2754,6 +2791,7 @@ pub mod pallet {
                     // would permanently consume one of the task's bounded
                     // audit slots until later audits start being dropped.
                     T::CommitmentObserver::on_audit_inconclusive(task_id, epoch, &worker);
+                    Self::settle_commitment_collateral(key, reveal_missing);
                     if reveal_missing {
                         // Absence of a digest is attributable non-performance,
                         // not evidence of fraudulent training. Price it through
@@ -3335,7 +3373,7 @@ pub mod pallet {
 
         /// Record a committee-decided audit verdict: drop the pending audit,
         /// append the result, and notify the rewards observer.
-        fn finalize_audit(
+        pub(crate) fn finalize_audit(
             task_id: flchain_task_registry::TaskId,
             worker: T::AccountId,
             epoch: u32,
@@ -3360,6 +3398,7 @@ pub mod pallet {
             })?;
             T::CommitmentObserver::on_audit_resolved(task_id, epoch, &worker, passed);
             let key = super::audit_key(task_id, &worker, epoch, shard_index);
+            Self::settle_commitment_collateral(key, !passed);
             AuditRevealDigests::<T>::remove(key);
             Self::deposit_event(Event::AuditResolved {
                 task_id,
@@ -3520,6 +3559,60 @@ pub mod pallet {
                 .using_encoded(sp_io::hashing::blake2_256)
         }
 
+        pub(crate) fn lock_commitment_collateral(
+            task_id: flchain_task_registry::TaskId,
+            worker: &T::AccountId,
+            epoch: u32,
+            shard_index: u16,
+        ) -> DispatchResult {
+            use frame_support::traits::NamedReservableCurrency;
+            let amount = flchain_task_registry::Pallet::<T>::commitment_collateral(task_id)
+                .ok_or(Error::<T>::InsufficientCommitmentCollateral)?;
+            let key = super::audit_key(task_id, worker, epoch, shard_index);
+            <T as flchain_task_registry::Config>::Currency::reserve_named(
+                &flchain_task_registry::COMMITMENT_COLLATERAL_ID,
+                worker,
+                amount,
+            )
+            .map_err(|_| Error::<T>::InsufficientCommitmentCollateral)?;
+            CommitmentCollaterals::<T>::insert(key, (worker.clone(), amount));
+            Self::deposit_event(Event::CommitmentCollateralLocked {
+                worker: worker.clone(),
+                key,
+                amount,
+            });
+            Ok(())
+        }
+
+        /// Release or forfeit the collateral of the commitment behind `key`;
+        /// a no-op once it has already been settled.
+        pub(crate) fn settle_commitment_collateral(key: [u8; 32], forfeit: bool) {
+            use frame_support::traits::NamedReservableCurrency;
+            let Some((worker, amount)) = CommitmentCollaterals::<T>::take(key) else {
+                return;
+            };
+            let id = &flchain_task_registry::COMMITMENT_COLLATERAL_ID;
+            if forfeit {
+                let _ = <T as flchain_task_registry::Config>::Currency::slash_reserved_named(
+                    id, &worker, amount,
+                );
+                Self::deposit_event(Event::CommitmentCollateralForfeited {
+                    worker,
+                    key,
+                    amount,
+                });
+            } else {
+                let _ = <T as flchain_task_registry::Config>::Currency::unreserve_named(
+                    id, &worker, amount,
+                );
+                Self::deposit_event(Event::CommitmentCollateralReleased {
+                    worker,
+                    key,
+                    amount,
+                });
+            }
+        }
+
         /// Queue one delayed audit decision and escrow this worker's epoch
         /// contribution until the entropy-dependent selection resolves.
         pub(crate) fn queue_audit_selection(
@@ -3612,14 +3705,23 @@ pub mod pallet {
             for selection in selections {
                 let audit_output = derive_delayed_audit_output(&selection, &entropy);
                 let audit_score = evaluate(&audit_output);
-                if audit_score <= T::AuditProbability::get() {
-                    Self::schedule_audit(
+                let selected = audit_score <= T::AuditProbability::get();
+                if selected
+                    && !Self::schedule_audit(
                         selection.task_id,
                         &selection.worker,
                         selection.epoch,
                         selection.shard_index,
                         audit_score.deconstruct(),
                         selection.submitted_at,
+                    )
+                {
+                    // Selected but no audit slot: the commitment escaped its
+                    // audit, so it must not earn the unaudited reward either.
+                    T::CommitmentObserver::on_audit_inconclusive(
+                        selection.task_id,
+                        selection.epoch,
+                        &selection.worker,
                     );
                 }
                 // Every pending audit for this submission gets a pinned beacon
@@ -3648,6 +3750,16 @@ pub mod pallet {
                         &selection.worker,
                         selection.epoch,
                         selection.shard_index,
+                    );
+                } else {
+                    Self::settle_commitment_collateral(
+                        super::audit_key(
+                            selection.task_id,
+                            &selection.worker,
+                            selection.epoch,
+                            selection.shard_index,
+                        ),
+                        false,
                     );
                 }
                 // The delayed decision is now known. A selected audit has its

@@ -73,6 +73,24 @@ agreement merely because the worker increases its magnitude.
   and held-out validation cannot silently use different snapshots/regimes.
   Reports, frozen epsilon candidates and manifests use schema 2; old evidence
   cannot certify the new replay predicate. Policy candidate wire schema stays 1.
+
+- Per-commitment collateral closes the concurrent-liability gap. The shared
+  worker bond is slashed by percentage of what remains, and same-epoch audit
+  failures across tasks settle as one slash, so total loss is capped by the
+  bond while gains grow with the number of outstanding commitments. With the
+  runtime schedule (10% + 2.5% per offence, cap 80%, B=15000, R=100, P=25%,
+  lambda=3) full fabrication became profitable from about 15–20 concurrent
+  commitments when failures merge, and 150–200 when they do not. Each
+  admitted commitment now reserves its own
+  `K = ceil(lambda * max(C, (1-P)*R) / P)` under `flcollat`, keyed by the
+  audit key. Its own final FAIL or missing reveal forfeits (burns) K; not
+  selected, final PASS and present-digest INCONCLUSIVE release it. No other
+  commitment's penalty can reach it, so `P*K >= lambda*max(C,(1-P)*R)` holds
+  per commitment for any concurrency. A selection that finds no audit slot
+  releases K but withholds that contribution, so escaping the audit never
+  earns the unaudited reward. Bond-percentage slashes still apply on top.
+  Honest workers lock `K` per outstanding commitment: about 900 at C=0, held
+  for about 5 blocks when not selected, and through vote and challenge
   (about 800+ blocks) when selected.
 
 ## Rejected shortcuts and remaining work

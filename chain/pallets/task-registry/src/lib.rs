@@ -59,6 +59,11 @@ pub const MAX_AGGREGATOR_ENDPOINT_LEN: u32 = 128;
 /// backed by task funding instead of becoming an unbacked internal IOU.
 pub const TASK_RESERVE_ID: [u8; 8] = *b"fltaskrw";
 
+/// Named-reserve identifier for per-commitment audit collateral. Each admitted
+/// commitment earmarks its own amount, so a penalty on one commitment can never
+/// consume the deterrent that backs another one.
+pub const COMMITMENT_COLLATERAL_ID: [u8; 8] = *b"flcollat";
+
 /// Balance type of the pallet's staking currency.
 pub type BalanceOf<T> = <<T as pallet::Config>::Currency as frame_support::traits::Currency<
     <T as frame_system::Config>::AccountId,
@@ -2205,6 +2210,27 @@ pub mod pallet {
                 Error::<T>::InsufficientBondForRoundCost
             );
             Ok(())
+        }
+
+        /// Collateral one commitment on `task_id` must earmark: the smallest K
+        /// with `P * K >= lambda * max(C, (1 - P) * R)`, rounded up. Forfeiting
+        /// K on its own FAIL or missing reveal makes full fabrication a
+        /// negative-expectation move per commitment, independent of how many
+        /// other commitments the same worker has outstanding. `None` means the
+        /// task is unknown or the arithmetic would overflow (fail closed).
+        pub fn commitment_collateral(task_id: TaskId) -> Option<BalanceOf<T>> {
+            let task = Tasks::<T>::get(task_id)?;
+            let probability = u128::from(T::AuditProbabilityBps::get());
+            if probability == 0 || probability > 10_000 {
+                return None;
+            }
+            let cost = task.expected_round_cost.checked_mul(10_000)?;
+            let reward = T::MaxRewardPerCommitment::get().checked_mul(10_000 - probability)?;
+            let numerator =
+                u128::from(T::EconomicSafetyMarginX100::get()).checked_mul(cost.max(reward))?;
+            let denominator = probability.checked_mul(100)?;
+            let amount = numerator.checked_add(denominator - 1)? / denominator;
+            Some(amount.saturated_into())
         }
 
         /// The `(data_root, n_records)` this worker had committed for `epoch`

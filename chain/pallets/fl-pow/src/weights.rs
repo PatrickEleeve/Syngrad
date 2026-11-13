@@ -82,6 +82,9 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
             ))
             // Spec 50: reserve eligibility and bounded verifier liability accounting.
             .saturating_add(T::DbWeight::get().reads(1))
+            // Spec 52: per-commitment collateral reserve (account, reserves,
+            // collateral record).
+            .saturating_add(T::DbWeight::get().reads_writes(2, 3))
     }
 
     fn register_vrf_key() -> Weight {
@@ -149,7 +152,7 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
         T::DbWeight::get()
             .reads_writes(
                 30u64.saturating_add(n.saturating_mul(4)),
-                35u64.saturating_add(n.saturating_mul(3)),
+                36u64.saturating_add(n.saturating_mul(3)),
             )
             .saturating_add(Weight::from_parts(
                 100_000_000u64.saturating_add(n.saturating_mul(5_000_000)),
@@ -163,6 +166,8 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
                     .reads_writes(131, 131)
                     .saturating_add(Weight::from_parts(50_000_000, 128 * 4096)),
             )
+            // Spec 52: settle one commitment collateral record and reserve.
+            .saturating_add(T::DbWeight::get().reads_writes(3, 3))
     }
 
     fn close_audit_challenge(votes: u32, open_challenges: u32) -> Weight {
@@ -191,6 +196,8 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
                     .reads_writes(131, 131)
                     .saturating_add(Weight::from_parts(50_000_000, 128 * 4096)),
             )
+            // Spec 52: settle one commitment collateral record and reserve.
+            .saturating_add(T::DbWeight::get().reads_writes(3, 3))
     }
 
     fn finalize_settled_audit() -> Weight {
@@ -206,6 +213,8 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
                     .reads_writes(131, 131)
                     .saturating_add(Weight::from_parts(50_000_000, 128 * 4096)),
             )
+            // Spec 52: settle one commitment collateral record and reserve.
+            .saturating_add(T::DbWeight::get().reads_writes(3, 3))
     }
 
     fn commit_audit_challenge_vote() -> Weight {
@@ -263,7 +272,7 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
         T::DbWeight::get()
             .reads_writes(
                 2u64.saturating_add(n.saturating_mul(3)),
-                1u64.saturating_add(n),
+                1u64.saturating_add(n.saturating_mul(2)),
             )
             .saturating_add(Weight::from_parts(
                 20_000_000u64.saturating_add(n.saturating_mul(150_000)),
@@ -307,8 +316,10 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
         // the draw result before execution.
         T::DbWeight::get()
             .reads_writes(
-                n.saturating_mul(13).saturating_add(2),
-                n.saturating_mul(10).saturating_add(1),
+                // Spec 52: +3/+3 per selection to release its collateral or
+                // withhold a dropped selection's contribution.
+                n.saturating_mul(16).saturating_add(2),
+                n.saturating_mul(13).saturating_add(1),
             )
             .saturating_add(Weight::from_parts(
                 n.saturating_mul(100_000_000),
