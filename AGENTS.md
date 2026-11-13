@@ -148,3 +148,48 @@ and supported profiles. For detailed design and residual risks, read
 - A local aggregator does not need a chain process:
   `FLCHAIN_DEPLOYMENT_MODE=local flchain-aggregator` listens on
   `127.0.0.1:8080`.
+
+## pstack model configuration (FLChain only)
+
+This project-scoped configuration overrides pstack skill model defaults for
+FLChain in local Codex sessions and cloud sessions that check out this file.
+It does not change the parent chat model or authorize additional delegation.
+Apply it whenever an authorized pstack workflow spawns a subagent. No local
+plugin installation or user-home rule file is required to read this mapping.
+
+- Budget: `medium`; target reasoning effort: `high`.
+- Model names and reasoning effort are separate parameters. For each explicit
+  model below, pass `reasoning_effort="high"`; never append effort to its name.
+- If the spawning API requires `fork_turns="none"` for model/effort overrides,
+  use it and supply the relevant task, repository rules, and context explicitly.
+- Check the current session's advertised models and effort controls first.
+  If a configured model or effort is unavailable (including in cloud), report
+  the limitation and ask for a replacement; do not silently substitute a model
+  or claim the requested configuration is active.
+- `inherit-parent` and `auto`, if selected later, omit model/effort overrides.
+- Panel lists launch one subagent per entry, subject to session concurrency
+  limits. The arena cross-judge pool selects one eligible judge in list order;
+  a judge must be from a different family than the parent. If none qualifies,
+  report that limitation instead of bypassing the cross-family requirement.
+- Cloud sessions must use a revision containing this section. Existing chats
+  and checkouts on older revisions do not automatically receive this change.
+
+```text
+feature, refactoring: gpt-6.1-sol
+bug-fix: gpt-6.1-sol
+perf-issue: gpt-6.1-sol
+hillclimb: gpt-6.1-sol
+judgment and prose: gpt-6-astra
+hardest tasks: gpt-6-astra
+how explorer: gpt-6.1-sol
+how explainer: gpt-6-astra
+why investigators: gpt-6.1-sol
+why synthesizer: gpt-6-astra
+reflect tooling: gpt-6.1-sol
+reflect judgment, divergent, synthesizer: gpt-6-astra
+arena runners: gpt-6-astra, gpt-6.1-sol
+arena cross-judge pool: gpt-6-astra, gpt-6.1-sol
+swarm workers: gpt-6.1-sol
+architect runners: gpt-6-astra, gpt-6.1-sol
+interrogate reviewers: gpt-6-astra, gpt-6.1-sol
+```
