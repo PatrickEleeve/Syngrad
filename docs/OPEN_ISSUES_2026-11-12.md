@@ -15,12 +15,21 @@ Each item says what is known, how it was established, and the proposed next step
   worker: about 18,300 / 9,200 / 3,700 at 10 / 20 / 50 blocks per round (C=0);
   about 30,600 / 15,300 / 6,100 at C=125. Same order as the 15,000 worker bond,
   multiplied by the number of concurrent tasks.
-- **Proposed fix.** Encumber the existing worker bond first and spill to free
-  balance only beyond it. An encumbered slice is forfeited only by its own
-  commitment's FAIL or missing reveal; bond-percentage slashes apply only to the
-  unencumbered remainder, so no other penalty can consume it. Deterrence still
-  comes entirely from per-commitment K. Alternatives with security tradeoffs:
-  shorter challenge window, higher P.
+- **Bond-first encumbrance rejected (2026-11-13).** Six other slash reasons
+  (ByzantineGradient, SketchMismatch, PayloadInconsistency,
+  MissingSketchOpening, MalformedProof, Inactivity) deter only through the
+  `flworker` bond (`rewards/src/lib.rs` slash_account_for_reason,
+  `task-registry` slash_worker_bond). A busy worker's steady-state lock
+  (~18,000 per task) exceeds the 15,000 bond, so slashing only the
+  unencumbered remainder would make those penalties about zero. Letting them
+  spill into encumbered slices instead makes penalties overlap rather than
+  add. Either way the saving is capped at one bond per worker, while the lock
+  grows per task.
+- **Levers that scale.** Lock per task is about `K * hold / round_interval`
+  with mean hold `5 + P*(vote + challenge)`. At 10 blocks/round, C=0:
+  P=25%/window 600 gives 18,450; window 300 gives 11,700; P=50%/window 300
+  gives 7,650; P=50%/window 100 gives 4,650. Both are security tradeoffs
+  (verifier load, time to challenge) and need a decision.
 - **Before production.** Measure real round cadence and compute the average
   lock per task.
 
@@ -44,6 +53,8 @@ only**. Still open:
 - Self-declared round cost C: the task creator declares it; nothing measures it.
 - lambda = 3 is a convention, not derived from an attacker model.
 - Committee collusion: detection bounds assume an honest audit committee.
+- Present-digest INCONCLUSIVE exit: a selected worker can avoid FAIL alone,
+  so the collateral bound's premise does not hold. See section 7.1.
 
 ## 4. Verification not yet done for the collateral change
 
@@ -75,7 +86,127 @@ fixture edits, so they do not establish an independently reproducible flake. Pan
 - The release path (v0.5.0 binaries and images) is unpublished; a fresh clone
   must build from source.
 
+## 7. Findings from the Lean formalization (2026-11-13)
+
+A Lean 4 model of the audit economics lives in [`formal/lean/`](../formal/lean/)
+(untracked; `cd formal/lean && lake build`). It was transcribed by hand from
+the Rust at `22d75cf`; nothing links the two mechanically. Each item below says
+how it was established: **read** means the cited code was re-read during
+aggregation, **reported** means a formalization worker cited it and it was not
+independently re-read, **model** means it holds in the Lean model only.
+
+### 7.1 Digest-only withholding voids the collateral premise (read)
+
+- **Known.** A selected worker can call `commit_audit_reveal` with any
+  non-zero digest (`fl-pow/src/lib.rs:3191-3194`) and never publish the
+  envelope. The reference verifier abstains on a missing reveal
+  (`fl/flchain_fl/transcript_audit.py:334-346`). With no quorum and a digest
+  present, `close_audit_vote` ends INCONCLUSIVE, releases K and applies no
+  penalty (`fl-pow/src/lib.rs:2709-2722`, `2794`). `on_audit_inconclusive`
+  only withholds that contribution (`rewards/src/lib.rs:2572`).
+- **Consequence.** A worker who fabricates everything and takes this exit
+  when selected expects `(1-P)*R = 75` per commitment at zero compute, for
+  every K. That is positive outright and beats honest work once true cost
+  exceeds `P*R = 25`. No colluding verifier is needed.
+- **Why it matters.** Every positive deterrence theorem (ADR 0070's
+  `P*K >= lambda*max(C,(1-P)*R)` included) assumes a selected fabrication
+  ends in FAIL or a missing reveal. This exit is neither.
+- **Already documented, not priced.** `THREAT_MODEL.md:139,330` and
+  `PRODUCTION_READINESS.md:222` state there is no availability receipt and
+  name permissioned admission as a first-launch assumption. The economic
+  consequence above is not stated there or in ADR 0070.
+- **Lean.** `Selection.data_withholding_beats_honest_work`,
+  `Lifecycle.break_present_digest_no_quorum_exit`,
+  `Collateral.break_release_path_profitable_collateralOnly`.
+- **Next step.** A design decision: a signed availability receipt, a
+  per-worker cap or escalating cost on present-digest inconclusives, or an
+  explicit statement that open admission is unsafe until one exists.
+
+### 7.2 Other gaps
+
+- **`MaxTrainSteps` is not a hard cap (read / reported).** Admission rejects
+  only `num_steps > max(MaxTrainSteps, task.min_train_steps)`
+  (`fl-pow/src/verification.rs:97`). Reported: task creation checks only
+  `min_train_steps > 0`, so a creator can raise k and shrink the audited
+  fraction.
+- **Anomaly re-audit never re-locks K (read; unreachable today).**
+  `request_anomaly_audit` (`fl-pow/src/lib.rs:4175-4221`) has no collateral
+  lock, so a not-selected commitment that is later re-audited to FAIL burns
+  nothing. Gated on the MAD path, which section 6 says cannot run at three
+  workers per shard.
+- **No-policy task locks K forever once selected (read; reported scope).**
+  `retry_audit_committee` checks `AuditPolicySnapshots` before the timeout
+  branch (`fl-pow/src/lib.rs:3130-3144`). Reported: only dev and local chain
+  specs lack a default policy.
+- **Committee blocking is free (reported).** Three of seven members staying
+  silent force INCONCLUSIVE; only commit-without-reveal is slashed. An
+  inconclusive base verdict cannot be challenged.
+- **`challenge_audit_verdict` is a second vote, not a fraud proof
+  (reported).** It needs 14 further verifiers, so pools under 21 have
+  unchallengeable verdicts, and 5 of those 14 staying silent in both attempts
+  finalizes the original verdict.
+- **Under-declared cost (model).** At declared C = 125, fabrication beats
+  honest work once true cost exceeds 400 on collateral alone, 775 with a
+  first-offence slash. Admission also accepts C up to 125 against R = 100,
+  where honest work loses money.
+- **Within-tolerance drift (model).** Per-step deviation of at most
+  epsilon/3 passes every audit for every selection; in an additive model the
+  end state is k*epsilon/3 away, not the k*epsilon in the math review.
+- **Pool shortfall and settlement order (reported).** `create_task` does not
+  require the budget to be a multiple of the base reward, so the epoch pool
+  can fall short and the last-settled worker bears it.
+- **Alignment sign control needs one worker (reported; reproduced against
+  compiled Rust).** The coordinate cap clips only the worker's own term; the
+  leave-one-out sum is unclipped (`aggregation/src/alignment.rs:57,71`).
+- **Entropy grinding (model).** A block author who is also a worker, choosing
+  between two candidate blocks, is selected on fewer than 1/15 of outcomes.
+  ADR 0053 describes the mechanism.
+
+### 7.3 Corrections to earlier statements
+
+- **"15-20 merged" belongs to the script (read).** `concurrency_ev.py` pays
+  `(K-s)*R` for same-epoch merged failures. Settlement scales the
+  worker-epoch payout by `passes/(passes+failures)`
+  (`rewards/src/contribution.rs:235-248`, stats read at
+  `rewards/src/lib.rs:2139-2142`). With that factor merged fabrication never
+  beats abstaining. The 150-200 separate-epoch break stands, so the case for
+  per-commitment collateral is unchanged.
+- **The 80% slash cap is unreachable for audit failures (read).**
+  `MaxSlashHistory = 16` (`runtime/src/lib.rs:1034`) bounds prior offences,
+  so AuditFailure and MissingAuditReveal top out at 50%.
+- **The bond is not slashed by `apply_slash` (read).** The reserved bond uses
+  `Perbill` round-to-nearest (`rewards/src/lib.rs:1719-1720`); `apply_slash`
+  only touches the legacy ledger.
+- **Full base reward is not reachable (read).** Reliability starts at 5000
+  and the update `(r*7 + target)/8` (`task-registry/src/lib.rs:2440`) has a
+  floor fixed point at 9993, so a fresh worker is paid 75 per 100 and the
+  ceiling is 99.96%. ADR 0070 and TOKENOMICS say neutral full-reliability
+  work earns the full base.
+- **`robust.rs` median is the upper median (read).** The comment at
+  `aggregation/src/robust.rs:156` says lower; `values[len/2]` is upper for
+  even lengths.
+- **The S8 rustdoc states a strict inequality without the reward term
+  (reported).** The code uses `>=` and `max(cost, reward)`; C = 125 is
+  admitted only because of `>=`.
+- **`CollateralLifecycle.tla` predates the committee-unavailable timeout and
+  has no anomaly re-audit (reported),** so `LockedWhileUnresolved` and half of
+  `ForfeitOnlyForOwnFault` do not hold of the current code.
+
+### 7.4 What the Lean model does establish
+
+Under the assumption that a selected fabrication ends in FAIL:
+`commitment_collateral` returns the least sufficient K with no rounding
+exploit; full fabrication is strictly worse than honest work for any number
+of concurrent commitments and any correlation between audit draws; skipping
+j of k steps is never better than full fabrication; a missed reveal and a
+failed audit cost the same; collateral settles exactly once; payouts never
+exceed the pool. Cryptography, Aura/GRANDPA safety, epsilon calibration and
+real training dynamics are outside the model.
+
 ## Evidence
+
+- [`formal/lean/`](../formal/lean/): Lean 4.35, core only. Seven files, one
+  per slice; see its README.
 
 Copied to [`docs/evidence/2026-11-12/`](evidence/2026-11-12/):
 
@@ -84,5 +215,5 @@ Copied to [`docs/evidence/2026-11-12/`](evidence/2026-11-12/):
 - `AuditLifecycle.tla` with `spec51.cfg` / `spec52.cfg`: the missing-reveal
   penalty breaks "silence not cheaper" under spec 51 and holds under spec 52.
 - `CollateralLifecycle.tla` with `collateral.cfg`: collateral exit paths,
-  11 invariants hold.
+  10 invariants hold.
 - `view*.mjs`: chart labels for the pstack statechart tool.
