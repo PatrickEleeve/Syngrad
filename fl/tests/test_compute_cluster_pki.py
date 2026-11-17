@@ -20,11 +20,17 @@ def test_identities_have_distinct_roles_keys_and_pinned_fingerprints(tmp_path):
     assert json.loads((root / "identities.json").read_text()) == manifest
     assert stat.S_IMODE((root / "ca/key.pem").stat().st_mode) == 0o600
     ca = x509.load_pem_x509_certificate((root / "ca.pem").read_bytes())
+    issuer_key_id = ca.extensions.get_extension_for_class(
+        x509.SubjectKeyIdentifier
+    ).value.digest
     certs = []
     for worker in manifest["workers"]:
         directory = root / "workers" / worker["worker_id"]
         cert = x509.load_pem_x509_certificate((directory / "cert.pem").read_bytes())
         cert.verify_directly_issued_by(ca)
+        assert cert.extensions.get_extension_for_class(
+            x509.AuthorityKeyIdentifier
+        ).value.key_identifier == issuer_key_id
         assert cert.fingerprint(hashes.SHA256()).hex() == worker["certificate_sha256"]
         assert cert.extensions.get_extension_for_class(
             x509.ExtendedKeyUsage
@@ -37,6 +43,9 @@ def test_identities_have_distinct_roles_keys_and_pinned_fingerprints(tmp_path):
         (root / "coordinator/cert.pem").read_bytes()
     )
     server.verify_directly_issued_by(ca)
+    assert server.extensions.get_extension_for_class(
+        x509.AuthorityKeyIdentifier
+    ).value.key_identifier == issuer_key_id
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(root / "coordinator/cert.pem", root / "coordinator/key.pem")
     context.load_verify_locations(root / "ca.pem")

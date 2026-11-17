@@ -17,12 +17,12 @@ worker-chosen scalar and nothing in production verified it after spec 40.
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
 | Capability | Value |
 |---|---:|
-| Runtime `spec_version` | `51` |
-| FL protocol version | `12` |
+| Runtime `spec_version` | `52` |
+| FL protocol version | `13` |
 | Consensus | `aura, grandpa` |
 | Validator source | `dpos-session` |
 | Audit probability (bps) | `2500` |
-| Audited PoTT steps per round | `3` |
+| Audited PoTT steps per round | `5` |
 | Base audit committee size | `7` |
 | Minimum eligible audit verifiers | `7` |
 | Minimum assigned workers per shard | `3` |
@@ -62,7 +62,7 @@ worker-chosen scalar and nothing in production verified it after spec 40.
 | Protobuf package | `flchain.v1` |
 | Protobuf `protocol_version` fields | `18` |
 | Protobuf `protocol_version` read defaults | `0` |
-| Python min supported runtime spec | `51` |
+| Python min supported runtime spec | `52` |
 | PoTT required in production | `True` |
 | Payload root required in production | `True` |
 | Default audit policy configured in production | `True` |

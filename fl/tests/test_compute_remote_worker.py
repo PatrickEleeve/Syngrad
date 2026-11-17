@@ -934,7 +934,7 @@ def test_real_oci_backend_cancel_during_preflight_prevents_late_create(setup):
         return SimpleNamespace(returncode=0, stdout="")
 
     backend = DockerOCIBackend(
-        DockerCapabilities(True, True, True, True),
+        DockerCapabilities(True, True, True, True, architecture="amd64"),
         workspace_root=root,
         runner=runner,
         clock=p["options"]["clock"],

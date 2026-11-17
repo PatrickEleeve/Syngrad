@@ -1,17 +1,7 @@
-"""S6b — enforced exclusion on the aggregator's data plane.
+"""Evidence gate regressions: statistical labels never authorize mask recovery.
 
-S6a publishes WHO the robust statistic flags; S6b is what actually keeps
-them out of the aggregate. The mechanism is not obvious and these tests pin
-it: because the aggregate is a sum of MASKED vectors, pairwise masks cancel
-only over the exact survivor set. Dropping a term from the sum leaves that
-worker's masks uncancelled and corrupts every coordinate. Exclusion is
-therefore a RETROACTIVE DROP — the excluded worker joins the dropped set
-before the seed is fixed, and survivors reveal their mask streams against it
-through the ordinary dropout path.
-
-Which is why the timing matters: the exclusion must land BEFORE
-`_maybe_fix_round_seed_locked` freezes the survivor set. Afterwards the
-reveal obligations have already been advertised and it is too late.
+The retained S6b cache and all-shards barrier now hold/abort suspicious rounds;
+only a cleared evidence verdict permits the unchanged cohort to aggregate.
 """
 
 from __future__ import annotations
@@ -259,7 +249,7 @@ def test_production_folds_once_the_verdict_is_known(monkeypatch, tmp_path):
     monkeypatch.setenv("AGGREGATOR_EXCLUSION_WAIT_SECONDS", "0")
     service = _production_service(monkeypatch, tmp_path, v2_round_abort_seconds=600)
     key, abandoned = _arm_verdictless_round(service, monkeypatch, age_seconds=1)
-    service.set_round_exclusion(7, [ALICE], shard_index=0, known=True)
+    service.set_round_exclusion(7, [], shard_index=0, known=True)
     with pytest.raises(_Folded):
         service._maybe_fix_round_seed_locked(key)
     assert abandoned == []
@@ -367,3 +357,15 @@ def test_in_memory_chain_keeps_absent_apart_from_empty():
     assert chain.get_round_exclusion_verdict(7, shard_index=0) == (False, [])
     chain.set_round_excluded(7, [], shard_index=0)
     assert chain.get_round_exclusion_verdict(7, shard_index=0) == (True, [])
+
+
+def test_statistical_label_waits_then_aborts_without_mask_recovery(monkeypatch, tmp_path):
+    service = _production_service(monkeypatch, tmp_path, v2_round_abort_seconds=5)
+    key, abandoned = _arm_verdictless_round(service, monkeypatch, age_seconds=1)
+    service.set_round_exclusion(7, [ALICE], shard_index=0, known=True)
+    service._maybe_fix_round_seed_locked(key)
+    assert abandoned == []
+    key, abandoned = _arm_verdictless_round(service, monkeypatch, age_seconds=10)
+    service._maybe_fix_round_seed_locked(key)
+    assert abandoned == [(key, 1)]
+    assert key not in service._round_seed_by_round

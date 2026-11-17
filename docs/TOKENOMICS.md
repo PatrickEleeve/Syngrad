@@ -16,7 +16,7 @@ Cheating is negative-EV only if the expected loss from being caught exceeds
 the cost of doing the work honestly, with margin:
 
 ```
-P_audit · f_slash · Bond  >  λ · C_round
+P_audit · f_slash · Bond  >=  λ · max(C_round, (1-P_audit) · R_base)
 ```
 
 | Symbol | Meaning | Where it lives |
@@ -25,6 +25,7 @@ P_audit · f_slash · Bond  >  λ · C_round
 | `f_slash` | fraction of bond slashed on audit failure | `SlashReason::AuditFailure::base_bps()` |
 | `Bond` | worker's at-risk stake | `TaskRegistry::MinWorkerBond` |
 | `C_round` | compute cost of one honest round | `TrainingTask.expected_round_cost` |
+| `R_base` | maximum funded reward per commitment | rewards `BaseRewardPerCommitment`, wired to task-registry `MaxRewardPerCommitment` |
 | `λ` | safety margin (≥ 3) | `TaskRegistry::EconomicSafetyMarginX100` |
 
 **Enforced at task creation** (`ensure_economically_deterred`): a task whose
@@ -213,3 +214,23 @@ worse than none:
   (`TaskRegistry.UnbondingDelay > 0`, asserted in the production spec gate);
   without it a cheater exits before the audit resolves and `f_slash · Bond`
   is zero regardless of what this document says.
+
+
+## Spec 52 economic corrections
+
+Attributable missing reveals use the same shared offence escalation as failed
+audits (1000 + 250*prior bps, capped at 8000), but remain INCONCLUSIVE rather
+than fabricating a fraud verdict. A present digest with unavailable replay does
+not imply a missing-reveal offence. Admission uses checked arithmetic and the
+larger of declared cost and unaudited reward gain; overflow rejects.
+The per-commitment formula assumes detectably invalid full fabrication and an
+effective honest audit. Partial cheating and simultaneous liabilities need
+separate analysis; this is not a universal negative-EV theorem.
+
+Live quality no longer divides by 16000. With full reliability, no failed
+audits and neutral loss, it is 10000 bps. A useful round discounts workers that
+disagree or contribute near zero; a harmful round discounts those aligned with
+it. Factors never exceed the funded base, so batch order cannot fund a bonus
+from somebody else's pool. Intentional quality/reliability discounts, failed
+work and rounding residues still burn under the existing policy.
+See ADR 0070 for the exact integer formula and upgrade drain requirements.

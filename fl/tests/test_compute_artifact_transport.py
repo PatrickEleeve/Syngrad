@@ -48,6 +48,10 @@ def tls(tmp_path_factory):
         "/CN=ArtifactTestCA",
         "-addext",
         "basicConstraints=critical,CA:TRUE",
+        "-addext",
+        "keyUsage=critical,keyCertSign,cRLSign",
+        "-addext",
+        "subjectKeyIdentifier=hash",
         cwd=root,
     )
     for name, usage in (
@@ -70,6 +74,7 @@ def tls(tmp_path_factory):
         )
         (root / f"{name}.ext").write_text(
             f"extendedKeyUsage={usage}\nsubjectAltName=DNS:localhost\n"
+            "authorityKeyIdentifier=keyid,issuer\nsubjectKeyIdentifier=hash\n"
         )
         openssl(
             "x509",

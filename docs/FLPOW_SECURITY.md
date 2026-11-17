@@ -277,25 +277,27 @@ the pallet itself cannot verify the `data_root` folded into it matches the
 registry — this convention is what makes the S1↔S2 link real rather than an
 existence check.
 
-**Cost.** `m` forward/backward passes on one batch each, versus `k` for full
-re-execution. With `k = 500, m = 3` an audit costs **0.6%** of the round it
-audits. That is what makes a *high* audit rate affordable (see S8).
+**Cost (FL13).** Five distinct steps are opened. All five are replayed
+individually, plus one three-step continuous window. This is eight step
+executions on a single branch, with additional cost for numerical tie branches
+(capped at 64 paths), proof checks and transport. The earlier 0.6% claim applied
+to three single-step probes and is not a benchmark for this protocol.
 
 **Soundness argument.** The worker commits `transcript_root` before learning
 which steps are audited.
 
-* *Fabricating a step's output* is caught unless that step is unselected —
-  but because the transcript is a hash chain, the next step's input is the
-  fabricated state, so every later step must be a valid transition *from the
-  fake*. Producing those still costs real forward/backward work.
-* *Skipping work entirely* therefore is not available: the adversary's
-  cheapest evasion is to run a genuine trajectory that is cheaper per step,
-  and each cheapening lever is bound — `batch_size` and `dtype` by
-  `hyper_hash`, the batch contents by `data_root` + `PRF(seed, i)`, the
-  starting point by `model_root`.
-* *Skipping a fraction j/k of steps* (leaving gaps the chain does not check
-  the linkage of) evades all `m` probes with probability `((k−j)/k)^m`;
-  combined with the audit rate this yields the economic condition in S8.
+* A selected detectably invalid transition fails re-execution. Hash-chain
+  continuity authenticates neighboring states; it does not establish the
+  correctness of unselected transitions.
+* Batch contents and declared execution parameters are bound to commitments
+  and policy. Correct execution on maliciously chosen committed data can still
+  poison training; these bindings alone do not prove useful computation.
+* For a fixed set of `j` detectably invalid steps among `k`, the original three
+  ideal uniform anchors evade that set with probability
+  `C(k-j,3)/C(k,3)` (zero if fewer than three clean steps remain). The added
+  contiguous window cannot worsen that coverage, but must not be counted as
+  two more uniform independent probes. Within-tolerance drift and a compromised
+  audit committee are outside this conditional detection argument.
 
 **Determinism.** Floating-point reassociation makes bit-exact reproduction
 impossible on heterogeneous hardware. This design deliberately hashes the
@@ -383,15 +385,21 @@ deterministic synthetic fixture. Reveal bundles contain raw records and full
 model/optimizer states, are private mode-0600 artifacts, and must not be
 committed or published. GPU, LoRA, mixed architectures and private training
 data require a separately implemented and validated replay/data-governance
-profile. Task admission does not enforce this classification. The current
-emitter also samples fresh model initialization at one `k`, not later global
-checkpoints or the full adaptive-`k` range; those are explicit deployment
-scope assumptions. See `docs/FLEET_CALIBRATION.md`.
+profile. Task admission does not enforce this classification. The emitter supports warmed/scaled initialization and exact model/optimizer
+checkpoints (`--checkpoint`); snapshot SHA-256 and state regime bind candidate
+and validation. Coverage of later checkpoints and the adaptive-`k` range still
+requires explicit measured campaigns, not just a matching kernel fingerprint. See `docs/FLEET_CALIBRATION.md`.
 
 **Step selection.** `FlPow::AuditBeacons` pins `(beacon, num_leaves)` per
 audit in the same pass that draws the committee, and
 `audit_step_indices(beacon, num_leaves, m)` derives the probed steps.
-`AuditedStepsPerRound` is `m` (runtime default 3).
+`AuditedStepsPerRound` is 5. The selection retains the original three uniform
+anchors, adds the neighbors needed for a contiguous three-step window and
+fills any remaining slots deterministically. Replay propagates actual model
+and optimizer states without loading claimed intermediate states; every prefix
+must fit the SAME calibrated epsilon. The five openings are correlated, so the
+five-probe uniform hypergeometric formula does not apply. The original three
+anchors retain their conditional bound for a fixed detectable bad-step set.
 
 Two things forced the design here:
 
@@ -490,9 +498,11 @@ whenever a vote window exists, and `close_audit_vote` can only run after
 that whole window has shut — so an audit that closes `INCONCLUSIVE` with
 a MISSING digest is charged as a miss: the per-worker `MissedAuditReveals`
 counter, one `note_worker_audit(false)` observation into the reliability
-EMA, and `MissedAuditRevealSlashBps` (500 bps) of the worker's bond. It is
-deliberately below the audit-FAIL slash: silence proves the worker stayed
-silent, not that a reveal would have failed re-execution.
+EMA, and a bond sanction. Spec 52 supersedes the original 500-bps discount:
+`MissingAuditReveal` shares the rewards offence counter and AuditFailure's
+1000-bps base, 250-bps increments and 8000-bps cap. Silence is attributable
+non-performance, not a failed re-execution: the verdict remains INCONCLUSIVE.
+A present digest with unavailable transport or quorum does not take this path.
 
 A production verifier pins all context reads to one finalized block, fetches
 the object non-destructively, requires its SHA-256 to equal
@@ -877,13 +887,14 @@ counts found in review:
   with a total it contributed to — most visibly in a small cohort, where a
   single worker is a large fraction of the sum.
 
-The implementation scores against the **leave-one-out** aggregate and keeps magnitude,
-normalised by the cohort rather than by the worker's own norm:
+Spec 52 scores against the **leave-one-out** aggregate. Own-norm normalization
+bounds directional agreement, while a cohort magnitude floor discounts tiny work:
 
 ```
 loo_c    = agg[c] − open_i[c]                       # remove own contribution
 raw_i    = Σ_c clamp(open_i[c], ±cap) · sign(loo_c)  # signed, magnitude-carrying
-align_i  = raw_i / max(median_j(|raw_j|), 1)         # cohort-normalised, clamped to ±1
+norm_i   = Σ_{c: loo_c != 0} |clamp(open_i[c], ±cap)|
+align_i  = raw_i / max(norm_i, median_j(norm_j), 1)
 ```
 
 A zero vector scores 0; an update pulling with the consensus at typical
@@ -914,19 +925,27 @@ outlier_i = #{ c : |open_i[c] − med_c| > τ · MAD_c }
 exclude i from the vector aggregation if outlier_i > OutlierCoordBudget
 ```
 
-Excluded workers are published on-chain and removed from the aggregate via
-the existing dropout/unmask path (their pairwise masks are already
-recoverable — this is the same machinery as a timed-out worker).
+**Spec 52 / FL13 evidence gate.** A MAD flag requests PoTT audits of every
+member of the frozen cohort. `RoundAuditPending` keeps the phase at
+SeedFinalized, so neither a proposal nor a data-plane recovery plan is allowed.
+Only final PASS for every participant (after the challenge lifecycle) releases
+the unchanged cohort. A final FAIL or unresolved 1600-block deadline closes
+this round. MAD labels never authorize individual exclusion, mask recovery or
+punishment. Existing auditable misconduct is sanctioned by the audit path.
+`AbortedAuditEpochs` prevents a released epoch barrier from masquerading as a
+successful aggregate at reward settlement; unresolved evidence and subsequent
+delivery timeout do not imply leader or worker misconduct.
 
-**What this buys, precisely.** An adversarial update that is undetectable in
-a uniformly random 256-coordinate projection must be small in the vast
-majority of coordinates; its influence on the aggregate is bounded by the
-same argument that makes the sketch a good norm estimator. It does not stop
-a slow, well-below-threshold, coordinated backdoor. That residual is real
-and should be monitored by S5's cross-round alignment history rather than
-claimed away.
+**Limits.** Sampled coordinates do not bound unseen-coordinate influence.
+Sparse/within-threshold poisoning can pass; majority influence can still cause
+false alarms and denial of service. Audit committees must satisfy their own
+honesty assumptions. Floors remain 3 admitted / 5 statistically scored; smaller
+cohorts retain the existing explicit unscored behavior. Raising these numbers
+would not establish independent identities. The historical S6b exclusion path
+below is superseded: the data plane now holds/aborts on a nonempty legacy label
+set instead of turning it into a dropout list.
 
-**S6 splits, and the data-plane half is DEFERRED.** Review found a genuine
+**Historical S6 split (the data-plane half subsequently shipped).** Review found a genuine
 three-way deadlock in enforcing exclusion on the live data plane: the
 worker's post-opening drain blocks in `_submit_v2_data_plane`, which must
 return before `chain_openings.poll()` can submit the on-chain openings that
@@ -967,7 +986,7 @@ Make the trilemma choice an explicit task-profile field:
 
 | Tier | Verification | Privacy promise | Cost |
 |---|---|---|---|
-| **T1 Spot-check** (default) | S1 + S2 reveal to the committee | Data leaves under audit only: ≤ 256 records enforced (~192 for the deployed 3-step profile), counted and bound to a pre-commitment | ~0.6% overhead |
+| **T1 Spot-check** (default) | S1 + S2 reveal to the committee | Data leaves under audit only: ≤ 256 records enforced (five-step profile permits batch size at most 51), counted and bound to a pre-commitment | Replay/transport cost must be measured |
 | **T2 Enclave** | S1 re-executed inside a TEE at the data holder; only the verdict + attestation leave | No raw data leaves | Hardware trust (SGX/SEV/H100 CC), attestation infrastructure |
 | **T3 Zero-knowledge** | ZK proof of step execution | No raw data leaves, no hardware trust | Infeasible at 7B today; track as the long-term target |
 
@@ -1132,8 +1151,8 @@ audit parameters).
 
 | Parameter | Deployed | Rationale |
 |---|---|---|
-| `AuditProbability` | **25%** (was 5%) | Affordable once an audit costs 0.6% of a round (S1) |
-| `AuditedStepsPerRound` (`m`) | **3** of `k` | Evasion probability `((k−j)/k)^m`; see S1 |
+| `AuditProbability` | **25%** (was 5%) | Replay cost is profile-dependent (S1) |
+| `AuditedStepsPerRound` (`m`) | **5** of `k` | Three uniform anchors plus a continuous window; see S1 |
 | `AuditCommitPhaseBlocks` | **100** | Commit interval `[open, open + 100)`; no reveal is accepted yet |
 | `AuditVoteDeadlineBlocks` | **200 total** | Reveal interval `[open + 100, open + 200)`; permissionless close starts at `open + 200`. Base and challenge windows use the same split |
 | `ε` (state tolerance) | **8.0 public-testnet seed** | Genesis placeholder only, not production evidence. The separate development replay floor is `8 · 2^-scale_log2` = 1.22e-4; see §6.9 |
@@ -1169,3 +1188,20 @@ audit parameters).
   constants now match the implementation, and `COSINE_SIM_THRESHOLD` is
   marked superseded (the audit compares recomputed parameter state under an
   L∞ tolerance, not gradient cosine similarity).
+
+
+## Spec 52 review boundaries
+
+See [ADR 0070](adr/0070-math-review-economic-and-statistical-boundaries.md) and
+[claim-by-claim verification](MATH_REVIEW_2026-11-12.md). Single-step epsilon is
+not an end-to-end trajectory error bound. Continuous hashes bind the declared
+trajectory but do not re-execute unselected steps. A three-step authenticated continuous window now checks local accumulated
+drift; unselected trajectory drift and fleet calibration remain open.
+Calibration supports `--checkpoint`, `--warmup-steps` and `--parameter-scale`;
+a frozen candidate cannot validate another state regime. Such experiments are
+not evidence for arbitrary late-training checkpoints.
+
+Live reward quality now starts at the funded neutral base and applies bounded
+performance discounts, rather than dividing by a hypothetical 1.6x maximum.
+Reliability and audit discounts still apply; intentional residual burns remain.
+The opt-in permutation helper is separate from live settlement.

@@ -80,7 +80,7 @@ def _valid_audit_policy() -> dict:
     return {
         "epsilonQuantized": 8_000_000,
         "epsilonScale": 6,
-        "minReexecutedSteps": 3,
+        "minReexecutedSteps": 5,
         "modelRuntimeFingerprint": [3] * 32,
         "calibrationManifestHash": [4] * 32,
     }
@@ -185,19 +185,19 @@ def _valid_provenance(
     policy = {
         "epsilonQuantized": 123,
         "epsilonScale": 6,
-        "minReexecutedSteps": 3,
+        "minReexecutedSteps": 5,
         "modelRuntimeFingerprint": list(bytes.fromhex(runtime_fingerprint)),
         "calibrationManifestHash": [0] * 32,
     }
     manifest = {
         "artifact": "flchain-pott-calibration-manifest",
-        "schema_version": 1,
+        "schema_version": 2,
         "campaign_id": "campaign-1",
         "model": "demo",
         "model_runtime_fingerprint": runtime_fingerprint,
         "runtime_profile": runtime_profile,
         "training_steps_per_round": 50,
-        "audited_steps_per_round": 3,
+        "audited_steps_per_round": 5,
         "validation_plan": validation_plan,
         "epsilon": "0.000123",
         "epsilon_quantized": policy["epsilonQuantized"],
@@ -824,7 +824,7 @@ def test_raw_spec_requires_exact_policy_zero_key_and_default_id():
     [
         ("epsilonQuantized", 0),
         ("epsilonScale", 19),
-        ("minReexecutedSteps", 4),
+        ("minReexecutedSteps", 6),
         ("modelRuntimeFingerprint", [0] * 32),
         ("calibrationManifestHash", [0] * 32),
     ],
@@ -960,7 +960,7 @@ def test_strict_provenance_requires_production_profile_scope_attestation():
     [
         ("production_eligible", False, "production_eligible=true"),
         ("blockers", ["insufficient trials"], "blockers must be an empty list"),
-        ("schema_version", 2, "schema_version must be 1"),
+        ("schema_version", 1, "schema_version must be 2"),
     ],
 )
 def test_strict_provenance_rejects_ineligible_or_wrong_schema(
@@ -1089,7 +1089,7 @@ def test_strict_provenance_recomputes_one_trial_spoof_and_policy_floor():
 
 def test_structural_checker_rejects_policy_above_runtime_audited_steps():
     policy = _valid_audit_policy()
-    policy["minReexecutedSteps"] = 4
+    policy["minReexecutedSteps"] = 6
     violations, _warnings = check_spec(
         _patch_spec(
             {
@@ -1142,7 +1142,7 @@ def test_strict_provenance_rejects_nonproduction_scale_log2(scale_log2):
 
 @pytest.mark.parametrize(
     ("batch_size", "expected_violation"),
-    [(85, False), (86, True), (100, True)],
+    [(51, False), (52, True), (100, True)],
 )
 def test_strict_provenance_bounds_disclosed_records_per_round(
     batch_size, expected_violation

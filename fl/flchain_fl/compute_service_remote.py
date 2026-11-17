@@ -429,7 +429,8 @@ class RemoteCoordinatorPort:
                             "checkpoint exceeds funded delivery contract"
                         )
                     with tempfile.TemporaryDirectory(
-                        prefix="remote-complete-"
+                        prefix="remote-complete-",
+                        dir=Path(tempfile.gettempdir()).resolve(),
                     ) as directory:
                         materialize_remote_output(
                             self.base.artifacts,
@@ -1428,7 +1429,9 @@ class ConfiguredRemoteBase(ConfiguredOCIPort):
                     != b.spec.image_digest.removeprefix("sha256:")
                 ):
                     raise ValueError("output checkpoint violates funded contract")
-            with tempfile.TemporaryDirectory(prefix="compute-verify-") as temporary:
+            with tempfile.TemporaryDirectory(
+                prefix="compute-verify-", dir=Path(tempfile.gettempdir()).resolve()
+            ) as temporary:
                 inputs = Path(temporary) / "inputs"
                 outputs = Path(temporary) / "outputs"
                 inputs.mkdir()

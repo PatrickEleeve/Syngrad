@@ -3560,13 +3560,9 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                     return
             if time.monotonic() - started < deadline:
                 return
-        # S6b — enforced exclusion. Removing a worker from a MASKED aggregate
-        # is not "skip a term in the sum": pairwise masks cancel only over the
-        # exact survivor set, so an excluded worker must become a DROPPED one,
-        # against which every survivor reveals its mask stream. That is the
-        # existing dropout path, and this is the last moment it can be applied
-        # — after the seed is fixed the survivor set is frozen and the reveal
-        # obligations have already been advertised.
+        # Evidence gate: the finalized chain phase authorizes aggregation of
+        # the unchanged cohort. Legacy statistical labels are a hold/abort
+        # signal only; they must never become individual dropout permissions.
         task_id, _ = key
         excluded: set[str] = set()
         if self._enforce_exclusion:
@@ -3598,7 +3594,14 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                     return
                 self._ops_report.increment("exclusion_verdict_missing")
                 excluded = set()
-        complete = complete - excluded
+        if excluded:
+            # Compatibility/stale-reader guard: statistical labels never
+            # authorize individual mask recovery. Wait for evidence or abort.
+            if (started is not None and self._v2_round_abort_seconds > 0
+                    and time.monotonic() - started >= self._v2_round_abort_seconds):
+                self._abandon_round_locked(key, epoch, workers)
+                self._ops_report.increment("rounds_abandoned_statistical_anomaly")
+            return
         candidate_survivors = self._demote_unrecoverable_survivors_locked(
             key, complete, round_worker_ids - complete, workers=workers
         )

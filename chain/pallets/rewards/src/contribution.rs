@@ -183,8 +183,8 @@ fn coalition_utility<AccountId>(
 /// Per-identity multiplier folding audit pass rate, reliability and the
 /// clipped loss/alignment signal into a quality score (see module docs).
 /// Returned as a `(numerator, denominator)` fixed-point factor: the helper uses
-/// ratios between identities, while [`quality_factor_bps`] normalizes it
-/// against the maximum attainable value for live payout.
+/// ratios between identities. Live [`quality_factor_bps`] instead uses a
+/// fully funded neutral baseline with performance discounts.
 fn score_multiplier<AccountId>(
     score: &ContributionScore<AccountId>,
     max_loss_delta_milli: u32,
@@ -228,19 +228,24 @@ pub fn quality_factor_bps<AccountId>(
     score: &ContributionScore<AccountId>,
     max_loss_delta_milli: u32,
 ) -> u32 {
-    let (numerator, denominator) = score_multiplier(score, max_loss_delta_milli);
-    if denominator == 0 {
-        return 10_000;
-    }
-    // score_multiplier's numerator folds in reliability_bps (<= 10_000) and
-    // perf_bps (<= 16_000); the best attainable value is
-    // pass_denominator * 10_000 * 16_000.
-    let best = denominator.saturating_mul(10_000).saturating_mul(16_000);
-    if best == 0 {
-        return 10_000;
-    }
-    let factor = numerator.saturating_mul(10_000) / best;
-    factor.min(10_000) as u32
+    // Escrow funds one base reward, not a 1.6x performance bonus. Use a
+    // neutral 100% baseline and discount disagreement with a useful round;
+    // harmful rounds discount positively aligned workers instead. This
+    // retains the zero-update distinction without burning 37.5% by default.
+    let passes = 1u128 + u128::from(score.audit_passes);
+    let audits = passes + u128::from(score.audit_failures);
+    let reliability = 5_000u128 + u128::from(score.reliability_bps.min(10_000)) / 2;
+    let max_delta = i128::from(max_loss_delta_milli.max(1));
+    let delta = i128::from(score.loss_delta_milli).clamp(-max_delta, max_delta);
+    let alignment = i128::from(score.alignment_bps).clamp(-10_000, 10_000);
+    let shortfall = if delta >= 0 {
+        10_000 - alignment
+    } else {
+        10_000 + alignment
+    };
+    let penalty = delta.abs() * shortfall * 6_000 / (max_delta * 10_000);
+    let performance = (10_000 - penalty).clamp(2_500, 10_000) as u128;
+    (passes * reliability * performance / (audits * 10_000)) as u32
 }
 
 /// Compute normalized ContributionWeights for callers that explicitly opt into
