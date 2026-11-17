@@ -1,0 +1,11 @@
+{
+  "status": "PASS",
+  "paid_instances_created": 0,
+  "campaign_containers_remaining": 0,
+  "campaign_networks_remaining": 0,
+  "development_node_group_signalled": 453202,
+  "wsl_restarted": false,
+  "runner_labels_changed": false,
+  "mac_rust_compilation": false,
+  "development_node_rpc_stopped": true
+}

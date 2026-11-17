@@ -1,0 +1,29 @@
+{
+  "utc": 1794392657.883069,
+  "comparison_baseline": "a13523b",
+  "implementation_head": "884db62ba1266760e78c6c5ea2d282c6b6c393bf",
+  "changed_files": [
+    "CHANGELOG.md",
+    "docs/COMPAT.md",
+    "docs/COMPUTE_PAID_FAULT_ACCEPTANCE.md",
+    "docs/COMPUTE_SERVICE.md",
+    "docs/adr/0075-compute-connection-recovery.md",
+    "fl/flchain_fl/compute/service.py",
+    "fl/flchain_fl/compute_cluster_pki.py",
+    "fl/flchain_fl/compute_gang_transport.py",
+    "fl/flchain_fl/compute_rpc.py",
+    "fl/flchain_fl/compute_service_oci.py",
+    "fl/flchain_fl/compute_service_remote.py",
+    "fl/tests/test_compute_cluster_pki.py",
+    "fl/tests/test_compute_control_service.py",
+    "fl/tests/test_compute_fault_worker.py",
+    "fl/tests/test_compute_finalized_evidence.py",
+    "fl/tests/test_compute_rpc.py",
+    "fl/tests/test_compute_service_fault_matrix.py",
+    "scripts/compute_cluster_smoke.py",
+    "scripts/compute_fault_worker.py"
+  ],
+  "rust_source_or_build_manifest_changed": false,
+  "training_verifier_changed": false,
+  "scope": "Git comparison for this fault campaign; original external CUDA checkpoint was not used or rewritten by this GCP CPU campaign."
+}

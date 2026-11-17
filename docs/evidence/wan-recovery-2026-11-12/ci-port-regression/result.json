@@ -1,0 +1,7 @@
+{
+  "status": "PASS",
+  "unit_tests": 2,
+  "concurrent_processes": 2,
+  "each_process_tests": 2,
+  "scope": "CPU reverse startup plus actual TLS checkpoint TCP cut; no CUDA model/tolerance changes"
+}

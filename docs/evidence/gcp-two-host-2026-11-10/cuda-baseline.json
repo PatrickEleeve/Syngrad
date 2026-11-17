@@ -1,0 +1,7 @@
+{
+  "checkpoint_sha256": "aaf1f9622f98c94af2c0c76afc130dff0f5b014189e27ed88a2b43bbbe001953",
+  "source": "Read-only WSL sha256sum during 2026-11-10 health inspection before GCP deployment",
+  "rtol": 1e-05,
+  "atol": 1e-06,
+  "cuda_training_reexecuted": false
+}

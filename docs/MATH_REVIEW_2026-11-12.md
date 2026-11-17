@@ -1,7 +1,7 @@
 # Mathematical review verification — 2026-11-12
 
 The supplied review was checked against origin/main 04cfd3c (spec 51 / FL12).
-Changes are specified in [ADR 0070](adr/0070-math-review-economic-and-statistical-boundaries.md).
+Changes are specified in [ADR 0084](adr/0084-math-review-economic-and-statistical-boundaries.md).
 
 | Claim | Verification and disposition |
 |---|---|

@@ -1,0 +1,45 @@
+{
+  "utc": 1794392732.3533902,
+  "units": [
+    {
+      "unit_id": "unit",
+      "attempt": 1,
+      "epoch": 1,
+      "lease_until": 1794393234,
+      "execution": "completed",
+      "artifact": "published",
+      "verification": "rejected",
+      "settlement": "authorized",
+      "output": "sha256:db72c7dfaf6f328e5d0aabdd303313d21e0309cce90c7370c1489caaabff6521"
+    }
+  ],
+  "coordinator": [
+    {
+      "id": 1,
+      "owner": "fault-invalid-binding",
+      "epoch": 1,
+      "expires": 1794393332
+    }
+  ],
+  "leases": [
+    {
+      "reservation_id": "0x10adf89ebdab06e9c3adf11a6db69d9ac35e3556c6861d9335da7a4649cae9ad",
+      "job_id": "0x1f7a0b9ee0758e64a96e6268d985e694e9f1f0c8deeee52a42e4cd8ed314f642",
+      "unit_id": "unit",
+      "request": "{\"architecture\": \"amd64\", \"cpus_per_replica\": 1, \"data_scope\": \"ddp-live\", \"deadline\": 1794394959, \"gpu_memory_mib\": 0, \"gpu_model\": \"\", \"gpus_per_replica\": 0, \"image_digest\": \"sha256:97613ff6887c67fedc4873d7ef4001a6cb5d4c2bca0fb64f76ad94e09f85fea0\", \"island_id\": \"gcp-a\", \"job_id\": \"0x1f7a0b9ee0758e64a96e6268d985e694e9f1f0c8deeee52a42e4cd8ed314f642\", \"maximum_raw\": 1000000000000, \"minimum_trust\": 1, \"provider_id\": \"14E5nqKAp3oAJcmzgZhUD2RcptBeUBScxKHgJKU4HPNcKVf3\", \"ram_mib_per_replica\": 2048, \"region\": \"us-central1\", \"replicas\": 2, \"reservation_id\": \"0x10adf89ebdab06e9c3adf11a6db69d9ac35e3556c6861d9335da7a4649cae9ad\", \"tightly_coupled\": true, \"trust_policy\": \"identified\", \"unit_id\": \"unit\", \"verification_policy\": \"byte-lm-ddp-cpu-replay-v1\"}",
+      "admission": "{\"dispute_capacity_reserved\": true, \"expires_at\": 1794392664, \"funded\": true, \"job_id\": \"0x1f7a0b9ee0758e64a96e6268d985e694e9f1f0c8deeee52a42e4cd8ed314f642\", \"liability_reserved\": true, \"observed_at\": 1794392625, \"provider_id\": \"14E5nqKAp3oAJcmzgZhUD2RcptBeUBScxKHgJKU4HPNcKVf3\", \"quote_accepted\": true, \"quote_hash\": \"0xe3f43b1e5a4fbb3c7b415f6fa92aa6a992351b550213d8638dd2f34a673f2800\", \"quote_maximum_raw\": 1000000000000, \"reservation_id\": \"0x10adf89ebdab06e9c3adf11a6db69d9ac35e3556c6861d9335da7a4649cae9ad\", \"resource_until\": 1794394959, \"unit_id\": \"unit\", \"verifier_capacity_reserved\": true}",
+      "assignments": "{\"gcp-a\": 1, \"gcp-b\": 1}",
+      "expires": 1794393234,
+      "released": 0
+    }
+  ],
+  "workflow": [
+    {
+      "phase": "verification_failed",
+      "receipt_id": null,
+      "errors": 0,
+      "last_error": null
+    }
+  ],
+  "live_case_containers": []
+}

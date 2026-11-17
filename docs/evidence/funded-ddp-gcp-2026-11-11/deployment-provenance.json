@@ -1,0 +1,18 @@
+{
+  "worker_image": {
+    "image": "10.240.10.3:31981/runtime@sha256:4be5bc2a376032c0eafbdbaf221f12036a67a3abf8afcf36669a1d3084ad1b21",
+    "head": "eb835fd109f71a09b82743d014f00577ce960ec6",
+    "image_ids": [
+      "sha256:4be5bc2a376032c0eafbdbaf221f12036a67a3abf8afcf36669a1d3084ad1b21",
+      "sha256:4be5bc2a376032c0eafbdbaf221f12036a67a3abf8afcf36669a1d3084ad1b21"
+    ]
+  },
+  "control_base_commit": "eb835fd109f71a09b82743d014f00577ce960ec6",
+  "control_overrides_sha256": {
+    "fl/flchain_fl/compute_gang_transport.py": "7f98d06f216ecfd2f40ca1dacc4aa82325511edf5b1f487915eca31e754f588c",
+    "fl/flchain_fl/compute/inventory.py": "03e774a5078d6f234b483c3f9d47b6cd7b3440a9245c8b163ec366b8ce80d861",
+    "fl/flchain_fl/compute/admission.py": "fc7536bb330869d0ac620a58ca5c61dbfef3a326c9a9e179848dd929f60ee4d3"
+  },
+  "training_and_verifier_files_unchanged": true,
+  "reason": "RPC keyword and resource horizon fixes are on control hosts; immutable training image retains original rank implementation"
+}

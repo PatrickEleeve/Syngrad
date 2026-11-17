@@ -33,7 +33,7 @@ also `MaxRewardPerCommitment` (runtime lib.rs:603). -/
 def baseRewardPerCommitment : Nat := 100
 
 /-- `AUDITED_STEPS_PER_ROUND: u32 = 5` (runtime lib.rs:260): three uniform
-anchors plus up to two contiguity openings (ADR 0070). -/
+anchors plus up to two contiguity openings (ADR 0084). -/
 def auditedStepsPerRound : Nat := 5
 
 /-- Number of uniform anchors among the audited steps (`count - 2`,

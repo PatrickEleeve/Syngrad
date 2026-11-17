@@ -125,7 +125,7 @@ jobs:
         # The real authenticated two-node test requires Torch in this exact
         # interpreter, including its sanitized rank subprocess environment.
         run: |
-          python -m pip install --no-user -e ".[dev,substrate]" numpy==2.3.5
+          python -m pip install --no-user -e ".[dev,substrate,weights]" numpy==2.3.5
           python -m pip install --no-user --index-url https://download.pytorch.org/whl/cpu torch==2.10.0
           mkdir -p test-results
           if ! python -m flchain_fl.compute_distributed preflight-native > test-results/native-preflight.json 2> test-results/native-preflight.stderr; then
@@ -240,6 +240,14 @@ jobs:
             fl/tests/test_transcript_audit.py::test_non_finite_policy_epsilon_abstains \
             fl/tests/test_verifier_runtime_profile.py \
             -v
+
+      - name: General causal-model replay and crash recovery (CPU only)
+        timeout-minutes: 10
+        run: |
+          pip install --only-binary=:all: 'transformers==4.57.6' 'psutil>=7,<8' 'numpy==2.3.5' 'py-sr25519-bindings==0.2.4'
+          python -c "import transformers, psutil, torch; assert not torch.cuda.is_available()"
+          python -m pytest fl/tests/test_general_lm.py fl/tests/test_general_lm_capacity.py fl/tests/test_general_lm_shards.py fl/tests/test_general_lm_authorization.py fl/tests/test_compute_general_model.py fl/tests/test_compute_rpc.py -q -ra
+          PYTHONPATH=fl:experiments/dual_gpu_acceptance python -m pytest experiments/dual_gpu_acceptance/test_acceptance.py -q -ra
 
       - name: Cross-check RDP accounting against Opacus
         run: |

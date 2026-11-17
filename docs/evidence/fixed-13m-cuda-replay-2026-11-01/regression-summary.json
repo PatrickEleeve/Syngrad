@@ -1,0 +1,179 @@
+{
+  "candidate_revision": "e62946d770ab260b81c5cf9329fda34f49e67a45",
+  "passed": 2238,
+  "skipped": 29,
+  "failures": 0,
+  "errors": 0,
+  "seconds": 295.373,
+  "postgres_tests": [
+    "test_concurrent_request_id_and_outbox_are_atomic",
+    "test_concurrent_budget_and_fencing",
+    "test_rollback_and_authoritative_output_survive_reconnect",
+    "test_real_postgres_gang_competition_and_all_or_none",
+    "test_production_postgres_requires_inventory",
+    "test_postgres_audited_service_slots_compete_atomically"
+  ],
+  "signer_tests": [
+    {
+      "class": "tests.test_compute_receipt_signer",
+      "name": "test_retry_returns_identical_persisted_signature_and_conflicting_payload_never_signs",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer",
+      "name": "test_provider_key_is_locked_and_mutation_rejected",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer",
+      "name": "test_unknown_or_false_acceptance_never_signs[False]",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer",
+      "name": "test_unknown_or_false_acceptance_never_signs[None]",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer",
+      "name": "test_unknown_or_false_acceptance_never_signs[1]",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer",
+      "name": "test_unknown_or_false_acceptance_never_signs[yes]",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer",
+      "name": "test_acceptance_failure_is_not_approval",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer",
+      "name": "test_crash_after_intent_cannot_release_payload_binding",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer",
+      "name": "test_signer_adapter_only_accepts_exact_canonical_receipt_payload",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer",
+      "name": "test_cross_processes_share_serialized_signature",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer",
+      "name": "test_real_sr25519_signature_roundtrip_when_available",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer",
+      "name": "test_acceptance_is_rechecked_after_durable_intent_before_signing",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer_initialization",
+      "name": "test_eight_spawn_processes_initialize_fresh_journal_before_signing[0]",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer_initialization",
+      "name": "test_eight_spawn_processes_initialize_fresh_journal_before_signing[1]",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer_initialization",
+      "name": "test_eight_spawn_processes_initialize_fresh_journal_before_signing[2]",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer_initialization",
+      "name": "test_concurrent_different_keys_never_rebind_identity",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer_initialization",
+      "name": "test_initialization_retries_whole_unit_and_closes_failed_connections[5-PRAGMA journal_mode]",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer_initialization",
+      "name": "test_initialization_retries_whole_unit_and_closes_failed_connections[5-CREATE TABLE]",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer_initialization",
+      "name": "test_initialization_retries_whole_unit_and_closes_failed_connections[5-SELECT public_key]",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer_initialization",
+      "name": "test_initialization_retries_whole_unit_and_closes_failed_connections[6-PRAGMA journal_mode]",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer_initialization",
+      "name": "test_initialization_retries_whole_unit_and_closes_failed_connections[6-CREATE TABLE]",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer_initialization",
+      "name": "test_initialization_retries_whole_unit_and_closes_failed_connections[6-SELECT public_key]",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer_initialization",
+      "name": "test_real_lock_timeout_is_bounded_and_closes_every_attempt",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer_initialization",
+      "name": "test_identity_conflict_closes_without_retry",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer_initialization",
+      "name": "test_invalid_timeout_does_not_open_connection[-1]",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer_initialization",
+      "name": "test_invalid_timeout_does_not_open_connection[inf]",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer_initialization",
+      "name": "test_invalid_timeout_does_not_open_connection[nan]",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer_initialization",
+      "name": "test_invalid_timeout_does_not_open_connection[True]",
+      "skipped": false
+    }
+  ],
+  "skips_by_reason": {
+    "collection skipped": 7,
+    "installed shared CPython library/prefix unavailable": 1,
+    "opt-in actual NCCL/FSDP qualification requires allocated GPU execution": 2,
+    "opt-in real GPU acceptance requires FLCHAIN_LIVE_GPU=1": 1,
+    "opt-in managed local Docker fixture": 3,
+    "set FLCHAIN_COMPUTE_REMOTE_SMOKE_IMAGE to an already installed reviewed digest-pinned CPU image": 1,
+    "could not import 'flchain_privacy': No module named 'flchain_privacy'": 2,
+    "needs a CUDA device": 1,
+    "could not import 'transformers': No module named 'transformers'": 9,
+    "could not import 'boto3': No module named 'boto3'": 1,
+    "could not import 'opacus.accountants.analysis.rdp': No module named 'opacus'": 1
+  },
+  "implementation_unchanged_since_candidate": true,
+  "checks": {
+    "protocol_manifest": "PASS",
+    "generated_docs": "PASS",
+    "production_spec_structure": "PASS with seed-policy allowance; no calibration provenance verified",
+    "ruff_F": "PASS including diagnostic helper",
+    "diagnostic_script_syntax": "PASS"
+  }
+}

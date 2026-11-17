@@ -1192,7 +1192,7 @@ audit parameters).
 
 ## Spec 52 review boundaries
 
-See [ADR 0070](adr/0070-math-review-economic-and-statistical-boundaries.md) and
+See [ADR 0084](adr/0084-math-review-economic-and-statistical-boundaries.md) and
 [claim-by-claim verification](MATH_REVIEW_2026-11-12.md). Single-step epsilon is
 not an end-to-end trajectory error bound. Continuous hashes bind the declared
 trajectory but do not re-execute unselected steps. A three-step authenticated continuous window now checks local accumulated

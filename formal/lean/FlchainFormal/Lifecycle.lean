@@ -67,7 +67,7 @@ def auditCommitPhaseBlocks : Nat := 100
 /-- `MissedAuditRevealSlashBps = ConstU32<1_000>` (`chain/runtime/src/lib.rs:931`);
 the production observer applies the same base through
 `SlashReason::MissingAuditReveal` (`chain/pallets/rewards/src/lib.rs:2567-2570`,
-ADR 0070). -/
+ADR 0084). -/
 def missedAuditRevealSlashBps : Nat := 1000
 
 /-- `EconomicSafetyMarginX100 = ConstU32<300>` (`chain/runtime/src/lib.rs:600`). -/
@@ -1579,7 +1579,7 @@ theorem unselected_is_paid (K : Nat) :
 
 /-- Reward per commitment that this strategy collects in expectation, with no
 collateral or bond ever at risk: `(1 - P) * R = 75` at the runtime constants.
-ADR 0070 prices `K` on the premise that a selected fabricator forfeits it; the
+ADR 0084 prices `K` on the premise that a selected fabricator forfeits it; the
 two theorems above show a selected fabricator can instead leave with `K`. The
 economic consequence belongs to the economics slice. -/
 theorem withhold_strategy_expected_reward :
@@ -1653,7 +1653,7 @@ A commitment that was not selected has its `K` released by the hook
 of the same key (`lib.rs:4175-4221`); that path never calls
 `lock_commitment_collateral`. The audit then runs with an empty
 `CommitmentCollaterals` entry and `settle_commitment_collateral` is a no-op
-(`lib.rs:3624-3626`). ADR 0070 says "its own final FAIL or missing reveal
+(`lib.rs:3624-3626`). ADR 0084 says "its own final FAIL or missing reveal
 forfeits (burns) K"; on this path it does not. The bond slash through the
 rewards observer still applies. Reachability needs the anomaly gate to fire,
 which `docs/OPEN_ISSUES_2026-11-12.md` §6 reports as unreachable while every

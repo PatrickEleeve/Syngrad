@@ -1,0 +1,37 @@
+{
+  "receipt_id": null,
+  "coordinator": {
+    "owner": "fault-negative49",
+    "epoch": 1,
+    "expires": 1794385135
+  },
+  "database_cleanup_pass": true,
+  "units": [
+    {
+      "unit_id": "unit",
+      "attempt": 1,
+      "epoch": 1,
+      "output": "sha256:9c08412aac59746c8b24fc8900714d9cd08d98059ca2051f9215882d9347e71e",
+      "execution": "completed",
+      "artifact": "published",
+      "verification": "inconclusive",
+      "settlement": "closed"
+    }
+  ],
+  "queue": {
+    "phase": "settled",
+    "receipt_id": null,
+    "errors": 0,
+    "last_error": null
+  },
+  "unreleased_resource_leases": 0,
+  "service_slots": 0,
+  "cleanup": [
+    {
+      "state": "done"
+    }
+  ],
+  "intents": [],
+  "expected": "refunded-no-receipt",
+  "container_cleanup": "CHECK_ON_BOTH_HOSTS_SEPARATELY"
+}

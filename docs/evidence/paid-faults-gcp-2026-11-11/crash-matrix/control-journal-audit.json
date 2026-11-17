@@ -1,0 +1,35 @@
+{
+  "database_cleanup_pass": true,
+  "units": [
+    {
+      "unit_id": "unit",
+      "attempt": 1,
+      "output": "sha256:0ad1c29025cadc9ca8532ff435ee89cacabbc8c235a15e9cd50228a7759fd91a",
+      "execution": "completed",
+      "artifact": "published",
+      "verification": "accepted",
+      "settlement": "closed"
+    }
+  ],
+  "queue": {
+    "phase": "settled",
+    "receipt_id": "ec3f523410e842bce3f78d4a335e35fe217133c2e0ed6a002914ef0586491e59",
+    "errors": 0,
+    "last_error": null
+  },
+  "unreleased_resource_leases": 0,
+  "service_slots": 0,
+  "cleanup": [
+    {
+      "state": "done"
+    }
+  ],
+  "intents": [
+    {
+      "payload_sha256": "664b33de1c63c45a66d7fc35a00a84d8dd7b7048148032936359af07adc573c4",
+      "signature": "1c8e60dac9da247b5fbd50eb934360f963fca16938423e251ecdc5081f2fad3402b1de902f7b1618a1b6b74e2d417cd14892a44c3c85bd1b777dac3f877af285"
+    }
+  ],
+  "expected": "paid",
+  "container_cleanup": "CHECK_ON_BOTH_HOSTS_SEPARATELY"
+}

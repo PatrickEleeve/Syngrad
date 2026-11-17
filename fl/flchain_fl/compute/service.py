@@ -372,8 +372,11 @@ class WorkerLoop:
             self.control._fence(self.owner, epoch)
             work = list(
                 self.control.db.execute(
-                    "SELECT q.* FROM workflow_queue q LEFT JOIN workflow_visits v ON q.job_id=v.job_id AND q.unit_id=v.unit_id WHERE q.phase NOT IN ('settled','cancelled') ORDER BY COALESCE(v.visits,0),q.job_id,q.unit_id LIMIT ?",
-                    (limit,),
+                    "SELECT q.* FROM workflow_queue q LEFT JOIN workflow_visits v ON q.job_id=v.job_id AND q.unit_id=v.unit_id WHERE q.phase!='settled' AND (q.phase!='cancelled' OR ?=1) ORDER BY COALESCE(v.visits,0),q.job_id,q.unit_id LIMIT ?",
+                    (
+                        int(getattr(self.port, "reconcile_settlement", None) is not None),
+                        limit,
+                    ),
                 )
             )
             for item in work:
@@ -393,6 +396,10 @@ class WorkerLoop:
                     context(self.owner, epoch)
                 scope = self._sync_scope(epoch, job, unit)
                 settlement = getattr(self.port, "reconcile_settlement", None)
+                if item["phase"] == "cancelled" and settlement is not None:
+                    # Old controllers could close this cursor before observing
+                    # financial drain. Keep it nonterminal even if RPC is down.
+                    self._phase(epoch, job, unit, "draining", expected_scope=scope)
                 if (
                     settlement is not None
                     and self._timed("settlement", settlement, job, unit) is True
@@ -427,11 +434,22 @@ class WorkerLoop:
                         and not current["auth"]
                         and not current["output"]
                     ):
-                        self.control.db.execute(
-                            "UPDATE workflow_queue SET phase='cancelled' WHERE job_id=? AND unit_id=?",
-                            (job, unit),
-                        )
-                        progressed += 1
+                        # No local execution authority does not prove that a
+                        # previously accepted chain reservation has drained.
+                        # Keep calling the financial port until it confirms
+                        # closure; never dispatch new work for this cancelled job.
+                        if settlement is not None:
+                            self.control.db.execute(
+                                "UPDATE workflow_queue SET phase='draining' WHERE job_id=? AND unit_id=?",
+                                (job, unit),
+                            )
+                            waiting += 1
+                        else:
+                            self.control.db.execute(
+                                "UPDATE workflow_queue SET phase='cancelled' WHERE job_id=? AND unit_id=?",
+                                (job, unit),
+                            )
+                            progressed += 1
                         continue
                     # A restart/takeover never reuses a still-live execution.
                     if (

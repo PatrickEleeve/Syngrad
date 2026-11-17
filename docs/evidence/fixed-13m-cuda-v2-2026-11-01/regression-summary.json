@@ -1,0 +1,462 @@
+{
+  "implementation_revision": "21d4a8a198f28bb6c7bdb1aa6d4fc2181ed7a41f",
+  "passed": 2250,
+  "skipped": 29,
+  "failures": 0,
+  "errors": 0,
+  "seconds": 416.148,
+  "test_timestamp": "2026-11-02T07:59:37.661886+08:00",
+  "command": "python -m pytest tests/ --ignore=tests/test_e2e.py --ignore=tests/test_ipfs_client.py --tb=short -ra --junitxml=final.xml --basetemp=<fresh directory>",
+  "comparison_torch": "2.10.0+cpu",
+  "postgres_tests": [
+    {
+      "class": "tests.test_compute_control_postgres",
+      "name": "test_concurrent_request_id_and_outbox_are_atomic",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_control_postgres",
+      "name": "test_concurrent_budget_and_fencing",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_control_postgres",
+      "name": "test_rollback_and_authoritative_output_survive_reconnect",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_control_postgres",
+      "name": "test_real_postgres_gang_competition_and_all_or_none",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_control_postgres",
+      "name": "test_production_postgres_requires_inventory",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_control_postgres",
+      "name": "test_postgres_audited_service_slots_compete_atomically",
+      "skipped": false
+    }
+  ],
+  "signer_tests": [
+    {
+      "class": "tests.test_compute_receipt_signer",
+      "name": "test_retry_returns_identical_persisted_signature_and_conflicting_payload_never_signs",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer",
+      "name": "test_provider_key_is_locked_and_mutation_rejected",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer",
+      "name": "test_unknown_or_false_acceptance_never_signs[False]",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer",
+      "name": "test_unknown_or_false_acceptance_never_signs[None]",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer",
+      "name": "test_unknown_or_false_acceptance_never_signs[1]",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer",
+      "name": "test_unknown_or_false_acceptance_never_signs[yes]",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer",
+      "name": "test_acceptance_failure_is_not_approval",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer",
+      "name": "test_crash_after_intent_cannot_release_payload_binding",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer",
+      "name": "test_signer_adapter_only_accepts_exact_canonical_receipt_payload",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer",
+      "name": "test_cross_processes_share_serialized_signature",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer",
+      "name": "test_real_sr25519_signature_roundtrip_when_available",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer",
+      "name": "test_acceptance_is_rechecked_after_durable_intent_before_signing",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer_initialization",
+      "name": "test_eight_spawn_processes_initialize_fresh_journal_before_signing[0]",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer_initialization",
+      "name": "test_eight_spawn_processes_initialize_fresh_journal_before_signing[1]",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer_initialization",
+      "name": "test_eight_spawn_processes_initialize_fresh_journal_before_signing[2]",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer_initialization",
+      "name": "test_concurrent_different_keys_never_rebind_identity",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer_initialization",
+      "name": "test_initialization_retries_whole_unit_and_closes_failed_connections[5-PRAGMA journal_mode]",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer_initialization",
+      "name": "test_initialization_retries_whole_unit_and_closes_failed_connections[5-CREATE TABLE]",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer_initialization",
+      "name": "test_initialization_retries_whole_unit_and_closes_failed_connections[5-SELECT public_key]",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer_initialization",
+      "name": "test_initialization_retries_whole_unit_and_closes_failed_connections[6-PRAGMA journal_mode]",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer_initialization",
+      "name": "test_initialization_retries_whole_unit_and_closes_failed_connections[6-CREATE TABLE]",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer_initialization",
+      "name": "test_initialization_retries_whole_unit_and_closes_failed_connections[6-SELECT public_key]",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer_initialization",
+      "name": "test_real_lock_timeout_is_bounded_and_closes_every_attempt",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer_initialization",
+      "name": "test_identity_conflict_closes_without_retry",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer_initialization",
+      "name": "test_invalid_timeout_does_not_open_connection[-1]",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer_initialization",
+      "name": "test_invalid_timeout_does_not_open_connection[inf]",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer_initialization",
+      "name": "test_invalid_timeout_does_not_open_connection[nan]",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_receipt_signer_initialization",
+      "name": "test_invalid_timeout_does_not_open_connection[True]",
+      "skipped": false
+    }
+  ],
+  "cuda_policy_cases": [
+    {
+      "class": "tests.test_compute_cuda_policy",
+      "name": "test_cuda_policy_needs_explicit_operator_reference",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_cuda_policy",
+      "name": "test_v2_keeps_full_optimizer_comparison_and_abstains_on_reference_failure",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_cuda_policy",
+      "name": "test_gpu_policy_cannot_authorize_cpu_contract",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_cuda_policy",
+      "name": "test_configured_cuda_service_requires_replay_lease_before_rpc",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_cuda_policy_live",
+      "name": "test_historical_cuda_passes_v2_but_forged_49_steps_do_not",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_cuda_reference",
+      "name": "test_existing_worker_allocation_cannot_be_expired_or_replaced",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_cuda_reference",
+      "name": "test_recovery_never_releases_new_owner_or_unknown_launch",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_cuda_reference",
+      "name": "test_timeout_stops_real_fixture_process_before_releasing_gpu",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_cuda_reference",
+      "name": "test_transient_exec_telemetry_gap_is_retried_but_not_ignored",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_cuda_reference",
+      "name": "test_rss_guard_stops_reference_and_releases_only_after_exit",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_cuda_reference",
+      "name": "test_cpu_installation_cannot_silently_supply_cuda_reference",
+      "skipped": false
+    },
+    {
+      "class": "tests.test_compute_cuda_reference",
+      "name": "test_docker_reaper_cannot_release_expired_native_gpu_ownership",
+      "skipped": false
+    }
+  ],
+  "skip_details": [
+    {
+      "class": "",
+      "name": "tests.test_calibrate_lora",
+      "skipped": true,
+      "reason": "collection skipped",
+      "detail": "('/home/patrick/FLChain-experiments/cuda-checkpoint-review-20261101/source-v2-final/fl/tests/test_calibrate_lora.py', 22, \"Skipped: could not import 'transformers': No module named 'transformers'\")"
+    },
+    {
+      "class": "",
+      "name": "tests.test_dp_sgd",
+      "skipped": true,
+      "reason": "collection skipped",
+      "detail": "('/home/patrick/FLChain-experiments/cuda-checkpoint-review-20261101/source-v2-final/fl/tests/test_dp_sgd.py', 13, \"Skipped: could not import 'opacus': No module named 'opacus'\")"
+    },
+    {
+      "class": "",
+      "name": "tests.test_s6b_exclusion_e2e",
+      "skipped": true,
+      "reason": "collection skipped",
+      "detail": "('/home/patrick/FLChain-experiments/cuda-checkpoint-review-20261101/source-v2-final/fl/tests/test_s6b_exclusion_e2e.py', 24, \"Skipped: could not import 'flchain_privacy': No module named 'flchain_privacy'\")"
+    },
+    {
+      "class": "",
+      "name": "tests.test_threshold_unmask",
+      "skipped": true,
+      "reason": "collection skipped",
+      "detail": "('/home/patrick/FLChain-experiments/cuda-checkpoint-review-20261101/source-v2-final/fl/tests/test_threshold_unmask.py', 12, \"Skipped: could not import 'flchain_privacy': No module named 'flchain_privacy'\")"
+    },
+    {
+      "class": "",
+      "name": "tests.test_threshold_unmask_grpc",
+      "skipped": true,
+      "reason": "collection skipped",
+      "detail": "('/home/patrick/FLChain-experiments/cuda-checkpoint-review-20261101/source-v2-final/fl/tests/test_threshold_unmask_grpc.py', 23, \"Skipped: could not import 'flchain_privacy': No module named 'flchain_privacy'\")"
+    },
+    {
+      "class": "",
+      "name": "tests.test_v2_closed_loop",
+      "skipped": true,
+      "reason": "collection skipped",
+      "detail": "('/home/patrick/FLChain-experiments/cuda-checkpoint-review-20261101/source-v2-final/fl/tests/test_v2_closed_loop.py', 11, \"Skipped: could not import 'flchain_privacy': No module named 'flchain_privacy'\")"
+    },
+    {
+      "class": "",
+      "name": "tests.test_v2_dropout_recovery",
+      "skipped": true,
+      "reason": "collection skipped",
+      "detail": "('/home/patrick/FLChain-experiments/cuda-checkpoint-review-20261101/source-v2-final/fl/tests/test_v2_dropout_recovery.py', 12, \"Skipped: could not import 'flchain_privacy': No module named 'flchain_privacy'\")"
+    },
+    {
+      "class": "tests.test_compute_distributed",
+      "name": "test_native_shared_library_prefix_is_preserved",
+      "skipped": true,
+      "reason": "installed shared CPython library/prefix unavailable",
+      "detail": "/home/patrick/FLChain-experiments/cuda-checkpoint-review-20261101/source-v2-final/fl/tests/test_compute_distributed.py:697: installed shared CPython library/prefix unavailable"
+    },
+    {
+      "class": "tests.test_compute_distributed_gpu_live",
+      "name": "test_actual_cuda_distributed_training_and_global_resume[ddp]",
+      "skipped": true,
+      "reason": "opt-in actual NCCL/FSDP qualification requires allocated GPU execution",
+      "detail": "/home/patrick/FLChain-experiments/cuda-checkpoint-review-20261101/source-v2-final/fl/tests/test_compute_distributed_gpu_live.py:17: opt-in actual NCCL/FSDP qualification requires allocated GPU execution"
+    },
+    {
+      "class": "tests.test_compute_distributed_gpu_live",
+      "name": "test_actual_cuda_distributed_training_and_global_resume[fsdp]",
+      "skipped": true,
+      "reason": "opt-in actual NCCL/FSDP qualification requires allocated GPU execution",
+      "detail": "/home/patrick/FLChain-experiments/cuda-checkpoint-review-20261101/source-v2-final/fl/tests/test_compute_distributed_gpu_live.py:17: opt-in actual NCCL/FSDP qualification requires allocated GPU execution"
+    },
+    {
+      "class": "tests.test_compute_executor_gpu_live",
+      "name": "test_real_exclusive_gpu_cuda_input_computation",
+      "skipped": true,
+      "reason": "opt-in real GPU acceptance requires FLCHAIN_LIVE_GPU=1",
+      "detail": "/home/patrick/FLChain-experiments/cuda-checkpoint-review-20261101/source-v2-final/fl/tests/test_compute_executor_gpu_live.py:24: opt-in real GPU acceptance requires FLCHAIN_LIVE_GPU=1"
+    },
+    {
+      "class": "tests.test_compute_executor_live",
+      "name": "test_live_simulated_chain_authorization_execute_publish_verify_restart",
+      "skipped": true,
+      "reason": "opt-in managed local Docker fixture",
+      "detail": "/home/patrick/FLChain-experiments/cuda-checkpoint-review-20261101/source-v2-final/fl/tests/test_compute_executor_live.py:61: opt-in managed local Docker fixture"
+    },
+    {
+      "class": "tests.test_compute_executor_live",
+      "name": "test_live_timeout_and_cancel_remove_container",
+      "skipped": true,
+      "reason": "opt-in managed local Docker fixture",
+      "detail": "/home/patrick/FLChain-experiments/cuda-checkpoint-review-20261101/source-v2-final/fl/tests/test_compute_executor_live.py:163: opt-in managed local Docker fixture"
+    },
+    {
+      "class": "tests.test_compute_executor_live",
+      "name": "test_live_sigkill_executor_independent_supervisor",
+      "skipped": true,
+      "reason": "opt-in managed local Docker fixture",
+      "detail": "/home/patrick/FLChain-experiments/cuda-checkpoint-review-20261101/source-v2-final/fl/tests/test_compute_executor_live.py:216: opt-in managed local Docker fixture"
+    },
+    {
+      "class": "tests.test_compute_remote_smoke",
+      "name": "test_actual_remote_https_artifacts_oci_replay",
+      "skipped": true,
+      "reason": "set FLCHAIN_COMPUTE_REMOTE_SMOKE_IMAGE to an already installed reviewed digest-pinned CPU image",
+      "detail": "/home/patrick/FLChain-experiments/cuda-checkpoint-review-20261101/source-v2-final/fl/tests/test_compute_remote_smoke.py:29: set FLCHAIN_COMPUTE_REMOTE_SMOKE_IMAGE to an already installed reviewed digest-pinned CPU image"
+    },
+    {
+      "class": "tests.test_dh_secure_agg",
+      "name": "test_dh_protocol_uses_rust_backend_when_cryptography_is_unavailable",
+      "skipped": true,
+      "reason": "could not import 'flchain_privacy': No module named 'flchain_privacy'",
+      "detail": "/home/patrick/FLChain-experiments/cuda-checkpoint-review-20261101/source-v2-final/fl/tests/test_dh_secure_agg.py:208: could not import 'flchain_privacy': No module named 'flchain_privacy'"
+    },
+    {
+      "class": "tests.test_dh_secure_agg",
+      "name": "test_raw_private_key_uses_the_same_context_bound_mask",
+      "skipped": true,
+      "reason": "could not import 'flchain_privacy': No module named 'flchain_privacy'",
+      "detail": "/home/patrick/FLChain-experiments/cuda-checkpoint-review-20261101/source-v2-final/fl/tests/test_dh_secure_agg.py:230: could not import 'flchain_privacy': No module named 'flchain_privacy'"
+    },
+    {
+      "class": "tests.test_gpu_runtime_profile",
+      "name": "test_place_on_execution_device_moves_in_place_on_cuda",
+      "skipped": true,
+      "reason": "needs a CUDA device",
+      "detail": "/home/patrick/FLChain-experiments/cuda-checkpoint-review-20261101/source-v2-final/fl/tests/test_gpu_runtime_profile.py:331: needs a CUDA device"
+    },
+    {
+      "class": "tests.test_loss_eval",
+      "name": "test_lora_hash_pins_the_effective_adapter_config",
+      "skipped": true,
+      "reason": "could not import 'transformers': No module named 'transformers'",
+      "detail": "/home/patrick/FLChain-experiments/cuda-checkpoint-review-20261101/source-v2-final/fl/tests/test_loss_eval.py:203: could not import 'transformers': No module named 'transformers'"
+    },
+    {
+      "class": "tests.test_loss_eval",
+      "name": "test_lora_eval_base_matches_worker_trainer",
+      "skipped": true,
+      "reason": "could not import 'transformers': No module named 'transformers'",
+      "detail": "/home/patrick/FLChain-experiments/cuda-checkpoint-review-20261101/source-v2-final/fl/tests/test_loss_eval.py:212: could not import 'transformers': No module named 'transformers'"
+    },
+    {
+      "class": "tests.test_loss_eval",
+      "name": "test_lora_zero_delta_evaluates_to_zero_milli",
+      "skipped": true,
+      "reason": "could not import 'transformers': No module named 'transformers'",
+      "detail": "/home/patrick/FLChain-experiments/cuda-checkpoint-review-20261101/source-v2-final/fl/tests/test_loss_eval.py:225: could not import 'transformers': No module named 'transformers'"
+    },
+    {
+      "class": "tests.test_loss_eval",
+      "name": "test_lora_trained_adapter_reports_positive_delta",
+      "skipped": true,
+      "reason": "could not import 'transformers': No module named 'transformers'",
+      "detail": "/home/patrick/FLChain-experiments/cuda-checkpoint-review-20261101/source-v2-final/fl/tests/test_loss_eval.py:236: could not import 'transformers': No module named 'transformers'"
+    },
+    {
+      "class": "tests.test_loss_eval",
+      "name": "test_lora_revision_pins_the_hashed_identity",
+      "skipped": true,
+      "reason": "could not import 'transformers': No module named 'transformers'",
+      "detail": "/home/patrick/FLChain-experiments/cuda-checkpoint-review-20261101/source-v2-final/fl/tests/test_loss_eval.py:349: could not import 'transformers': No module named 'transformers'"
+    },
+    {
+      "class": "tests.test_loss_eval",
+      "name": "test_from_env_reads_lora_revision",
+      "skipped": true,
+      "reason": "could not import 'transformers': No module named 'transformers'",
+      "detail": "/home/patrick/FLChain-experiments/cuda-checkpoint-review-20261101/source-v2-final/fl/tests/test_loss_eval.py:361: could not import 'transformers': No module named 'transformers'"
+    },
+    {
+      "class": "tests.test_loss_eval",
+      "name": "test_lora_local_base_loads_with_revision_set",
+      "skipped": true,
+      "reason": "could not import 'transformers': No module named 'transformers'",
+      "detail": "/home/patrick/FLChain-experiments/cuda-checkpoint-review-20261101/source-v2-final/fl/tests/test_loss_eval.py:375: could not import 'transformers': No module named 'transformers'"
+    },
+    {
+      "class": "tests.test_model_zoo",
+      "name": "test_lora_trainer_adapter_only_update_vector",
+      "skipped": true,
+      "reason": "could not import 'transformers': No module named 'transformers'",
+      "detail": "/home/patrick/FLChain-experiments/cuda-checkpoint-review-20261101/source-v2-final/fl/tests/test_model_zoo.py:119: could not import 'transformers': No module named 'transformers'"
+    },
+    {
+      "class": "tests.test_model_zoo",
+      "name": "test_lora_dense_flag_disables_adapter_only",
+      "skipped": true,
+      "reason": "could not import 'transformers': No module named 'transformers'",
+      "detail": "/home/patrick/FLChain-experiments/cuda-checkpoint-review-20261101/source-v2-final/fl/tests/test_model_zoo.py:152: could not import 'transformers': No module named 'transformers'"
+    },
+    {
+      "class": "tests.test_object_store",
+      "name": "test_s3_store_rejects_credential_bearing_bucket",
+      "skipped": true,
+      "reason": "could not import 'boto3': No module named 'boto3'",
+      "detail": "/home/patrick/FLChain-experiments/cuda-checkpoint-review-20261101/source-v2-final/fl/tests/test_object_store.py:91: could not import 'boto3': No module named 'boto3'"
+    },
+    {
+      "class": "tests.test_rdp_accountant.TestSubsampledRdpIsConservative",
+      "name": "test_at_least_as_conservative_as_opacus",
+      "skipped": true,
+      "reason": "could not import 'opacus.accountants.analysis.rdp': No module named 'opacus'",
+      "detail": "/home/patrick/FLChain-experiments/cuda-checkpoint-review-20261101/source-v2-final/fl/tests/test_rdp_accountant.py:179: could not import 'opacus.accountants.analysis.rdp': No module named 'opacus'"
+    }
+  ],
+  "logs_sha256": {
+    "final.xml": "16dd812e00ab285c07729254c21373226ba7e77315a9b24b67ce0d687e9ae44c",
+    "final.log": "fe152a7885904def5261b078c86fdf440b26bcdb613c4ff8db3b00a17d69dbe8",
+    "final-checks.log": "3e91891445b6365a8062ca6f40304367ec446bb2e3c787061c4adcd9bf6c8600",
+    "focused.xml": "165d6e5740bfecdc060c751957786fea39d622e6ba5c222f35e4e3156789598a",
+    "focused.log": "f227734c973adb30c7c0c8399533cf3454d250e36214b932c296fbaa052bba99"
+  },
+  "gpu_end_to_end_settlement": "NOT_RUN",
+  "experiments_A_through_D": "NOT_RUN",
+  "warnings": "Two existing multithreaded os.fork deprecation warnings; not suppressed."
+}

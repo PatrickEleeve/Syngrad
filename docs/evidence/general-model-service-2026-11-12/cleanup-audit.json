@@ -1,0 +1,135 @@
+{
+  "cases": {
+    "gpt2": {
+      "finalized_block": "0x9186df5a57eaa8fb5f590321c22538a275eb202e1e8140d2948c5fcfd58f4ef6",
+      "chain_state": "Refunded",
+      "ledger": {
+        "customer": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+        "spec_hash": "0x7161c516eda37b85af70f86c4f11bfab3e524fb3e15c408e33123be03a2aa31a",
+        "cancelled": true,
+        "protocol_funded": false,
+        "test_job": true,
+        "deposited": 3000000000000,
+        "available": 0,
+        "locked": 0,
+        "pending": 0,
+        "claimable": 0,
+        "withdrawn": 0,
+        "refunded": 3000000000000
+      },
+      "local_state": "closed",
+      "counts": {
+        "active_resource_leases": 0,
+        "service_slots": 0,
+        "admission_cache": 0,
+        "open_service_artifacts": 0,
+        "unfinished_terminal_cleanup": 0,
+        "artifact_obligations": 0
+      },
+      "signed_intents": []
+    },
+    "gpt2-v2": {
+      "finalized_block": "0x872b87e5586381ee3508c4fd038637cf495fb41bb8b8a3983a90974f3352719b",
+      "chain_state": "Refunded",
+      "ledger": {
+        "customer": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+        "spec_hash": "0x661253195df67f8019b3b88d7eba6b313e1b70e57d173db0f3af6325c70b1dcc",
+        "cancelled": true,
+        "protocol_funded": false,
+        "test_job": true,
+        "deposited": 3000000000000,
+        "available": 0,
+        "locked": 0,
+        "pending": 0,
+        "claimable": 0,
+        "withdrawn": 0,
+        "refunded": 3000000000000
+      },
+      "local_state": "closed",
+      "counts": {
+        "active_resource_leases": 0,
+        "service_slots": 0,
+        "admission_cache": 0,
+        "open_service_artifacts": 0,
+        "unfinished_terminal_cleanup": 0,
+        "artifact_obligations": 0
+      },
+      "signed_intents": []
+    },
+    "gpt2-final": {
+      "finalized_block": "0x872b87e5586381ee3508c4fd038637cf495fb41bb8b8a3983a90974f3352719b",
+      "chain_state": "Paid",
+      "ledger": {
+        "customer": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+        "spec_hash": "0x702d8af0e626934924ee08df42f678a83fc9a7cf06a5d1012bd637630262cd7e",
+        "cancelled": false,
+        "protocol_funded": false,
+        "test_job": true,
+        "deposited": 3000000000000,
+        "available": 0,
+        "locked": 0,
+        "pending": 0,
+        "claimable": 0,
+        "withdrawn": 1000000000000,
+        "refunded": 2000000000000
+      },
+      "local_state": "closed",
+      "counts": {
+        "active_resource_leases": 0,
+        "service_slots": 0,
+        "admission_cache": 0,
+        "open_service_artifacts": 0,
+        "unfinished_terminal_cleanup": 0,
+        "artifact_obligations": 0
+      },
+      "signed_intents": [
+        {
+          "payload_sha256": "0f4eb4d26d893a6f8ed0642b06c7cdbc32c6bd3d2271a0d48f8ec7942a5af9d2",
+          "public_key": "e80827f6ece52dd98aef5ce6d7c0b5a66021a15daaf061c437de9197e56cc153",
+          "signature_verified": true
+        }
+      ]
+    },
+    "llama-final": {
+      "finalized_block": "0x872b87e5586381ee3508c4fd038637cf495fb41bb8b8a3983a90974f3352719b",
+      "chain_state": "Paid",
+      "ledger": {
+        "customer": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+        "spec_hash": "0xfadb46aad631605e7ebbe4f5bf3f2af37ee645b65f3081732b1e90d49672205d",
+        "cancelled": false,
+        "protocol_funded": false,
+        "test_job": true,
+        "deposited": 3000000000000,
+        "available": 0,
+        "locked": 0,
+        "pending": 0,
+        "claimable": 0,
+        "withdrawn": 1000000000000,
+        "refunded": 2000000000000
+      },
+      "local_state": "closed",
+      "counts": {
+        "active_resource_leases": 0,
+        "service_slots": 0,
+        "admission_cache": 0,
+        "open_service_artifacts": 0,
+        "unfinished_terminal_cleanup": 0,
+        "artifact_obligations": 0
+      },
+      "signed_intents": [
+        {
+          "payload_sha256": "4e61d4c2711517e04cdd2a8b08a77038f5a2cb416464bcd64bc8b629c236a230",
+          "public_key": "e80827f6ece52dd98aef5ce6d7c0b5a66021a15daaf061c437de9197e56cc153",
+          "signature_verified": true
+        }
+      ]
+    }
+  },
+  "status": "PASS",
+  "escrow_obligation": 0,
+  "liabilities": {
+    "Bob": 0,
+    "Dave": 0,
+    "Eve": 0
+  }
+}

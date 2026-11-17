@@ -1,0 +1,65 @@
+{
+  "status": "PASS_RUNTIME_COMPATIBILITY_ONLY",
+  "nodes": [
+    {
+      "system": "Linux",
+      "machine": "x86_64",
+      "python": "3.12.16",
+      "torch": "2.10.0+cpu",
+      "numpy": "2.3.5",
+      "cuda": null,
+      "gloo": true,
+      "cpu_capability": "DEFAULT",
+      "environment": {
+        "GLOO_DEVICE_TRANSPORT": "TCP",
+        "ATEN_CPU_CAPABILITY": "default",
+        "MKL_CBWR": "COMPATIBLE",
+        "OMP_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1",
+        "OPENBLAS_NUM_THREADS": "1"
+      },
+      "implementation_sha256": "90a6a9a639432627bce990d588db7ad00d5f4fa9e1495b3911564dd78c4a947f",
+      "image": "10.240.10.3:31981/runtime@sha256:4be5bc2a376032c0eafbdbaf221f12036a67a3abf8afcf36669a1d3084ad1b21",
+      "resolved_image_id": "sha256:4be5bc2a376032c0eafbdbaf221f12036a67a3abf8afcf36669a1d3084ad1b21",
+      "container_id": "061b386c0b26c0be432cc0a51460ce5c6f2d5834f657a9102d828ff5f51ebbd6",
+      "docker_daemon": {
+        "os": "linux",
+        "arch": "x86_64"
+      },
+      "image_platform": {
+        "os": "linux",
+        "arch": "amd64"
+      }
+    },
+    {
+      "system": "Linux",
+      "machine": "x86_64",
+      "python": "3.12.16",
+      "torch": "2.10.0+cpu",
+      "numpy": "2.3.5",
+      "cuda": null,
+      "gloo": true,
+      "cpu_capability": "DEFAULT",
+      "environment": {
+        "GLOO_DEVICE_TRANSPORT": "TCP",
+        "ATEN_CPU_CAPABILITY": "default",
+        "MKL_CBWR": "COMPATIBLE",
+        "OMP_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1",
+        "OPENBLAS_NUM_THREADS": "1"
+      },
+      "implementation_sha256": "90a6a9a639432627bce990d588db7ad00d5f4fa9e1495b3911564dd78c4a947f",
+      "image": "10.240.10.3:31981/runtime@sha256:4be5bc2a376032c0eafbdbaf221f12036a67a3abf8afcf36669a1d3084ad1b21",
+      "resolved_image_id": "sha256:4be5bc2a376032c0eafbdbaf221f12036a67a3abf8afcf36669a1d3084ad1b21",
+      "container_id": "7d1bfbf747cf5891eb0b1ff9e3b223761e5cd1c360449701d2ea82eb297fb38c",
+      "docker_daemon": {
+        "os": "linux",
+        "arch": "x86_64"
+      },
+      "image_platform": {
+        "os": "linux",
+        "arch": "amd64"
+      }
+    }
+  ]
+}

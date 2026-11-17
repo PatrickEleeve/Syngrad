@@ -1,7 +1,7 @@
 # Open issues after the 2026-11-12 math review
 
 Context: runtime 52 / FL 13 candidate on `fix/math-audit-findings`, uncommitted
-and undeployed. Decisions are in [ADR 0070](adr/0070-math-review-economic-and-statistical-boundaries.md);
+and undeployed. Decisions are in [ADR 0084](adr/0084-math-review-economic-and-statistical-boundaries.md);
 the claim-by-claim check is in [MATH_REVIEW_2026-11-12](MATH_REVIEW_2026-11-12.md).
 Each item says what is known, how it was established, and the proposed next step.
 
@@ -108,13 +108,13 @@ independently re-read, **model** means it holds in the Lean model only.
   when selected expects `(1-P)*R = 75` per commitment at zero compute, for
   every K. That is positive outright and beats honest work once true cost
   exceeds `P*R = 25`. No colluding verifier is needed.
-- **Why it matters.** Every positive deterrence theorem (ADR 0070's
+- **Why it matters.** Every positive deterrence theorem (ADR 0084's
   `P*K >= lambda*max(C,(1-P)*R)` included) assumes a selected fabrication
   ends in FAIL or a missing reveal. This exit is neither.
 - **Already documented, not priced.** `THREAT_MODEL.md:139,330` and
   `PRODUCTION_READINESS.md:222` state there is no availability receipt and
   name permissioned admission as a first-launch assumption. The economic
-  consequence above is not stated there or in ADR 0070.
+  consequence above is not stated there or in ADR 0084.
 - **Lean.** `Selection.data_withholding_beats_honest_work`,
   `Lifecycle.break_present_digest_no_quorum_exit`,
   `Collateral.break_release_path_profitable_collateralOnly`.
@@ -180,7 +180,7 @@ independently re-read, **model** means it holds in the Lean model only.
 - **Full base reward is not reachable (read).** Reliability starts at 5000
   and the update `(r*7 + target)/8` (`task-registry/src/lib.rs:2440`) has a
   floor fixed point at 9993, so a fresh worker is paid 75 per 100 and the
-  ceiling is 99.96%. ADR 0070 and TOKENOMICS say neutral full-reliability
+  ceiling is 99.96%. ADR 0084 and TOKENOMICS say neutral full-reliability
   work earns the full base.
 - **`robust.rs` median is the upper median (read).** The comment at
   `aggregation/src/robust.rs:156` says lower; `values[len/2]` is upper for

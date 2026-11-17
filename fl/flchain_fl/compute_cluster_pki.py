@@ -72,6 +72,10 @@ def create_cluster_pki(
             critical=False,
         )
         .add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()),
+            critical=False,
+        )
+        .add_extension(
             x509.KeyUsage(False, False, False, False, False, True, True, None, None),
             critical=True,
         )
@@ -115,6 +119,14 @@ def create_cluster_pki(
             .not_valid_after(end)
             .add_extension(
                 x509.BasicConstraints(ca=False, path_length=None), critical=True
+            )
+            .add_extension(
+                x509.SubjectKeyIdentifier.from_public_key(key.public_key()),
+                critical=False,
+            )
+            .add_extension(
+                x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()),
+                critical=False,
             )
             .add_extension(
                 x509.KeyUsage(

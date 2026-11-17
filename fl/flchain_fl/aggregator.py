@@ -692,6 +692,11 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         chain_reader: Any | None = None,
         require_payload_commitment: bool | None = None,
     ) -> None:
+        from .training_admission import require_aggregation_mode
+
+        # This server implements chain-bound secure rounds, not stale-model mixing.
+        mode = os.getenv("FLCHAIN_AGGREGATION_MODE", "federated-sync")
+        require_aggregation_mode(mode, production=True)
         #: Shard count of the served task. Until spec 44 this came from the
         #: CRT primes in the VSS parameter file (ADR 0055).
         self.num_shards = _validate_uint_range(num_shards, "num_shards", 1, MAX_NUM_SHARDS)

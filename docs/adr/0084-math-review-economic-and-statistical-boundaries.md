@@ -1,4 +1,4 @@
-# ADR 0070 — Economic and statistical review corrections
+# ADR 0084 — Economic and statistical review corrections
 
 Status: implemented candidate; deployment and fleet validation are not performed.
 Baseline: origin/main `04cfd3c`, runtime 51 / FL protocol 12.

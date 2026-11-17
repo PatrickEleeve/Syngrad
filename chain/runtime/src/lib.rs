@@ -176,7 +176,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // No storage/SCALE/call or receipt domain change; FL protocol stays 10.
     // 50: DA admission, reserve/reliability gates and verifier liabilities (ADR 0061).
     // 51: isolated native compute settlement and funded economic budgets.
-    // 52: shared audit-miss sanctions, economic/quality/alignment corrections (ADR 0070).
+    // 52: shared audit-miss sanctions, economic/quality/alignment corrections (ADR 0084).
     spec_version: 52,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,

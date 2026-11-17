@@ -1,0 +1,10 @@
+{
+  "status": "PASS",
+  "scope": "actual late old-coordinator publication through PostgreSQLControlPlane; no SQL row edits",
+  "reason": "stale coordinator lease",
+  "unchanged_output": "sha256:64fe7b9fb18b7df0c459fd8252ed7083f00cf7e78867a60e35213bca8a07bc8a",
+  "attempt": 1,
+  "old_owner": "fault-cancel-output",
+  "old_epoch": 1,
+  "utc": 1794387093.97467
+}

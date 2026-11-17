@@ -1,7 +1,7 @@
 # Mathematical remediation follow-up review — 2026-11-12
 
 This review follows [the finding dispositions](MATH_REVIEW_2026-11-12.md) and
-[ADR 0070](adr/0070-math-review-economic-and-statistical-boundaries.md).
+[ADR 0084](adr/0084-math-review-economic-and-statistical-boundaries.md).
 False-positive claims remain rejected; reputation helpers, optional Shapley,
 cohort admission floors and protocol capacities were not changed to satisfy them.
 

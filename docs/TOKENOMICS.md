@@ -233,4 +233,4 @@ disagree or contribute near zero; a harmful round discounts those aligned with
 it. Factors never exceed the funded base, so batch order cannot fund a bonus
 from somebody else's pool. Intentional quality/reliability discounts, failed
 work and rounding residues still burn under the existing policy.
-See ADR 0070 for the exact integer formula and upgrade drain requirements.
+See ADR 0084 for the exact integer formula and upgrade drain requirements.

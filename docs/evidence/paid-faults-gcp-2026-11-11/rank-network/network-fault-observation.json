@@ -1,0 +1,7 @@
+{
+  "scope": "actual container network namespace eth0 down after observed OCI launch",
+  "both_first_attempt_containers_absent": true,
+  "restore_timer_result": "exit-code 1: original process network namespace already gone",
+  "host_network_interface_modified": false,
+  "recovery_acceptance": "PENDING original attempt lease and successful bounded retry"
+}

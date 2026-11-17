@@ -1182,7 +1182,7 @@ theorem headD_set_scaleVec_length (c : Int) (sk : List (List Int)) (i : Nat) (v 
 coordinate. Then for EVERY amplification factor `c > 0` (and every cap
 multiple) the worker's score after replacing `v` by `c · v` is at most 9999:
 uniform amplification of a mixed-direction update cannot buy full marks.
-This is the ADR 0070 claim as a theorem. It does NOT say the score cannot go
+This is the ADR 0084 claim as a theorem. It does NOT say the score cannot go
 UP (see `break_scaling_through_cap_raises_score`), and it does not bound how
 close to 10000 the score can get in terms of the opposed mass. -/
 theorem amplified_mixed_update_never_full_marks (sk : List (List Int)) (capX100 : Nat)
@@ -1563,7 +1563,7 @@ theorem break_one_worker_inverts_cohort_of_three :
 
 /-- The same with a cohort of five: one worker drives four identical honest
 workers to −10000. At this size the robust statistic does run and flags the
-attacker (index 4), which under ADR 0070 triggers an audit of the whole cohort
+attacker (index 4), which under ADR 0084 triggers an audit of the whole cohort
 rather than excluding or penalising index 4. -/
 theorem break_one_worker_inverts_cohort_of_five :
     alignmentBps (List.replicate 4 [100, 200, -150, 300] ++ [[-500, -900, 700, -1300]]) 400
@@ -1606,8 +1606,8 @@ theorem break_exact_model_order_dependent_at_i128_boundary :
 
 /-! ## 9. The robust outlier statistic (item 4)
 
-What a flag does, per ADR 0070
-(`docs/adr/0070-math-review-economic-and-statistical-boundaries.md`, "Statistical
+What a flag does, per ADR 0084
+(`docs/adr/0084-math-review-economic-and-statistical-boundaries.md`, "Statistical
 anomalies trigger audits of the ENTIRE frozen cohort ... MAD itself causes no
 individual exclusion or penalty") and `robust.rs:14-16`: a nonempty flag set
 requests evidence from the whole cohort and holds the round. It does not
@@ -1680,7 +1680,7 @@ same poisoned sketch; the two honest workers (indices 3 and 4, nearly
 identical to each other) are the flagged outliers and no colluder is flagged.
 On the same cohort the alignment score gives the colluders full marks and the
 honest workers −9493 and −9531. An all-honest cohort of the same shape flags nobody.
-Consequence per ADR 0070: a whole-cohort audit, not a penalty on 3 and 4. -/
+Consequence per ADR 0084: a whole-cohort audit, not a penalty on 3 and 4. -/
 theorem break_three_of_five_flag_honest_minority :
     excludedParticipants
         [[-110, -210, 160, -310], [-110, -210, 160, -310], [-110, -210, 160, -310],
@@ -2107,7 +2107,7 @@ theorem amplified_mixed_update_never_full_marks_exact (sk : List (List Int)) (ca
 /-! ## 11. What this file does not cover
 
 * **Reward consequences.** How an alignment score turns into a payout
-  (`quality_i`, the performance factor of ADR 0070) is outside this file. The
+  (`quality_i`, the performance factor of ADR 0084) is outside this file. The
   break theorems show what scores a cohort can produce, not what they earn.
 * **Reachability.** Which cohorts can occur on chain (scheduler, admission,
   dropouts, the four-survivor quorum mentioned in

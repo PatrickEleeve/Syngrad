@@ -1,0 +1,41 @@
+{
+  "coordinator": {
+    "owner": "takeover-cancel-output",
+    "epoch": 2,
+    "expires": 1794386934
+  },
+  "database_cleanup_pass": true,
+  "units": [
+    {
+      "unit_id": "unit",
+      "attempt": 1,
+      "epoch": 1,
+      "output": "sha256:64fe7b9fb18b7df0c459fd8252ed7083f00cf7e78867a60e35213bca8a07bc8a",
+      "execution": "completed",
+      "artifact": "published",
+      "verification": "accepted",
+      "settlement": "closed"
+    }
+  ],
+  "queue": {
+    "phase": "settled",
+    "receipt_id": "655a46ddce9cce487c267660add67fd5b61d7e09d20b0a2afa683781ffafde11",
+    "errors": 630,
+    "last_error": "BrokenPipeError"
+  },
+  "unreleased_resource_leases": 0,
+  "service_slots": 0,
+  "cleanup": [
+    {
+      "state": "done"
+    }
+  ],
+  "intents": [
+    {
+      "payload_sha256": "026bc578e6c21ddb59bce27a04858c78a2190e3ee569d6aa3279c0ef79567c87",
+      "signature": "6044154cbaad0cacd927de552b372c48d4fa74ec4bc3448b2674e0befd248378e83e70622e8f538a9f29a85e4026e29fb2e603d6aeaadbd6e973ad9ab5466e8b"
+    }
+  ],
+  "expected": "paid",
+  "container_cleanup": "CHECK_ON_BOTH_HOSTS_SEPARATELY"
+}

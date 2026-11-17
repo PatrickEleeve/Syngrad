@@ -1,0 +1,10 @@
+{
+  "candidate": "7e62d3bea6762df0fcd018b359d565ce4726ff3e",
+  "run_id": 43372472834,
+  "job_id": 131711210574,
+  "failed_test": "test_authenticated_static_ranks_allow_node_one_to_start_first",
+  "observed": "rank-zero TCPStore listen EADDRINUSE on port 45797, before training",
+  "socket_owner": "not captured",
+  "allocator_issue": "bind(port=0), close, then delayed torchrun bind left an unreserved ephemeral port",
+  "fix": "test-only non-ephemeral ports with per-user process-lifetime advisory locks in /tmp; no runtime/tolerance/timeout changes"
+}

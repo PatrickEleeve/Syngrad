@@ -1,0 +1,10 @@
+{
+  "stopped_owned_node_pids": [
+    59375
+  ],
+  "owned_rpc_and_p2p_listeners_absent": true,
+  "evidence_copied_and_sha256_verified": true,
+  "no_machine_rented": true,
+  "wsl_restart": false,
+  "runner_labels_changed": false
+}

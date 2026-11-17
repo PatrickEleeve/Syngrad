@@ -1599,7 +1599,7 @@ per-commitment collateral, for ANY joint audit distribution with marginal
 The bond inequality of this section holds throughout
 (`runtime_bond_inequality`); only the per-commitment collateral of section 3
 (`honest_maximizes_total`) removes this. Consistent with the 150-200 range in
-ADR 0070 and `docs/evidence/2026-11-12/concurrency_ev.py`. -/
+ADR 0084 and `docs/evidence/2026-11-12/concurrency_ev.py`. -/
 theorem break_bond_only_concurrency (Ω : List World) (hW : 0 < totalWeight Ω)
     (hmarg : ∀ i, 10000 * auditWeight i Ω = auditProbabilityBps * totalWeight Ω)
     (slash : (Nat → Bool) → Nat) (hslash : ∀ a, slash a ≤ minWorkerBond) (n : Nat) :

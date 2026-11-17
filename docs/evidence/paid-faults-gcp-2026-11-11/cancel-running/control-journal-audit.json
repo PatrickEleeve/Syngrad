@@ -1,0 +1,36 @@
+{
+  "coordinator": {
+    "owner": "fault-cancel-running",
+    "epoch": 1,
+    "expires": 1794392387
+  },
+  "database_cleanup_pass": true,
+  "units": [
+    {
+      "unit_id": "unit",
+      "attempt": 1,
+      "epoch": 1,
+      "output": null,
+      "execution": "queued",
+      "artifact": "missing",
+      "verification": "pending",
+      "settlement": "closed"
+    }
+  ],
+  "queue": {
+    "phase": "settled",
+    "receipt_id": null,
+    "errors": 2,
+    "last_error": "PermissionError"
+  },
+  "unreleased_resource_leases": 0,
+  "service_slots": 0,
+  "cleanup": [
+    {
+      "state": "done"
+    }
+  ],
+  "intents": [],
+  "expected": "refunded-no-receipt",
+  "container_cleanup": "CHECK_ON_BOTH_HOSTS_SEPARATELY"
+}

@@ -1,0 +1,11 @@
+{
+  "verifier_revision": "e62946d770ab260b81c5cf9329fda34f49e67a45",
+  "baseline_revision": "f3f50ed76054fdb58cbfb390674d02ac98bba99d",
+  "checkpoint_sha256": "aaf1f9622f98c94af2c0c76afc130dff0f5b014189e27ed88a2b43bbbe001953",
+  "result_sha256": "fd9dfadc6a35bfb96a04eaf120461ee92d4b2daa8fd5a2de4a1deb9185e5a0ce",
+  "python": "3.12.3",
+  "torch": "2.10.0+cpu",
+  "reference_device": "cpu",
+  "execution_provenance_verified": false,
+  "chain_settlement_tested": false
+}

@@ -1,0 +1,73 @@
+........................................................................ [ 69%]
+..........F.....................                                         [100%]
+=================================== FAILURES ===================================
+________ test_actual_fsdp_local_views_resume_without_full_state_gather _________
+source/fl/tests/test_general_lm_shards.py:471: in test_actual_fsdp_local_views_resume_without_full_state_gather
+    assert code == 0, (tmp_path / f"{name}.log").read_text()
+E   AssertionError: Traceback (most recent call last):
+E       File "/tmp/pytest-of-patrick/pytest-6/test_actual_fsdp_local_views_r0/worker.py", line 1, in <module>
+E         from test_general_lm_shards import _fsdp_cpu_worker
+E       File "/home/patrick/FLChain-experiments/general-service-20261112/source/fl/tests/test_general_lm_shards.py", line 8, in <module>
+E         import test_general_lm as fixtures
+E       File "/home/patrick/FLChain-experiments/general-service-20261112/source/fl/tests/test_general_lm.py", line 13, in <module>
+E         transformers = pytest.importorskip("transformers")
+E                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       File "/home/patrick/FLChain-experiments/ddp-policy-20261111-venv/lib/python3.12/site-packages/_pytest/outcomes.py", line 271, in importorskip
+E         raise skipped
+E     Skipped: could not import 'transformers': No module named 'transformers'
+E     Traceback (most recent call last):
+E       File "/tmp/pytest-of-patrick/pytest-6/test_actual_fsdp_local_views_r0/worker.py", line 1, in <module>
+E         from test_general_lm_shards import _fsdp_cpu_worker
+E       File "/home/patrick/FLChain-experiments/general-service-20261112/source/fl/tests/test_general_lm_shards.py", line 8, in <module>
+E         import test_general_lm as fixtures
+E       File "/home/patrick/FLChain-experiments/general-service-20261112/source/fl/tests/test_general_lm.py", line 13, in <module>
+E         transformers = pytest.importorskip("transformers")
+E                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       File "/home/patrick/FLChain-experiments/ddp-policy-20261111-venv/lib/python3.12/site-packages/_pytest/outcomes.py", line 271, in importorskip
+E         raise skipped
+E     Skipped: could not import 'transformers': No module named 'transformers'
+E     E1113 06:59:52.705000 185022 torch/distributed/elastic/multiprocessing/api.py:984] failed (exitcode: 1) local_rank: 0 (pid: 185029) of binary: /home/patrick/FLChain-experiments/ddp-policy-20261111-venv/bin/python
+E     Traceback (most recent call last):
+E       File "<frozen runpy>", line 198, in _run_module_as_main
+E       File "<frozen runpy>", line 88, in _run_code
+E       File "/home/patrick/FLChain-experiments/two-host-pr133-20261031/venv/lib/python3.12/site-packages/torch/distributed/run.py", line 995, in <module>
+E         main()
+E       File "/home/patrick/FLChain-experiments/two-host-pr133-20261031/venv/lib/python3.12/site-packages/torch/distributed/elastic/multiprocessing/errors/__init__.py", line 362, in wrapper
+E         return f(*args, **kwargs)
+E                ^^^^^^^^^^^^^^^^^^
+E       File "/home/patrick/FLChain-experiments/two-host-pr133-20261031/venv/lib/python3.12/site-packages/torch/distributed/run.py", line 991, in main
+E         run(args)
+E       File "/home/patrick/FLChain-experiments/two-host-pr133-20261031/venv/lib/python3.12/site-packages/torch/distributed/run.py", line 982, in run
+E         elastic_launch(
+E       File "/home/patrick/FLChain-experiments/two-host-pr133-20261031/venv/lib/python3.12/site-packages/torch/distributed/launcher/api.py", line 170, in __call__
+E         return launch_agent(self._config, self._entrypoint, list(args))
+E                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       File "/home/patrick/FLChain-experiments/two-host-pr133-20261031/venv/lib/python3.12/site-packages/torch/distributed/launcher/api.py", line 317, in launch_agent
+E         raise ChildFailedError(
+E     torch.distributed.elastic.multiprocessing.errors.ChildFailedError:
+E     ============================================================
+E     /tmp/pytest-of-patrick/pytest-6/test_actual_fsdp_local_views_r0/worker.py FAILED
+E     ------------------------------------------------------------
+E     Failures:
+E     [1]:
+E       time      : 2026-11-13_06:59:52
+E       host      : Patrick.localdomain
+E       rank      : 1 (local_rank: 1)
+E       exitcode  : 1 (pid: 185030)
+E       error_file: <N/A>
+E       traceback : To enable traceback see: https://pytorch.org/docs/stable/elastic/errors.html
+E     ------------------------------------------------------------
+E     Root Cause (first observed failure):
+E     [0]:
+E       time      : 2026-11-13_06:59:52
+E       host      : Patrick.localdomain
+E       rank      : 0 (local_rank: 0)
+E       exitcode  : 1 (pid: 185029)
+E       error_file: <N/A>
+E       traceback : To enable traceback see: https://pytorch.org/docs/stable/elastic/errors.html
+E     ============================================================
+E
+E   assert 1 == 0
+=========================== short test summary info ============================
+FAILED source/fl/tests/test_general_lm_shards.py::test_actual_fsdp_local_views_resume_without_full_state_gather
+1 failed, 103 passed in 253.62s (0:04:13)

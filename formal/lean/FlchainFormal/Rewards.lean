@@ -252,7 +252,7 @@ theorem performance_le_neutral (M : Nat) (d a : Int) :
     performanceBps M d a ≤ performanceBps M 0 a := by
   rw [performance_neutral]; exact (performance_range M d a).2
 
-/-- **T6.** ADR 0070 "harmful aligned work is discounted" holds strictly
+/-- **T6.** ADR 0084 "harmful aligned work is discounted" holds strictly
 whenever the clip bound is at most 6000 (runtime: 1000): a negative round and
 non-negative alignment always lose at least one bps. -/
 theorem harmful_aligned_discounted (M : Nat) (d a : Int)
@@ -315,7 +315,7 @@ theorem strict_monotonicity_break :
     performanceBps maxLossDeltaMilli 1 10000 = performanceBps maxLossDeltaMilli 1 8334 := by
   decide
 
-/-- **BREAK (ADR 0070 "useful but poorly aligned work is discounted").** Not
+/-- **BREAK (ADR 0084 "useful but poorly aligned work is discounted").** Not
 always: with `M = 1000`, a useful round with `d = 1` pays alignment 8334 in
 full, and the maximally useful round `d = 1000` pays alignment 9999 in full. -/
 theorem useful_poorly_aligned_undiscounted_break :
@@ -323,7 +323,7 @@ theorem useful_poorly_aligned_undiscounted_break :
     performanceBps maxLossDeltaMilli 1000 9999 = 10000 := by
   decide
 
-/-- **BREAK (ADR 0070 "harmful aligned work is discounted", general `M`).**
+/-- **BREAK (ADR 0084 "harmful aligned work is discounted", general `M`).**
 The claim depends on the configured clip bound: at `M = 6001` a harmful round
 (`d = -1`) with alignment 0 is paid in full.  (Not reachable at the runtime
 value 1000; see `harmful_aligned_discounted`.) -/

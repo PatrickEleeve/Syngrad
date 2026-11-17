@@ -35,6 +35,7 @@ from .compute_distributed import (
     native_rank_environment,
     preflight_native_rank,
     NativeRankDependencyError,
+    collective_timeout_seconds,
     static_rendezvous_timeout,
 )
 from .compute_executor import ExecutionLease, ExecutionResult
@@ -221,7 +222,7 @@ class GangRankApproval:
             )
         config = self.descriptor.validate_params(self.manifest.params)
         group = config["distributed"]
-        self.policy.validate(nodes=group["nodes"], now=now)
+        self.policy.validate_training(config, now=now)
         rank_binding = self.policy.rank_bindings(config)
         if (
             self.policy.island_id != auth.island_id
@@ -289,7 +290,12 @@ def rank_command(
 ):
     """Only this installed fixed adapter creates executable arguments."""
     group = config["distributed"]
-    return [
+    rendezvous_wait = collective_timeout_seconds(group)
+    if hasattr(task, "lease_until"):
+        rendezvous_wait = static_rendezvous_timeout(
+            rendezvous_wait, min(policy.gang_expires_at, task.lease_until), time.time()
+        )
+    command = [
         python,
         "-m",
         "torch.distributed.run",
@@ -310,7 +316,7 @@ def rank_command(
         "--rdzv_id",
         task.session,
         "--rdzv_conf",
-        f"timeout={static_rendezvous_timeout(group['timeout_seconds'], min(policy.gang_expires_at, task.lease_until), time.time()) if hasattr(task, 'lease_until') else group['timeout_seconds']}",
+        f"timeout={rendezvous_wait}",
         "--max_restarts",
         "0",
         "--monitor_interval",
@@ -327,6 +333,10 @@ def rank_command(
         "--session",
         task.session,
     ]
+
+    if config.get("workload", "").startswith("general-lm-"):
+        command = command[:command.index("--module") + 1] + ["flchain_fl.compute_general_gpu"]
+    return command
 
 
 def rank_environment(approval, config):
@@ -364,8 +374,11 @@ class DockerGangRankRuntime:
 
     kind = "oci"
 
-    def __init__(self, backend):
+    def __init__(self, backend, *, general_mode="replay"):
+        if general_mode not in ("replay", "resume"):
+            raise ValueError("installed general execution mode required")
         self.backend = backend
+        self.general_mode = general_mode
 
     def run(self, task, approval, inputs, outputs, record):
         from .compute_executor import ExecutionSpec, PrivateIslandNetwork
@@ -392,6 +405,10 @@ class DockerGangRankRuntime:
             raise PermissionError(
                 "multi-node OCI rank agents require a reviewed private-island network"
             )
+        environment = rank_environment(approval, config)
+        from .compute_general_gpu import GeneralGPUDescriptor
+        if isinstance(approval.descriptor, GeneralGPUDescriptor):
+            environment["FLCHAIN_GENERAL_RUN_MODE"] = self.general_mode
         spec = ExecutionSpec(
             approval.descriptor.image,
             tuple(rank_command(config, approval.policy, task)),
@@ -404,7 +421,7 @@ class DockerGangRankRuntime:
             gpu_devices=approval.lease.gpu_devices,
             gpu_memory_mib=approval.lease.gpu_memory_mib,
             gpu_model=approval.lease.gpu_model,
-            environment=tuple(sorted(rank_environment(approval, config).items())),
+            environment=tuple(sorted(environment.items())),
             network_policy=network,
         )
         record(
@@ -748,6 +765,18 @@ class GangNodeAPI:
             outputs.chmod(0o777)
             (outputs / "candidate").mkdir(mode=0o777)
             (outputs / "candidate").chmod(0o777)
+            from .compute_general_gpu import GeneralGPUDescriptor
+            if isinstance(approval.descriptor, GeneralGPUDescriptor):
+                for name, item in approval.manifest.files.items():
+                    check_staging()
+                    _, raw = _bound_file(approval.input_dir, {"name": name, "sha256": item["sha256"]})
+                    destination = inputs / name
+                    destination.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+                    for parent in destination.relative_to(inputs).parents:
+                        if str(parent) != ".":
+                            (inputs / parent).chmod(0o755)
+                    destination.write_bytes(raw)
+                    destination.chmod(0o444)
             for field in ("dataset", "resume"):
                 if field not in config:
                     continue
@@ -1051,6 +1080,10 @@ class GangNodeAPI:
         expected = {"candidate.json", "training.pt"} | {
             f"rank-{rank}.pt" for rank in range(task.world_size)
         }
+        from .compute_general_gpu import GeneralGPUDescriptor, output_names
+        descriptor = getattr(self.authorizer, "descriptor", None)
+        if isinstance(descriptor, GeneralGPUDescriptor):
+            expected = output_names(descriptor)
         access = self.db.execute(
             "SELECT expires FROM rank_access WHERE task_id=?", (task.task_id,)
         ).fetchone()
@@ -1065,7 +1098,7 @@ class GangNodeAPI:
         total = 0
         for name in sorted(expected):
             path = root / name
-            if path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
+            if path.is_symlink() or path.resolve() != path or not path.is_file() or path.stat().st_nlink != 1:
                 raise ValueError("ordinary rank checkpoint file required")
             size = path.stat().st_size
             total += size
@@ -1250,12 +1283,22 @@ class GangHTTPSClient:
                 headers={"Content-Type": "application/json"},
             )
             response = connection.getresponse()
+            if response.status != 200:
+                raise PermissionError(
+                    f"authenticated rank request rejected (HTTP {response.status})"
+                )
+            expected_length = response.length
+            if expected_length is not None and expected_length >= CHUNK_BYTES * 2 + 65536:
+                raise ValueError("rank response bound")
             raw = response.read(CHUNK_BYTES * 2 + 65536)
             if len(raw) >= CHUNK_BYTES * 2 + 65536:
                 raise ValueError("rank response bound")
+            # HTTPResponse.read(amt) does not raise IncompleteRead on a
+            # premature EOF. Distinguish truncation from a complete invalid
+            # JSON response without treating protocol errors as retryable.
+            if expected_length is not None and len(raw) < expected_length:
+                raise http.client.IncompleteRead(b"", expected_length - len(raw))
             result = json.loads(raw)
-            if response.status != 200:
-                raise PermissionError("authenticated rank request rejected")
             if result.get("version") != 2:
                 raise ValueError("rank response version mismatch")
             return result
@@ -1518,11 +1561,43 @@ class HTTPSIslandGangTransport:
             identity.get("task"),
         )
 
+    def _checkpoint_read(self, client, route, body, retries):
+        """Retry only immutable reads, with one shared collection retry budget.
+
+        A lost response never authorizes another launch or payment. Each attempt
+        rechecks the coordinator fence and original lease; a response arriving
+        after expiry is discarded even when its bytes are valid.
+        """
+        while True:
+            self.check_fence()
+            if time.time() >= self.lease_until:
+                raise TimeoutError("checkpoint collection lease expired")
+            try:
+                result = client.post(route, body)
+            except (ConnectionError, TimeoutError, http.client.IncompleteRead) as exc:
+                if retries[0] >= 3:
+                    raise
+                retries[0] += 1
+                # No TLS/authentication, JSON, digest or protocol error retry.
+                # Backoff is shared across members; large checkpoints cannot
+                # multiply the outage budget by their number of chunks.
+                delay = 0.25 * 2 ** (retries[0] - 1)
+                self.check_fence()
+                if time.time() + delay >= self.lease_until:
+                    raise TimeoutError("checkpoint collection lease expired") from exc
+                time.sleep(delay)
+                continue
+            self.check_fence()
+            if time.time() >= self.lease_until:
+                raise TimeoutError("checkpoint collection lease expired")
+            return result
+
     def collect(self, node_id, stage):
         handle = self.handles[node_id]
         client = self.clients[node_id]
-        result = client.post(
-            "/v2/gang/manifest", {"version": 2, "task_id": handle.task_id}
+        retries = [0]
+        result = self._checkpoint_read(
+            client, "/v2/gang/manifest", {"version": 2, "task_id": handle.task_id}, retries
         )
         if (
             result.get("task_id") != handle.task_id
@@ -1534,6 +1609,9 @@ class HTTPSIslandGangTransport:
         expected = {"training.pt", "candidate.json"} | {
             f"rank-{rank}.pt" for rank in range(world)
         }
+        from .compute_general_gpu import GeneralGPUDescriptor, output_names
+        if isinstance(self.descriptor, GeneralGPUDescriptor):
+            expected = output_names(self.descriptor)
         if (
             type(files) is not list
             or {item.get("name") for item in files} != expected
@@ -1556,11 +1634,13 @@ class HTTPSIslandGangTransport:
             if total > self.maximum:
                 raise ValueError("checkpoint aggregate exceeds contract")
             path = stage / name
+            path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("xb") as output:
                 offset = 0
                 hasher = hashlib.sha256()
                 while offset < size:
-                    chunk = client.post(
+                    chunk = self._checkpoint_read(
+                        client,
                         "/v2/gang/read",
                         {
                             "version": 2,
@@ -1569,6 +1649,7 @@ class HTTPSIslandGangTransport:
                             "offset": offset,
                             "length": min(CHUNK_BYTES, size - offset),
                         },
+                        retries,
                     )
                     raw = base64.b64decode(chunk.get("data", ""), validate=True)
                     if (
@@ -1767,7 +1848,11 @@ def _configured_common(config):
 
     if config.get("version") != 2:
         raise ValueError("version-2 operator gang configuration required")
-    rpc = SubstrateInterface(url=config["rpc_url"], websocket_options={"timeout": 10})
+    from .compute_rpc import enable_read_reconnect
+
+    rpc = enable_read_reconnect(
+        SubstrateInterface(url=config["rpc_url"], ws_options={"timeout": 10})
+    )
     rpc.init_runtime()
     if hex32(rpc.get_block_hash(0)) != hex32(config["expected_genesis_hash"]):
         raise PermissionError("chain genesis pin mismatch")
@@ -1804,6 +1889,7 @@ def _configured_common(config):
         device=config["device"],
         architecture=job.resource_profile.architecture,
         distributed_policy=policy,
+        general_gpu_profiles=config.get("general_gpu_profiles", ()),
     )
     descriptor = registry.resolve_task(manifest.workload)
     if "sha256:" + config["image"].split("sha256:")[1] != job.image_digest:
@@ -1859,7 +1945,7 @@ def configured_gang_agent(config):
         backend=backend,
         node_id=node,
     )
-    runtime = DockerGangRankRuntime(backend)
+    runtime = DockerGangRankRuntime(backend, general_mode=config.get("general_mode", "replay"))
     if config.get("native_development") is True:
         if (
             rpc.rpc_request("system_chainType", [])["result"] != "Development"

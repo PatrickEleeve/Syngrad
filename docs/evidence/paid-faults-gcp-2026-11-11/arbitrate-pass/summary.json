@@ -1,0 +1,112 @@
+{
+  "status": "PASS",
+  "expected": "paid",
+  "final_snapshot": {
+    "finalized": true,
+    "block_hash": "0x23481a864d702293be9986cda3b36b7b907155466f734fca1dd4fc921ea19a97",
+    "ledger": {
+      "customer": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+      "spec_hash": "0xaf3680daef0d4486560d03fea9b3720be6060c38f4654eaad302cf1b688fc8b3",
+      "cancelled": true,
+      "protocol_funded": false,
+      "test_job": true,
+      "deposited": 3000000000000,
+      "available": 0,
+      "locked": 0,
+      "pending": 0,
+      "claimable": 0,
+      "withdrawn": 1000000000000,
+      "refunded": 2000000000000
+    },
+    "units": {
+      "0xd23f8649b98c1f0baf977e9416683daaf60e22cbad1081e1eeb7f7837043f63e": {
+        "terms": {
+          "service": "Compute",
+          "maturity": "SuccessOnly",
+          "provider": "14E5nqKAp3oAJcmzgZhUD2RcptBeUBScxKHgJKU4HPNcKVf3",
+          "signing_key": "0xe80827f6ece52dd98aef5ce6d7c0b5a66021a15daaf061c437de9197e56cc153",
+          "beneficiary": "14E5nqKAp3oAJcmzgZhUD2RcptBeUBScxKHgJKU4HPNcKVf3",
+          "verifier": "126TwBzBM4jUEK2gTphmW4oLoBWWnYvPp8hygmduTr4uds57",
+          "arbitrator": "16D2eVuK5SWfwvtFD3gVdBC2nc2BafK31BY6PrbZHBAGew7L",
+          "quote_hash": "0x0b07cc672bff477587218331b019ef820685c755c9c175c7f8bfeaf9a1980b0d",
+          "image_digest": "0x97613ff6887c67fedc4873d7ef4001a6cb5d4c2bca0fb64f76ad94e09f85fea0",
+          "input_manifest_hash": "0x4a84110f4f9750a7977b13a6188943419da38edfbe51601cc0579ee6511d15c5",
+          "parent_unit": null,
+          "audit_scope": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "parent_receipt": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "required_audits": 0,
+          "generation": 1,
+          "price": 1000000000000,
+          "liability": 1000000000000,
+          "submit_by": 4132,
+          "verify_by": 4152,
+          "challenge_period": 20,
+          "arbitrate_by": 4192,
+          "challenge_deposit": 1000
+        },
+        "state": "Paid",
+        "receipt_hash": "0x15006fd946a2369993782d2a96101805fe1db15777cb83e1d41213f04378f31d",
+        "outcome": "Pass",
+        "challenge_until": 3981,
+        "challenger": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+        "verification_evidence": "0x7ba00be574e08b765cea4f35ef825465a765713d469962ad7a6a4af98a73775a",
+        "challenge_evidence": "0x52eeb1347bc1838d9e762ea58ec26289d09de9c33f22b00bd63c801773526169",
+        "challenge_reason": 0,
+        "arbitration_evidence": "0x7ba00be574e08b765cea4f35ef825465a765713d469962ad7a6a4af98a73775a",
+        "verifier_liability": 1000000000000,
+        "arbitrator_liability": 1000000000000
+      }
+    }
+  },
+  "liabilities": {
+    "Bob": 0,
+    "Dave": 0,
+    "Eve": 0
+  },
+  "audit": {
+    "receipt_id": "0x15006fd946a2369993782d2a96101805fe1db15777cb83e1d41213f04378f31d",
+    "coordinator": {
+      "owner": "fault-arbitrate-pass",
+      "epoch": 1,
+      "expires": 1794395827
+    },
+    "database_cleanup_pass": true,
+    "units": [
+      {
+        "unit_id": "unit",
+        "attempt": 1,
+        "epoch": 1,
+        "output": "sha256:cc2f65e2dc20f4125e7fdd8a3c542b001fa0312cddf8eb0afb1df9e744f1961f",
+        "execution": "completed",
+        "artifact": "published",
+        "verification": "accepted",
+        "settlement": "closed"
+      }
+    ],
+    "queue": {
+      "phase": "settled",
+      "receipt_id": "d80e70bc2d051285b4634097830985dbba12562d869cd9530ae0ac68ca896ee6",
+      "errors": 0,
+      "last_error": null
+    },
+    "unreleased_resource_leases": 0,
+    "service_slots": 0,
+    "cleanup": [
+      {
+        "state": "done"
+      }
+    ],
+    "intents": [
+      {
+        "payload_sha256": "21c6062db193136b97f993ddd5a5c9196694f84c2206be5f8404d71edd42959a",
+        "signature": "523c6a9b0c25a0bb9282f14c1c1d6087785e051e600c35cb0e30a898b3c92a25a44ae1eb05a9ff8c60ee9dc7f09d4f4808fa9d0e6497da990c0ede1481838b8a"
+      }
+    ],
+    "expected": "paid",
+    "container_cleanup": "CHECK_ON_BOTH_HOSTS_SEPARATELY"
+  },
+  "container_cleanup": {
+    "flchain-ddp-a": [],
+    "flchain-ddp-b": []
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "status": "PASS_LOCAL_WEIGHT_TRANSPORT",
+  "full_suite": {
+    "tests": 2375,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 39,
+    "passed": 2336
+  },
+  "final_focused": {
+    "tests": 75,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 0,
+    "passed": 75
+  },
+  "two_host_cases": 5,
+  "negative_cases": 3,
+  "short_step_regression": [
+    {
+      "name": "test_fewer_actual_steps_with_forged_metadata_never_passes",
+      "classname": "tests.test_compute_training_verifier",
+      "passed": true
+    }
+  ],
+  "commit": "7adbe147cdc696ded2ef8c1ac55c436983faa321",
+  "production_settlement": "UNSUPPORTED",
+  "remote_ci": "NOT_RUN"
+}

@@ -1,0 +1,13 @@
+{
+  "utc": 1794395816.557846,
+  "containers": {
+    "flchain-ddp-a": [
+      "flchain-network-anchor",
+      "flchain-postgres",
+      "flchain-registry"
+    ],
+    "flchain-ddp-b": [
+      "flchain-network-anchor"
+    ]
+  }
+}

@@ -13,6 +13,7 @@ import fcntl
 from dataclasses import asdict, dataclass
 from contextlib import nullcontext
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -218,6 +219,7 @@ class RemoteWorker:
         CREATE TABLE IF NOT EXISTS worker_finality(block_hash TEXT PRIMARY KEY,height BIGINT NOT NULL,first_seen BIGINT NOT NULL);
         """)
         self._poll_id = None
+        self.last_poll_error = None
 
     def close(self):
         self.db.close()
@@ -568,6 +570,14 @@ class RemoteWorker:
         return descriptor, inputs, outputs
 
     def _output_paths(self, outputs, workload_id):
+        from .compute_general_model import GeneralModelDescriptor
+
+        if workload_id is not None and workload_id.startswith("general-lm-"):
+            descriptor = self.registry.resolve(workload_id)
+            if isinstance(descriptor, GeneralModelDescriptor):
+                from .compute_general_model import delivery_members as general_members
+
+                return general_members(outputs, descriptor)
         if workload_id in ("byte-lm-ddp-train-v1", "byte-lm-fsdp-train-v1"):
             selected = delivery_members(workload_id, outputs)
             for path in selected.values():
@@ -1104,6 +1114,29 @@ class RemoteWorker:
             )
         return True
 
+    def run_forever(self, *, poll_seconds=1, stop=None):
+        """Keep polling after transient I/O loss without changing durable scope.
+
+        run_once retains the lease request ID until its result is known and
+        reconciles pending outputs/stops before polling. Never retry certificate,
+        protocol or authorization failures as transient transport outages.
+        """
+        if not 0 < poll_seconds <= 30:
+            raise ValueError("poll interval must be in (0,30]")
+        stop = stop if stop is not None else threading.Event()
+        delay = poll_seconds
+        while not stop.is_set():
+            try:
+                self.run_once()
+            except (ConnectionError, TimeoutError, http.client.IncompleteRead) as exc:
+                self.last_poll_error = type(exc).__name__
+                pause = delay
+                delay = min(30, delay * 2)
+            else:
+                self.last_poll_error = None
+                pause = delay = poll_seconds
+            stop.wait(pause)
+
 
 def require_supported_chain(rpc, *, genesis_hash, expected_spec_version):
     """Pin genesis and exact supported runtime before creating worker ports."""
@@ -1165,6 +1198,7 @@ def configured_worker(config):
         config["registry_image"],
         device=config.get("device", "cpu"),
         architecture=config.get("architecture"),
+        general_profiles=config.get("general_profiles", ()),
     )
     root = Path(config["workspace_root"]).resolve()
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1227,11 +1261,10 @@ def main():
     args = parser.parse_args()
     worker = configured_worker(json.loads(Path(args.config).read_text()))
     try:
-        while True:
+        if args.once:
             worker.run_once()
-            if args.once:
-                break
-            time.sleep(1)
+        else:
+            worker.run_forever()
     finally:
         worker.close()
 

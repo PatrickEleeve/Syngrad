@@ -54,6 +54,20 @@ class FinalizingTransport:
         }
         self.events.append(event)
         self.save()
+        # Preserve the known transaction outcome even if its evidence read fails.
+        # Old state may be pruned before a long fault campaign ends.
+        try:
+            event["finalized_header"] = self.rpc.rpc_request(
+                "chain_getHeader", [result.block_hash]
+            )["result"]
+            event["finalized_events"] = self.rpc.query(
+                "System", "Events", block_hash=result.block_hash
+            ).value
+        except Exception as exc:
+            event["archive_error"] = type(exc).__name__
+            self.save()
+            raise
+        self.save()
         if not result.is_success:
             raise RuntimeError(
                 "finalized dispatch failure: " + str(result.error_message)

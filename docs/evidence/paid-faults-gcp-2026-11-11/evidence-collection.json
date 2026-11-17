@@ -1,0 +1,11 @@
+{
+  "saved_at_unix": 1794396458.7886689,
+  "hosts": [
+    "flchain-ddp-a",
+    "flchain-ddp-b"
+  ],
+  "verified": true,
+  "private_pki_exported": false,
+  "controller_archive_sha256": "90bce122e1a705e119105818178042e447d5479879725102e95759c723f4f04b",
+  "controller_script_count": 110
+}

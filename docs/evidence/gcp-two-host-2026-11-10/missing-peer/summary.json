@@ -1,0 +1,42 @@
+{
+  "mode": "missing-peer",
+  "passed": true,
+  "session": "eabccd2493ed",
+  "rows": [
+    {
+      "scope": "explicit local calibration lease fixture; no chain funding, mTLS or signature",
+      "role": "gcp-a",
+      "started": 1794372452.3791716,
+      "elapsed_seconds": 66.4216537475586,
+      "result": {
+        "status": "EXECUTION_ERROR",
+        "returncode": 1,
+        "evidence": "process exit is not computation verification; architecture=amd64",
+        "architecture": "amd64",
+        "gpu_devices": [],
+        "environment_digest": "sha256:d00e5f9af71c9b50331c17bd305b2a1fcb556ea0fc4a1fcd485a0a23031aa94e"
+      },
+      "stopped": true,
+      "container": "flchain-d89954a88576b371dcf03f9108857794204b3a82",
+      "outputs": []
+    },
+    {
+      "scope": "explicit local calibration lease fixture; no chain funding, mTLS or signature",
+      "role": "gcp-b",
+      "started": 1794372519.8067524,
+      "elapsed_seconds": 71.20244264602661,
+      "result": {
+        "status": "EXECUTION_ERROR",
+        "returncode": 1,
+        "evidence": "process exit is not computation verification; architecture=amd64",
+        "architecture": "amd64",
+        "gpu_devices": [],
+        "environment_digest": "sha256:99bb88ac5c3cd3ce154f997b2d0555bb5b115eba59ddca771191b7a0d0323d19"
+      },
+      "stopped": true,
+      "container": "flchain-56e6ce55343104b280ceda297da9fdb4fca203c8",
+      "outputs": []
+    }
+  ],
+  "scope": "real two-host stock OCI runtime; unfunded calibration lease fixture"
+}

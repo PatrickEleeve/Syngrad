@@ -1,0 +1,197 @@
+[
+  {
+    "name": "tests.test_calibrate_lora",
+    "classname": "",
+    "reason": "collection skipped"
+  },
+  {
+    "name": "tests.test_dp_sgd",
+    "classname": "",
+    "reason": "collection skipped"
+  },
+  {
+    "name": "tests.test_s6b_exclusion_e2e",
+    "classname": "",
+    "reason": "collection skipped"
+  },
+  {
+    "name": "tests.test_threshold_unmask",
+    "classname": "",
+    "reason": "collection skipped"
+  },
+  {
+    "name": "tests.test_threshold_unmask_grpc",
+    "classname": "",
+    "reason": "collection skipped"
+  },
+  {
+    "name": "tests.test_v2_closed_loop",
+    "classname": "",
+    "reason": "collection skipped"
+  },
+  {
+    "name": "tests.test_v2_dropout_recovery",
+    "classname": "",
+    "reason": "collection skipped"
+  },
+  {
+    "name": "test_concurrent_request_id_and_outbox_are_atomic",
+    "classname": "tests.test_compute_control_postgres",
+    "reason": "COMPUTE_TEST_POSTGRES_DSN not configured"
+  },
+  {
+    "name": "test_concurrent_budget_and_fencing",
+    "classname": "tests.test_compute_control_postgres",
+    "reason": "COMPUTE_TEST_POSTGRES_DSN not configured"
+  },
+  {
+    "name": "test_rollback_and_authoritative_output_survive_reconnect",
+    "classname": "tests.test_compute_control_postgres",
+    "reason": "COMPUTE_TEST_POSTGRES_DSN not configured"
+  },
+  {
+    "name": "test_real_postgres_gang_competition_and_all_or_none",
+    "classname": "tests.test_compute_control_postgres",
+    "reason": "COMPUTE_TEST_POSTGRES_DSN not configured"
+  },
+  {
+    "name": "test_production_postgres_requires_inventory",
+    "classname": "tests.test_compute_control_postgres",
+    "reason": "COMPUTE_TEST_POSTGRES_DSN not configured"
+  },
+  {
+    "name": "test_postgres_audited_service_slots_compete_atomically",
+    "classname": "tests.test_compute_control_postgres",
+    "reason": "COMPUTE_TEST_POSTGRES_DSN not configured"
+  },
+  {
+    "name": "test_postgresql_legacy_migration_and_generation_history_persist_across_connections",
+    "classname": "tests.test_compute_control_service",
+    "reason": "COMPUTE_TEST_POSTGRES_DSN not configured"
+  },
+  {
+    "name": "test_postgresql_postmigration_new_row_is_unbound_despite_multiple_reservations",
+    "classname": "tests.test_compute_control_service",
+    "reason": "COMPUTE_TEST_POSTGRES_DSN not configured"
+  },
+  {
+    "name": "test_historical_cuda_passes_v2_but_forged_49_steps_do_not",
+    "classname": "tests.test_compute_cuda_policy_live",
+    "reason": "opt-in historical CUDA reference acceptance requires operator GPU configuration"
+  },
+  {
+    "name": "test_native_shared_library_prefix_is_preserved",
+    "classname": "tests.test_compute_distributed",
+    "reason": "installed shared CPython library/prefix unavailable"
+  },
+  {
+    "name": "test_actual_cuda_distributed_training_and_global_resume[ddp]",
+    "classname": "tests.test_compute_distributed_gpu_live",
+    "reason": "opt-in actual NCCL/FSDP qualification requires allocated GPU execution"
+  },
+  {
+    "name": "test_actual_cuda_distributed_training_and_global_resume[fsdp]",
+    "classname": "tests.test_compute_distributed_gpu_live",
+    "reason": "opt-in actual NCCL/FSDP qualification requires allocated GPU execution"
+  },
+  {
+    "name": "test_real_exclusive_gpu_cuda_input_computation",
+    "classname": "tests.test_compute_executor_gpu_live",
+    "reason": "opt-in real GPU acceptance requires FLCHAIN_LIVE_GPU=1"
+  },
+  {
+    "name": "test_live_simulated_chain_authorization_execute_publish_verify_restart",
+    "classname": "tests.test_compute_executor_live",
+    "reason": "opt-in managed local Docker fixture"
+  },
+  {
+    "name": "test_live_timeout_and_cancel_remove_container",
+    "classname": "tests.test_compute_executor_live",
+    "reason": "opt-in managed local Docker fixture"
+  },
+  {
+    "name": "test_live_sigkill_executor_independent_supervisor",
+    "classname": "tests.test_compute_executor_live",
+    "reason": "opt-in managed local Docker fixture"
+  },
+  {
+    "name": "test_actual_remote_https_artifacts_oci_replay",
+    "classname": "tests.test_compute_remote_smoke",
+    "reason": "set FLCHAIN_COMPUTE_REMOTE_SMOKE_IMAGE to an already installed reviewed digest-pinned CPU image"
+  },
+  {
+    "name": "test_postgresql_fence_reads_real_isolated_authoritative_tables",
+    "classname": "tests.test_compute_service_remote",
+    "reason": "COMPUTE_TEST_POSTGRES_DSN not configured"
+  },
+  {
+    "name": "test_dh_protocol_uses_rust_backend_when_cryptography_is_unavailable",
+    "classname": "tests.test_dh_secure_agg",
+    "reason": "could not import 'flchain_privacy': No module named 'flchain_privacy'"
+  },
+  {
+    "name": "test_raw_private_key_uses_the_same_context_bound_mask",
+    "classname": "tests.test_dh_secure_agg",
+    "reason": "could not import 'flchain_privacy': No module named 'flchain_privacy'"
+  },
+  {
+    "name": "test_place_on_execution_device_moves_in_place_on_cuda",
+    "classname": "tests.test_gpu_runtime_profile",
+    "reason": "needs a CUDA device"
+  },
+  {
+    "name": "test_lora_hash_pins_the_effective_adapter_config",
+    "classname": "tests.test_loss_eval",
+    "reason": "could not import 'transformers': No module named 'transformers'"
+  },
+  {
+    "name": "test_lora_eval_base_matches_worker_trainer",
+    "classname": "tests.test_loss_eval",
+    "reason": "could not import 'transformers': No module named 'transformers'"
+  },
+  {
+    "name": "test_lora_zero_delta_evaluates_to_zero_milli",
+    "classname": "tests.test_loss_eval",
+    "reason": "could not import 'transformers': No module named 'transformers'"
+  },
+  {
+    "name": "test_lora_trained_adapter_reports_positive_delta",
+    "classname": "tests.test_loss_eval",
+    "reason": "could not import 'transformers': No module named 'transformers'"
+  },
+  {
+    "name": "test_lora_revision_pins_the_hashed_identity",
+    "classname": "tests.test_loss_eval",
+    "reason": "could not import 'transformers': No module named 'transformers'"
+  },
+  {
+    "name": "test_from_env_reads_lora_revision",
+    "classname": "tests.test_loss_eval",
+    "reason": "could not import 'transformers': No module named 'transformers'"
+  },
+  {
+    "name": "test_lora_local_base_loads_with_revision_set",
+    "classname": "tests.test_loss_eval",
+    "reason": "could not import 'transformers': No module named 'transformers'"
+  },
+  {
+    "name": "test_lora_trainer_adapter_only_update_vector",
+    "classname": "tests.test_model_zoo",
+    "reason": "could not import 'transformers': No module named 'transformers'"
+  },
+  {
+    "name": "test_lora_dense_flag_disables_adapter_only",
+    "classname": "tests.test_model_zoo",
+    "reason": "could not import 'transformers': No module named 'transformers'"
+  },
+  {
+    "name": "test_s3_store_rejects_credential_bearing_bucket",
+    "classname": "tests.test_object_store",
+    "reason": "could not import 'boto3': No module named 'boto3'"
+  },
+  {
+    "name": "test_at_least_as_conservative_as_opacus",
+    "classname": "tests.test_rdp_accountant.TestSubsampledRdpIsConservative",
+    "reason": "could not import 'opacus.accountants.analysis.rdp': No module named 'opacus'"
+  }
+]

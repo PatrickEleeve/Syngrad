@@ -1,13 +1,52 @@
 import json
+import socket
 import ssl
 import stat
+from concurrent.futures import ThreadPoolExecutor
 
+import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 from cryptography.x509.oid import ExtendedKeyUsageOID
-import pytest
-
 from flchain_fl.compute_cluster_pki import create_cluster_pki
+
+
+def test_generated_identities_complete_strict_mutual_tls(tmp_path):
+    root = tmp_path / "strict-pki"
+    create_cluster_pki(root, server_hosts=["localhost"], workers=["worker"])
+    server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server.load_cert_chain(root / "coordinator/cert.pem", root / "coordinator/key.pem")
+    server.load_verify_locations(root / "ca.pem")
+    server.verify_mode = ssl.CERT_REQUIRED
+    server.verify_flags |= ssl.VERIFY_X509_STRICT
+    client = ssl.create_default_context(cafile=str(root / "ca.pem"))
+    client.load_cert_chain(
+        root / "workers/worker/cert.pem", root / "workers/worker/key.pem"
+    )
+    client.verify_flags |= ssl.VERIFY_X509_STRICT
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(5)
+
+        def serve():
+            connection, _ = listener.accept()
+            connection.settimeout(5)
+            with server.wrap_socket(connection, server_side=True) as secured:
+                assert secured.getpeercert()
+                assert secured.recv(1) == b"x"
+                secured.sendall(b"y")
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(serve)
+            with socket.create_connection(
+                listener.getsockname(), timeout=5
+            ) as connection, client.wrap_socket(
+                connection, server_hostname="localhost"
+            ) as secured:
+                secured.sendall(b"x")
+                assert secured.recv(1) == b"y"
+            future.result(timeout=10)
 
 
 def test_identities_have_distinct_roles_keys_and_pinned_fingerprints(tmp_path):

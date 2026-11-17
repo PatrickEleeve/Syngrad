@@ -1207,7 +1207,7 @@ example : quorum auditCommitteeSize ≤ 5 ∧ blockingSize 14 ≤ 10 - 5 := by d
 /-! ## §5 Effective audit probability and the collateral inequality
 
 The repository's deterrence condition is `P·K ≥ λ·max(C, (1-P)·R)`
-(`task-registry/src/lib.rs:2216-2233`; ADR 0070). `P` there is the SELECTION
+(`task-registry/src/lib.rs:2216-2233`; ADR 0084). `P` there is the SELECTION
 rate. What a fabricating worker actually faces is the probability that its
 collateral is forfeited, and by `zero_penalty_exits` plus `tally` that needs
 
@@ -1244,7 +1244,7 @@ def commitmentCollateral (cost reward : Nat) : Nat :=
   (economicSafetyMarginX100 * max (cost * bpsDenom) (reward * (bpsDenom - auditProbabilityBps))
       + (auditProbabilityBps * 100 - 1)) / (auditProbabilityBps * 100)
 
-/-- The two figures quoted in ADR 0070 / OPEN_ISSUES §1. -/
+/-- The two figures quoted in ADR 0084 / OPEN_ISSUES §1. -/
 theorem commitmentCollateral_runtime :
     commitmentCollateral 0 baseRewardPerCommitment = 900 ∧
     commitmentCollateral 125 baseRewardPerCommitment = 1500 := by decide
