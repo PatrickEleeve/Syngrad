@@ -138,8 +138,9 @@ Version tags use the `vX.Y.Z` format.
 - Add opt-in `byte-lm-13m-replay-v1` for the fixed 13M/50-step byteLM fixture:
   bounded independent CPU replay checks all model/optimizer state and result
   bindings before the existing remote observation/signing path. Missing evidence
-  and numerical disagreement abstain. Existing wire formats and spec51/FL12 stay
-  unchanged; real two-host chain settlement remains outstanding. See ADR0070.
+  and numerical disagreement abstain. This feature left wire formats unchanged
+  on its original spec51/FL12 baseline. Real two-host chain settlement for this
+  fixed fixture remains outstanding. See ADR0070.
 - Provide an offline-bundle WSL2 verification runner with historical checkpoint
   checksum validation, isolated CPU dependencies and preserved verdict/provenance
   reports; it never changes the original CUDA baseline or submits receipts.
