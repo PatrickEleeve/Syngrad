@@ -1,23 +1,22 @@
 name: CI
 
-# Runs on the self-hosted runner `patrick-wsl` (WSL2 Ubuntu on the always-on Windows laptop). The runner has no sudo:
-# protoc/clang/cmake/libssl-dev and rustup are preinstalled, the Rust build tree lives in a persistent cache dir
-# outside the workspace, and the heavy jobs (rust, privacy-wheel, calibration) take a machine-wide lock via the
-# runner's job-started hook so only one of them runs at a time (10 GB memory cap).
-#
-# The runner reaches GitHub through a metered proxy (the China machines' airport plan, 100 GB shared), so: build
-# pushes to main and pull requests only (a pushed claude/feat/fix branch with an open PR used to build twice), and
-# don't use GitHub's cache service (setup-python's pip cache restores/saves over that proxy every job; the runner
-# keeps ~/.cache/pip on its own disk anyway).
+# Pushes and pull requests run on GitHub-hosted Ubuntu.
+# Manual dispatch can opt in to the self-hosted WSL runner, which has
+# preinstalled build dependencies and a persistent Cargo build tree.
 on:
   push:
     branches: ["main"]
   pull_request:
     branches: ["main"]
   workflow_dispatch:
+    inputs:
+      self_hosted_wsl:
+        description: Opt in to the self-hosted WSL runner
+        type: boolean
+        default: false
 
-# A newer commit on the same PR/branch cancels the older run so its jobs stop holding
-# the self-hosted runners. On main each run gets its own group (run_id): a shared group
+# A newer commit on the same PR/branch cancels the older run so its jobs release
+# their runners. On main each run gets its own group (run_id): a shared group
 # would still cancel a *pending* run even with cancel-in-progress false, and back-to-back
 # merges used to cancel each other's main CI.
 concurrency:
@@ -32,7 +31,7 @@ jobs:
   # ─── Rust: check, lint, test ─────────────────────────────────────────────────
   rust:
     name: Rust tests
-    runs-on: [self-hosted, patrick-wsl]
+    runs-on: ${{ fromJSON(inputs.self_hosted_wsl && '["self-hosted","patrick-wsl"]' || '"ubuntu-24.04"') }}
     # Cold builds after a toolchain bump invalidate the build cache and the
     # full workspace (node client + consensus pallets) exceeds 40 minutes;
     # observed cancelled at 45m on the spec 9-11 merge.
@@ -44,11 +43,19 @@ jobs:
       # "No space left on device" building cranelift-codegen on spec 16).
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
-      CARGO_TARGET_DIR: /home/runner/cache/flchain-target
-      CARGO_BUILD_JOBS: "6"
+      CARGO_TARGET_DIR: ${{ !inputs.self_hosted_wsl && '/tmp/flchain-target' || '/home/runner/cache/flchain-target' }}
+      CARGO_BUILD_JOBS: ${{ !inputs.self_hosted_wsl && '2' || '6' }}
 
     steps:
       - uses: actions/checkout@v4
+
+      - name: Prepare hosted Linux Rust build
+        if: ${{ !inputs.self_hosted_wsl }}
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler libclang-dev libssl-dev pkg-config
+          df -h "$RUNNER_TEMP"
 
       - name: cargo fmt
         run: cargo fmt --all -- --check
@@ -100,8 +107,8 @@ jobs:
   # ─── Python: lint, unit tests, operations tests ──────────────────────────────
   python:
     name: Python tests
-    runs-on: [self-hosted, patrick-wsl]
-    timeout-minutes: 10
+    runs-on: ${{ fromJSON(inputs.self_hosted_wsl && '["self-hosted","patrick-wsl"]' || '"ubuntu-24.04"') }}
+    timeout-minutes: ${{ !inputs.self_hosted_wsl && 30 || 10 }}
     defaults:
       run:
         working-directory: fl
@@ -184,7 +191,7 @@ jobs:
   # mismatch cannot be hidden behind an optional import.
   flower-contract:
     name: Flower 1.27 contract
-    runs-on: [self-hosted, patrick-wsl]
+    runs-on: ${{ fromJSON(inputs.self_hosted_wsl && '["self-hosted","patrick-wsl"]' || '"ubuntu-24.04"') }}
     timeout-minutes: 10
     defaults:
       run:
@@ -210,11 +217,11 @@ jobs:
   # the fleet audit campaign's real CPU re-execution path.
   calibration:
     name: Training + privacy calibration (CPU torch)
-    runs-on: [self-hosted, patrick-wsl]
+    runs-on: ${{ fromJSON(inputs.self_hosted_wsl && '["self-hosted","patrick-wsl"]' || '"ubuntu-24.04"') }}
     # Run 41252150538 spent ~6m31 before checkout; local calibration takes
     # ~4m43. Reserve startup/lock wait, the bounded steps below, and setup time.
     # Cancellation cause is unconfirmed; the runner hook is managed off-repo.
-    timeout-minutes: 25
+    timeout-minutes: ${{ !inputs.self_hosted_wsl && 45 || 25 }}
 
     steps:
       - uses: actions/checkout@v4
@@ -289,11 +296,11 @@ jobs:
   # (The VSS bindings left in FL protocol 9, ADR 0055.)
   privacy-wheel:
     name: Privacy PyO3 wheel
-    runs-on: [self-hosted, patrick-wsl]
-    timeout-minutes: 40
+    runs-on: ${{ fromJSON(inputs.self_hosted_wsl && '["self-hosted","patrick-wsl"]' || '"ubuntu-24.04"') }}
+    timeout-minutes: ${{ !inputs.self_hosted_wsl && 75 || 40 }}
     env:
-      CARGO_TARGET_DIR: /home/runner/cache/flchain-target
-      CARGO_BUILD_JOBS: "6"
+      CARGO_TARGET_DIR: ${{ !inputs.self_hosted_wsl && '/tmp/flchain-target' || '/home/runner/cache/flchain-target' }}
+      CARGO_BUILD_JOBS: ${{ !inputs.self_hosted_wsl && '2' || '6' }}
 
     steps:
       - uses: actions/checkout@v4
@@ -355,7 +362,7 @@ jobs:
   # ─── Phase 4 operations: chaos + convergence ─────────────────────────────────
   phase4-ops:
     name: Phase 4 operations tests
-    runs-on: [self-hosted, patrick-wsl]
+    runs-on: ${{ fromJSON(inputs.self_hosted_wsl && '["self-hosted","patrick-wsl"]' || '"ubuntu-24.04"') }}
     timeout-minutes: 10
     defaults:
       run:
@@ -389,7 +396,7 @@ jobs:
   # ─── Docker compose config validation ────────────────────────────────────────
   docker-config:
     name: Docker Compose config
-    runs-on: [self-hosted, patrick-wsl]
+    runs-on: ${{ fromJSON(inputs.self_hosted_wsl && '["self-hosted","patrick-wsl"]' || '"ubuntu-24.04"') }}
     # 15, not 5: the job itself takes under a minute, but patrick-wsl can stall ~5 min
     # around job completion, which used to trip the 5-minute limit (e.g. run 40393233372).
     timeout-minutes: 15
@@ -517,7 +524,7 @@ jobs:
   # ─── Security audit ───────────────────────────────────────────────────────────
   security:
     name: Security audit
-    runs-on: [self-hosted, patrick-wsl]
+    runs-on: ${{ fromJSON(inputs.self_hosted_wsl && '["self-hosted","patrick-wsl"]' || '"ubuntu-24.04"') }}
     # 15, not 5: the job itself takes under a minute, but patrick-wsl can stall ~5 min
     # around job completion, which used to trip the 5-minute limit (e.g. run 40393233372).
     timeout-minutes: 15

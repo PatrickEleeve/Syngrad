@@ -13,6 +13,7 @@ import fcntl
 from dataclasses import asdict, dataclass
 from contextlib import nullcontext
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -218,6 +219,7 @@ class RemoteWorker:
         CREATE TABLE IF NOT EXISTS worker_finality(block_hash TEXT PRIMARY KEY,height BIGINT NOT NULL,first_seen BIGINT NOT NULL);
         """)
         self._poll_id = None
+        self.last_poll_error = None
 
     def close(self):
         self.db.close()
@@ -1112,6 +1114,29 @@ class RemoteWorker:
             )
         return True
 
+    def run_forever(self, *, poll_seconds=1, stop=None):
+        """Keep polling after transient I/O loss without changing durable scope.
+
+        run_once retains the lease request ID until its result is known and
+        reconciles pending outputs/stops before polling. Never retry certificate,
+        protocol or authorization failures as transient transport outages.
+        """
+        if not 0 < poll_seconds <= 30:
+            raise ValueError("poll interval must be in (0,30]")
+        stop = stop if stop is not None else threading.Event()
+        delay = poll_seconds
+        while not stop.is_set():
+            try:
+                self.run_once()
+            except (ConnectionError, TimeoutError, http.client.IncompleteRead) as exc:
+                self.last_poll_error = type(exc).__name__
+                pause = delay
+                delay = min(30, delay * 2)
+            else:
+                self.last_poll_error = None
+                pause = delay = poll_seconds
+            stop.wait(pause)
+
 
 def require_supported_chain(rpc, *, genesis_hash, expected_spec_version):
     """Pin genesis and exact supported runtime before creating worker ports."""
@@ -1236,11 +1261,10 @@ def main():
     args = parser.parse_args()
     worker = configured_worker(json.loads(Path(args.config).read_text()))
     try:
-        while True:
+        if args.once:
             worker.run_once()
-            if args.once:
-                break
-            time.sleep(1)
+        else:
+            worker.run_forever()
     finally:
         worker.close()
 

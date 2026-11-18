@@ -164,3 +164,48 @@ def test_api_rejects_unpinned_identity_and_oversized_or_wrong_version(queue):
     assert api.handle('POST','/v1/remote/lease',{'authorization':'ab'*32},{'version':1,'request_id':'claim'})[0]==401
     assert api.handle('POST','/v1/remote/lease',{'tls-peer-sha256':'ab'*32},{'version':True,'request_id':'claim'})[0]==400
     assert api.handle('POST','/v1/remote/lease',{'tls-peer-sha256':'ab'*32},{'version':1,'request_id':'claim','extra':'x'*100001})[0]==400
+
+
+def test_actual_mtls_truncated_success_is_transport_failure(tmp_path):
+    import http.client
+    import http.server
+    import ssl
+
+    pki = tmp_path / 'truncated-pki'
+    create_cluster_pki(pki, server_hosts=['localhost'], workers=['worker-a'])
+
+    class Truncated(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers['Content-Length']))
+            self.send_response(200)
+            self.send_header('Content-Length', '100')
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            self.wfile.write(b'{')
+            self.wfile.flush()
+            self.close_connection = True
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(('127.0.0.1', 0), Truncated)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(pki / 'coordinator/cert.pem', pki / 'coordinator/key.pem')
+    context.load_verify_locations(pki / 'coordinator/ca.pem')
+    context.verify_mode = ssl.CERT_REQUIRED
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    root = pki / 'workers/worker-a'
+    client = RemoteClient(f'https://localhost:{server.server_port}',
+                          cert_file=root / 'cert.pem', key_file=root / 'key.pem',
+                          ca_file=root / 'ca.pem')
+    try:
+        with pytest.raises(http.client.IncompleteRead) as error:
+            client.lease('same-durable-request')
+        assert error.value.expected == 99
+        assert error.value.partial == b''
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)

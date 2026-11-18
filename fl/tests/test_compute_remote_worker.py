@@ -7,6 +7,7 @@ process. Real mTLS/OCI coverage lives in the remote HTTPS integration tests.
 from dataclasses import asdict
 import base64
 import json
+import ssl
 import subprocess
 import sys
 import threading
@@ -1024,3 +1025,84 @@ def test_unconfirmed_cancellations_rotate_durably_and_errors_do_not_starve(setup
         == 0
     )
     restarted.close()
+
+
+def test_daemon_recovers_lost_lease_reply_without_duplicate_execution(setup):
+    worker = RemoteWorker(**setup["options"])
+    transport = setup["transport"]
+    transport.lose_lease_reply = True
+    stopped = threading.Event()
+    submit = transport.submit_result
+
+    def finish(*args, **kwargs):
+        result = submit(*args, **kwargs)
+        stopped.set()
+        return result
+
+    transport.submit_result = finish
+    worker.run_forever(poll_seconds=0.001, stop=stopped)
+    assert len(transport.lease_requests) == 2
+    assert transport.lease_requests[0] == transport.lease_requests[1]
+    assert setup["backend"].calls == 1
+    assert worker.db.execute("SELECT count(*) FROM assignments").fetchone()[0] == 1
+    assert worker.db.execute("SELECT state,expires FROM assignments").fetchone()[:] == (
+        "acknowledged",
+        200,
+    )
+    assert worker.last_poll_error is None
+    worker.close()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        PermissionError("denied"),
+        ValueError("invalid protocol"),
+        ssl.SSLCertVerificationError("certificate rejected"),
+    ],
+)
+def test_daemon_does_not_retry_security_or_protocol_errors(setup, error):
+    worker = RemoteWorker(**setup["options"])
+    calls = []
+
+    def fail(_):
+        calls.append(True)
+        raise error
+
+    setup["transport"].lease = fail
+    with pytest.raises(type(error)):
+        worker.run_forever(poll_seconds=0.001)
+    assert len(calls) == 1
+    assert setup["backend"].calls == 0
+    worker.close()
+
+
+def test_daemon_transport_backoff_is_bounded_and_request_scope_is_stable(setup):
+    worker = RemoteWorker(**setup["options"])
+    requests = []
+
+    class StopAfterRetries:
+        pauses = []
+
+        def is_set(self):
+            return len(self.pauses) == 7
+
+        def wait(self, seconds):
+            self.pauses.append(seconds)
+
+    stop = StopAfterRetries()
+
+    def disconnected(request_id):
+        requests.append(request_id)
+        raise TimeoutError("offline")
+
+    setup["transport"].lease = disconnected
+    try:
+        worker.run_forever(poll_seconds=1, stop=stop)
+        assert stop.pauses == [1, 2, 4, 8, 16, 30, 30]
+        assert len(set(requests)) == 1
+        assert worker.last_poll_error == "TimeoutError"
+        assert setup["backend"].calls == 0
+        assert worker.db.execute("SELECT count(*) FROM assignments").fetchone()[0] == 0
+    finally:
+        worker.close()

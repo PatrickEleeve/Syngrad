@@ -287,9 +287,12 @@ def rank_command(
     python="python",
     inputs="/inputs",
     stage="/outputs/candidate",
+    recover_general_gpu=False,
 ):
     """Only this installed fixed adapter creates executable arguments."""
     group = config["distributed"]
+    if recover_general_gpu and policy.rendezvous_port == 65535:
+        raise ValueError("recovery requires an adjacent rendezvous port")
     rendezvous_wait = collective_timeout_seconds(group)
     if hasattr(task, "lease_until"):
         rendezvous_wait = static_rendezvous_timeout(
@@ -318,7 +321,7 @@ def rank_command(
         "--rdzv_conf",
         f"timeout={rendezvous_wait}",
         "--max_restarts",
-        "0",
+        "1" if recover_general_gpu else "0",
         "--monitor_interval",
         "0.1",
         "--module",
@@ -407,11 +410,15 @@ class DockerGangRankRuntime:
             )
         environment = rank_environment(approval, config)
         from .compute_general_gpu import GeneralGPUDescriptor
-        if isinstance(approval.descriptor, GeneralGPUDescriptor):
+        general_gpu = isinstance(approval.descriptor, GeneralGPUDescriptor)
+        if general_gpu:
             environment["FLCHAIN_GENERAL_RUN_MODE"] = self.general_mode
         spec = ExecutionSpec(
             approval.descriptor.image,
-            tuple(rank_command(config, approval.policy, task)),
+            tuple(rank_command(
+                config, approval.policy, task,
+                recover_general_gpu=general_gpu and self.general_mode == "resume",
+            )),
             approval.lease.cpus,
             approval.lease.memory_mib,
             inputs,

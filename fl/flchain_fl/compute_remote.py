@@ -342,8 +342,11 @@ class RemoteClient:
         try:
             conn.request('POST',path,body=payload,headers={'Content-Type':'application/json'})
             response=conn.getresponse()
+            expected_length=response.length
             raw=response.read(MAX_MESSAGE+1)
             if len(raw)>MAX_MESSAGE: raise ValueError('remote response limit')
+            if response.status==200 and expected_length is not None and len(raw)<expected_length:
+                raise http.client.IncompleteRead(b'',expected_length-len(raw))
             result=json.loads(raw);canonical(result)
             if response.status!=200: raise RemoteTransportError(response.status,result)
             return result
