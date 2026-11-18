@@ -1,0 +1,47 @@
+{
+  "mode": "forward",
+  "passed": true,
+  "session": "8a472911a45f",
+  "rows": [
+    {
+      "scope": "explicit local calibration lease fixture; no chain funding, mTLS or signature",
+      "role": "gcp-a",
+      "started": 1794379007.4802232,
+      "elapsed_seconds": 9.704296350479126,
+      "result": {
+        "status": "COMPLETED",
+        "returncode": 0,
+        "evidence": "process exit is not computation verification; architecture=amd64",
+        "architecture": "amd64",
+        "gpu_devices": [],
+        "environment_digest": "sha256:0bdb0b40dddd38fab1c9d8f1881bc70c1634c17c253f0e258369439d6c8f27e1"
+      },
+      "stopped": true,
+      "container": "flchain-89b86cf8a371e4567a834ae88c4975f9d0afe5ee",
+      "outputs": [
+        "candidate/candidate.json",
+        "candidate/rank-0.pt",
+        "candidate/rank-1.pt",
+        "candidate/training.pt"
+      ]
+    },
+    {
+      "scope": "explicit local calibration lease fixture; no chain funding, mTLS or signature",
+      "role": "gcp-b",
+      "started": 1794379010.5074646,
+      "elapsed_seconds": 6.639262914657593,
+      "result": {
+        "status": "COMPLETED",
+        "returncode": 0,
+        "evidence": "process exit is not computation verification; architecture=amd64",
+        "architecture": "amd64",
+        "gpu_devices": [],
+        "environment_digest": "sha256:aec9e914073c2280bb4f704a531b38a569aba1a85aac567a6c891d106c38fdcf"
+      },
+      "stopped": true,
+      "container": "flchain-533571435271e470d251bd8edf1f96e8f183374b",
+      "outputs": []
+    }
+  ],
+  "scope": "real two-host stock OCI runtime; unfunded calibration lease fixture"
+}

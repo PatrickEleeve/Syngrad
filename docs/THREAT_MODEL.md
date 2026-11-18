@@ -1,5 +1,16 @@
 # FLChain Threat Model (Testnet Program Baseline)
 
+## Fixed compute training replay (ADR 0070, spec51/FL12)
+
+The opt-in `byte-lm-13m-replay-v1` policy reexecutes the exact 13M fixture from
+bound inputs and compares all model/optimizer tensors. Missing evidence,
+infrastructure failures and numerical disagreement abstain. It verifies output
+equivalence within a fixed tolerance, not provider execution provenance, GPU use,
+fresh computation or model quality. Cross-job reuse of identical deterministic
+outputs is possible; existing reservation/generation/signing fences prevent reuse
+of receipts across contracts. Real CPU/CUDA calibration and two-host settlement
+remain unvalidated. See [ADR0070](adr/0070-fixed-byte-lm-training-replay.md).
+
 Spec 50 / FL protocol 11 security admission and outstanding-liability rules are
 specified in [ADR 0061](adr/0061-security-admission-and-liability.md): production
 DA fails closed, cohort preparation is signed by the worker, slashed reserves

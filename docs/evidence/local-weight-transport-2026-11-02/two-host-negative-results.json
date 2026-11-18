@@ -1,0 +1,26 @@
+{
+  "federated-sync-stale": {
+    "error": "PermissionError",
+    "message": "unknown, future, stale or mismatched base model",
+    "before_version": 1,
+    "after_version": 1,
+    "before_root": "092fdf8ee241cbe0ae0cb643ed3ae60dd95ff751924fdbd6d46f008b76e4e277",
+    "after_root": "092fdf8ee241cbe0ae0cb643ed3ae60dd95ff751924fdbd6d46f008b76e4e277"
+  },
+  "federated-async-stale": {
+    "error": "PermissionError",
+    "message": "unknown, future, stale or mismatched base model",
+    "before_version": 2,
+    "after_version": 2,
+    "before_root": "092fdf8ee241cbe0ae0cb643ed3ae60dd95ff751924fdbd6d46f008b76e4e277",
+    "after_root": "092fdf8ee241cbe0ae0cb643ed3ae60dd95ff751924fdbd6d46f008b76e4e277"
+  },
+  "federated-sync-wrong-root": {
+    "error": "PermissionError",
+    "message": "unknown, future, stale or mismatched base model",
+    "before_version": 1,
+    "after_version": 1,
+    "before_root": "092fdf8ee241cbe0ae0cb643ed3ae60dd95ff751924fdbd6d46f008b76e4e277",
+    "after_root": "092fdf8ee241cbe0ae0cb643ed3ae60dd95ff751924fdbd6d46f008b76e4e277"
+  }
+}

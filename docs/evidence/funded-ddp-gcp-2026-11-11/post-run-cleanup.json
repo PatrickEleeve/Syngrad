@@ -1,0 +1,21 @@
+{
+  "nodes": [
+    {
+      "host": "flchain-ddp-a",
+      "containers": [
+        "flchain-network-anchor",
+        "flchain-postgres",
+        "flchain-registry"
+      ],
+      "no_training_or_operator_containers": true
+    },
+    {
+      "host": "flchain-ddp-b",
+      "containers": [
+        "flchain-network-anchor"
+      ],
+      "no_training_or_operator_containers": true
+    }
+  ],
+  "all_workloads_stopped": true
+}

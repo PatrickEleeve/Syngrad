@@ -203,8 +203,10 @@ shared per-provider receipt journals. Its signing callback checks committed
 output, accepted verification, fresh finalized authorization, exact chain terms,
 and independently regenerated evidence before signing. An audit found that the
 initial verifier copied arbitrary funded policy names onto CPU verification;
-the source now accepts only the exact `cpu-batch-v1` / `cpu-batch-full-v1` pair.
-Other policies and model workloads remain inconclusive. The auditor independently
+that review restricted acceptance to the exact `cpu-batch-v1` / `cpu-batch-full-v1`
+pair. ADR0070 subsequently adds the exact fixed `byte-lm-train-v1` /
+`byte-lm-13m-replay-v1` pair with complete CPU replay and numerical-disagreement
+abstention. Other policies/model configurations remain inconclusive. The auditor independently
 ran the concrete composition suite: **7 passed**, including the isolated real
 PostgreSQL fence reader, actual worker CPU subprocess and output CAS before
 independent verification/signing, changed-policy rejection, task tampering and

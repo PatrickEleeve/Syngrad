@@ -199,6 +199,7 @@ class FinalizedAdmissionCache:
             )
             self.control._observe_finality(check)
             expires = min(now + self.max_age, binding.submit_until)
+            resource_until = binding.submit_until
             configs = []
             for role, account, service_bond in services:
                 row = self.control.db.execute(
@@ -223,6 +224,7 @@ class FinalizedAdmissionCache:
                     raise Conflict("audited verifier/arbitrator capacity exhausted")
                 configs.append((role, account, config))
                 expires = min(expires, config.valid_until)
+                resource_until = min(resource_until, config.valid_until)
             if expires <= now:
                 raise PermissionError("admission cutoff expired")
             for role, account, config in configs:
@@ -255,6 +257,7 @@ class FinalizedAdmissionCache:
                 True,
                 True,
                 True,
+                resource_until=resource_until,
             )
             self.control.db.execute(
                 "INSERT INTO admission_cache VALUES(?,?,?) ON CONFLICT(reservation_id) DO UPDATE SET observation=excluded.observation,expires=excluded.expires",

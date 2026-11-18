@@ -1,0 +1,22 @@
+{
+  "comparison_head": "bfd4724654861397761715278239eb46d5d66260",
+  "status": "PASS",
+  "byte_identical_sha256": {
+    "fl/flchain_fl/compute_ddp_verifier.py": "c7be7672f0ba7360e42a227ac573c904422ee4148a5d4ef5f822165e7e8412e3",
+    "fl/flchain_fl/compute_training_verifier.py": "40530fdf4eccff630aabe000ef00faf4db25710a8b463ed7c94459c2e4b20748",
+    "fl/flchain_fl/general_lm.py": "24760fe2965be92ae5eed37e704e3b5d1cba5ad94a69b355263c28f59a943f87",
+    "fl/flchain_fl/general_lm_capacity.py": "39cba67e4976d0d827914bc8448bb721ebf00aa95b3fb57c2cbaeec8bab4072e",
+    "fl/flchain_fl/general_lm_checkpoint.py": "e6229642fda6ac7a30442df9f923a6bd45ca032c5e5e241be281a48779f9e299",
+    "fl/flchain_fl/general_lm_exchange.py": "44c11533bcea8469b9e5226111838fd0b9f7ac77b3e7e832dcb09d902f6a3bf6",
+    "fl/flchain_fl/general_lm_launch.py": "9e66edf44d2223229132f6e89876869e52642216959ff9f7410e1b15b44a9c0a",
+    "fl/flchain_fl/general_lm_settlement.py": "bdc900a2094e0dfc271037ab1ce48566141ab603f7bdc82c1c89ee024180e2e7",
+    "fl/flchain_fl/general_lm_shards.py": "f96a44a67370c309ff4bdb45526d59dd4a34ad1d8ea7af40b5f2a4dc76002403",
+    "fl/flchain_fl/general_lm_verifier.py": "c5a7071cf8119353245a0fa1e2bf0f2104ab6e7782a2718af97d399a4d4986a8",
+    "fl/flchain_fl/pretraining.py": "f34874e52be1ebc006caa7f5688cd412806750fc953222faab2cdf17f6478c0f",
+    "fl/flchain_fl/trainer.py": "bd0e13135c111e29a9af1200e2daa240f08799b5480a7732d24399b22c77d639",
+    "fl/flchain_fl/verifier.py": "82209ef39ce93c78f9a506ba5ec7637d9bab929778cf38fee01d6012d95c225a",
+    "fl/flchain_fl/compute_workloads.py": "4010e723410726f123f4d91c5e4967052dcc3ea2a0f57920676ac901834f2b9d",
+    "fl/flchain_fl/compute_general_gpu.py": "7132a31631e731b122814f6ad36cd93a0f4a0acb1234d6b8bab8c3c91d4b9e55",
+    "fl/flchain_fl/compute_general_gpu_service.py": "eb566c49849ad7423e62e49092284f5796dad42f843c35f57268478a5061643b"
+  }
+}

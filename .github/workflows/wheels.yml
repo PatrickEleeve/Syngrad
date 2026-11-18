@@ -46,6 +46,8 @@ jobs:
     # release manifest still requires it. The platform list is computed rather
     # than excluded, because `include` runs after `exclude` and would re-add
     # an excluded platform as a standalone python-less job.
+    # A PR labelled no-macos-rust must never schedule the user's Mac runner.
+    # Release/workflow_call matrices remain complete; this is not Mac validation.
     runs-on: >-
       ${{ fromJSON(
         matrix.platform == 'linux-aarch64' && '"ubuntu-24.04-arm"' ||
@@ -62,6 +64,9 @@ jobs:
         platform: >-
           ${{ fromJSON(inputs.artifact_prefix
             && '["linux-x86_64", "linux-aarch64", "macos-x86_64", "macos-aarch64", "windows-x86_64"]'
+            || (github.event_name == 'pull_request'
+                && contains(github.event.pull_request.labels.*.name, 'no-macos-rust'))
+                && '["linux-x86_64", "windows-x86_64"]'
             || '["linux-x86_64", "macos-x86_64", "macos-aarch64", "windows-x86_64"]') }}
 
     steps:
@@ -79,6 +84,10 @@ jobs:
       # Rosetta.
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
         if: runner.os != 'Linux'
+        with:
+          # Exact version lets setup-uv use the runner tool cache without a
+          # latest-version manifest request on the metered connection.
+          version: '0.13.6'
 
       - name: Set up Python (uv)
         if: runner.os != 'Linux'

@@ -1,0 +1,4 @@
+Chain POSTROUTING (policy ACCEPT 0 packets, 0 bytes)
+ pkts bytes target     prot opt in     out     source               destination
+    0     0 DOCKER_POSTROUTING  all  --  *      *       0.0.0.0/0            127.0.0.11
+   10   600 SNAT       all  --  *      *       10.247.211.0/24      10.247.212.0/24      to:10.247.212.254

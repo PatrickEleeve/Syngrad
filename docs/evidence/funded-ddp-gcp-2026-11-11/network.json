@@ -1,0 +1,8 @@
+{
+  "id": "cdkibhpcsgtvzwi85rtwb7gwi",
+  "name": "flchain-gcp-ddp",
+  "driver": "overlay",
+  "encrypted": true,
+  "configured_mtu": 1356,
+  "expected_container_mtu": 1280
+}

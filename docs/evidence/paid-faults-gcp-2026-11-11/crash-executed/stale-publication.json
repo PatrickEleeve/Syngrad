@@ -1,0 +1,11 @@
+{
+  "status": "PASS",
+  "scope": "actual late old-coordinator publication through PostgreSQLControlPlane; no SQL row edits",
+  "reason": "stale attempt or reservation generation",
+  "unchanged_output": "sha256:f81fcb2de09d1796e3859a2a79bd9c23b2fa28f3a8bd4fa5a355e60d6e253ceb",
+  "attempt": 2,
+  "owner": "takeover-crash-executed",
+  "coordinator_epoch": 2,
+  "old_attempt": 1,
+  "utc": 1794391093.7911468
+}

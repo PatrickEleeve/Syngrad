@@ -1,0 +1,111 @@
+{
+  "status": "PASS",
+  "expected": "paid",
+  "final_snapshot": {
+    "finalized": true,
+    "block_hash": "0xd15b73b547e18b9472ca46030696f6fcb58bf3f1406ea120a4f233d0c50ec704",
+    "ledger": {
+      "customer": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+      "spec_hash": "0x2488eddec7bc4da8e8d59edb9479da7bdccc4b1956ffe977f240cdb41d6b6186",
+      "cancelled": true,
+      "protocol_funded": false,
+      "test_job": true,
+      "deposited": 3000000000000,
+      "available": 0,
+      "locked": 0,
+      "pending": 0,
+      "claimable": 0,
+      "withdrawn": 1000000000000,
+      "refunded": 2000000000000
+    },
+    "units": {
+      "0x738847d90e1045efe98b65b912ab20e31892758624d9beede1d058674aff5801": {
+        "terms": {
+          "service": "Compute",
+          "maturity": "SuccessOnly",
+          "provider": "14E5nqKAp3oAJcmzgZhUD2RcptBeUBScxKHgJKU4HPNcKVf3",
+          "signing_key": "0xe80827f6ece52dd98aef5ce6d7c0b5a66021a15daaf061c437de9197e56cc153",
+          "beneficiary": "14E5nqKAp3oAJcmzgZhUD2RcptBeUBScxKHgJKU4HPNcKVf3",
+          "verifier": "126TwBzBM4jUEK2gTphmW4oLoBWWnYvPp8hygmduTr4uds57",
+          "arbitrator": "16D2eVuK5SWfwvtFD3gVdBC2nc2BafK31BY6PrbZHBAGew7L",
+          "quote_hash": "0x1874a6a34736df776077c306ece7ab69dd68aeef1329185f20b0eba5b23f57f2",
+          "image_digest": "0x97613ff6887c67fedc4873d7ef4001a6cb5d4c2bca0fb64f76ad94e09f85fea0",
+          "input_manifest_hash": "0x9e2016f46bc2f3359825804967ecaaace44ee04f74891ca701e56858e3f7855d",
+          "parent_unit": null,
+          "audit_scope": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "parent_receipt": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "required_audits": 0,
+          "generation": 1,
+          "price": 1000000000000,
+          "liability": 1000000000000,
+          "submit_by": 1947,
+          "verify_by": 1967,
+          "challenge_period": 20,
+          "arbitrate_by": 2007,
+          "challenge_deposit": 1000
+        },
+        "state": "Paid",
+        "receipt_hash": "0x2b669515bf0881eccbe540a2b86bbfb1b10ad18e5933a612d6d556c956aa9c73",
+        "outcome": "Pass",
+        "challenge_until": 1609,
+        "challenger": null,
+        "verification_evidence": "0xd5e6bbd7b3284ec3b5c81418b3bde230853cf684260fc2ebcbf8e249d6db8a92",
+        "challenge_evidence": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "challenge_reason": 0,
+        "arbitration_evidence": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "verifier_liability": 1000000000000,
+        "arbitrator_liability": 1000000000000
+      }
+    }
+  },
+  "liabilities": {
+    "Bob": 0,
+    "Dave": 0,
+    "Eve": 0
+  },
+  "audit": {
+    "coordinator": {
+      "owner": "fault-start-response",
+      "epoch": 1,
+      "expires": 1794388718
+    },
+    "database_cleanup_pass": true,
+    "units": [
+      {
+        "unit_id": "unit",
+        "attempt": 2,
+        "epoch": 1,
+        "output": "sha256:211dd822149ab8112449f67e666c195f751a8bac412e34d44e7e80a45f3c8171",
+        "execution": "completed",
+        "artifact": "published",
+        "verification": "accepted",
+        "settlement": "closed"
+      }
+    ],
+    "queue": {
+      "phase": "settled",
+      "receipt_id": "cd9f350d8a10b9b133219a45759cd087613679ee235367df62fe1125e127ceef",
+      "errors": 1,
+      "last_error": "GangFailure"
+    },
+    "unreleased_resource_leases": 0,
+    "service_slots": 0,
+    "cleanup": [
+      {
+        "state": "done"
+      }
+    ],
+    "intents": [
+      {
+        "payload_sha256": "3bf6b4fb643e4bbd744c063fbf1884cab5dd5b60a96c400815fa56311427fc8f",
+        "signature": "22c87f98bfab10e0426cb17f57f723073def3d747497c22bf23ba5de84fa923fd74e8d4989b70e61e4758342905a2b463a83acf4168863d825a2a6e8542f8281"
+      }
+    ],
+    "expected": "paid",
+    "container_cleanup": "CHECK_ON_BOTH_HOSTS_SEPARATELY"
+  },
+  "container_cleanup": {
+    "flchain-ddp-a": [],
+    "flchain-ddp-b": []
+  }
+}

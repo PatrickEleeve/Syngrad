@@ -1,0 +1,14 @@
+{
+  "currency": "USD",
+  "budget": 5,
+  "vm_hours_total": 0.7890095566666667,
+  "estimated_compute_disk_external_ipv4_usd": 0.1119,
+  "small_network_egress_not_included": true,
+  "final_billed_cost_available": false,
+  "eight_hour_estimate_before_early_delete_usd": 2.2682,
+  "sources": [
+    "https://cloud.google.com/products/compute/pricing/general-purpose",
+    "https://cloud.google.com/compute/disks-image-pricing",
+    "https://cloud.google.com/vpc/pricing"
+  ]
+}

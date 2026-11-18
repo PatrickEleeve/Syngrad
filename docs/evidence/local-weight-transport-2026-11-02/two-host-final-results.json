@@ -1,0 +1,459 @@
+{
+  "hosts": {
+    "wsl": {
+      "root": "04428ffe66f0aed030bedd4111863557af95e85eb0a4720f1d97ef961fc96177",
+      "host": "Patrick",
+      "machine": "x86_64"
+    },
+    "mini": {
+      "root": "04428ffe66f0aed030bedd4111863557af95e85eb0a4720f1d97ef961fc96177",
+      "host": "plxs-Mac-mini.local",
+      "machine": "arm64"
+    }
+  },
+  "cases": {
+    "final_sync_forward": {
+      "status": "PASS",
+      "mode": "federated-sync",
+      "delay_seconds": 0,
+      "uploads": [
+        {
+          "worker": "mini",
+          "attempts": [
+            {
+              "packet_sha256": "8a05647c9fe8b1e22ce18206ad2af661af94c95e3d3d7298bc0be7ceab4a41bd",
+              "wire_bytes": 9370,
+              "full_wire_bytes": 19902,
+              "reason": "shared_base_savings",
+              "mode": "xor",
+              "target_root": "bd50891464f353cc503789a365c2590cbfe5ee3209ca7287edce388dcdab89f9"
+            }
+          ],
+          "result": {
+            "update_id": "final_sync_forward-mini",
+            "state": "BUFFERED",
+            "version": null,
+            "root": null,
+            "verification": "UNVERIFIED_LOCAL_AGGREGATION",
+            "settlement": "UNSUPPORTED",
+            "before_version": 0,
+            "after_version": 0,
+            "before_root": "04428ffe66f0aed030bedd4111863557af95e85eb0a4720f1d97ef961fc96177",
+            "after_root": "04428ffe66f0aed030bedd4111863557af95e85eb0a4720f1d97ef961fc96177"
+          },
+          "retry_idempotent": true,
+          "bad_packet_rejected": true
+        },
+        {
+          "worker": "wsl",
+          "attempts": [
+            {
+              "packet_sha256": "88bb4849902cb1717d8a3e54838b057dd56aa450555fef02ac6719560c435d4b",
+              "wire_bytes": 9343,
+              "full_wire_bytes": 19904,
+              "reason": "shared_base_savings",
+              "mode": "xor",
+              "target_root": "31cbd3c4b4d9f8606956cdc583083846cb009ac5b43f1725eb8275b3718332b8"
+            }
+          ],
+          "result": {
+            "update_id": "final_sync_forward-wsl",
+            "state": "APPLIED",
+            "version": 1,
+            "root": "092fdf8ee241cbe0ae0cb643ed3ae60dd95ff751924fdbd6d46f008b76e4e277",
+            "verification": "UNVERIFIED_LOCAL_AGGREGATION",
+            "settlement": "UNSUPPORTED",
+            "before_version": 0,
+            "after_version": 1,
+            "before_root": "04428ffe66f0aed030bedd4111863557af95e85eb0a4720f1d97ef961fc96177",
+            "after_root": "092fdf8ee241cbe0ae0cb643ed3ae60dd95ff751924fdbd6d46f008b76e4e277"
+          },
+          "retry_idempotent": true,
+          "bad_packet_rejected": true
+        }
+      ],
+      "download": {
+        "packet_sha256": "6df8272877fc299fc472cb26eff52a5355196fdeb5ffdbb53eef2c8ef7538a56",
+        "wire_bytes": 9318,
+        "full_wire_bytes": 19816,
+        "reason": "shared_base_savings",
+        "mode": "xor",
+        "target_root": "092fdf8ee241cbe0ae0cb643ed3ae60dd95ff751924fdbd6d46f008b76e4e277",
+        "context": {
+          "kind": "snapshot",
+          "version": 1,
+          "root": "092fdf8ee241cbe0ae0cb643ed3ae60dd95ff751924fdbd6d46f008b76e4e277"
+        },
+        "version": 1,
+        "reference_equal": true
+      },
+      "receiver": {
+        "status": "PASS",
+        "root": "092fdf8ee241cbe0ae0cb643ed3ae60dd95ff751924fdbd6d46f008b76e4e277",
+        "host": "plxs-Mac-mini.local",
+        "machine": "arm64"
+      }
+    },
+    "final_sync_reverse_delay": {
+      "status": "PASS",
+      "mode": "federated-sync",
+      "delay_seconds": 3,
+      "uploads": [
+        {
+          "worker": "wsl",
+          "attempts": [
+            {
+              "packet_sha256": "d72be5f7ec3c8e538d8cb7f384b647f5c54e9760430827ae26560f55b5f979ae",
+              "wire_bytes": 9349,
+              "full_wire_bytes": 19910,
+              "reason": "shared_base_savings",
+              "mode": "xor",
+              "target_root": "31cbd3c4b4d9f8606956cdc583083846cb009ac5b43f1725eb8275b3718332b8"
+            }
+          ],
+          "result": {
+            "update_id": "final_sync_reverse_delay-wsl",
+            "state": "BUFFERED",
+            "version": null,
+            "root": null,
+            "verification": "UNVERIFIED_LOCAL_AGGREGATION",
+            "settlement": "UNSUPPORTED",
+            "before_version": 0,
+            "after_version": 0,
+            "before_root": "04428ffe66f0aed030bedd4111863557af95e85eb0a4720f1d97ef961fc96177",
+            "after_root": "04428ffe66f0aed030bedd4111863557af95e85eb0a4720f1d97ef961fc96177"
+          },
+          "retry_idempotent": true,
+          "bad_packet_rejected": true
+        },
+        {
+          "worker": "mini",
+          "attempts": [
+            {
+              "packet_sha256": "7bada1a5839c23a3fd7d2ce520355d5a8158b8efb50f1c42c383200526e7ec90",
+              "wire_bytes": 9376,
+              "full_wire_bytes": 19908,
+              "reason": "shared_base_savings",
+              "mode": "xor",
+              "target_root": "bd50891464f353cc503789a365c2590cbfe5ee3209ca7287edce388dcdab89f9"
+            }
+          ],
+          "result": {
+            "update_id": "final_sync_reverse_delay-mini",
+            "state": "APPLIED",
+            "version": 1,
+            "root": "092fdf8ee241cbe0ae0cb643ed3ae60dd95ff751924fdbd6d46f008b76e4e277",
+            "verification": "UNVERIFIED_LOCAL_AGGREGATION",
+            "settlement": "UNSUPPORTED",
+            "before_version": 0,
+            "after_version": 1,
+            "before_root": "04428ffe66f0aed030bedd4111863557af95e85eb0a4720f1d97ef961fc96177",
+            "after_root": "092fdf8ee241cbe0ae0cb643ed3ae60dd95ff751924fdbd6d46f008b76e4e277"
+          },
+          "retry_idempotent": true,
+          "bad_packet_rejected": true
+        }
+      ],
+      "download": {
+        "packet_sha256": "6df8272877fc299fc472cb26eff52a5355196fdeb5ffdbb53eef2c8ef7538a56",
+        "wire_bytes": 9318,
+        "full_wire_bytes": 19816,
+        "reason": "shared_base_savings",
+        "mode": "xor",
+        "target_root": "092fdf8ee241cbe0ae0cb643ed3ae60dd95ff751924fdbd6d46f008b76e4e277",
+        "context": {
+          "kind": "snapshot",
+          "version": 1,
+          "root": "092fdf8ee241cbe0ae0cb643ed3ae60dd95ff751924fdbd6d46f008b76e4e277"
+        },
+        "version": 1,
+        "reference_equal": true
+      },
+      "receiver": {
+        "status": "PASS",
+        "root": "092fdf8ee241cbe0ae0cb643ed3ae60dd95ff751924fdbd6d46f008b76e4e277",
+        "host": "plxs-Mac-mini.local",
+        "machine": "arm64"
+      }
+    },
+    "final_async_stale_delay": {
+      "status": "PASS",
+      "mode": "federated-async",
+      "delay_seconds": 3,
+      "uploads": [
+        {
+          "worker": "mini",
+          "attempts": [
+            {
+              "packet_sha256": "67482c776998cd668beda1a6d930f6272ab931dada706b7df42af9ec433ad874",
+              "wire_bytes": 9375,
+              "full_wire_bytes": 19907,
+              "reason": "shared_base_savings",
+              "mode": "xor",
+              "target_root": "bd50891464f353cc503789a365c2590cbfe5ee3209ca7287edce388dcdab89f9"
+            }
+          ],
+          "result": {
+            "update_id": "final_async_stale_delay-mini",
+            "state": "APPLIED",
+            "version": 1,
+            "root": "bd50891464f353cc503789a365c2590cbfe5ee3209ca7287edce388dcdab89f9",
+            "verification": "UNVERIFIED_LOCAL_AGGREGATION",
+            "settlement": "UNSUPPORTED",
+            "before_version": 0,
+            "after_version": 1,
+            "before_root": "04428ffe66f0aed030bedd4111863557af95e85eb0a4720f1d97ef961fc96177",
+            "after_root": "bd50891464f353cc503789a365c2590cbfe5ee3209ca7287edce388dcdab89f9"
+          },
+          "retry_idempotent": true,
+          "bad_packet_rejected": true
+        },
+        {
+          "worker": "wsl",
+          "attempts": [
+            {
+              "packet_sha256": "1b5306f058ea46ed8ae5e82778b57a835a270e12e90284ffafa15b8981d53eae",
+              "wire_bytes": 9348,
+              "full_wire_bytes": 19909,
+              "reason": "shared_base_savings",
+              "mode": "xor",
+              "target_root": "31cbd3c4b4d9f8606956cdc583083846cb009ac5b43f1725eb8275b3718332b8"
+            }
+          ],
+          "result": {
+            "update_id": "final_async_stale_delay-wsl",
+            "state": "APPLIED",
+            "version": 2,
+            "root": "092fdf8ee241cbe0ae0cb643ed3ae60dd95ff751924fdbd6d46f008b76e4e277",
+            "verification": "UNVERIFIED_LOCAL_AGGREGATION",
+            "settlement": "UNSUPPORTED",
+            "before_version": 1,
+            "after_version": 2,
+            "before_root": "bd50891464f353cc503789a365c2590cbfe5ee3209ca7287edce388dcdab89f9",
+            "after_root": "092fdf8ee241cbe0ae0cb643ed3ae60dd95ff751924fdbd6d46f008b76e4e277"
+          },
+          "retry_idempotent": true,
+          "bad_packet_rejected": true
+        }
+      ],
+      "download": {
+        "packet_sha256": "45f6cb10b37af9bd72a72881a09402279b89accbbf40d8feb0b865e95056e06f",
+        "wire_bytes": 9318,
+        "full_wire_bytes": 19816,
+        "reason": "shared_base_savings",
+        "mode": "xor",
+        "target_root": "092fdf8ee241cbe0ae0cb643ed3ae60dd95ff751924fdbd6d46f008b76e4e277",
+        "context": {
+          "kind": "snapshot",
+          "version": 2,
+          "root": "092fdf8ee241cbe0ae0cb643ed3ae60dd95ff751924fdbd6d46f008b76e4e277"
+        },
+        "version": 2,
+        "reference_equal": true
+      },
+      "receiver": {
+        "status": "PASS",
+        "root": "092fdf8ee241cbe0ae0cb643ed3ae60dd95ff751924fdbd6d46f008b76e4e277",
+        "host": "plxs-Mac-mini.local",
+        "machine": "arm64"
+      }
+    },
+    "final_async_cache_eviction": {
+      "status": "PASS",
+      "mode": "federated-async",
+      "delay_seconds": 0,
+      "uploads": [
+        {
+          "worker": "wsl",
+          "attempts": [
+            {
+              "packet_sha256": "f5e299d5e60bc2e11a0899ae518dd50fa6d6765e448d799003382b25c5ed140a",
+              "wire_bytes": 9351,
+              "full_wire_bytes": 19912,
+              "reason": "shared_base_savings",
+              "mode": "xor",
+              "target_root": "31cbd3c4b4d9f8606956cdc583083846cb009ac5b43f1725eb8275b3718332b8"
+            },
+            {
+              "packet_sha256": "2d129d2bf3b5b8879445b4c1f76382f9c48ab0570031c08b33a1b6166b47ad73",
+              "wire_bytes": 19912,
+              "full_wire_bytes": 19912,
+              "reason": "no_common_base",
+              "mode": "full",
+              "target_root": "31cbd3c4b4d9f8606956cdc583083846cb009ac5b43f1725eb8275b3718332b8"
+            }
+          ],
+          "result": {
+            "update_id": "final_async_cache_eviction-wsl",
+            "state": "APPLIED",
+            "version": 1,
+            "root": "31cbd3c4b4d9f8606956cdc583083846cb009ac5b43f1725eb8275b3718332b8",
+            "verification": "UNVERIFIED_LOCAL_AGGREGATION",
+            "settlement": "UNSUPPORTED",
+            "before_version": 0,
+            "after_version": 1,
+            "before_root": "04428ffe66f0aed030bedd4111863557af95e85eb0a4720f1d97ef961fc96177",
+            "after_root": "31cbd3c4b4d9f8606956cdc583083846cb009ac5b43f1725eb8275b3718332b8"
+          },
+          "retry_idempotent": true,
+          "bad_packet_rejected": true
+        },
+        {
+          "worker": "mini",
+          "attempts": [
+            {
+              "packet_sha256": "4cf68d66aa0f1960c4637a18394d2e1315e6cfb69611ee0e65876e62b2c972ed",
+              "wire_bytes": 9378,
+              "full_wire_bytes": 19910,
+              "reason": "shared_base_savings",
+              "mode": "xor",
+              "target_root": "bd50891464f353cc503789a365c2590cbfe5ee3209ca7287edce388dcdab89f9"
+            },
+            {
+              "packet_sha256": "32177c01fa1037962f845593deba6d48b0e87de9accd4f6b599ef50c1f14a5f6",
+              "wire_bytes": 19910,
+              "full_wire_bytes": 19910,
+              "reason": "no_common_base",
+              "mode": "full",
+              "target_root": "bd50891464f353cc503789a365c2590cbfe5ee3209ca7287edce388dcdab89f9"
+            }
+          ],
+          "result": {
+            "update_id": "final_async_cache_eviction-mini",
+            "state": "APPLIED",
+            "version": 2,
+            "root": "092fdf8ee241cbe0ae0cb643ed3ae60dd95ff751924fdbd6d46f008b76e4e277",
+            "verification": "UNVERIFIED_LOCAL_AGGREGATION",
+            "settlement": "UNSUPPORTED",
+            "before_version": 1,
+            "after_version": 2,
+            "before_root": "31cbd3c4b4d9f8606956cdc583083846cb009ac5b43f1725eb8275b3718332b8",
+            "after_root": "092fdf8ee241cbe0ae0cb643ed3ae60dd95ff751924fdbd6d46f008b76e4e277"
+          },
+          "retry_idempotent": true,
+          "bad_packet_rejected": true
+        }
+      ],
+      "download": {
+        "packet_sha256": "45f6cb10b37af9bd72a72881a09402279b89accbbf40d8feb0b865e95056e06f",
+        "wire_bytes": 9318,
+        "full_wire_bytes": 19816,
+        "reason": "shared_base_savings",
+        "mode": "xor",
+        "target_root": "092fdf8ee241cbe0ae0cb643ed3ae60dd95ff751924fdbd6d46f008b76e4e277",
+        "context": {
+          "kind": "snapshot",
+          "version": 2,
+          "root": "092fdf8ee241cbe0ae0cb643ed3ae60dd95ff751924fdbd6d46f008b76e4e277"
+        },
+        "version": 2,
+        "reference_equal": true
+      },
+      "receiver": {
+        "status": "PASS",
+        "root": "092fdf8ee241cbe0ae0cb643ed3ae60dd95ff751924fdbd6d46f008b76e4e277",
+        "host": "plxs-Mac-mini.local",
+        "machine": "arm64"
+      }
+    },
+    "final_sync_no_common_base": {
+      "status": "PASS",
+      "mode": "federated-sync",
+      "delay_seconds": 0,
+      "uploads": [
+        {
+          "worker": "mini",
+          "attempts": [
+            {
+              "packet_sha256": "f65c6a9a114108130099383ec718f5cb58c1f2a851bad4a9fdcd8010c7963920",
+              "wire_bytes": 19909,
+              "full_wire_bytes": 19909,
+              "reason": "no_common_base",
+              "mode": "full",
+              "target_root": "bd50891464f353cc503789a365c2590cbfe5ee3209ca7287edce388dcdab89f9"
+            }
+          ],
+          "result": {
+            "update_id": "final_sync_no_common_base-mini",
+            "state": "BUFFERED",
+            "version": null,
+            "root": null,
+            "verification": "UNVERIFIED_LOCAL_AGGREGATION",
+            "settlement": "UNSUPPORTED",
+            "before_version": 0,
+            "after_version": 0,
+            "before_root": "04428ffe66f0aed030bedd4111863557af95e85eb0a4720f1d97ef961fc96177",
+            "after_root": "04428ffe66f0aed030bedd4111863557af95e85eb0a4720f1d97ef961fc96177"
+          },
+          "retry_idempotent": true,
+          "bad_packet_rejected": true
+        },
+        {
+          "worker": "wsl",
+          "attempts": [
+            {
+              "packet_sha256": "1fb626701a35eb799922f938544ab2baf6f726b40bc7909483159b7dc2ac3d61",
+              "wire_bytes": 19911,
+              "full_wire_bytes": 19911,
+              "reason": "no_common_base",
+              "mode": "full",
+              "target_root": "31cbd3c4b4d9f8606956cdc583083846cb009ac5b43f1725eb8275b3718332b8"
+            }
+          ],
+          "result": {
+            "update_id": "final_sync_no_common_base-wsl",
+            "state": "APPLIED",
+            "version": 1,
+            "root": "092fdf8ee241cbe0ae0cb643ed3ae60dd95ff751924fdbd6d46f008b76e4e277",
+            "verification": "UNVERIFIED_LOCAL_AGGREGATION",
+            "settlement": "UNSUPPORTED",
+            "before_version": 0,
+            "after_version": 1,
+            "before_root": "04428ffe66f0aed030bedd4111863557af95e85eb0a4720f1d97ef961fc96177",
+            "after_root": "092fdf8ee241cbe0ae0cb643ed3ae60dd95ff751924fdbd6d46f008b76e4e277"
+          },
+          "retry_idempotent": true,
+          "bad_packet_rejected": true
+        }
+      ],
+      "download": {
+        "packet_sha256": "285b6ae8c6b6007888bf6a86d349ba1acf38faf43ed16854132e176dcced2009",
+        "wire_bytes": 19816,
+        "full_wire_bytes": 19816,
+        "reason": "no_common_base",
+        "mode": "full",
+        "target_root": "092fdf8ee241cbe0ae0cb643ed3ae60dd95ff751924fdbd6d46f008b76e4e277",
+        "context": {
+          "kind": "snapshot",
+          "version": 1,
+          "root": "092fdf8ee241cbe0ae0cb643ed3ae60dd95ff751924fdbd6d46f008b76e4e277"
+        },
+        "version": 1,
+        "reference_equal": true
+      },
+      "receiver": {
+        "status": "PASS",
+        "root": "092fdf8ee241cbe0ae0cb643ed3ae60dd95ff751924fdbd6d46f008b76e4e277",
+        "host": "plxs-Mac-mini.local",
+        "machine": "arm64"
+      }
+    }
+  },
+  "mini_no_savings_control": {
+    "packet_sha256": "e3c5561fe88ad042154f88039934bdefffb2ed6161eac46c65e0a95324f05e0c",
+    "wire_bytes": 1061,
+    "full_wire_bytes": 1061,
+    "reason": "no_savings",
+    "mode": "full",
+    "target_root": "da3a628a869a769c3921c90f28bc195ed9f56556b7cc0592fde80b74a7779ae2"
+  },
+  "wsl_no_savings_control": {
+    "packet_sha256": "e3c5561fe88ad042154f88039934bdefffb2ed6161eac46c65e0a95324f05e0c",
+    "wire_bytes": 1061,
+    "full_wire_bytes": 1061,
+    "reason": "no_savings",
+    "mode": "full",
+    "target_root": "da3a628a869a769c3921c90f28bc195ed9f56556b7cc0592fde80b74a7779ae2"
+  },
+  "scope": "Fresh CPU training on Mini ARM64 and WSL x86_64; actual SSH byte transfer via Mac relay; local FL only, not production secure aggregation/settlement or throughput calibration."
+}

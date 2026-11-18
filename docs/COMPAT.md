@@ -1,5 +1,127 @@
 # FLChain Interface & Compatibility Inventory
 
+## Experimental two-host general GPU service (ADR0082)
+
+Adds opt-in local-dev GPU profiles and separate replay endpoints; controlled-network
+activation remains rejected despite the bounded tiny GPT-2 physical development
+service PASS. Large-model capacity and injected crash recovery remain unqualified. Existing gang v2,
+checkpoint delivery, receipt domains and chain runtime are unchanged. General-model
+snapshot runtime identity now includes the rank exchange module: old snapshots
+must use their original source; no silent cross-source restore or migration.
+Original fixed CUDA files and numerical tolerances are unchanged. See
+[ADR0082](adr/0082-general-two-host-gpu-candidate.md).
+
+## Opt-in general CPU configured service (ADR0081)
+
+`general_profiles` adds operator-installed exact model/input/resource descriptors
+to the existing registry. The new service policy uses isolated same-image CPU
+replay and existing checkpoint-v2, mTLS, signer and settlement interfaces. Both
+worker and coordinator must install identical profiles and image pins. The
+coordinator additionally requires `general_reference_workspace` and sufficient
+leases for training plus replay. Absent profiles remain inadmissible. No runtime,
+receipt, FL protocol, historical descriptor or tolerance change. See
+[ADR0081](adr/0081-general-model-configured-service.md) for the bounded scope.
+
+## General-model development fault driver (ADR0080)
+
+`general_lm_chain_smoke.py --suite faults` adds opt-in destructive process-fault
+injection confined to its own signer child and private development jobs. Default
+baseline cases remain available. No library, chain, receipt, registry, snapshot
+format, tolerance or migration change. The private signing helper is not a
+public service or production admission path.
+
+## Finalized general-model development authorization (ADR0079)
+
+Adds a CPU local-dev signing gate over finalized job/unit terms and the durable
+attempt/publication fence. A native CPU development-chain acceptance script uses
+existing receipt v1, checkpoint-v2 CAS and settlement calls, including terminal
+cleanup. No runtime, storage, receipt domain, FL protocol, tolerance or funded
+workload registry change. Not a generic production admission policy. See
+[ADR0079](adr/0079-finalized-general-model-settlement.md).
+
+## Rank-local experimental checkpoints (ADR0078)
+
+Explicit `--checkpoint-version 2` adds per-rank tensor/optimizer files and a
+`checkpoint.json` root instead of full `checkpoint.pt`; v1 remains the default.
+Resume requires identical source/runtime/spec/topology; no automatic migration
+of historical source fingerprints or resharding. Existing checkpoint-v2 CAS,
+receipt v1 bytes/domains and runtime spec51/FL12 remain unchanged. The CPU-only
+local-dev receipt adapter is not a funded-registry entry. See
+[ADR0078](adr/0078-rank-local-checkpoints-and-development-receipts.md).
+
+## Experimental general causal-model CLI (ADR0076)
+
+`flchain_fl.general_lm` is an offline diagnostic runner, not a funded workload
+or paid verifier. Experimental full-state snapshots and offline CPU replay add
+no settlement acceptance rights. Its local specification/output is experimental. Existing runtime,
+FL protocol, receipts, transport, fixed CUDA baseline and tolerances are unchanged.
+No migration. See [ADR0076](adr/0076-experimental-general-causal-models.md).
+
+## Compute transport recovery (ADR0075)
+
+The workflow queue adds nonterminal `draining` for cancelled units awaiting
+financial closure before local execution authorization. Existing text storage
+needs no migration. Update controllers together; old controllers would mark this
+scope terminal too early. The new loop rechecks legacy cancelled cursors with
+a financial port, without manual row edits. The chain contract and payment
+rights are unchanged.
+
+Configured WebSocket compute clients retry only explicitly read-only RPCs, once
+following reconnect. Ambiguous submissions remain journal-reconciled and are not
+automatically replayed. Generated development PKI now includes SKI/AKI; existing
+certificates are unchanged, and newly generated identities require distributing
+new fingerprints. No runtime, receipt, wire, storage or CUDA-policy change.
+See [ADR0075](adr/0075-compute-connection-recovery.md).
+
+## Bounded CPU DDP replay (ADR0074)
+
+Opt-in `byte-lm-ddp-cpu-replay-v1` covers the fixed two-rank CPU profile,
+1–50 steps, through independent full replay. Optional operator `gang` configuration
+uses existing mTLS agents and checkpoint-v2 delivery. All endpoints need the same
+installed descriptor/source. Existing receipt/chain/wire interfaces remain
+spec51/FL12; no storage migration or CUDA policy/tolerance change. See
+[ADR0074](adr/0074-funded-cpu-ddp-replay.md). Hardware and funded acceptance require
+separately recorded actual runs; unit tests are not that evidence.
+
+## CPU/Gloo job timing (ADR 0073)
+
+`byte-lm-ddp-train-v1` accepts the optional `distributed.collective_timeout_seconds`
+for CPU/Gloo. Older executors reject the added field. Existing manifests use
+`timeout_seconds` for both limits. Update the controller and the rank images
+together before submitting a manifest with the option. The workload digest binds
+both limits. The existing runtime and receipt interfaces use spec51/FL12.
+
+## Opt-in local weight packet v1 (ADR 0072)
+
+Local sync/async operator APIs and CLI support `flchain-local-weights-v1`
+(`FLWGT01` magic), with authenticated-context/digest binding, lossless XOR+Zstd,
+and full fallback for missing cache or insufficient savings. Existing NPZ CLI
+remains supported. This local file format is not accepted by chain/FL gRPC or
+compute checkpoint-v2 endpoints. Their wire formats, receipt domains, runtime,
+and protocol stay spec51/FL12; no storage migration. See
+[ADR0072](adr/0072-local-weight-delta-transport.md).
+
+## Fixed byteLM replay policy (ADR 0070)
+
+`byte-lm-13m-replay-v1` is a new opt-in funded policy for the exact 13M fixture.
+It performs independent full CPU replay of CPU/CUDA result artifacts. Numerical
+disagreement remains INCONCLUSIVE pending hardware calibration. Existing policies
+are unchanged. Use existing v2 sharded delivery for the ~103.5 MB checkpoint.
+No wire, receipt, signature/proof domain, descriptor, storage or runtime interface
+changes: retain spec51/FL12, no migration. See
+[ADR0070](adr/0070-fixed-byte-lm-training-replay.md) for the exact contract and
+hardware acceptance boundary.
+
+## CUDA reference policy (ADR 0071)
+
+`byte-lm-13m-cuda-replay-v2` is a separate opt-in funded policy for the exact
+CUDA fixture. Full independent CUDA replay retains rtol=1e-5 / atol=1e-6 and
+all optimizer checks. Legacy v1 is not upgraded. Static operator configuration
+selects the trusted interpreter, physical GPU UUID and shared executor journal;
+unknown/unavailable references abstain. No wire/runtime/signature changes:
+retain spec51/FL12. The local executor journal adds `cuda_references`; its shared
+`gpu_allocations` table is unchanged. See [ADR0071](adr/0071-cuda-reference-replay.md).
+
 ## Compute source release: runtime 51 / FL envelope 12
 
 ComputeSettlement, ComputeEconomics and ComputeGovernance append indices 16, 17
@@ -2289,3 +2411,26 @@ As with other runtime source changes, fingerprints change for existing model
 families too: regenerate declarations and calibrations before upgrading a
 production fleet. This does not add a new runtime-profile schema or model
 identity validation rule.
+
+## Operator CPU gang preflight (2026-11-02)
+
+An optional guarded deployment entry point checks the fixed homogeneous Linux
+amd64 CPU/Gloo profile before using the existing funded mTLS gang transport.
+It adds no receipt/wire/storage/runtime fields and changes no numerical tolerances.
+`PASS_RUNTIME_COMPATIBILITY_ONLY` is not network, training or settlement acceptance.
+See [the two-host deployment guide](COMPUTE_TWO_HOST_DEPLOYMENT.md). The measured
+Mac mini/WSL encrypted path failed the unchanged default bandwidth gate; native
+funded gang deployment is not certified by the controlled SSH training runs.
+
+### 2026-11-02 — separate FL modes and DDP communication budgets
+
+Python/operator-only change: `IslandTrainingPolicy.communication_budget` optionally
+selects workload-bound DDP admission instead of the legacy speed profile. Added
+policy field changes canonical serialized policy digests; regenerate descriptors
+and policy hashes with coordinated controller/agent code, never mix upgraded and
+frozen agents in a gang. Old policies without the field retain speed thresholds;
+old artifacts and CUDA baselines are not rewritten. No chain/protobuf/receipt
+format or numerical tolerance changes. `FLCHAIN_AGGREGATION_MODE` is explicitly
+sync-only on the chain-secure server. The new local sync/async API has its own
+version-1 SQLite journal and no settlement/secure-aggregation claim. See
+[FEDERATED_MODES.md](FEDERATED_MODES.md).

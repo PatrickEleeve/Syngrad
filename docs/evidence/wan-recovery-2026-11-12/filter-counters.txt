@@ -1,0 +1,4 @@
+Chain FORWARD (policy DROP 3 packets, 180 bytes)
+ pkts bytes target     prot opt in     out     source               destination
+  699  883K ACCEPT     all  --  *      *       0.0.0.0/0            0.0.0.0/0            ctstate RELATED,ESTABLISHED
+    9   540 ACCEPT     all  --  *      *       10.247.211.0/24      10.247.212.0/24

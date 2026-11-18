@@ -1,0 +1,1428 @@
+{
+  "status": "PASS",
+  "scope": "actual finalized Development-chain state after socket disconnect; not a household network or training test",
+  "transactions": [
+    {
+      "extrinsic_hash": "0xa1853ce3029d79d568311ab25149c374b1ec114412c1c633bde2594afcb0a199",
+      "block_hash": "0xd235ba95c97082f60e4c2d8467a9801cbf2516b4b66785afc3726a78ee21c5a1",
+      "success": false,
+      "error": "{'type': 'Module', 'name': 'InvalidState', 'docs': []}",
+      "finalized_header": {
+        "parentHash": "0x37a2bed6e8101b30647f1cd1569066971826c4dc47b507935a9a1811c2db8edf",
+        "number": "0x168",
+        "stateRoot": "0x4fa5261d0157efb02b80270e9a7d7cf8296c7f383f58b2f66aecac92edfc8b21",
+        "extrinsicsRoot": "0x0af860f95ce9d8b0970dc1b35a2afef5e141822c2c75c6c4be44a34fbb1bcc47",
+        "digest": {
+          "logs": [
+            "0x066175726120618aa72300000000",
+            "0x05617572610101a464afb137035735aac8cc7e600ebc0ba9a695dbb3208a83f7bed83f6987857a92b0a52d0ed915c40f48d2b7abd7a07847842e6064889c6fe580cd178227fe86"
+          ]
+        }
+      },
+      "finalized_events": [
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 0,
+          "event": {
+            "event_index": "0000",
+            "module_id": "System",
+            "event_id": "ExtrinsicSuccess",
+            "attributes": {
+              "dispatch_info": {
+                "weight": {
+                  "ref_time": 261973000,
+                  "proof_size": 1493
+                },
+                "class": "Mandatory",
+                "pays_fee": "Yes"
+              }
+            }
+          },
+          "event_index": 0,
+          "module_id": "System",
+          "event_id": "ExtrinsicSuccess",
+          "attributes": {
+            "dispatch_info": {
+              "weight": {
+                "ref_time": 261973000,
+                "proof_size": 1493
+              },
+              "class": "Mandatory",
+              "pays_fee": "Yes"
+            }
+          },
+          "topics": []
+        },
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 1,
+          "event": {
+            "event_index": "0108",
+            "module_id": "Balances",
+            "event_id": "Withdraw",
+            "attributes": {
+              "who": "14E5nqKAp3oAJcmzgZhUD2RcptBeUBScxKHgJKU4HPNcKVf3",
+              "amount": 108157170
+            }
+          },
+          "event_index": 1,
+          "module_id": "Balances",
+          "event_id": "Withdraw",
+          "attributes": {
+            "who": "14E5nqKAp3oAJcmzgZhUD2RcptBeUBScxKHgJKU4HPNcKVf3",
+            "amount": 108157170
+          },
+          "topics": []
+        },
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 1,
+          "event": {
+            "event_index": "010d",
+            "module_id": "Balances",
+            "event_id": "BurnedDebt",
+            "attributes": {
+              "amount": 108157170
+            }
+          },
+          "event_index": 1,
+          "module_id": "Balances",
+          "event_id": "BurnedDebt",
+          "attributes": {
+            "amount": 108157170
+          },
+          "topics": []
+        },
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 1,
+          "event": {
+            "event_index": "0200",
+            "module_id": "TransactionPayment",
+            "event_id": "TransactionFeePaid",
+            "attributes": {
+              "who": "14E5nqKAp3oAJcmzgZhUD2RcptBeUBScxKHgJKU4HPNcKVf3",
+              "actual_fee": 108157170,
+              "tip": 0
+            }
+          },
+          "event_index": 2,
+          "module_id": "TransactionPayment",
+          "event_id": "TransactionFeePaid",
+          "attributes": {
+            "who": "14E5nqKAp3oAJcmzgZhUD2RcptBeUBScxKHgJKU4HPNcKVf3",
+            "actual_fee": 108157170,
+            "tip": 0
+          },
+          "topics": []
+        },
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 1,
+          "event": {
+            "event_index": "0001",
+            "module_id": "System",
+            "event_id": "ExtrinsicFailed",
+            "attributes": {
+              "dispatch_error": {
+                "Module": {
+                  "index": 16,
+                  "error": "0x05000000"
+                }
+              },
+              "dispatch_info": {
+                "weight": {
+                  "ref_time": 531040000,
+                  "proof_size": 17186
+                },
+                "class": "Normal",
+                "pays_fee": "Yes"
+              }
+            }
+          },
+          "event_index": 0,
+          "module_id": "System",
+          "event_id": "ExtrinsicFailed",
+          "attributes": {
+            "dispatch_error": {
+              "Module": {
+                "index": 16,
+                "error": "0x05000000"
+              }
+            },
+            "dispatch_info": {
+              "weight": {
+                "ref_time": 531040000,
+                "proof_size": 17186
+              },
+              "class": "Normal",
+              "pays_fee": "Yes"
+            }
+          },
+          "topics": []
+        }
+      ]
+    },
+    {
+      "extrinsic_hash": "0x383f83e7629a646592b1f545bbe3ed1acedb2e21a79c22271f353463f642bc72",
+      "block_hash": "0x5f1fcab363954206fd6048e9272330255921100e6c02dbe535d71fe66fd433d8",
+      "success": true,
+      "error": null,
+      "finalized_header": {
+        "parentHash": "0x74fdf1c4a207c850020f7e688fb6d0aa3cd65b82f7565287109fd6bfd4551c07",
+        "number": "0x16b",
+        "stateRoot": "0xd558c220171ca343e9317721cb420c10c3ec129b9a8a1f815c68f86f0a337c8d",
+        "extrinsicsRoot": "0xbb2d071d966fcd7201dbee92ba56b7b4218b0eecdf40902efb6461df2d581bfc",
+        "digest": {
+          "logs": [
+            "0x066175726120648aa72300000000",
+            "0x056175726101018a21700ebb0570603e77b2dde2a08d7fa1453eefc26b6e49c68b1d3cd5bead67dfededc6d7ec64cc9c41a3b3e46a0bdc93a8e991870f053992063cb224879a83"
+          ]
+        }
+      },
+      "finalized_events": [
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 0,
+          "event": {
+            "event_index": "0000",
+            "module_id": "System",
+            "event_id": "ExtrinsicSuccess",
+            "attributes": {
+              "dispatch_info": {
+                "weight": {
+                  "ref_time": 261973000,
+                  "proof_size": 1493
+                },
+                "class": "Mandatory",
+                "pays_fee": "Yes"
+              }
+            }
+          },
+          "event_index": 0,
+          "module_id": "System",
+          "event_id": "ExtrinsicSuccess",
+          "attributes": {
+            "dispatch_info": {
+              "weight": {
+                "ref_time": 261973000,
+                "proof_size": 1493
+              },
+              "class": "Mandatory",
+              "pays_fee": "Yes"
+            }
+          },
+          "topics": []
+        },
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 1,
+          "event": {
+            "event_index": "0108",
+            "module_id": "Balances",
+            "event_id": "Withdraw",
+            "attributes": {
+              "who": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+              "amount": 108157138
+            }
+          },
+          "event_index": 1,
+          "module_id": "Balances",
+          "event_id": "Withdraw",
+          "attributes": {
+            "who": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+            "amount": 108157138
+          },
+          "topics": []
+        },
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 1,
+          "event": {
+            "event_index": "100c",
+            "module_id": "ComputeSettlement",
+            "event_id": "Refunded",
+            "attributes": {
+              "job": "0x927ea4b43c036d060a03de0130d875a97f707cbb17af7f1956ecddffbfff5546",
+              "amount": 0
+            }
+          },
+          "event_index": 16,
+          "module_id": "ComputeSettlement",
+          "event_id": "Refunded",
+          "attributes": {
+            "job": "0x927ea4b43c036d060a03de0130d875a97f707cbb17af7f1956ecddffbfff5546",
+            "amount": 0
+          },
+          "topics": []
+        },
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 1,
+          "event": {
+            "event_index": "010d",
+            "module_id": "Balances",
+            "event_id": "BurnedDebt",
+            "attributes": {
+              "amount": 108157138
+            }
+          },
+          "event_index": 1,
+          "module_id": "Balances",
+          "event_id": "BurnedDebt",
+          "attributes": {
+            "amount": 108157138
+          },
+          "topics": []
+        },
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 1,
+          "event": {
+            "event_index": "0200",
+            "module_id": "TransactionPayment",
+            "event_id": "TransactionFeePaid",
+            "attributes": {
+              "who": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+              "actual_fee": 108157138,
+              "tip": 0
+            }
+          },
+          "event_index": 2,
+          "module_id": "TransactionPayment",
+          "event_id": "TransactionFeePaid",
+          "attributes": {
+            "who": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+            "actual_fee": 108157138,
+            "tip": 0
+          },
+          "topics": []
+        },
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 1,
+          "event": {
+            "event_index": "0000",
+            "module_id": "System",
+            "event_id": "ExtrinsicSuccess",
+            "attributes": {
+              "dispatch_info": {
+                "weight": {
+                  "ref_time": 526040000,
+                  "proof_size": 15186
+                },
+                "class": "Normal",
+                "pays_fee": "Yes"
+              }
+            }
+          },
+          "event_index": 0,
+          "module_id": "System",
+          "event_id": "ExtrinsicSuccess",
+          "attributes": {
+            "dispatch_info": {
+              "weight": {
+                "ref_time": 526040000,
+                "proof_size": 15186
+              },
+              "class": "Normal",
+              "pays_fee": "Yes"
+            }
+          },
+          "topics": []
+        }
+      ]
+    },
+    {
+      "extrinsic_hash": "0x11ca2b1368a9f18b56a065de53a403a45a642d9697ef596164c99370edd819ce",
+      "block_hash": "0xcb32b51c223db270d55856722d7708325a860515e4667282bb6cc5d2f7369033",
+      "success": false,
+      "error": "{'type': 'Module', 'name': 'InvalidState', 'docs': []}",
+      "finalized_header": {
+        "parentHash": "0x15ad0a0615163a0037369fb1d815fbbb451b5aaec07d8e7a1f364aed27bd3e97",
+        "number": "0x16e",
+        "stateRoot": "0xe1426f5782fc7bac09757542b4a9b01a5c10cb87177f106ce1fbe664b547ce1d",
+        "extrinsicsRoot": "0x9e67100fdb8843ad5dac5b481abef5f60579a6f12676c17a91d8d97bc923b743",
+        "digest": {
+          "logs": [
+            "0x066175726120678aa72300000000",
+            "0x0561757261010102a1d64d5c89b17395b58d8881aa287a2256e7d99755a68fa0fdd347ec73a0375db5745b8dc396caaf41e3cfdc428e2855a7862008e32ab342d6bc0f8a1a8f84"
+          ]
+        }
+      },
+      "finalized_events": [
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 0,
+          "event": {
+            "event_index": "0000",
+            "module_id": "System",
+            "event_id": "ExtrinsicSuccess",
+            "attributes": {
+              "dispatch_info": {
+                "weight": {
+                  "ref_time": 261973000,
+                  "proof_size": 1493
+                },
+                "class": "Mandatory",
+                "pays_fee": "Yes"
+              }
+            }
+          },
+          "event_index": 0,
+          "module_id": "System",
+          "event_id": "ExtrinsicSuccess",
+          "attributes": {
+            "dispatch_info": {
+              "weight": {
+                "ref_time": 261973000,
+                "proof_size": 1493
+              },
+              "class": "Mandatory",
+              "pays_fee": "Yes"
+            }
+          },
+          "topics": []
+        },
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 1,
+          "event": {
+            "event_index": "0108",
+            "module_id": "Balances",
+            "event_id": "Withdraw",
+            "attributes": {
+              "who": "14E5nqKAp3oAJcmzgZhUD2RcptBeUBScxKHgJKU4HPNcKVf3",
+              "amount": 108157170
+            }
+          },
+          "event_index": 1,
+          "module_id": "Balances",
+          "event_id": "Withdraw",
+          "attributes": {
+            "who": "14E5nqKAp3oAJcmzgZhUD2RcptBeUBScxKHgJKU4HPNcKVf3",
+            "amount": 108157170
+          },
+          "topics": []
+        },
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 1,
+          "event": {
+            "event_index": "010d",
+            "module_id": "Balances",
+            "event_id": "BurnedDebt",
+            "attributes": {
+              "amount": 108157170
+            }
+          },
+          "event_index": 1,
+          "module_id": "Balances",
+          "event_id": "BurnedDebt",
+          "attributes": {
+            "amount": 108157170
+          },
+          "topics": []
+        },
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 1,
+          "event": {
+            "event_index": "0200",
+            "module_id": "TransactionPayment",
+            "event_id": "TransactionFeePaid",
+            "attributes": {
+              "who": "14E5nqKAp3oAJcmzgZhUD2RcptBeUBScxKHgJKU4HPNcKVf3",
+              "actual_fee": 108157170,
+              "tip": 0
+            }
+          },
+          "event_index": 2,
+          "module_id": "TransactionPayment",
+          "event_id": "TransactionFeePaid",
+          "attributes": {
+            "who": "14E5nqKAp3oAJcmzgZhUD2RcptBeUBScxKHgJKU4HPNcKVf3",
+            "actual_fee": 108157170,
+            "tip": 0
+          },
+          "topics": []
+        },
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 1,
+          "event": {
+            "event_index": "0001",
+            "module_id": "System",
+            "event_id": "ExtrinsicFailed",
+            "attributes": {
+              "dispatch_error": {
+                "Module": {
+                  "index": 16,
+                  "error": "0x05000000"
+                }
+              },
+              "dispatch_info": {
+                "weight": {
+                  "ref_time": 531040000,
+                  "proof_size": 17186
+                },
+                "class": "Normal",
+                "pays_fee": "Yes"
+              }
+            }
+          },
+          "event_index": 0,
+          "module_id": "System",
+          "event_id": "ExtrinsicFailed",
+          "attributes": {
+            "dispatch_error": {
+              "Module": {
+                "index": 16,
+                "error": "0x05000000"
+              }
+            },
+            "dispatch_info": {
+              "weight": {
+                "ref_time": 531040000,
+                "proof_size": 17186
+              },
+              "class": "Normal",
+              "pays_fee": "Yes"
+            }
+          },
+          "topics": []
+        }
+      ]
+    },
+    {
+      "extrinsic_hash": "0xbf61a8d5e4c12fb5af421b3c4657b16ed1b206c31da89ee9dad1dfe5158a6573",
+      "block_hash": "0x88dcede9a48c4c8b6963019ee84340abd2bc4bb8572fb115c8f2971cbbeddf1b",
+      "success": true,
+      "error": null,
+      "finalized_header": {
+        "parentHash": "0xfa292da1ffe37bc91150fd58833129218a38af176b400838addaae20f0de1f7c",
+        "number": "0x171",
+        "stateRoot": "0x0cc6dc69d88e2b70c543d03f15336390dab12eadebbf511129d32cd1a3e05efe",
+        "extrinsicsRoot": "0x4294b2aff80841d5862708bb7598b38cd994bc797595f7f8458574b511de0ac9",
+        "digest": {
+          "logs": [
+            "0x0661757261206a8aa72300000000",
+            "0x05617572610101ccad498120c66f7d5794e9787c9cd090e9a3469c02bb3fb563e5be3bc4fd9f5fa79500cbbb03e27e9c49dc854859249a356b86d448c90ea55c1ee9b28987cd84"
+          ]
+        }
+      },
+      "finalized_events": [
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 0,
+          "event": {
+            "event_index": "0000",
+            "module_id": "System",
+            "event_id": "ExtrinsicSuccess",
+            "attributes": {
+              "dispatch_info": {
+                "weight": {
+                  "ref_time": 261973000,
+                  "proof_size": 1493
+                },
+                "class": "Mandatory",
+                "pays_fee": "Yes"
+              }
+            }
+          },
+          "event_index": 0,
+          "module_id": "System",
+          "event_id": "ExtrinsicSuccess",
+          "attributes": {
+            "dispatch_info": {
+              "weight": {
+                "ref_time": 261973000,
+                "proof_size": 1493
+              },
+              "class": "Mandatory",
+              "pays_fee": "Yes"
+            }
+          },
+          "topics": []
+        },
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 1,
+          "event": {
+            "event_index": "0108",
+            "module_id": "Balances",
+            "event_id": "Withdraw",
+            "attributes": {
+              "who": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+              "amount": 108157138
+            }
+          },
+          "event_index": 1,
+          "module_id": "Balances",
+          "event_id": "Withdraw",
+          "attributes": {
+            "who": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+            "amount": 108157138
+          },
+          "topics": []
+        },
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 1,
+          "event": {
+            "event_index": "100c",
+            "module_id": "ComputeSettlement",
+            "event_id": "Refunded",
+            "attributes": {
+              "job": "0xec1a2a466af72fb01ea52a4bf69fbd86879e6b047955bd5c7b26227e12720d01",
+              "amount": 0
+            }
+          },
+          "event_index": 16,
+          "module_id": "ComputeSettlement",
+          "event_id": "Refunded",
+          "attributes": {
+            "job": "0xec1a2a466af72fb01ea52a4bf69fbd86879e6b047955bd5c7b26227e12720d01",
+            "amount": 0
+          },
+          "topics": []
+        },
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 1,
+          "event": {
+            "event_index": "010d",
+            "module_id": "Balances",
+            "event_id": "BurnedDebt",
+            "attributes": {
+              "amount": 108157138
+            }
+          },
+          "event_index": 1,
+          "module_id": "Balances",
+          "event_id": "BurnedDebt",
+          "attributes": {
+            "amount": 108157138
+          },
+          "topics": []
+        },
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 1,
+          "event": {
+            "event_index": "0200",
+            "module_id": "TransactionPayment",
+            "event_id": "TransactionFeePaid",
+            "attributes": {
+              "who": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+              "actual_fee": 108157138,
+              "tip": 0
+            }
+          },
+          "event_index": 2,
+          "module_id": "TransactionPayment",
+          "event_id": "TransactionFeePaid",
+          "attributes": {
+            "who": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+            "actual_fee": 108157138,
+            "tip": 0
+          },
+          "topics": []
+        },
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 1,
+          "event": {
+            "event_index": "0000",
+            "module_id": "System",
+            "event_id": "ExtrinsicSuccess",
+            "attributes": {
+              "dispatch_info": {
+                "weight": {
+                  "ref_time": 526040000,
+                  "proof_size": 15186
+                },
+                "class": "Normal",
+                "pays_fee": "Yes"
+              }
+            }
+          },
+          "event_index": 0,
+          "module_id": "System",
+          "event_id": "ExtrinsicSuccess",
+          "attributes": {
+            "dispatch_info": {
+              "weight": {
+                "ref_time": 526040000,
+                "proof_size": 15186
+              },
+              "class": "Normal",
+              "pays_fee": "Yes"
+            }
+          },
+          "topics": []
+        }
+      ]
+    },
+    {
+      "extrinsic_hash": "0x31b1be9e77f80c880719039eda2e59395eb44d8837ee1f36f12c6f44c769570b",
+      "block_hash": "0xcc2bbc665c045604b4349ba2337129d6a1b7e76ff5f623d0474dfa83cba5e89f",
+      "success": false,
+      "error": "{'type': 'Module', 'name': 'InvalidState', 'docs': []}",
+      "finalized_header": {
+        "parentHash": "0x848350827b44e9b3905f8002b44fbe02a3519328756f653e0b3e6a5280e0d296",
+        "number": "0x174",
+        "stateRoot": "0x15661e1203a8ee37d79cd26da1faf9ce26ff8936086fe34d24753bae64a7ddae",
+        "extrinsicsRoot": "0x8b4e53961613d73fc29f364cf31d092e11785149f26dfc37724942b44b44bcb0",
+        "digest": {
+          "logs": [
+            "0x0661757261206d8aa72300000000",
+            "0x0561757261010142bb4577ae027e585641376d9a4de334dbfaa464f0649c1a4ff0a762409b360013f46c182f3b3eb75c38bfa0d0bfc6582f155908fb02c00eb2a736c5cc345489"
+          ]
+        }
+      },
+      "finalized_events": [
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 0,
+          "event": {
+            "event_index": "0000",
+            "module_id": "System",
+            "event_id": "ExtrinsicSuccess",
+            "attributes": {
+              "dispatch_info": {
+                "weight": {
+                  "ref_time": 261973000,
+                  "proof_size": 1493
+                },
+                "class": "Mandatory",
+                "pays_fee": "Yes"
+              }
+            }
+          },
+          "event_index": 0,
+          "module_id": "System",
+          "event_id": "ExtrinsicSuccess",
+          "attributes": {
+            "dispatch_info": {
+              "weight": {
+                "ref_time": 261973000,
+                "proof_size": 1493
+              },
+              "class": "Mandatory",
+              "pays_fee": "Yes"
+            }
+          },
+          "topics": []
+        },
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 1,
+          "event": {
+            "event_index": "0108",
+            "module_id": "Balances",
+            "event_id": "Withdraw",
+            "attributes": {
+              "who": "14E5nqKAp3oAJcmzgZhUD2RcptBeUBScxKHgJKU4HPNcKVf3",
+              "amount": 108157170
+            }
+          },
+          "event_index": 1,
+          "module_id": "Balances",
+          "event_id": "Withdraw",
+          "attributes": {
+            "who": "14E5nqKAp3oAJcmzgZhUD2RcptBeUBScxKHgJKU4HPNcKVf3",
+            "amount": 108157170
+          },
+          "topics": []
+        },
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 1,
+          "event": {
+            "event_index": "010d",
+            "module_id": "Balances",
+            "event_id": "BurnedDebt",
+            "attributes": {
+              "amount": 108157170
+            }
+          },
+          "event_index": 1,
+          "module_id": "Balances",
+          "event_id": "BurnedDebt",
+          "attributes": {
+            "amount": 108157170
+          },
+          "topics": []
+        },
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 1,
+          "event": {
+            "event_index": "0200",
+            "module_id": "TransactionPayment",
+            "event_id": "TransactionFeePaid",
+            "attributes": {
+              "who": "14E5nqKAp3oAJcmzgZhUD2RcptBeUBScxKHgJKU4HPNcKVf3",
+              "actual_fee": 108157170,
+              "tip": 0
+            }
+          },
+          "event_index": 2,
+          "module_id": "TransactionPayment",
+          "event_id": "TransactionFeePaid",
+          "attributes": {
+            "who": "14E5nqKAp3oAJcmzgZhUD2RcptBeUBScxKHgJKU4HPNcKVf3",
+            "actual_fee": 108157170,
+            "tip": 0
+          },
+          "topics": []
+        },
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 1,
+          "event": {
+            "event_index": "0001",
+            "module_id": "System",
+            "event_id": "ExtrinsicFailed",
+            "attributes": {
+              "dispatch_error": {
+                "Module": {
+                  "index": 16,
+                  "error": "0x05000000"
+                }
+              },
+              "dispatch_info": {
+                "weight": {
+                  "ref_time": 531040000,
+                  "proof_size": 17186
+                },
+                "class": "Normal",
+                "pays_fee": "Yes"
+              }
+            }
+          },
+          "event_index": 0,
+          "module_id": "System",
+          "event_id": "ExtrinsicFailed",
+          "attributes": {
+            "dispatch_error": {
+              "Module": {
+                "index": 16,
+                "error": "0x05000000"
+              }
+            },
+            "dispatch_info": {
+              "weight": {
+                "ref_time": 531040000,
+                "proof_size": 17186
+              },
+              "class": "Normal",
+              "pays_fee": "Yes"
+            }
+          },
+          "topics": []
+        }
+      ]
+    },
+    {
+      "extrinsic_hash": "0xca18d5328d36293835140d2d3bb5042884639e77be95233f32b4f07f6d65984e",
+      "block_hash": "0xe8b07e1b25a9325f646fbebac449060377f3c26c46b026c3b6f0afb7d900f10e",
+      "success": true,
+      "error": null,
+      "finalized_header": {
+        "parentHash": "0x49698171bc51e7218cdc9f4389f97afdf6f1e3c252b1c3b32cc9f2bdc73a0be7",
+        "number": "0x177",
+        "stateRoot": "0x2cb0a0489e38d555ede91882844fd60fa061e88cf04a0ed4a535864415604c9a",
+        "extrinsicsRoot": "0x4e03910b511147bf57f16c14bfbd129d800e17f7660741b58cea2b61877761cf",
+        "digest": {
+          "logs": [
+            "0x066175726120708aa72300000000",
+            "0x056175726101010628652fecf99679cf574323be93eff64a0f7aa1b8a7f617e95d4c5361d2fd3f7332e6a537fde8fbfcfd8f675e980e9c8b8d97368ee96e94ef891492154f3f88"
+          ]
+        }
+      },
+      "finalized_events": [
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 0,
+          "event": {
+            "event_index": "0000",
+            "module_id": "System",
+            "event_id": "ExtrinsicSuccess",
+            "attributes": {
+              "dispatch_info": {
+                "weight": {
+                  "ref_time": 261973000,
+                  "proof_size": 1493
+                },
+                "class": "Mandatory",
+                "pays_fee": "Yes"
+              }
+            }
+          },
+          "event_index": 0,
+          "module_id": "System",
+          "event_id": "ExtrinsicSuccess",
+          "attributes": {
+            "dispatch_info": {
+              "weight": {
+                "ref_time": 261973000,
+                "proof_size": 1493
+              },
+              "class": "Mandatory",
+              "pays_fee": "Yes"
+            }
+          },
+          "topics": []
+        },
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 1,
+          "event": {
+            "event_index": "0108",
+            "module_id": "Balances",
+            "event_id": "Withdraw",
+            "attributes": {
+              "who": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+              "amount": 108157138
+            }
+          },
+          "event_index": 1,
+          "module_id": "Balances",
+          "event_id": "Withdraw",
+          "attributes": {
+            "who": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+            "amount": 108157138
+          },
+          "topics": []
+        },
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 1,
+          "event": {
+            "event_index": "100c",
+            "module_id": "ComputeSettlement",
+            "event_id": "Refunded",
+            "attributes": {
+              "job": "0x68b443b9ba2fa821791ad8549dc225ef2c030d34a95155344af5c3689ded6729",
+              "amount": 0
+            }
+          },
+          "event_index": 16,
+          "module_id": "ComputeSettlement",
+          "event_id": "Refunded",
+          "attributes": {
+            "job": "0x68b443b9ba2fa821791ad8549dc225ef2c030d34a95155344af5c3689ded6729",
+            "amount": 0
+          },
+          "topics": []
+        },
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 1,
+          "event": {
+            "event_index": "010d",
+            "module_id": "Balances",
+            "event_id": "BurnedDebt",
+            "attributes": {
+              "amount": 108157138
+            }
+          },
+          "event_index": 1,
+          "module_id": "Balances",
+          "event_id": "BurnedDebt",
+          "attributes": {
+            "amount": 108157138
+          },
+          "topics": []
+        },
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 1,
+          "event": {
+            "event_index": "0200",
+            "module_id": "TransactionPayment",
+            "event_id": "TransactionFeePaid",
+            "attributes": {
+              "who": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+              "actual_fee": 108157138,
+              "tip": 0
+            }
+          },
+          "event_index": 2,
+          "module_id": "TransactionPayment",
+          "event_id": "TransactionFeePaid",
+          "attributes": {
+            "who": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+            "actual_fee": 108157138,
+            "tip": 0
+          },
+          "topics": []
+        },
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 1,
+          "event": {
+            "event_index": "0000",
+            "module_id": "System",
+            "event_id": "ExtrinsicSuccess",
+            "attributes": {
+              "dispatch_info": {
+                "weight": {
+                  "ref_time": 526040000,
+                  "proof_size": 15186
+                },
+                "class": "Normal",
+                "pays_fee": "Yes"
+              }
+            }
+          },
+          "event_index": 0,
+          "module_id": "System",
+          "event_id": "ExtrinsicSuccess",
+          "attributes": {
+            "dispatch_info": {
+              "weight": {
+                "ref_time": 526040000,
+                "proof_size": 15186
+              },
+              "class": "Normal",
+              "pays_fee": "Yes"
+            }
+          },
+          "topics": []
+        }
+      ]
+    },
+    {
+      "extrinsic_hash": "0xedd132d305a868cdbbc2415d3a464c8bb6627dea5e73968fbd775ad51073cdfd",
+      "block_hash": "0x5fce79d7698f58ce02e4286a5aa526fd144cfeb9d569970cc7b4f8b3d4ff6369",
+      "success": false,
+      "error": "{'type': 'Module', 'name': 'InvalidState', 'docs': []}",
+      "finalized_header": {
+        "parentHash": "0x79ea84f6b298d5d6ac2586dc689baff9e2dfac56b74543b961dba3579e6eb9c6",
+        "number": "0x17a",
+        "stateRoot": "0xc1358a68726186862fd23caddc5d42f85da80fb36c585ff23388b28bc8730cd4",
+        "extrinsicsRoot": "0x2a87291acf991886304eb7cc9cf354fc5d6c553e89c29318ca26b4bd8a0f3e94",
+        "digest": {
+          "logs": [
+            "0x066175726120738aa72300000000",
+            "0x056175726101013aeb68ed732f72a5a2d6de590071a0d8f13f109e27c47dca042e2a68244f9d4b1368e7627c3f0041aefdf295110c27bf24af5cce98171087525ffe5b8c658284"
+          ]
+        }
+      },
+      "finalized_events": [
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 0,
+          "event": {
+            "event_index": "0000",
+            "module_id": "System",
+            "event_id": "ExtrinsicSuccess",
+            "attributes": {
+              "dispatch_info": {
+                "weight": {
+                  "ref_time": 261973000,
+                  "proof_size": 1493
+                },
+                "class": "Mandatory",
+                "pays_fee": "Yes"
+              }
+            }
+          },
+          "event_index": 0,
+          "module_id": "System",
+          "event_id": "ExtrinsicSuccess",
+          "attributes": {
+            "dispatch_info": {
+              "weight": {
+                "ref_time": 261973000,
+                "proof_size": 1493
+              },
+              "class": "Mandatory",
+              "pays_fee": "Yes"
+            }
+          },
+          "topics": []
+        },
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 1,
+          "event": {
+            "event_index": "0108",
+            "module_id": "Balances",
+            "event_id": "Withdraw",
+            "attributes": {
+              "who": "14E5nqKAp3oAJcmzgZhUD2RcptBeUBScxKHgJKU4HPNcKVf3",
+              "amount": 108157170
+            }
+          },
+          "event_index": 1,
+          "module_id": "Balances",
+          "event_id": "Withdraw",
+          "attributes": {
+            "who": "14E5nqKAp3oAJcmzgZhUD2RcptBeUBScxKHgJKU4HPNcKVf3",
+            "amount": 108157170
+          },
+          "topics": []
+        },
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 1,
+          "event": {
+            "event_index": "010d",
+            "module_id": "Balances",
+            "event_id": "BurnedDebt",
+            "attributes": {
+              "amount": 108157170
+            }
+          },
+          "event_index": 1,
+          "module_id": "Balances",
+          "event_id": "BurnedDebt",
+          "attributes": {
+            "amount": 108157170
+          },
+          "topics": []
+        },
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 1,
+          "event": {
+            "event_index": "0200",
+            "module_id": "TransactionPayment",
+            "event_id": "TransactionFeePaid",
+            "attributes": {
+              "who": "14E5nqKAp3oAJcmzgZhUD2RcptBeUBScxKHgJKU4HPNcKVf3",
+              "actual_fee": 108157170,
+              "tip": 0
+            }
+          },
+          "event_index": 2,
+          "module_id": "TransactionPayment",
+          "event_id": "TransactionFeePaid",
+          "attributes": {
+            "who": "14E5nqKAp3oAJcmzgZhUD2RcptBeUBScxKHgJKU4HPNcKVf3",
+            "actual_fee": 108157170,
+            "tip": 0
+          },
+          "topics": []
+        },
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 1,
+          "event": {
+            "event_index": "0001",
+            "module_id": "System",
+            "event_id": "ExtrinsicFailed",
+            "attributes": {
+              "dispatch_error": {
+                "Module": {
+                  "index": 16,
+                  "error": "0x05000000"
+                }
+              },
+              "dispatch_info": {
+                "weight": {
+                  "ref_time": 531040000,
+                  "proof_size": 17186
+                },
+                "class": "Normal",
+                "pays_fee": "Yes"
+              }
+            }
+          },
+          "event_index": 0,
+          "module_id": "System",
+          "event_id": "ExtrinsicFailed",
+          "attributes": {
+            "dispatch_error": {
+              "Module": {
+                "index": 16,
+                "error": "0x05000000"
+              }
+            },
+            "dispatch_info": {
+              "weight": {
+                "ref_time": 531040000,
+                "proof_size": 17186
+              },
+              "class": "Normal",
+              "pays_fee": "Yes"
+            }
+          },
+          "topics": []
+        }
+      ]
+    },
+    {
+      "extrinsic_hash": "0x35bf747042c018df16b9a186b978a2298d0e3519e95133a7d5b7751f39723c88",
+      "block_hash": "0x43f0b9fbef9c0f0c7bee0330b11f22f6bb2ebb7f8fee5ba8a4349acedf7ff433",
+      "success": true,
+      "error": null,
+      "finalized_header": {
+        "parentHash": "0x7de181893db8187f437a082ae47c14d33365cef63661189e50bbddf513ff8a75",
+        "number": "0x17d",
+        "stateRoot": "0x43f67e7e6001834eac0f37cad2e92a8305079b5419a255cacfb54ed44b5e43db",
+        "extrinsicsRoot": "0xfa5cb6e9899841a84d0f1e9531440e16b7ad8dcf460724fe3d6b57690fa4e6b3",
+        "digest": {
+          "logs": [
+            "0x066175726120768aa72300000000",
+            "0x056175726101017caffea418ad2172647a1836ac3e7d7d7020418d97aceb985c4090f985c17a551c3091ee281045d73d95a10e606909f967475c8d9181d9e4e472d623dd04fe86"
+          ]
+        }
+      },
+      "finalized_events": [
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 0,
+          "event": {
+            "event_index": "0000",
+            "module_id": "System",
+            "event_id": "ExtrinsicSuccess",
+            "attributes": {
+              "dispatch_info": {
+                "weight": {
+                  "ref_time": 261973000,
+                  "proof_size": 1493
+                },
+                "class": "Mandatory",
+                "pays_fee": "Yes"
+              }
+            }
+          },
+          "event_index": 0,
+          "module_id": "System",
+          "event_id": "ExtrinsicSuccess",
+          "attributes": {
+            "dispatch_info": {
+              "weight": {
+                "ref_time": 261973000,
+                "proof_size": 1493
+              },
+              "class": "Mandatory",
+              "pays_fee": "Yes"
+            }
+          },
+          "topics": []
+        },
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 1,
+          "event": {
+            "event_index": "0108",
+            "module_id": "Balances",
+            "event_id": "Withdraw",
+            "attributes": {
+              "who": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+              "amount": 108157138
+            }
+          },
+          "event_index": 1,
+          "module_id": "Balances",
+          "event_id": "Withdraw",
+          "attributes": {
+            "who": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+            "amount": 108157138
+          },
+          "topics": []
+        },
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 1,
+          "event": {
+            "event_index": "100c",
+            "module_id": "ComputeSettlement",
+            "event_id": "Refunded",
+            "attributes": {
+              "job": "0xa43f35030e810cd062c341a0d8d89fad3a48ad582ec0a38cca82ca3944145558",
+              "amount": 0
+            }
+          },
+          "event_index": 16,
+          "module_id": "ComputeSettlement",
+          "event_id": "Refunded",
+          "attributes": {
+            "job": "0xa43f35030e810cd062c341a0d8d89fad3a48ad582ec0a38cca82ca3944145558",
+            "amount": 0
+          },
+          "topics": []
+        },
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 1,
+          "event": {
+            "event_index": "010d",
+            "module_id": "Balances",
+            "event_id": "BurnedDebt",
+            "attributes": {
+              "amount": 108157138
+            }
+          },
+          "event_index": 1,
+          "module_id": "Balances",
+          "event_id": "BurnedDebt",
+          "attributes": {
+            "amount": 108157138
+          },
+          "topics": []
+        },
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 1,
+          "event": {
+            "event_index": "0200",
+            "module_id": "TransactionPayment",
+            "event_id": "TransactionFeePaid",
+            "attributes": {
+              "who": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+              "actual_fee": 108157138,
+              "tip": 0
+            }
+          },
+          "event_index": 2,
+          "module_id": "TransactionPayment",
+          "event_id": "TransactionFeePaid",
+          "attributes": {
+            "who": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+            "actual_fee": 108157138,
+            "tip": 0
+          },
+          "topics": []
+        },
+        {
+          "phase": "ApplyExtrinsic",
+          "extrinsic_idx": 1,
+          "event": {
+            "event_index": "0000",
+            "module_id": "System",
+            "event_id": "ExtrinsicSuccess",
+            "attributes": {
+              "dispatch_info": {
+                "weight": {
+                  "ref_time": 526040000,
+                  "proof_size": 15186
+                },
+                "class": "Normal",
+                "pays_fee": "Yes"
+              }
+            }
+          },
+          "event_index": 0,
+          "module_id": "System",
+          "event_id": "ExtrinsicSuccess",
+          "attributes": {
+            "dispatch_info": {
+              "weight": {
+                "ref_time": 526040000,
+                "proof_size": 15186
+              },
+              "class": "Normal",
+              "pays_fee": "Yes"
+            }
+          },
+          "topics": []
+        }
+      ]
+    }
+  ],
+  "cases": [
+    {
+      "name": "gpt2-signer-sigkill",
+      "job": "0x927ea4b43c036d060a03de0130d875a97f707cbb17af7f1956ecddffbfff5546",
+      "unit": "0x74ca7d7680e2f1bde860790679664d59d4a062ee23a5a3930f4290896402f7fd",
+      "state": "Paid",
+      "ledger": {
+        "customer": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+        "spec_hash": "0x562cc715aafd5468a8d29fdf6aec1cea76cc3b61a9b476df3c2d19b6e8b925cf",
+        "cancelled": false,
+        "protocol_funded": false,
+        "test_job": true,
+        "deposited": 3000000000000,
+        "available": 0,
+        "locked": 0,
+        "pending": 0,
+        "claimable": 0,
+        "withdrawn": 1000000000000,
+        "refunded": 2000000000000
+      },
+      "socket_closes": 2,
+      "duplicate_claim": "InvalidState",
+      "repeat_refund": "NO_CHANGE",
+      "status": "PASS"
+    },
+    {
+      "name": "llama-cancel-pending",
+      "job": "0xec1a2a466af72fb01ea52a4bf69fbd86879e6b047955bd5c7b26227e12720d01",
+      "unit": "0xf8948604409b717421df59f6c248f581e85d2220702e494a10723e131da21a5a",
+      "state": "Paid",
+      "ledger": {
+        "customer": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+        "spec_hash": "0xf424554870bea192b5c76f1fd366d175511f17b86dbaedd62f12eb3132d9b8ad",
+        "cancelled": true,
+        "protocol_funded": false,
+        "test_job": true,
+        "deposited": 3000000000000,
+        "available": 0,
+        "locked": 0,
+        "pending": 0,
+        "claimable": 0,
+        "withdrawn": 1000000000000,
+        "refunded": 2000000000000
+      },
+      "socket_closes": 2,
+      "duplicate_claim": "InvalidState",
+      "repeat_refund": "NO_CHANGE",
+      "status": "PASS"
+    },
+    {
+      "name": "gpt2-dispute",
+      "job": "0x68b443b9ba2fa821791ad8549dc225ef2c030d34a95155344af5c3689ded6729",
+      "unit": "0xfa8ad89377312a9ca7e583d1ae7ab042866088e919a48e10519f3e0cb10a3a62",
+      "state": "Refunded",
+      "ledger": {
+        "customer": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+        "spec_hash": "0xa935c0e051bf00721c9aa606c3b1e118f314c1103b35f3801ac09ecb4cbe9f01",
+        "cancelled": false,
+        "protocol_funded": false,
+        "test_job": true,
+        "deposited": 3000000000000,
+        "available": 0,
+        "locked": 0,
+        "pending": 0,
+        "claimable": 0,
+        "withdrawn": 0,
+        "refunded": 3000000000000
+      },
+      "socket_closes": 2,
+      "duplicate_claim": "InvalidState",
+      "repeat_refund": "NO_CHANGE",
+      "status": "PASS"
+    },
+    {
+      "name": "gpt2-cancel-reserved-expiry",
+      "job": "0xa43f35030e810cd062c341a0d8d89fad3a48ad582ec0a38cca82ca3944145558",
+      "unit": "0x0befc5c6d7306b6a6ae6bf6b7aa2edabb0e3d1f31b7a946e51a7f461229e17ee",
+      "state": "Refunded",
+      "ledger": {
+        "customer": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+        "spec_hash": "0x78b3957301c484111f8e3b89d7bb9fe828fd928843bce00d67e39b720620c77a",
+        "cancelled": true,
+        "protocol_funded": false,
+        "test_job": true,
+        "deposited": 3000000000000,
+        "available": 0,
+        "locked": 0,
+        "pending": 0,
+        "claimable": 0,
+        "withdrawn": 0,
+        "refunded": 3000000000000
+      },
+      "socket_closes": 2,
+      "duplicate_claim": "InvalidState",
+      "repeat_refund": "NO_CHANGE",
+      "status": "PASS"
+    }
+  ]
+}

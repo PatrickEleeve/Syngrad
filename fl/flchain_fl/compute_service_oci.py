@@ -1139,7 +1139,9 @@ def configured_port(config):
         raise ValueError("local development RPC required")
     from substrateinterface import SubstrateInterface, Keypair
 
-    rpc = SubstrateInterface(url=url)
+    from .compute_rpc import enable_read_reconnect
+
+    rpc = enable_read_reconnect(SubstrateInterface(url=url))
     if rpc.rpc_request("system_chainType", [])["result"] != "Development":
         raise PermissionError("dev key service refuses non-Development chain")
     rpc.init_runtime()

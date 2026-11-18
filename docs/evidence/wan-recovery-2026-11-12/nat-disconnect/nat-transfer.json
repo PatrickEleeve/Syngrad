@@ -1,0 +1,9 @@
+{
+  "status": "PASS",
+  "scope": "emulated NAT, synthetic payload, actual v2 collector and mTLS; no training or payment",
+  "bytes": 600000,
+  "seconds": 17.974851361941546,
+  "verification": "UNVERIFIED",
+  "repeated_read_requests": 1,
+  "router_fault_injected": true
+}

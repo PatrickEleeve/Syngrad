@@ -1,0 +1,13 @@
+{
+  "status": "PASS",
+  "scope": "actual PostgreSQL publication during live attempt2, with current unexpired coordinator epoch and matching generation; only attempt is stale",
+  "utc": 1794390919.7048345,
+  "job": "0x0245f6d78f335ac520b2c067670b1aa00c27ce2fe145b6b666fe067a5e8b6800",
+  "attempt": 2,
+  "old_attempt": 1,
+  "coordinator_epoch": 2,
+  "generation": 1,
+  "output_before": null,
+  "output_after": null,
+  "reason": "stale attempt or reservation generation"
+}

@@ -121,6 +121,7 @@ def composed(tmp_path, request):
         option.get("workload", "cpu-batch-v1") if isinstance(option, dict) else option
     )
     delivery = option.get("delivery") if isinstance(option, dict) else None
+    training_replay = isinstance(option, dict) and option.get("training_replay", False)
     registry = builtin_registry(image, architecture="amd64")
     descriptor = registry.resolve(workload)
     store = LocalArtifactStore(tmp_path / "artifacts")
@@ -129,6 +130,12 @@ def composed(tmp_path, request):
         if workload == "cpu-batch-v1"
         else b"hello small byte language model. " * 8
     )
+    if training_replay:
+        from pathlib import Path
+
+        raw = (
+            Path(__file__).parents[1] / "examples/compute-workloads/train.txt"
+        ).read_bytes()
     dataset = store.publish(
         raw,
         tenant="tenant",
@@ -137,13 +144,14 @@ def composed(tmp_path, request):
         retain_until=1000,
         safety_period=7,
     )
+    dataset_name = "train.txt" if training_replay else "numbers.json"
     params = {
         "workload": workload,
         "device": "cpu",
-        "dataset": {"name": "numbers.json", "sha256": dataset.content_sha256},
+        "dataset": {"name": dataset_name, "sha256": dataset.content_sha256},
     }
     links = {
-        "numbers.json": {
+        dataset_name: {
             "manifest_hash": dataset.manifest_hash,
             "sha256": dataset.content_sha256,
         }
@@ -156,6 +164,10 @@ def composed(tmp_path, request):
             "learning_rate": 0.01,
             "max_grad_norm": 1.0,
         }
+        if training_replay:
+            from flchain_fl.compute_training_verifier import MODEL, TRAINING
+
+            params.update(model=dict(MODEL), training=dict(TRAINING))
         if workload == "byte-lm-infer-v1":
             from flchain_fl.compute_workloads import run_builtin
 
@@ -200,15 +212,22 @@ def composed(tmp_path, request):
         retain_until=1000,
         safety_period=7,
     )
+    policy = (
+        "cpu-batch-full-v1" if workload == "cpu-batch-v1" else "byte-lm-designated-v1"
+    )
+    if training_replay:
+        from flchain_fl.compute_training_verifier import POLICY_ID
+
+        policy = POLICY_ID
     job = JobSpec(
         "0x" + r.job_id.hex(),
         "tenant",
         (LogicalTask("unit"),),
-        "cpu-batch-full-v1" if workload == "cpu-batch-v1" else "byte-lm-designated-v1",
+        policy,
         "sha256:" + r.image_digest.hex(),
         ("sha256:" + primary.manifest_hash,),
         "builtin-result-v1",
-        ResourceProfile(1, 128),
+        ResourceProfile(1, 2048 if training_replay else 128),
         ("island",),
         "identified",
         10,

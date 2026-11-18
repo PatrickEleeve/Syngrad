@@ -130,6 +130,8 @@ def test_active_attempt_waits_and_cancelled_unfunded_job_never_dispatches(plane)
     db.submit_job(spec(), "request")
     db.cancel_job("job")
     port = Port(db)
+    # This case is explicitly unfunded and has no external settlement port.
+    port.reconcile_settlement = None
     loop = WorkerLoop(db, port, owner="worker")
     loop.run_once()
     assert port.prepare_calls == 0

@@ -1,0 +1,24 @@
+{
+  "commit": "7adbe147cdc696ded2ef8c1ac55c436983faa321",
+  "branch": "codex/weight-delta-transport-20261102",
+  "base": "f5b63e51a058d7833165216684c2db6a553c4681",
+  "changed_files": [
+    ".github/workflows/ci.yml",
+    "CHANGELOG.md",
+    "docs/COMPAT.md",
+    "docs/FEDERATED_MODES.md",
+    "docs/adr/0072-local-weight-delta-transport.md",
+    "fl/flchain_fl/federated_local.py",
+    "fl/flchain_fl/weight_transport.py",
+    "fl/pyproject.toml",
+    "fl/tests/test_weight_transport.py",
+    "protocol/current-capabilities.json"
+  ],
+  "worktree_clean": true,
+  "rust_compilation_invoked": false,
+  "verifier_tolerance_changes": false,
+  "post_full_suite_snapshot_changes": [
+    "fl/flchain_fl/weight_transport.py",
+    "fl/tests/test_weight_transport.py"
+  ]
+}

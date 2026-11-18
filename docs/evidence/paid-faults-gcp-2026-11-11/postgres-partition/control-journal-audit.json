@@ -1,0 +1,41 @@
+{
+  "coordinator": {
+    "owner": "fault-postgres-partition",
+    "epoch": 1,
+    "expires": 1794387554
+  },
+  "database_cleanup_pass": true,
+  "units": [
+    {
+      "unit_id": "unit",
+      "attempt": 1,
+      "epoch": 1,
+      "output": "sha256:95d1d9b6a81dd032b4efe8a0fca321cd82bca13d4ddaf3f4704603edb7ac21bb",
+      "execution": "completed",
+      "artifact": "published",
+      "verification": "accepted",
+      "settlement": "closed"
+    }
+  ],
+  "queue": {
+    "phase": "settled",
+    "receipt_id": "568fbdb32d445d5eea161a4e2403dcd668d1c286c4f615433ea07d4a7e80bacb",
+    "errors": 0,
+    "last_error": null
+  },
+  "unreleased_resource_leases": 0,
+  "service_slots": 0,
+  "cleanup": [
+    {
+      "state": "done"
+    }
+  ],
+  "intents": [
+    {
+      "payload_sha256": "d3f7aaed5d4aeb2202e8f93d880bdeae25e742be858534cd18128b881d27da0d",
+      "signature": "5cb72270eb23d91c60649325185bdfd72253f9af3a8f0f8481070e37be58ee4933eccb987a2904697516c01eceda9a69a9fcc6de4471fa04e17fd15686545782"
+    }
+  ],
+  "expected": "paid",
+  "container_cleanup": "CHECK_ON_BOTH_HOSTS_SEPARATELY"
+}

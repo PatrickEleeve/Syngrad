@@ -1,0 +1,39 @@
+{
+  "scope": "separate independent replay of actual GCP two-host checkpoints; forged copies are not submitted to chain",
+  "checks": {
+    "actual_two_host_50": {
+      "status": "PASS",
+      "reason": "complete two-rank CPU replay; model, optimizer, scheduler, all rank RNG/cursors and loss verified at rtol=1e-5, atol=1e-6"
+    },
+    "model": {
+      "status": "INCONCLUSIVE",
+      "reason": "checkpoint differs from complete CPU replay"
+    },
+    "optimizer": {
+      "status": "INCONCLUSIVE",
+      "reason": "checkpoint differs from complete CPU replay"
+    },
+    "rng": {
+      "status": "INCONCLUSIVE",
+      "reason": "checkpoint differs from complete CPU replay"
+    },
+    "missing-rank": {
+      "status": "INCONCLUSIVE",
+      "reason": "bounded ordinary evidence missing"
+    },
+    "missing-completion": {
+      "status": "INCONCLUSIVE",
+      "reason": "bounded ordinary evidence missing"
+    },
+    "actual49-forged50": {
+      "status": "INCONCLUSIVE",
+      "reason": "checkpoint differs from complete CPU replay"
+    }
+  },
+  "all_expected": true,
+  "original_outputs_unchanged": true,
+  "tolerances": {
+    "rtol": 1e-05,
+    "atol": 1e-06
+  }
+}

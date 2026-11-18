@@ -1,0 +1,41 @@
+[
+  {
+    "event": "ready",
+    "deadline": 1794559114.855537
+  },
+  {
+    "event": "tcp_cut",
+    "time": 1794557430.117962,
+    "mode": "once",
+    "downstream_bytes": 16278,
+    "cut_number": 1
+  },
+  {
+    "event": "tcp_cut",
+    "time": 1794557727.571897,
+    "mode": "always",
+    "downstream_bytes": 19670,
+    "cut_number": 1
+  },
+  {
+    "event": "tcp_cut",
+    "time": 1794557730.519317,
+    "mode": "always",
+    "downstream_bytes": 17918,
+    "cut_number": 2
+  },
+  {
+    "event": "tcp_cut",
+    "time": 1794557733.117472,
+    "mode": "always",
+    "downstream_bytes": 17214,
+    "cut_number": 3
+  },
+  {
+    "event": "tcp_cut",
+    "time": 1794557736.518819,
+    "mode": "always",
+    "downstream_bytes": 17215,
+    "cut_number": 4
+  }
+]

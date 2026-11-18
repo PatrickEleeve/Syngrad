@@ -176,3 +176,16 @@ def test_first_observation_of_old_finalized_head_cannot_reserve_slots(configured
         cache.refresh(next(iter(bindings)))
     assert db.db.execute("SELECT COUNT(*) FROM service_slots").fetchone()[0] == 0
     assert db.db.execute("SELECT COUNT(*) FROM admission_cache").fetchone()[0] == 0
+
+
+def test_capacity_horizon_is_separate_and_capped_by_both_services(configured):
+    db, e, cache, chain, bindings, now = configured
+    cache.register_service("owner", e, ServiceCapacity(V, "verifier", 1, 1, H, 190))
+    cache.register_service("owner", e, ServiceCapacity(A, "arbitrator", 1, 1, H, 170))
+    rid = next(iter(bindings))
+    observation = cache.refresh(rid)
+    assert observation.expires_at == 130
+    assert observation.resource_until == 170
+    now[0] = 131
+    with pytest.raises(PermissionError, match="refresh"):
+        cache(rid)

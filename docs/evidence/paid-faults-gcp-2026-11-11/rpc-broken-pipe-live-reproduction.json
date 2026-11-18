@@ -1,0 +1,7 @@
+{
+  "unpatched_error": "BrokenPipeError",
+  "patched_read_succeeded": true,
+  "before": "0x20bb4c8880cf69da4f52918572993927e8cd954035005f448f8accdd44a23cf4",
+  "after": "0x20bb4c8880cf69da4f52918572993927e8cd954035005f448f8accdd44a23cf4",
+  "mutations_submitted": 0
+}

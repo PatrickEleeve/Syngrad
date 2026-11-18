@@ -1,0 +1,13 @@
+{
+  "sha256_checked": true,
+  "session_checked": true,
+  "world_size": 2,
+  "files": {
+    "rank-1.pt": 10665,
+    "training.pt": 70071,
+    "candidate.json": 290,
+    "rank-0.pt": 10665
+  },
+  "corrupted_and_truncated_checkpoint_rejected": true,
+  "reference_host": "flchain-ddp-b"
+}

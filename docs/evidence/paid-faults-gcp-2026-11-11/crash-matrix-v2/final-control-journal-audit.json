@@ -1,0 +1,42 @@
+{
+  "receipt_id": "0x11afe75857b0554859b60660841c208f3846c3e63770c8d9eee327f9560d0ef3",
+  "coordinator": {
+    "owner": "fault-crash-matrix-v2",
+    "epoch": 1,
+    "expires": 1794390797
+  },
+  "database_cleanup_pass": true,
+  "units": [
+    {
+      "unit_id": "unit",
+      "attempt": 1,
+      "epoch": 1,
+      "output": "sha256:82bcdc80e05c2e660d486ccf785bd7813124caf7bb9c424b449e7c57a7519070",
+      "execution": "completed",
+      "artifact": "published",
+      "verification": "accepted",
+      "settlement": "closed"
+    }
+  ],
+  "queue": {
+    "phase": "settled",
+    "receipt_id": "ac6972ce57561724d91e97a2ce16b686e2b2c835b62d7dfcc2540f9f90b74908",
+    "errors": 0,
+    "last_error": null
+  },
+  "unreleased_resource_leases": 0,
+  "service_slots": 0,
+  "cleanup": [
+    {
+      "state": "done"
+    }
+  ],
+  "intents": [
+    {
+      "payload_sha256": "9ee39a4d9842730197dec6023ec3c0254bbd99689650815d9bfecb4693fa2a97",
+      "signature": "86b9e71ab093b2eeb7d2395cbb6e53e695c5083cf23bfe148e60827acdaef936c762d21cac2012a27036e756f5171e66bef9b3ea6f1a04ae10dd519681484d8a"
+    }
+  ],
+  "expected": "paid",
+  "container_cleanup": "CHECK_ON_BOTH_HOSTS_SEPARATELY"
+}

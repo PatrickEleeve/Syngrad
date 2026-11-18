@@ -1,0 +1,31 @@
+{
+  "flchain-ddp-a": {
+    "gang-workspace/gang-agent-gcp-a/gang-agent.sqlite": [
+      {
+        "id": "sha256:d1fec722be24b11d699ab7be6525711372edccb4db588b81f57232249d4920f7",
+        "state": "cancelled",
+        "exit_code": -15,
+        "task": "{\"attempt\":1,\"coordinator_epoch\":1,\"descriptor_digest\":\"sha256:93c0907c23bcab391983aa11065150b9e4ade1d316ddd83fae66b1d6934756c5\",\"device_uuids\":[],\"generation\":1,\"image_digest\":\"sha256:97613ff6887c67fedc4873d7ef4001a6cb5d4c2bca0fb64f76ad94e09f85fea0\",\"input_manifest_hash\":\"sha256:9e2016f46bc2f3359825804967ecaaace44ee04f74891ca701e56858e3f7855d\",\"job_id\":\"0x4626228128a41dbc60409f198e1bd393e5b13a901b34415195fd7abb4a31b453\",\"lease_until\":1794387974,\"node_id\":\"gcp-a\",\"node_rank\":0,\"nodes\":2,\"policy_sha256\":\"sha256:94fd08ed3da5c70e9c7a8989764082e339efd23818756b0bdb2c93a2543e9f15\",\"quote_hash\":\"0x1874a6a34736df776077c306ece7ab69dd68aeef1329185f20b0eba5b23f57f2\",\"ranks_per_node\":1,\"reservation_id\":\"0xf9cae7b338749405cfc61ed57e2454062a56fc15110954175197c254124f0091\",\"session\":\"9208c1ea3b7448dba7bfc3b2e45972b6\",\"session_generation\":1,\"spec_hash\":\"sha256:2488eddec7bc4da8e8d59edb9479da7bdccc4b1956ffe977f240cdb41d6b6186\",\"unit_id\":\"unit\",\"version\":2,\"workload_manifest_sha256\":\"sha256:0c931a354713faa0d3d01d826da598c9729d0fb379200c69f94f9dea81f667c9\",\"world_size\":2}",
+        "identity": "{\"backend\":\"oci\",\"container\":\"flchain-782488146302f2fce04302d65dce3d789e001f18\"}"
+      },
+      {
+        "id": "sha256:e34c712d3d93b9e07814e43e44912c2269bb3a1d17400305d0b6445789d400f0",
+        "state": "completed",
+        "exit_code": 0,
+        "task": "{\"attempt\":2,\"coordinator_epoch\":1,\"descriptor_digest\":\"sha256:93c0907c23bcab391983aa11065150b9e4ade1d316ddd83fae66b1d6934756c5\",\"device_uuids\":[],\"generation\":1,\"image_digest\":\"sha256:97613ff6887c67fedc4873d7ef4001a6cb5d4c2bca0fb64f76ad94e09f85fea0\",\"input_manifest_hash\":\"sha256:9e2016f46bc2f3359825804967ecaaace44ee04f74891ca701e56858e3f7855d\",\"job_id\":\"0x4626228128a41dbc60409f198e1bd393e5b13a901b34415195fd7abb4a31b453\",\"lease_until\":1794388574,\"node_id\":\"gcp-a\",\"node_rank\":0,\"nodes\":2,\"policy_sha256\":\"sha256:94fd08ed3da5c70e9c7a8989764082e339efd23818756b0bdb2c93a2543e9f15\",\"quote_hash\":\"0x1874a6a34736df776077c306ece7ab69dd68aeef1329185f20b0eba5b23f57f2\",\"ranks_per_node\":1,\"reservation_id\":\"0xf9cae7b338749405cfc61ed57e2454062a56fc15110954175197c254124f0091\",\"session\":\"fbd405b0251e4d17b727e489383657de\",\"session_generation\":1,\"spec_hash\":\"sha256:2488eddec7bc4da8e8d59edb9479da7bdccc4b1956ffe977f240cdb41d6b6186\",\"unit_id\":\"unit\",\"version\":2,\"workload_manifest_sha256\":\"sha256:0c931a354713faa0d3d01d826da598c9729d0fb379200c69f94f9dea81f667c9\",\"world_size\":2}",
+        "identity": "{\"backend\":\"oci\",\"container\":\"flchain-23524b8a623f8a655cddbe0900fad6a41cbc37d8\"}"
+      }
+    ]
+  },
+  "flchain-ddp-b": {
+    "gang-workspace/gang-agent-gcp-b/gang-agent.sqlite": [
+      {
+        "id": "sha256:33ebee97958f21af633cdb353851ca74edbe0e239331cc3a8b1e180af391f78d",
+        "state": "completed",
+        "exit_code": 0,
+        "task": "{\"attempt\":2,\"coordinator_epoch\":1,\"descriptor_digest\":\"sha256:93c0907c23bcab391983aa11065150b9e4ade1d316ddd83fae66b1d6934756c5\",\"device_uuids\":[],\"generation\":1,\"image_digest\":\"sha256:97613ff6887c67fedc4873d7ef4001a6cb5d4c2bca0fb64f76ad94e09f85fea0\",\"input_manifest_hash\":\"sha256:9e2016f46bc2f3359825804967ecaaace44ee04f74891ca701e56858e3f7855d\",\"job_id\":\"0x4626228128a41dbc60409f198e1bd393e5b13a901b34415195fd7abb4a31b453\",\"lease_until\":1794388574,\"node_id\":\"gcp-b\",\"node_rank\":1,\"nodes\":2,\"policy_sha256\":\"sha256:94fd08ed3da5c70e9c7a8989764082e339efd23818756b0bdb2c93a2543e9f15\",\"quote_hash\":\"0x1874a6a34736df776077c306ece7ab69dd68aeef1329185f20b0eba5b23f57f2\",\"ranks_per_node\":1,\"reservation_id\":\"0xf9cae7b338749405cfc61ed57e2454062a56fc15110954175197c254124f0091\",\"session\":\"fbd405b0251e4d17b727e489383657de\",\"session_generation\":1,\"spec_hash\":\"sha256:2488eddec7bc4da8e8d59edb9479da7bdccc4b1956ffe977f240cdb41d6b6186\",\"unit_id\":\"unit\",\"version\":2,\"workload_manifest_sha256\":\"sha256:0c931a354713faa0d3d01d826da598c9729d0fb379200c69f94f9dea81f667c9\",\"world_size\":2}",
+        "identity": "{\"backend\":\"oci\",\"container\":\"flchain-454b93987b2bfca61ce870d4d7a1f2a241269559\"}"
+      }
+    ]
+  }
+}

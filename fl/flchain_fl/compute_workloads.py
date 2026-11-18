@@ -148,6 +148,9 @@ class WorkloadDescriptor:
             _keys(params, (), self.parameter_names)
         return json.loads(json.dumps(params, sort_keys=True, allow_nan=False))
 
+    def validate_manifest(self, manifest):
+        """Additional operator-installed input binding checks, if required."""
+
     def execution_spec(
         self,
         *,
@@ -268,14 +271,21 @@ class WorkloadRegistry:
     def resolve_manifest(self, raw: bytes, *, expected_hash: str | None = None):
         manifest = WorkloadManifest.parse(raw, expected_hash=expected_hash)
         descriptor = self.resolve_task(manifest.workload)
+        descriptor.validate_manifest(manifest)
         return descriptor, manifest.params, manifest.files
 
 
 def builtin_registry(
-    image: str, *, device="cpu", architecture=None, distributed_policy=None
+    image: str,
+    *,
+    device="cpu",
+    architecture=None,
+    distributed_policy=None,
+    general_profiles=(),
+    general_gpu_profiles=(),
 ) -> WorkloadRegistry:
     """Image digest is operator supplied after build; no fabricated default pin."""
-    return WorkloadRegistry(
+    registry = WorkloadRegistry(
         WorkloadDescriptor(
             name,
             image,
@@ -315,6 +325,20 @@ def builtin_registry(
         and (name not in _DISTRIBUTED or distributed_policy is not None)
         and (name != "byte-lm-fsdp-train-v1" or device == "cuda")
     )
+    if general_profiles:
+        if device != "cpu":
+            raise ValueError("general service profiles require qualified CPU execution")
+        from .compute_general_model import installed_descriptor
+
+        for profile in general_profiles:
+            registry.register(installed_descriptor(image, profile, architecture))
+    if general_gpu_profiles:
+        if device != "cuda" or distributed_policy is None:
+            raise ValueError("general GPU profiles require explicit CUDA island")
+        from .compute_general_gpu import installed_descriptor as gpu_descriptor
+        for profile in general_gpu_profiles:
+            registry.register(gpu_descriptor(image, profile, architecture))
+    return registry
 
 
 def _hex_digest(value):
@@ -779,7 +803,11 @@ def delivery_members(workload_id: str, output_dir: Path) -> dict[str, Path]:
     ):
         raise ValueError("globally complete distributed checkpoint required")
     for path in checkpoint.iterdir():
-        if path.name in {"config.json"} or path.suffix == ".log":
+        if (
+            path.name in {"config.json"}
+            or path.suffix == ".log"
+            or re.fullmatch(r"node-[0-9]+-python\.json", path.name)
+        ):
             continue
         if path.is_symlink() or not path.is_file():
             raise ValueError("ordinary committed checkpoint files required")
@@ -796,11 +824,30 @@ def delivery_members(workload_id: str, output_dir: Path) -> dict[str, Path]:
     return members
 
 
-def verify_builtin_output(config: dict, input_dir: Path, output_dir: Path) -> dict:
-    """Independent full CPU fixture reexecution only; model runs are inconclusive.
+def verify_builtin_output(
+    config: dict,
+    input_dir: Path,
+    output_dir: Path,
+    *,
+    policy_id=None,
+    cuda_reference=None,
+) -> dict:
+    """Independent bounded CPU batch or fixed 13M training replay.
 
     This result is evidence for a verifier, not a settlement transaction.
     """
+    if isinstance(config, dict) and config.get("workload") == "byte-lm-train-v1":
+        from .compute_training_verifier import verify_training_output
+
+        from .compute_training_verifier import POLICY_ID
+
+        return verify_training_output(
+            config,
+            input_dir,
+            output_dir,
+            policy_id=policy_id or POLICY_ID,
+            cuda_reference=cuda_reference,
+        )
     try:
         _, raw = _bound_file(Path(input_dir).resolve(strict=True), config["dataset"])
         actual = json.loads((Path(output_dir) / "result.json").read_text())

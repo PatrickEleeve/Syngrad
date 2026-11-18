@@ -550,6 +550,9 @@ class RemoteCoordinatorPort:
     def close(self):
         for journal in self.journals:
             journal.close()
+        reference = getattr(self.base, "general_reference", None)
+        if reference is not None:
+            reference.close()
         self.queue.close()
 
 
@@ -618,6 +621,15 @@ class FundedManifestDispatcher:
                 total_input += source.size
         if total_input > self.max_input_bytes:
             raise PermissionError("funded input exceeds operator aggregate quota")
+        from .compute_general_model import GeneralModelDescriptor
+
+        if (
+            isinstance(descriptor, GeneralModelDescriptor)
+            and total_input > descriptor.profile["max_bytes"]
+        ):
+            raise PermissionError(
+                "funded input exceeds installed general profile quota"
+            )
         if (
             b.spec.image_digest != "sha256:" + descriptor.image.split("@sha256:")[1]
             or "sha256:" + primary not in b.spec.inputs
@@ -1231,6 +1243,9 @@ class ConfiguredRemoteBase(ConfiguredOCIPort):
         return True
 
     def maintenance(self):
+        reference = getattr(self, "general_reference", None)
+        if reference is not None:
+            reference.recover()
         if self.artifacts.db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='output_plans'"
         ).fetchone():
@@ -1332,6 +1347,37 @@ class ConfiguredRemoteBase(ConfiguredOCIPort):
             principal="verifier",
         )
         descriptor, _, _ = self.registry.resolve_manifest(raw)
+        from .compute_general_model import (
+            GeneralModelDescriptor,
+            POLICY_ID as GENERAL_POLICY,
+        )
+
+        from .compute_general_gpu import GeneralGPUDescriptor, POLICY_ID as GPU_POLICY
+        if isinstance(descriptor, GeneralGPUDescriptor):
+            profile = descriptor.profile
+            resource = binding.spec.resource_profile
+            if (binding.spec.verification_policy_id != GPU_POLICY
+                or resource.architecture != "amd64"
+                or resource.cpus != profile["cpus"]
+                or resource.ram_mib != profile["memory_mib"]
+                or resource.gpu_count != 1
+                or resource.gpu_memory_mib <= 0
+                or getattr(self, "general_gpu_reference", None) is None):
+                raise PermissionError("exact installed GPU gang/replay resources required")
+        elif isinstance(descriptor, GeneralModelDescriptor):
+            profile = descriptor.profile
+            resource = binding.spec.resource_profile
+            if (
+                binding.spec.verification_policy_id != GENERAL_POLICY
+                or resource.architecture != "amd64"
+                or resource.cpus != profile["cpus"]
+                or resource.ram_mib != profile["memory_mib"]
+                or resource.gpu_count != 0
+                or getattr(self, "general_reference", None) is None
+            ):
+                raise PermissionError(
+                    "general model requires installed replay and exact funded resources/policy"
+                )
         if (
             binding.spec.image_digest
             != "sha256:" + descriptor.image.split("@sha256:")[1]
@@ -1402,7 +1448,7 @@ class ConfiguredRemoteBase(ConfiguredOCIPort):
         primary = self.artifacts.read(
             _bare(b.input_manifest_hash), tenant=b.spec.tenant_id, principal="verifier"
         )
-        _, params, files = self.registry.resolve_manifest(primary)
+        descriptor, params, files = self.registry.resolve_manifest(primary)
         result = {
             "status": "INCONCLUSIVE",
             "reason": "required independent workload evidence unavailable",
@@ -1457,13 +1503,59 @@ class ConfiguredRemoteBase(ConfiguredOCIPort):
                     or execution["verification"] != "not_performed"
                 ):
                     raise ValueError("execution evidence missing")
-                # Training/inference stay inconclusive without a task-specific
-                # independent verifier. Merely valid checkpoints do not pass.
-                if (
+                from .compute_training_verifier import POLICY_ID, CUDA_POLICY_ID
+
+                # Exact funded workload/policy pairs only. A readable checkpoint
+                # or a worker's self-reported loss is never acceptance evidence.
+                from .compute_ddp_verifier import (
+                    POLICY_ID as DDP_POLICY_ID,
+                    verify_ddp_output,
+                )
+
+                from .compute_general_model import (
+                    GeneralModelDescriptor,
+                    POLICY_ID as GENERAL_POLICY,
+                )
+
+                from .compute_general_gpu import GeneralGPUDescriptor, POLICY_ID as GPU_POLICY
+                if isinstance(descriptor, GeneralGPUDescriptor) and b.spec.verification_policy_id == GPU_POLICY:
+                    result = self.general_gpu_reference.verify(b, descriptor, outputs)
+                elif (
+                    isinstance(descriptor, GeneralModelDescriptor)
+                    and b.spec.verification_policy_id == GENERAL_POLICY
+                ):
+                    self._require_compute(b)
+                    result = self.general_reference.verify(
+                        descriptor, inputs, outputs, deadline=b.submit_until
+                    )
+                elif (
+                    params["workload"] == "byte-lm-ddp-train-v1"
+                    and b.spec.verification_policy_id == DDP_POLICY_ID
+                ):
+                    result = verify_ddp_output(
+                        params,
+                        inputs,
+                        outputs,
+                        descriptor=descriptor,
+                        policy_id=b.spec.verification_policy_id,
+                    )
+                elif (
                     params["workload"] == "cpu-batch-v1"
                     and b.spec.verification_policy_id == "cpu-batch-full-v1"
+                ) or (
+                    params["workload"] == "byte-lm-train-v1"
+                    and b.spec.verification_policy_id in (POLICY_ID, CUDA_POLICY_ID)
                 ):
-                    result = verify_builtin_output(params, inputs, outputs)
+                    if b.spec.verification_policy_id == CUDA_POLICY_ID:
+                        result = verify_builtin_output(
+                            params,
+                            inputs,
+                            outputs,
+                            policy_id=CUDA_POLICY_ID,
+                            cuda_reference=getattr(self, "cuda_reference", None),
+                        )
+                    else:
+                        result = verify_builtin_output(params, inputs, outputs)
                 else:
                     result = {
                         "status": "INCONCLUSIVE",
@@ -1527,10 +1619,43 @@ def configured_remote_port(config):
         raise ValueError(
             "positive TTLs with attempt<=coordinator and resource lease>=attempt required"
         )
+    if (
+        config.get("cuda_reference") is not None
+        and min(coordinator_ttl, resource_ttl) < 600
+    ):
+        raise ValueError(
+            "CUDA replay requires coordinator and resource leases of at least 600 seconds"
+        )
+    gang = config.get("gang")
+    general_gpu_profiles = config.get("general_gpu_profiles", ())
+    if general_gpu_profiles:
+        if config["deployment"] != "local-dev":
+            raise PermissionError("general GPU service is not yet physically qualified; local-dev only")
+        from .compute_general_gpu import gpu_profile
+        if gang is None or config.get("device") != "cuda":
+            raise ValueError("general GPU admission requires configured CUDA gang")
+        budget = max(2 * gpu_profile(p)["seconds"] + 120 for p in general_gpu_profiles)
+        if min(coordinator_ttl, attempt_ttl, resource_ttl) < budget:
+            raise ValueError("GPU lease must cover training, replay and settlement")
+    general_profiles = config.get("general_profiles", ())
+    if general_profiles:
+        from .compute_general_model import validate_profile
+
+        budget = max(2 * validate_profile(p)["seconds"] + 120 for p in general_profiles)
+        if min(coordinator_ttl, attempt_ttl, resource_ttl) < budget:
+            raise ValueError(
+                "general training and OCI replay require complete execution/settlement lease budget"
+            )
+    if gang is not None and min(coordinator_ttl, attempt_ttl, resource_ttl) < 600:
+        raise ValueError(
+            "DDP execution and replay require leases of at least 600 seconds"
+        )
     from substrateinterface import SubstrateInterface, Keypair
     from .chain_client import SubstrateRPCClient
 
-    rpc = SubstrateInterface(url=config["rpc_url"])
+    from .compute_rpc import enable_read_reconnect
+
+    rpc = enable_read_reconnect(SubstrateInterface(url=config["rpc_url"]))
     rpc.init_runtime()
     if hex32(rpc.get_block_hash(0)) != hex32(config["genesis_hash"]):
         raise PermissionError("chain genesis mismatch")
@@ -1583,10 +1708,17 @@ def configured_remote_port(config):
         control, rpc, binding_reader=lambda r: bindings[r], clock=clock, max_age=30
     )
     inventory = DurableInventory(control, admission_reader=admission)
+    from .compute_distributed import IslandTrainingPolicy
+
     registry = builtin_registry(
         config["registry_image"],
         device=config.get("device", "cpu"),
         architecture=job.resource_profile.architecture,
+        general_profiles=general_profiles,
+        general_gpu_profiles=general_gpu_profiles,
+        distributed_policy=IslandTrainingPolicy.parse(gang["policy"])
+        if gang is not None
+        else None,
     )
     workers = {}
     for name, value in config["workers"].items():
@@ -1633,10 +1765,40 @@ def configured_remote_port(config):
         api_journal_db=config.get("api_journal_db"),
     )
     base.configure_remote(registry, workers, config["unit_workers"])
+    if config.get("cuda_reference") is not None:
+        from .compute_cuda_reference import CUDAReference
+
+        # Local operator configuration only; never accepted from jobs, workload
+        # manifests, worker reports, or unsigned output metadata.
+        base.cuda_reference = CUDAReference(**config["cuda_reference"])
     base.resource_lease_seconds = resource_ttl
+    if general_profiles:
+        from .compute_executor import DockerCapabilities, DockerOCIBackend
+        from .compute_general_model import OCIReference
+
+        reference_root = Path(config["general_reference_workspace"]).resolve()
+        reference_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        base.general_reference = OCIReference(
+            DockerOCIBackend(
+                DockerCapabilities.probe(admitted_provider=True),
+                workspace_root=reference_root,
+            )
+        )
+    if general_gpu_profiles:
+        from .compute_general_gpu_service import GPUReferenceStore
+        base.general_gpu_reference = GPUReferenceStore(config["general_gpu_reference_workspace"])
     fence = PostgreSQLFenceReader(dsn, clock=clock)
     queue = RemoteTaskQueue(config["queue_db"], clock=clock, fence_check=fence)
-    port = RemoteCoordinatorPort(
+    port_class = RemoteCoordinatorPort
+    if gang is not None:
+        from .compute_service_gang import GangCoordinatorPort
+
+        port_class = GangCoordinatorPort
+        if general_gpu_profiles:
+            from .compute_general_gpu_service import GeneralGPUCoordinatorPort
+            port_class = GeneralGPUCoordinatorPort
+            gang = dict(gang, general_gpu_profiles=general_gpu_profiles)
+    port = port_class(
         control,
         base,
         queue,
@@ -1646,6 +1808,8 @@ def configured_remote_port(config):
         fence_reader=fence,
         coordinator_ttl=coordinator_ttl,
     )
+    if gang is not None:
+        port.configure_gang(gang)
     dispatcher = FundedManifestDispatcher(
         port,
         registry,

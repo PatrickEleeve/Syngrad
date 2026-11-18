@@ -1,0 +1,9 @@
+{
+  "final_cases": 4,
+  "finalized_transactions": 60,
+  "expected_dispatch_failures": 10,
+  "challenge_deposit_refund_transactions": [
+    "0xaedff9d9b38a36462e275d4d709c66caaa493d96cc8790ca625f1e2531a25da7"
+  ],
+  "initial_failed_attempt_fully_refunded": true
+}

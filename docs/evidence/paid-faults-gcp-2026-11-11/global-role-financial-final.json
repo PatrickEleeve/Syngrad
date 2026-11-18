@@ -1,0 +1,132 @@
+{
+  "transactions": [],
+  "job": "0xacdcfcb3fce9590ddf5aa11fcd5daf4cf2635d1499af0188194193025a4f2487",
+  "unit": "0xc139ac8951fdba0e870db3a9a0939ef8917823d6a8b888521ce9fb4b55985d27",
+  "action": "snapshot",
+  "before": {
+    "finalized": true,
+    "block_hash": "0xf816c38a52647e40c867594e8f38b7992e3f32653f9ae9b2fe75ce4edce7ae18",
+    "ledger": {
+      "customer": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+      "spec_hash": "0xfa2260a9e0dc843a15958f8cf6e502012197ac396205bb855de1c439f047e979",
+      "cancelled": true,
+      "protocol_funded": false,
+      "test_job": true,
+      "deposited": 3000000000000,
+      "available": 0,
+      "locked": 0,
+      "pending": 0,
+      "claimable": 0,
+      "withdrawn": 1000000000000,
+      "refunded": 2000000000000
+    },
+    "units": {
+      "0xc139ac8951fdba0e870db3a9a0939ef8917823d6a8b888521ce9fb4b55985d27": {
+        "terms": {
+          "service": "Compute",
+          "maturity": "SuccessOnly",
+          "provider": "14E5nqKAp3oAJcmzgZhUD2RcptBeUBScxKHgJKU4HPNcKVf3",
+          "signing_key": "0xe80827f6ece52dd98aef5ce6d7c0b5a66021a15daaf061c437de9197e56cc153",
+          "beneficiary": "14E5nqKAp3oAJcmzgZhUD2RcptBeUBScxKHgJKU4HPNcKVf3",
+          "verifier": "126TwBzBM4jUEK2gTphmW4oLoBWWnYvPp8hygmduTr4uds57",
+          "arbitrator": "16D2eVuK5SWfwvtFD3gVdBC2nc2BafK31BY6PrbZHBAGew7L",
+          "quote_hash": "0x873c29951c10a210ef9b405d52a61cad472c1d2c1b4d4a8d2b3a26f8e640340f",
+          "image_digest": "0x97613ff6887c67fedc4873d7ef4001a6cb5d4c2bca0fb64f76ad94e09f85fea0",
+          "input_manifest_hash": "0x2dc31dc1c42d4d1ef688e730c627f44a52688b87b8666c68f3d8043444c0dcc4",
+          "parent_unit": null,
+          "audit_scope": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "parent_receipt": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "required_audits": 0,
+          "generation": 1,
+          "price": 1000000000000,
+          "liability": 1000000000000,
+          "submit_by": 4687,
+          "verify_by": 4707,
+          "challenge_period": 20,
+          "arbitrate_by": 4747,
+          "challenge_deposit": 1000
+        },
+        "state": "Paid",
+        "receipt_hash": "0xa7c68a980fca73409e37140d6eb2b4f2662cd64f4cb2d164afbd954c17c24014",
+        "outcome": "Pass",
+        "challenge_until": 4350,
+        "challenger": null,
+        "verification_evidence": "0xbc86f536825a3b412ef12b9647e7b1dbbbe105afa9bf40fd104f2f6a6360168d",
+        "challenge_evidence": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "challenge_reason": 0,
+        "arbitration_evidence": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "verifier_liability": 1000000000000,
+        "arbitrator_liability": 1000000000000
+      }
+    }
+  },
+  "after": {
+    "finalized": true,
+    "block_hash": "0xf816c38a52647e40c867594e8f38b7992e3f32653f9ae9b2fe75ce4edce7ae18",
+    "ledger": {
+      "customer": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+      "spec_hash": "0xfa2260a9e0dc843a15958f8cf6e502012197ac396205bb855de1c439f047e979",
+      "cancelled": true,
+      "protocol_funded": false,
+      "test_job": true,
+      "deposited": 3000000000000,
+      "available": 0,
+      "locked": 0,
+      "pending": 0,
+      "claimable": 0,
+      "withdrawn": 1000000000000,
+      "refunded": 2000000000000
+    },
+    "units": {
+      "0xc139ac8951fdba0e870db3a9a0939ef8917823d6a8b888521ce9fb4b55985d27": {
+        "terms": {
+          "service": "Compute",
+          "maturity": "SuccessOnly",
+          "provider": "14E5nqKAp3oAJcmzgZhUD2RcptBeUBScxKHgJKU4HPNcKVf3",
+          "signing_key": "0xe80827f6ece52dd98aef5ce6d7c0b5a66021a15daaf061c437de9197e56cc153",
+          "beneficiary": "14E5nqKAp3oAJcmzgZhUD2RcptBeUBScxKHgJKU4HPNcKVf3",
+          "verifier": "126TwBzBM4jUEK2gTphmW4oLoBWWnYvPp8hygmduTr4uds57",
+          "arbitrator": "16D2eVuK5SWfwvtFD3gVdBC2nc2BafK31BY6PrbZHBAGew7L",
+          "quote_hash": "0x873c29951c10a210ef9b405d52a61cad472c1d2c1b4d4a8d2b3a26f8e640340f",
+          "image_digest": "0x97613ff6887c67fedc4873d7ef4001a6cb5d4c2bca0fb64f76ad94e09f85fea0",
+          "input_manifest_hash": "0x2dc31dc1c42d4d1ef688e730c627f44a52688b87b8666c68f3d8043444c0dcc4",
+          "parent_unit": null,
+          "audit_scope": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "parent_receipt": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "required_audits": 0,
+          "generation": 1,
+          "price": 1000000000000,
+          "liability": 1000000000000,
+          "submit_by": 4687,
+          "verify_by": 4707,
+          "challenge_period": 20,
+          "arbitrate_by": 4747,
+          "challenge_deposit": 1000
+        },
+        "state": "Paid",
+        "receipt_hash": "0xa7c68a980fca73409e37140d6eb2b4f2662cd64f4cb2d164afbd954c17c24014",
+        "outcome": "Pass",
+        "challenge_until": 4350,
+        "challenger": null,
+        "verification_evidence": "0xbc86f536825a3b412ef12b9647e7b1dbbbe105afa9bf40fd104f2f6a6360168d",
+        "challenge_evidence": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "challenge_reason": 0,
+        "arbitration_evidence": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "verifier_liability": 1000000000000,
+        "arbitrator_liability": 1000000000000
+      }
+    }
+  },
+  "liabilities": {
+    "Bob": 0,
+    "Dave": 0,
+    "Eve": 0
+  },
+  "bonds": {
+    "Bob": 10000000000000,
+    "Dave": 10000000000000,
+    "Eve": 10000000000000
+  },
+  "dispute_account_free": 0,
+  "blocks": {}
+}

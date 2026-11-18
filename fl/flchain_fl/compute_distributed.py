@@ -269,6 +269,17 @@ print(json.dumps({'executable': sys.executable, 'prefix': sys.prefix,
     return report
 
 
+def collective_timeout_seconds(group):
+    """Bound rendezvous and process-group waits inside the total execution window."""
+    maximum = group["timeout_seconds"]
+    return _integer(
+        group.get("collective_timeout_seconds", maximum),
+        "collective_timeout_seconds",
+        5,
+        maximum,
+    )
+
+
 def static_rendezvous_timeout(configured, expires_at, now):
     remaining = int(expires_at - now)
     if remaining < 1:
@@ -339,6 +350,7 @@ class IslandTrainingPolicy:
     docker_network_driver: str = "bridge"
     docker_network_id: str = ""
     node_data_addresses: tuple[str, ...] = ()
+    communication_budget: dict | None = None
 
     @classmethod
     def parse(cls, value):
@@ -439,7 +451,22 @@ class IslandTrainingPolicy:
         ):
             if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
                 raise ValueError("finite topology measurements required")
-        if (
+        if self.communication_budget is not None:
+            from .training_admission import CommunicationBudget
+
+            budget = CommunicationBudget(**self.communication_budget)
+            if budget.mode != "ddp":
+                raise PermissionError("only DDP budgets can authorize a gang")
+            budget.assess(
+                upload_mbps=self.bandwidth_mbps,
+                download_mbps=self.bandwidth_mbps,
+                rtt_ms=self.rtt_ms,
+                measured_at=self.measured_at,
+                measurement_ttl=self.measurement_ttl,
+                now=now,
+                lease_until=self.gang_expires_at,
+            )
+        elif (
             self.max_rtt_ms <= 0
             or self.min_bandwidth_mbps <= 0
             or self.rtt_ms > self.max_rtt_ms
@@ -520,6 +547,26 @@ class IslandTrainingPolicy:
             raise PermissionError("training network scope must be explicitly reviewed")
         return self
 
+    def validate_training(self, config, *, now):
+        self.validate(nodes=config["distributed"]["nodes"], now=now)
+        if self.communication_budget is not None:
+            from .training_admission import CommunicationBudget
+
+            budget = CommunicationBudget(**self.communication_budget)
+            budget.validate_ddp(config)
+            budget.assess(
+                upload_mbps=self.bandwidth_mbps,
+                download_mbps=self.bandwidth_mbps,
+                rtt_ms=self.rtt_ms,
+                measured_at=self.measured_at,
+                measurement_ttl=self.measurement_ttl,
+                now=now,
+                lease_until=min(
+                    self.gang_expires_at, now + config["distributed"]["timeout_seconds"]
+                ),
+            )
+        return self
+
 
 def validate_distributed_params(
     config, *, expected_workload=None, expected_device=None
@@ -573,6 +620,7 @@ def validate_distributed_params(
             "parallelism",
             "timeout_seconds",
         ),
+        ("collective_timeout_seconds",),
     )
     nodes = _integer(group["nodes"], "nodes", 1, 16)
     ranks = _integer(group["ranks_per_node"], "ranks_per_node", 1, 8)
@@ -580,6 +628,14 @@ def validate_distributed_params(
     if nodes * ranks != world:
         raise ValueError("world size must exactly match the full node gang")
     _integer(group["timeout_seconds"], "timeout_seconds", 5, 600)
+    if "collective_timeout_seconds" in group:
+        if (
+            device != "cpu"
+            or group["backend"] != "gloo"
+            or group["parallelism"] != "ddp"
+        ):
+            raise ValueError("separate collective timeout requires CPU/Gloo DDP")
+        collective_timeout_seconds(group)
     expected = "fsdp" if workload == "byte-lm-fsdp-train-v1" else "ddp"
     if group["parallelism"] != expected or group["backend"] != (
         "gloo" if device == "cpu" else "nccl"
@@ -1022,7 +1078,7 @@ def _identity(config, policy=None):
         "distributed": {
             key: value
             for key, value in config["distributed"].items()
-            if key != "timeout_seconds"
+            if key not in {"timeout_seconds", "collective_timeout_seconds"}
         },
         "device": config.get("device", "cpu"),
         "precision": "float32",
@@ -1166,7 +1222,7 @@ def _rank_main(config, input_dir, stage, session):
     else:
         device = torch.device("cpu")
     dist.init_process_group(
-        group["backend"], timeout=timedelta(seconds=group["timeout_seconds"])
+        group["backend"], timeout=timedelta(seconds=collective_timeout_seconds(group))
     )
     try:
         _, raw = _bound_file(input_dir, config["dataset"])
@@ -1392,7 +1448,7 @@ def run_distributed(
 
     config = validate_distributed_params(config)
     group = config["distributed"]
-    policy.validate(nodes=group["nodes"], now=int(clock()))
+    policy.validate_training(config, now=int(clock()))
     rank_binding = policy.rank_bindings(config)
     root = Path(input_dir).resolve(strict=True)
     output = Path(output_dir)
@@ -1465,7 +1521,7 @@ def run_distributed(
                 "--rdzv_id",
                 session,
                 "--rdzv_conf",
-                f"timeout={static_rendezvous_timeout(group['timeout_seconds'], policy.gang_expires_at, clock())}",
+                f"timeout={static_rendezvous_timeout(collective_timeout_seconds(group), policy.gang_expires_at, clock())}",
                 "--max_restarts",
                 "0",
                 "--monitor_interval",

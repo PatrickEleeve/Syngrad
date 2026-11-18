@@ -1,0 +1,18 @@
+{
+  "scope": "offline fixed-case diagnostic, no verifier policy or receipt",
+  "checks": {
+    "model": true,
+    "optimizer": true,
+    "scheduler": true,
+    "loss": true,
+    "step": true,
+    "both_rank_files": true,
+    "rank_metadata_rng": true
+  },
+  "all_checked_equal": true,
+  "expected_loss": 5.325441360473633,
+  "observed_loss": 5.325441360473633,
+  "model_max_abs_difference": 0.0,
+  "parameter_tensors": 17,
+  "identity_checked": true
+}

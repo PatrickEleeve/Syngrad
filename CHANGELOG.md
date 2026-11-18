@@ -6,6 +6,124 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Experimental general two-host GPU candidate
+
+- Add private rank checkpoint exchange, distinct replay mTLS gangs and immutable
+  reference binding through existing delivery and settlement interfaces.
+- Restrict the unqualified adapter to local-dev; missing/tampered replay abstains.
+  Two physical RTX 3090 hosts passed tiny GPT-2 training/replay, checkpoint restore,
+  mTLS/OCI signing and Development-chain payment; five failed cases fully refunded.
+  Forged 49-as-50 CUDA output abstained; duplicate payment and cleanup audits passed.
+- Fix verified-byte input staging, measured fabric metadata and resumable deployment
+  budgets. Document internal overlay anchors and GPU control-container stability.
+- Preserve fixed CUDA baseline, numerical tolerances and chain/receipt protocols.
+
+### General CPU configured service
+
+- Add opt-in pinned model profiles, exact manifest/resource admission and bounded
+  rank-local delivery to the remote service and worker.
+- Add independent same-image OCI replay and dedicated-journal expiry recovery;
+  reuse existing mTLS grants, durable signatures and finalized settlement.
+- Add a real PostgreSQL/mTLS/OCI development-chain acceptance driver. Original
+  CUDA baseline, tolerances and receipt/runtime protocols remain unchanged.
+
+### General-model settlement fault acceptance
+
+- Extend the real CPU development-chain driver with signer-process SIGKILL and
+  journal recovery, cancellation preserving Pending payment rights, dispute to
+  Inconclusive refund, and Reserved cancellation/real-block expiry.
+- Require exact rejection errors, conserved ledgers and terminal local cleanup;
+  preserve production admission, receipt formats and numerical tolerances.
+  See ADR0080 and the source-pinned fault evidence.
+
+### Finalized general-model development settlement
+
+- Add a concrete CPU development signing gate binding finalized chain terms to
+  accepted CAS output and the current durable attempt, including lease expiry
+  during slow RPC reads. Add contract substitution/cancel/takeover regressions.
+- Add a real finalized development-chain driver for resumed GPT2/Llama CPU DDP,
+  fresh replay, journal restart, single claim, full/partial refunds, duplicate
+  receipt/payment protection and terminal control/artifact cleanup. See ADR0079.
+  Production generic admission and GPU/FSDP v2 qualification remain separate gates.
+
+### Rank-local checkpoints and development receipt adapter
+
+- Add opt-in per-rank model/Adam/RNG snapshots, strict same-layout recovery and
+  full fresh replay across all rank files. Preserve v1 default and byte/tolerance
+  limits; FSDP v2 hardware qualification remains NOT_RUN.
+- Bind complete v2 outputs and attempts through existing checkpoint CAS to CPU
+  development replay, durable sr25519 receipts and ordinary settlement delivery.
+  Add corrupt/partial/forged-step and lost-response/duplicate-signing regressions.
+  Real CPU development-chain settlement is covered by ADR0079; production
+  admission remains gated.
+
+### Experimental general causal-model execution
+
+- Add an offline, hash-pinned Transformers/safetensors training CLI with explicit
+  single/DDP/FSDP topology, FP32 execution and per-rank evidence. GPT-2 and Llama
+  CPU training regressions pass; tiny full-state dual-3090 qualification is recorded
+  under docs/evidence/dual-gpu-2026-11-12; large-model acceptance remains NOT_RUN.
+  This runner does not grant paid verification or modify the fixed CUDA policy.
+- Add complete atomic snapshots, strict same-contract resume, fresh-process CPU
+  replay and supervised descendant cleanup. Missing/tampered/incompatible evidence
+  and replay failures abstain; CUDA qualification and paid integration stay gated.
+
+### Compute fault recovery
+
+- Keep cancelled, not-yet-authorized local units in financial reconciliation
+  until the settlement port confirms closure; do not abandon funded reservations.
+
+- Recover stale compute WebSocket reads once without replaying ambiguous
+  submissions; preserve durable journal reconciliation after lease takeover.
+- Generate strict-validation-compatible development certificate chains without
+  disabling TLS verification or peer pins.
+- Archive finalized transaction headers/events before development-state pruning,
+  retaining known transaction outcomes when evidence reads fail. See ADR0075.
+
+### Bounded funded CPU DDP replay
+
+- Add independent full two-rank CPU replay and exact workload/policy routing;
+  compare all training state, rank RNG/cursors and completion bindings.
+- Add configured gang orchestration with actual two-node resource admission,
+  existing mTLS/chain/PG fences, v2 output and ordinary signer/settlement gates.
+  Existing 13M CUDA baseline and tolerances are unchanged. See ADR0074.
+- Separate capacity reservation horizons from the unchanged 30-second finalized
+  admission cache; fix the gang Substrate RPC constructor keyword. Real GCP
+  two-host 50-step CPU DDP, independent replay, mTLS, signed receipt, development-
+  chain payment, replay protection and refund passed on 2026-11-11.
+
+### CPU/Gloo deployment
+
+- Add `--check-executor` to inspect each local Docker daemon and pinned image
+  before funding. Funded runs automatically perform these checks.
+- Allow CPU/Gloo jobs to select a shorter communication timeout within their
+  declared execution window. See ADR0073.
+
+### Local federated weight transport
+
+- Add opt-in lossless XOR/Zstd packets to local sync/async snapshot and update
+  transfer, with exact base/context/target binding, byte-size-based full fallback,
+  one full retry after receiver cache loss, and unchanged aggregation/replay checks.
+  CPU encoding needs no GPU-specific decompression or Rust build. See ADR0072.
+
+### Fixed training result verification
+
+- Add separately funded `byte-lm-13m-cuda-replay-v2`: supervised, independently
+  seeded CUDA replay compares the complete model, optimizer and loss at the
+  unchanged v1 tolerances. Keep the original CUDA baseline and v1 CPU policy
+  intact. Static operator configuration shares GPU ownership with worker
+  executions and requires at least 600-second leases; unavailable references
+  abstain. See ADR0071 and the hardware acceptance evidence.
+
+- Add opt-in `byte-lm-13m-replay-v1` for the fixed 13M/50-step byteLM fixture:
+  bounded independent CPU replay checks all model/optimizer state and result
+  bindings before the existing remote observation/signing path. Missing evidence
+  and numerical disagreement abstain. Existing wire formats and spec51/FL12 stay
+  unchanged; real two-host chain settlement remains outstanding. See ADR0070.
+- Provide an offline-bundle WSL2 verification runner with historical checkpoint
+  checksum validation, isolated CPU dependencies and preserved verdict/provenance
+  reports; it never changes the original CUDA baseline or submits receipts.
+
 ### Compute PR review corrections
 
 - Retry signer-journal initialization contention within one bounded budget,
@@ -3996,3 +4114,23 @@ Security-audit remediation (2026-06), one fix per finding:
 - `cd fl && uv run pytest` -> `48 passed, 6 skipped`
 - `maturin build -m privacy/python/Cargo.toml --release`
 - `scripts/local_testnet.sh smoke`
+
+### Operator two-host CPU preflight (2026-11-02)
+
+- Add read-only, pinned SSH inspection of the homogeneous Linux amd64 CPU/Gloo
+  runtime and a guarded entry point to the existing funded mTLS gang runner.
+- Reject missing runtime fields, mixed image/source/runtime profiles and unchanged
+  native topology qualification failures before launch. No CUDA tolerance or
+  public protocol changes. See `docs/COMPUTE_TWO_HOST_DEPLOYMENT.md` for acceptance
+  boundaries and the currently unqualified measured two-host network.
+
+### Local FL modes and workload-specific network admission (2026-11-02)
+
+- Audit and document secure synchronous rounds, simulation Flower, local buffered
+  async aggregation and per-step DDP as separate capabilities.
+- Add local durable sync/async model aggregation with pinned schemas/base roots,
+  stale-version bounds, deduplication and atomic restart recovery; reject it in
+  production and on the chain-secure gRPC entry point.
+- Add operator-owned communication/deadline budgets, bound DDP estimates to actual
+  workloads, preserve topology/authorization/checkpoint checks and legacy gang
+  performance profiles. No universal gigabit requirement for FL.

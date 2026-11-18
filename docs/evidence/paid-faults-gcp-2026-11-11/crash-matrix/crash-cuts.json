@@ -1,0 +1,106 @@
+[
+  {
+    "cut": "output",
+    "service": {
+      "scope": "prior direct SSH observation lost; marker and process absence checked, no systemd exit record"
+    },
+    "marker": {
+      "cut": "output",
+      "job": "0x2e86a7d66f69cb0493c6d7f2994bc6dfe719522981bea2d2931f306952f9c1f0",
+      "unit": "unit",
+      "pid": 6552,
+      "utc": 1794383503.1849732
+    },
+    "process_absent": true
+  },
+  {
+    "cut": "verified",
+    "service": {
+      "MainPID": "0",
+      "Result": "signal",
+      "ExecMainCode": "2",
+      "ExecMainStatus": "9",
+      "ActiveState": "failed"
+    },
+    "marker": {
+      "cut": "verified",
+      "job": "0x2e86a7d66f69cb0493c6d7f2994bc6dfe719522981bea2d2931f306952f9c1f0",
+      "unit": "unit",
+      "pid": 7319,
+      "utc": 1794383618.2787843
+    },
+    "process_absent": true
+  },
+  {
+    "cut": "signed",
+    "service": {
+      "MainPID": "0",
+      "Result": "signal",
+      "ExecMainCode": "2",
+      "ExecMainStatus": "9",
+      "ActiveState": "failed"
+    },
+    "marker": {
+      "cut": "signed",
+      "job": "0x2e86a7d66f69cb0493c6d7f2994bc6dfe719522981bea2d2931f306952f9c1f0",
+      "unit": "unit",
+      "pid": 7677,
+      "utc": 1794383653.5650547
+    },
+    "process_absent": true
+  },
+  {
+    "cut": "receipt_pending",
+    "service": {
+      "MainPID": "0",
+      "Result": "signal",
+      "ExecMainCode": "2",
+      "ExecMainStatus": "9",
+      "ActiveState": "failed"
+    },
+    "marker": {
+      "cut": "receipt_pending",
+      "job": "0x2e86a7d66f69cb0493c6d7f2994bc6dfe719522981bea2d2931f306952f9c1f0",
+      "unit": "unit",
+      "pid": 8305,
+      "utc": 1794383677.0358496
+    },
+    "process_absent": true
+  },
+  {
+    "cut": "delivered",
+    "service": {
+      "MainPID": "0",
+      "Result": "signal",
+      "ExecMainCode": "2",
+      "ExecMainStatus": "9",
+      "ActiveState": "failed"
+    },
+    "marker": {
+      "cut": "delivered",
+      "job": "0x2e86a7d66f69cb0493c6d7f2994bc6dfe719522981bea2d2931f306952f9c1f0",
+      "unit": "unit",
+      "pid": 8795,
+      "utc": 1794383704.1075528
+    },
+    "process_absent": true
+  },
+  {
+    "cut": "receipt_finalized",
+    "service": {
+      "MainPID": "0",
+      "Result": "signal",
+      "ExecMainCode": "2",
+      "ExecMainStatus": "9",
+      "ActiveState": "failed"
+    },
+    "marker": {
+      "cut": "receipt_finalized",
+      "job": "0x2e86a7d66f69cb0493c6d7f2994bc6dfe719522981bea2d2931f306952f9c1f0",
+      "unit": "unit",
+      "pid": 9348,
+      "utc": 1794383727.9783795
+    },
+    "process_absent": true
+  }
+]
