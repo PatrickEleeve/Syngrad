@@ -209,14 +209,17 @@ def test_production_data_plane_overlays_split_private_key_from_worker():
     assert "--alice" not in node
 
 
-def test_live_smoke_serializes_matrix_and_refs_on_shared_runner_host():
+def test_live_smoke_jobs_run_on_isolated_github_hosted_linux():
     smoke = (ROOT / ".github" / "workflows" / "smoke.yml").read_text(encoding="utf-8")
+    runners = {
+        line.strip().removeprefix("runs-on:").strip()
+        for line in smoke.splitlines()
+        if line.strip().startswith("runs-on:")
+    }
+    assert runners == {"ubuntu-24.04"}
     concurrency = smoke.split("\nconcurrency:", 1)[1].split("\nenv:", 1)[0]
-    assert "group: ${{ github.workflow }}" in concurrency
-    assert "github.ref" not in concurrency
+    assert "group: ${{ github.workflow }}-${{ github.ref }}" in concurrency
     assert "cancel-in-progress: false" in concurrency
-    matrix = smoke.split("  three-daemon-smoke:", 1)[1].split("    name:", 1)[0]
-    assert "max-parallel: 1" in matrix
 
 
 def test_host_compose_persists_pott_and_supports_remote_reveal_mount():
