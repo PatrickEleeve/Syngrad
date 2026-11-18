@@ -120,7 +120,7 @@ AUDIT_BEACON = b"\x99" * 32
 
 
 def _make_round(
-    tmp_path, *, pott_version=None, clip=UPDATE_CLIP, frozen=False, adapter_only=False
+    tmp_path, *, pott_version=None, clip=UPDATE_CLIP, frozen=False, adapter_only=False, audited_count=3
 ):
     """A real PoTT round plus the worker's committed V2 update (ADR 0045).
 
@@ -222,7 +222,7 @@ def _make_round(
     }
     chain.audit_beacons[(TASK, "", EPOCH, 0)] = (AUDIT_BEACON, meta["num_leaves"])
 
-    steps = derive_audit_steps(AUDIT_BEACON, meta["num_leaves"], 3)
+    steps = derive_audit_steps(AUDIT_BEACON, meta["num_leaves"], audited_count)
     coordinates = derive_update_coordinates(
         AUDIT_BEACON, len(quantized), UPDATE_BINDING_COORDS
     )
@@ -1968,3 +1968,66 @@ def test_v4_adapter_only_update_rejects_a_forged_coordinate(tmp_path):
     entry["final"] = reveal["update_binding"]["coordinates"][-1]["start"]
     result = _audit(round_, reveal=reveal)
     assert result.verdict is AuditVerdict.FAIL
+
+
+def test_continuous_window_passes_for_real_honest_sgd(tmp_path, monkeypatch):
+    monkeypatch.setattr(__import__(__name__, fromlist=["STEPS"]), "STEPS", 8)
+    fixture = _make_round(tmp_path, audited_count=5)
+    result = _audit(fixture)
+    assert result.verdict == AuditVerdict.PASS, result.findings
+    assert result.steps_reexecuted == 5
+
+
+def test_continuous_window_catches_drift_that_each_local_step_accepts():
+    from flchain_fl.transcript_audit import continuous_rollout_deviation
+    class Replay:
+        def step_candidates_with_optimizer(self, *, state_before, optimizer_before, **kwargs):
+            return [([state_before[0] + 1], [optimizer_before[0] + 1], ())]
+    entries = [dict(index=i, state_before=[1.08 * i], state_after=[1.08 * (i + 1)],
+                    optimizer_before=[float(i)], optimizer_after=[float(i + 1)], batch=[])
+               for i in range(3)]
+    # Independent replay from each CLAIMED start has only 0.08 error.
+    assert all(abs(entry["state_after"][0] - entry["state_before"][0] - 1) < 0.1
+               for entry in entries)
+    drift = continuous_rollout_deviation(Replay(), entries, {"optimizer": "SGD", "learning_rate": 0.1})
+    assert drift == pytest.approx(0.24)
+    assert drift > 0.1
+
+
+def test_continuous_window_never_resets_optimizer_to_claimed_state():
+    from flchain_fl.transcript_audit import continuous_rollout_deviation
+    class Momentum:
+        def step_candidates_with_optimizer(self, *, state_before, optimizer_before, **kwargs):
+            velocity = optimizer_before[0] + 1
+            return [([state_before[0] + velocity], [velocity], ())]
+    honest = [dict(index=i, state_before=[before], state_after=[after],
+                   optimizer_before=[float(i)], optimizer_after=[float(i + 1)], batch=[])
+              for i, (before, after) in enumerate([(0, 1), (1, 3), (3, 6)])]
+    hyper = {"optimizer": "SGD", "learning_rate": 0.1}
+    assert continuous_rollout_deviation(Momentum(), honest, hyper) == 0
+    honest[1]["optimizer_before"] = [999.0] # must not become the replay's input
+    assert continuous_rollout_deviation(Momentum(), honest, hyper) == 0
+    class Branching(Momentum):
+        def step_candidates_with_optimizer(self, **kwargs):
+            return super().step_candidates_with_optimizer(**kwargs) * 5
+    with pytest.raises(ValueError, match="branch budget"):
+        continuous_rollout_deviation(Branching(), honest, hyper, max_paths=8)
+
+
+@pytest.mark.parametrize("outcome", ["drift", "unavailable"])
+def test_continuous_window_result_controls_final_audit_verdict(tmp_path, monkeypatch, outcome):
+    import flchain_fl.transcript_audit as audit_module
+    monkeypatch.setattr(__import__(__name__, fromlist=["STEPS"]), "STEPS", 8)
+    fixture = _make_round(tmp_path, audited_count=5)
+    def rollout(*args, **kwargs):
+        if outcome == "unavailable":
+            raise ValueError("branch budget exceeded")
+        return 1.0
+    monkeypatch.setattr(audit_module, "continuous_rollout_deviation", rollout)
+    result = _audit(fixture)
+    if outcome == "unavailable":
+        assert result.verdict is AuditVerdict.INCONCLUSIVE
+        assert any(f.kind == FINDING_NOT_REEXECUTABLE for f in result.findings)
+    else:
+        assert result.verdict is AuditVerdict.FAIL
+        assert any(f.kind == audit_module.FINDING_ROLLOUT_MISMATCH for f in result.findings)

@@ -147,6 +147,36 @@ impl<AccountId> V2CommitmentProvider<AccountId> for () {
     }
 }
 
+/// Statistical suspicion requests evidence; it never identifies an offender.
+/// `verdict` is final (after challenge), None means pending/unverifiable.
+pub trait AnomalyAuditProvider<AccountId> {
+    fn request(
+        task: flchain_task_registry::TaskId,
+        epoch: u32,
+        shard: ShardIndex,
+        worker: &AccountId,
+    ) -> bool;
+    fn verdict(
+        task: flchain_task_registry::TaskId,
+        epoch: u32,
+        shard: ShardIndex,
+        worker: &AccountId,
+    ) -> Option<bool>;
+}
+impl<AccountId> AnomalyAuditProvider<AccountId> for () {
+    fn request(_: flchain_task_registry::TaskId, _: u32, _: ShardIndex, _: &AccountId) -> bool {
+        false
+    }
+    fn verdict(
+        _: flchain_task_registry::TaskId,
+        _: u32,
+        _: ShardIndex,
+        _: &AccountId,
+    ) -> Option<bool> {
+        None
+    }
+}
+
 /// Sink for on-chain sketch-verification outcomes (M3). Written ONLY when a
 /// round actually finalizes, so a failed attempt can never leave a rewards
 /// latch behind for a worker the retry dropped.
@@ -305,10 +335,10 @@ pub mod pallet {
     use sp_std::vec::Vec;
 
     use super::{
-        AggregateProposalOf, AttemptRecordOf, AttestationCommitteeProvider, CidOf,
-        CoordinateOpeningOf, LeaderSignatureVerifier, OpeningRecordOf, RoundContext, RoundId,
-        RoundOutcomeOf, RoundPhase, RoundStateData, RoundStateOf, ShardIndex, SketchStatusNotifier,
-        V2CommitmentInfo, V2CommitmentProvider, binding,
+        AggregateProposalOf, AnomalyAuditProvider, AttemptRecordOf, AttestationCommitteeProvider,
+        CidOf, CoordinateOpeningOf, LeaderSignatureVerifier, OpeningRecordOf, RoundContext,
+        RoundId, RoundOutcomeOf, RoundPhase, RoundStateData, RoundStateOf, ShardIndex,
+        SketchStatusNotifier, V2CommitmentInfo, V2CommitmentProvider, binding,
     };
     use crate::types::{
         AggregatorSlashReason, CONFLICT_EVIDENCE_DOMAIN, PROPOSAL_BINDING_DOMAIN, RECEIPT_DOMAIN,
@@ -324,6 +354,9 @@ pub mod pallet {
         /// `FL_PROTOCOL_VERSION`), bound into every `RoundContext`.
         #[pallet::constant]
         type FlProtocolVersion: Get<u32>;
+        type AnomalyAudit: AnomalyAuditProvider<Self::AccountId>;
+        #[pallet::constant]
+        type AnomalyAuditTimeoutBlocks: Get<u32>;
 
         /// Maximum attempts per round before the round is `Closed`. Also the
         /// bound of the per-round attempt-history vector.
@@ -723,18 +756,10 @@ pub mod pallet {
         OpeningRecordOf<T>,
     >;
 
-    /// S6a: participants the robust statistic flagged as coordinate-wise
-    /// outliers for the shard's current round attempt.
-    ///
-    /// **OBSERVE-ONLY.** These accounts are still in `RoundParticipants` and
-    /// still fold into the aggregate — removing them is S6b, deferred behind
-    /// a data-plane deadlock (docs/FLPOW_SECURITY.md S6). What this buys
-    /// today: exclusion becomes visible, and S5 gets a partition to score
-    /// against.
-    ///
-    /// Absent is NOT the same as empty: an absent entry means the statistic
-    /// did not run (cohort below `MinRobustCohort`, or ragged vectors), which
-    /// is a coverage gap rather than a clean cohort.
+    /// Legacy verdict cache. Spec52 writes only an EMPTY set after a clean
+    /// statistic or final all-member PASS. An absent entry is unscored or
+    /// awaiting evidence; callers must also inspect the round phase.
+    /// Statistical labels never become individual exclusion permissions.
     #[pallet::storage]
     #[pallet::getter(fn round_excluded)]
     pub type RoundExcluded<T: Config> = StorageDoubleMap<
@@ -745,6 +770,26 @@ pub mod pallet {
         ShardIndex,
         BoundedVec<T::AccountId, T::MaxRoundParticipants>,
     >;
+
+    /// Frozen cohort awaiting evidence. Never an exclusion/penalty list.
+    #[pallet::storage]
+    #[pallet::getter(fn round_audit_pending)]
+    pub type RoundAuditPending<T: Config> = StorageDoubleMap<
+        _,
+        Blake2_128Concat,
+        TaskId,
+        Blake2_128Concat,
+        ShardIndex,
+        bool,
+        ValueQuery,
+    >;
+
+    /// Aborted evidence gate for a task epoch. Barrier release is not a
+    /// successful aggregate: rewards must abstain without sketch-missing slashes.
+    #[pallet::storage]
+    #[pallet::getter(fn aborted_audit_epoch)]
+    pub type AbortedAuditEpochs<T: Config> =
+        StorageDoubleMap<_, Blake2_128Concat, TaskId, Blake2_128Concat, u32, bool, ValueQuery>;
 
     /// S5: per-worker leave-one-out alignment (bps, ±10_000) for the round
     /// attempt, keyed `(task, epoch)` so settlement can read it after the
@@ -1063,14 +1108,9 @@ pub mod pallet {
             worker: T::AccountId,
             opened_coords: u32,
         },
-        /// All (non-dropped) participants' openings verified; the round
-        /// advanced to `OpeningsVerified` with a frozen participant set.
-        /// S6a: the robust statistic ran over the opened projection.
-        ///
-        /// `excluded` is OBSERVE-ONLY — those accounts still fold into the
-        /// aggregate this round. `applicable = false` means the statistic
-        /// could not run at all (cohort too small), which operators must read
-        /// as "unchecked", never as "clean".
+        /// Statistical telemetry only. The legacy `excluded` field counts
+        /// flags; a nonzero count starts cohort-wide audits, not exclusions.
+        /// `applicable = false` is unscored and must never mean "honest".
         RoundOutliersScored {
             task_id: TaskId,
             shard_index: ShardIndex,
@@ -1908,6 +1948,9 @@ pub mod pallet {
                 return Self::open_round(task_id, shard_index, 1, 1, now);
             };
 
+            if state.phase.is_live() && RoundAuditPending::<T>::get(task_id, shard_index) {
+                return Self::resolve_anomaly_audit(task_id, shard_index, state);
+            }
             if state.phase.is_live() {
                 ensure!(now > state.phase_deadline, Error::<T>::DeadlineNotReached);
                 Self::deposit_event(Event::RoundTimedOut {
@@ -1947,7 +1990,15 @@ pub mod pallet {
                     .map(|task| Self::shard_commitments(task_id, task.epoch, shard_index))
                     .unwrap_or_default();
                 let openings_required = infos.iter().any(|info| info.vector_len.is_some());
-                if attempt_had_openings || (!infos.is_empty() && !openings_required) {
+                let evidence_round = RoundAuditPending::<T>::contains_key(task_id, shard_index);
+                if evidence_round
+                    && let Some(task) = flchain_task_registry::Pallet::<T>::tasks(task_id)
+                {
+                    AbortedAuditEpochs::<T>::insert(task_id, task.epoch, true);
+                }
+                if !evidence_round
+                    && (attempt_had_openings || (!infos.is_empty() && !openings_required))
+                {
                     Self::slash_leader(
                         task_id,
                         shard_index,
@@ -2070,6 +2121,10 @@ pub mod pallet {
             let task = flchain_task_registry::Pallet::<T>::tasks(task_id)
                 .ok_or(Error::<T>::TaskNotFound)?;
 
+            ensure!(
+                !RoundAuditPending::<T>::get(task_id, shard_index),
+                Error::<T>::PhaseMismatch
+            );
             let v21 = match state.phase {
                 RoundPhase::OpeningsVerified => true,
                 RoundPhase::SeedFinalized => {
@@ -2423,6 +2478,9 @@ pub mod pallet {
                 shard_index,
                 RoundPhase::SeedFinalized,
             )?;
+            if RoundAuditPending::<T>::get(task_id, shard_index) {
+                return Self::resolve_anomaly_audit(task_id, shard_index, state);
+            }
             let task = flchain_task_registry::Pallet::<T>::tasks(task_id)
                 .ok_or(Error::<T>::TaskNotFound)?;
             // Per-shard rounds: only THIS shard's verified commitments are
@@ -2469,10 +2527,22 @@ pub mod pallet {
             let (participant_count, dropped_count) =
                 (participants.len() as u32, dropped.len() as u32);
             // S6a: score the frozen cohort BEFORE it is stored, so the
-            // exclusion set and the participant set describe the same round
-            // attempt. Observe-only — `participants` is unchanged.
-            Self::score_round_outliers(task_id, shard_index, &participants, &state);
-            RoundParticipants::<T>::insert(task_id, shard_index, participants);
+            // evidence request and participant set describe the same attempt.
+            // `participants` is unchanged regardless of the statistical labels.
+            let suspicious =
+                Self::score_round_outliers(task_id, shard_index, &participants, &state);
+            RoundParticipants::<T>::insert(task_id, shard_index, &participants);
+            if suspicious {
+                RoundAuditPending::<T>::insert(task_id, shard_index, true);
+                // Audit EVERY member: a colluding majority can invert the MAD labels.
+                for worker in participants.iter() {
+                    let _ = T::AnomalyAudit::request(task_id, task.epoch, shard_index, worker);
+                }
+                state.phase_deadline = frame_system::Pallet::<T>::block_number()
+                    .saturating_add(T::AnomalyAuditTimeoutBlocks::get().saturated_into());
+                Rounds::<T>::insert(task_id, shard_index, state);
+                return Ok(());
+            }
 
             Self::advance_phase(&mut state, RoundPhase::OpeningsVerified);
             let (round_id, attempt) = (state.round_id, state.attempt);
@@ -2485,6 +2555,42 @@ pub mod pallet {
                 participants: participant_count,
                 dropped: dropped_count,
             });
+            Ok(())
+        }
+
+        /// Permissionless evidence gate. Unavailable evidence never penalizes
+        /// the leader or changes any participant's mask recovery permissions.
+        fn resolve_anomaly_audit(
+            task_id: TaskId,
+            shard_index: ShardIndex,
+            mut state: RoundStateOf<T>,
+        ) -> DispatchResult {
+            let now = frame_system::Pallet::<T>::block_number();
+            let task = flchain_task_registry::Pallet::<T>::tasks(task_id)
+                .ok_or(Error::<T>::TaskNotFound)?;
+            let participants = RoundParticipants::<T>::get(task_id, shard_index)
+                .ok_or(Error::<T>::NoOpeningParticipants)?;
+            let verdicts: Vec<_> = participants
+                .iter()
+                .map(|worker| T::AnomalyAudit::verdict(task_id, task.epoch, shard_index, worker))
+                .collect();
+            if verdicts.contains(&Some(false)) || now > state.phase_deadline {
+                // No statistical slashing, no retry of the same suspect cohort.
+                AbortedAuditEpochs::<T>::insert(task_id, task.epoch, true);
+                return Self::fail_attempt(task_id, shard_index, state, now, RoundPhase::TimedOut);
+            }
+            if !verdicts.is_empty() && verdicts.iter().all(|verdict| *verdict == Some(true)) {
+                // Retain the false tombstone until the attempt is retired:
+                // data-plane timeouts after a long audit are not leader fault.
+                RoundAuditPending::<T>::insert(task_id, shard_index, false);
+                RoundExcluded::<T>::insert(
+                    task_id,
+                    shard_index,
+                    BoundedVec::<T::AccountId, T::MaxRoundParticipants>::default(),
+                );
+                Self::advance_phase(&mut state, RoundPhase::OpeningsVerified);
+                Rounds::<T>::insert(task_id, shard_index, state);
+            }
             Ok(())
         }
 
@@ -2569,8 +2675,8 @@ pub mod pallet {
         /// S6a: run the robust statistic over the frozen cohort's opened
         /// coordinates and publish who it flags.
         ///
-        /// OBSERVE-ONLY: nothing here changes `RoundParticipants` or the
-        /// aggregate. Enforcement is S6b (docs/FLPOW_SECURITY.md S6).
+        /// Labels trigger a whole-cohort evidence gate. They never change
+        /// `RoundParticipants` or authorize individual penalties/recovery.
         ///
         /// Best-effort by construction — a cohort too small to estimate a
         /// median leaves `RoundExcluded` ABSENT rather than empty, because
@@ -2581,7 +2687,7 @@ pub mod pallet {
             shard_index: ShardIndex,
             participants: &[T::AccountId],
             state: &RoundStateOf<T>,
-        ) {
+        ) -> bool {
             let params = crate::robust::RobustParams {
                 tau_x100: T::OutlierTauX100::get(),
                 coord_budget_bps: T::OutlierCoordBudgetBps::get(),
@@ -2596,7 +2702,7 @@ pub mod pallet {
                     // Cannot happen — `close_openings` just required an
                     // opening for every included worker — but bailing beats
                     // scoring a cohort with a hole in it.
-                    None => return,
+                    None => return true,
                 }
             }
             let borrowed: Vec<&[i128]> = sketches.iter().map(|sketch| sketch.as_slice()).collect();
@@ -2616,19 +2722,12 @@ pub mod pallet {
             };
 
             let excluded_count = flagged.len() as u32;
-            if applicable {
-                let accounts: Vec<T::AccountId> = flagged
-                    .iter()
-                    .filter_map(|index| participants.get(*index as usize).cloned())
-                    .collect();
-                match BoundedVec::try_from(accounts) {
-                    Ok(bounded) => RoundExcluded::<T>::insert(task_id, shard_index, bounded),
-                    // The set is bounded by the participant count, which is
-                    // itself bounded by the same limit, so this is
-                    // unreachable; leaving the entry absent is the honest
-                    // fallback (reads as "unchecked", not "clean").
-                    Err(_) => RoundExcluded::<T>::remove(task_id, shard_index),
-                }
+            if applicable && flagged.is_empty() {
+                RoundExcluded::<T>::insert(
+                    task_id,
+                    shard_index,
+                    BoundedVec::<T::AccountId, T::MaxRoundParticipants>::default(),
+                );
             } else {
                 RoundExcluded::<T>::remove(task_id, shard_index);
             }
@@ -2642,6 +2741,7 @@ pub mod pallet {
                 excluded: excluded_count,
                 cohort: participants.len() as u32,
             });
+            !flagged.is_empty()
         }
 
         /// S5: record each participant's leave-one-out alignment for the
@@ -4063,6 +4163,7 @@ pub mod pallet {
             // attempt's outliers to the new one — and, once S6b enforces it,
             // exclude workers on evidence from a round they were not in.
             RoundExcluded::<T>::remove(task_id, shard_index);
+            RoundAuditPending::<T>::remove(task_id, shard_index);
             // M4: attestation votes bind to one attempt's proposal hash;
             // stale votes are also rejected by the hash check, but clearing
             // keeps the buffer bounded across attempts.
@@ -4146,7 +4247,9 @@ pub mod pallet {
             // chain). If no retry is possible — attempts exhausted, no
             // bonded aggregator remains (M4 eviction), or the task left the
             // Assigned state — the round closes instead of wedging.
-            if state.attempt < T::MaxAttemptsPerRound::get() {
+            if !RoundAuditPending::<T>::contains_key(task_id, shard_index)
+                && state.attempt < T::MaxAttemptsPerRound::get()
+            {
                 let next_attempt = state.attempt.saturating_add(1);
                 if Self::open_round(task_id, shard_index, state.round_id, next_attempt, now).is_ok()
                 {
@@ -4167,6 +4270,14 @@ pub mod pallet {
                 // No retry possible: the round closes without an aggregate.
                 let task_epoch =
                     flchain_task_registry::Pallet::<T>::tasks(task_id).map(|task| task.epoch);
+                // Every terminal path after an evidence gate must abstain at
+                // settlement, including an independently proven bad leader
+                // proposal. A leader offence is not missing worker evidence.
+                if RoundAuditPending::<T>::contains_key(task_id, shard_index)
+                    && let Some(epoch) = task_epoch
+                {
+                    AbortedAuditEpochs::<T>::insert(task_id, epoch, true);
+                }
                 RoundOutcomes::<T>::insert(
                     (task_id, shard_index, state.round_id),
                     RoundOutcomeOf::<T> {

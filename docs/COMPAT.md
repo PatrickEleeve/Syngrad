@@ -1,5 +1,24 @@
 # FLChain Interface & Compatibility Inventory
 
+## Mathematical review candidate: runtime 52 / FL protocol 13
+
+See [ADR 0084](adr/0084-math-review-economic-and-statistical-boundaries.md).
+Python accepts spec52 only. MissingAuditReveal appends SlashReason index 7;
+existing enum indices and call indices stay intact. RoundAuditPending and
+AbortedAuditEpochs are additive storage. MAD only requests cohort-wide audits;
+final evidence gates aggregation and aborted epochs do not settle.
+Three uniform audit anchors plus a contiguous window now require five distinct
+openings. FL13 changes RoundContext bindings and step selection; the separate
+V5 reveal envelope's subprotocol version 8 remains unchanged. Calibration
+report/candidate/manifest schema is 2; old calibrations must be regenerated.
+Cohort floors remain 3/5, capacities 64. Drain outstanding audits, contributions
+and rounds before upgrade, or explicitly reset the development chain. Upgrade
+all daemons and regenerate fingerprints/calibration together. No network
+migration, reset, deployment or hardware-fleet certification was performed.
+
+The compute sections below record the interface changes relative to their
+original spec51/FL12 baseline. The combined candidate requires spec52/FL13.
+
 ## Experimental two-host general GPU service (ADR0082)
 
 Adds opt-in local-dev GPU profiles and separate replay endpoints; controlled-network
@@ -2411,6 +2430,23 @@ As with other runtime source changes, fingerprints change for existing model
 families too: regenerate declarations and calibrations before upgrading a
 production fleet. This does not add a new runtime-profile schema or model
 identity validation rule.
+
+
+Follow-up review: terminal INCONCLUSIVE audits retain `InconclusiveAuditKeys`
+until the owning verified commitment is pruned. Statistical requests cannot
+resurrect an immutable audit scope with a new beacon. Every terminal close
+following the evidence gate marks the task epoch non-payable, including a bad
+leader proposal; independent leader misconduct remains punishable without
+framing workers. The calibration reporter clears numeric deviations on an
+inconclusive rollout and records the exact checkpoint regime in local reports.
+These remain part of the unreleased spec52 / FL13 candidate and require the
+same drain/reset upgrade discipline.
+
+Spec52 integration follow-up: the existing retry_audit_committee call now also
+closes committee-unavailable audits at the fixed request-time entropy + vote +
+challenge horizon, returning collateral without worker punishment and retaining
+a terminal INCONCLUSIVE key. The wire/call index is unchanged; live spec51
+audits still require the documented drain/reset migration discipline.
 
 ## Operator CPU gang preflight (2026-11-02)
 

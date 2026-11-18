@@ -1,0 +1,6 @@
+name = "FlchainFormal"
+version = "0.1.0"
+defaultTargets = ["FlchainFormal"]
+
+[[lean_lib]]
+name = "FlchainFormal"

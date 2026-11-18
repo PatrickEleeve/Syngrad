@@ -7,16 +7,13 @@
 //! — and that is enough to run the same statistics on a low-dimensional
 //! shadow of the update.
 //!
-//! What this buys, precisely: an adversarial update that stays invisible in a
-//! uniformly random projection must be small in the vast majority of
-//! coordinates, which bounds its influence on the aggregate. It does **not**
-//! stop a slow, well-below-threshold, coordinated backdoor. That residual is
-//! real; S5's cross-round alignment history is where it should be watched.
+//! This is a statistical heuristic, not Byzantine identification. Sparse or
+//! bounded poisoning can pass, and a colluding majority can flag honest peers.
+//! Random coordinate sampling does not bound unseen-coordinate influence.
 //!
-//! **This half is OBSERVE-ONLY (S6a).** It publishes who *would* be excluded
-//! and gives S5 a partition to score against. Actually removing them from
-//! the aggregate is S6b, deferred behind a genuine three-way deadlock in the
-//! data plane (see docs/FLPOW_SECURITY.md S6).
+//! A nonempty label set triggers cohort-wide evidence collection. It never
+//! authorizes individual exclusion or mask recovery. A larger cohort floor
+//! cannot establish independent identities or an honest majority.
 //!
 //! Integer-only by necessity — this runs in the runtime, where floats are
 //! banned for determinism. Every widening step is explicit and every

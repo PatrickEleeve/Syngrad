@@ -82,6 +82,9 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
             ))
             // Spec 50: reserve eligibility and bounded verifier liability accounting.
             .saturating_add(T::DbWeight::get().reads(1))
+            // Spec 52: per-commitment collateral reserve (account, reserves,
+            // collateral record).
+            .saturating_add(T::DbWeight::get().reads_writes(2, 3))
     }
 
     fn register_vrf_key() -> Weight {
@@ -148,12 +151,13 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
         // reserve read/slash — three extra reads and four extra writes.
         T::DbWeight::get()
             .reads_writes(
-                10u64.saturating_add(n.saturating_mul(4)),
-                15u64.saturating_add(n.saturating_mul(3)),
+                30u64.saturating_add(n.saturating_mul(4)),
+                36u64.saturating_add(n.saturating_mul(3)),
             )
             .saturating_add(Weight::from_parts(
-                50_000_000u64.saturating_add(n.saturating_mul(5_000_000)),
-                8u64.saturating_mul(1024)
+                100_000_000u64.saturating_add(n.saturating_mul(5_000_000)),
+                32u64
+                    .saturating_mul(1024)
                     .saturating_add(n.saturating_mul(256)),
             ))
             // Spec 50: reserve eligibility and bounded verifier liability accounting.
@@ -162,6 +166,8 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
                     .reads_writes(131, 131)
                     .saturating_add(Weight::from_parts(50_000_000, 128 * 4096)),
             )
+            // Spec 52: settle one commitment collateral record and reserve.
+            .saturating_add(T::DbWeight::get().reads_writes(3, 3))
     }
 
     fn close_audit_challenge(votes: u32, open_challenges: u32) -> Weight {
@@ -190,6 +196,8 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
                     .reads_writes(131, 131)
                     .saturating_add(Weight::from_parts(50_000_000, 128 * 4096)),
             )
+            // Spec 52: settle one commitment collateral record and reserve.
+            .saturating_add(T::DbWeight::get().reads_writes(3, 3))
     }
 
     fn finalize_settled_audit() -> Weight {
@@ -205,6 +213,8 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
                     .reads_writes(131, 131)
                     .saturating_add(Weight::from_parts(50_000_000, 128 * 4096)),
             )
+            // Spec 52: settle one commitment collateral record and reserve.
+            .saturating_add(T::DbWeight::get().reads_writes(3, 3))
     }
 
     fn commit_audit_challenge_vote() -> Weight {
@@ -229,7 +239,7 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
             // Includes the O(1) provisional-verdict/challenge guards and the
             // second read that loads (rather than merely checks) the frozen
             // beacon used for sampling.
-            .reads_writes(14, 5)
+            .reads_writes(24, 18)
             .saturating_add(Weight::from_parts(
                 75_000_000u64.saturating_add(n.saturating_mul(250_000)),
                 8u64.saturating_mul(1024)
@@ -262,7 +272,7 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
         T::DbWeight::get()
             .reads_writes(
                 2u64.saturating_add(n.saturating_mul(3)),
-                1u64.saturating_add(n),
+                1u64.saturating_add(n.saturating_mul(2)),
             )
             .saturating_add(Weight::from_parts(
                 20_000_000u64.saturating_add(n.saturating_mul(150_000)),
@@ -306,8 +316,10 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
         // the draw result before execution.
         T::DbWeight::get()
             .reads_writes(
-                n.saturating_mul(13).saturating_add(2),
-                n.saturating_mul(10).saturating_add(1),
+                // Spec 52: +3/+3 per selection to release its collateral or
+                // withhold a dropped selection's contribution.
+                n.saturating_mul(16).saturating_add(2),
+                n.saturating_mul(13).saturating_add(1),
             )
             .saturating_add(Weight::from_parts(
                 n.saturating_mul(100_000_000),

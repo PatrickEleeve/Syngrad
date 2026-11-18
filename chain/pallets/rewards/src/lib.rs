@@ -2564,6 +2564,11 @@ impl<T: pallet::Config> flchain_fl_pow::FlPowObserver<T::AccountId> for pallet::
         }
     }
 
+    fn on_audit_reveal_missed(epoch: u32, worker: &T::AccountId) -> bool {
+        Self::slash_account_for_reason(worker.clone(), SlashReason::MissingAuditReveal, epoch);
+        true
+    }
+
     fn on_audit_inconclusive(
         task_id: flchain_task_registry::TaskId,
         epoch: u32,

@@ -1502,7 +1502,7 @@ def test_in_memory_audit_reveal_context_is_immutable_and_digest_is_write_once():
     assert context.audit_key == audit_key(7, context.worker_account, 9, 2)
     assert context.beacon == b"b" * 32
     assert context.num_leaves == 8
-    assert context.selected_steps == tuple(derive_audit_steps(b"b" * 32, 8, 3))
+    assert context.selected_steps == tuple(derive_audit_steps(b"b" * 32, 8, 5))
     assert context.audit_policy_id == 11
     assert isinstance(context.audit_policy, AuditExecutionPolicy)
     assert context.audit_policy.epsilon_quantized == 125_000
@@ -1583,7 +1583,7 @@ def test_audit_reveal_context_feeds_the_real_v5_encoder():
     context = client.get_audit_reveal_context(*scope)
     canonical = audit_reveal_v5.canonical_audit_reveal_v5_context(context)
     assert canonical["num_leaves"] == 8
-    assert canonical["selected_steps"] == list(derive_audit_steps(b"b" * 32, 8, 3))
+    assert canonical["selected_steps"] == list(derive_audit_steps(b"b" * 32, 8, 5))
     assert canonical["audit_key"] == audit_key(7, context.worker_account, 9, 2).hex()
 
     from flchain_fl.settlement import AuditReveal
@@ -1762,10 +1762,10 @@ def test_rpc_audit_reveal_digest_read_is_finalized_and_commit_shape_is_strict():
         client.commit_audit_reveal_digest(7, "5Worker", 9, 2, b"short")
 
 
-def test_chain_client_requires_runtime_spec_51():
-    # Compute settlement appends pallets at runtime spec 51.
-    assert SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION == 51
-    assert SubstrateRPCClient.MAX_SUPPORTED_SPEC_VERSION == 51
+def test_chain_client_requires_runtime_spec_52():
+    # Spec 52 changes FL economic and alignment semantics.
+    assert SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION == 52
+    assert SubstrateRPCClient.MAX_SUPPORTED_SPEC_VERSION == 52
 
 
 def test_skip_empty_task_epoch_composes_flpow_call_20():
@@ -1814,9 +1814,9 @@ def test_in_memory_skip_empty_task_epoch_gates_on_current_epoch_commitments():
 @pytest.mark.parametrize(
     ("spec_version", "error"),
     [
-        (50, "older than"),
-        (51, None),
-        (52, "newer than"),
+        (51, "older than"),
+        (52, None),
+        (53, "newer than"),
     ],
 )
 def test_runtime_capability_enforces_exact_supported_window(

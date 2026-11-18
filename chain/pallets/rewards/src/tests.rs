@@ -67,6 +67,7 @@ impl pallet_task_registry::Config for Test {
     type EconomicSafetyMarginX100 = ConstU32<300>;
     type AuditProbabilityBps = ConstU16<2_500>;
     type AuditFailureSlashBps = ConstU16<1_000>;
+    type MaxRewardPerCommitment = frame_support::traits::ConstU128<1>;
     type AllowUnpricedTasks = frame_support::traits::ConstBool<true>;
     type MinAggregatorBond = ConstU128<5_000>;
     type DefaultUnbondingDelayBlocks = frame_support::traits::ConstU64<0>;
@@ -116,7 +117,7 @@ impl pallet_fl_pow::Config for Test {
     type MissedRevealSlashBps = ConstU32<500>;
     // spec 47: worker-side audit-reveal miss slash (ADR 0058), same 500bps
     // as the verifier missed-reveal constant and the production runtime.
-    type MissedAuditRevealSlashBps = ConstU32<500>;
+    type MissedAuditRevealSlashBps = ConstU32<1_000>;
     type MaxVerifiedCommitmentsPerTask = ConstU32<16>;
     type MinTrainSteps = ConstU32<50>;
     type MaxTrainSteps = ConstU32<500>;
@@ -2052,8 +2053,8 @@ fn settlement_reads_round_loss_from_provider() {
         mark_round_finalized(task_b, 1);
         Rewards::note_epoch_sketch_verified(task_a, 1, &10);
         Rewards::note_epoch_sketch_verified(task_b, 1, &20);
-        // Task A's round improved validation loss; task B unreported.
-        set_round_loss(task_a, 1, 800);
+        // Task A's round worsened validation loss; task B is neutral.
+        set_round_loss(task_a, 1, -800);
 
         assert_ok!(Rewards::settle_epoch_rewards_batch(
             RuntimeOrigin::root(),
@@ -2061,11 +2062,10 @@ fn settlement_reads_round_loss_from_provider() {
             8,
         ));
 
-        // Identical base contributions, but worker 10 carries the positive
-        // performance term.
+        // Aligned work on a harmful round is discounted; neutral is the base.
         assert!(
-            Rewards::reward_balances(10) > Rewards::reward_balances(20),
-            "loss-delta boost missing: {} <= {}",
+            Rewards::reward_balances(10) < Rewards::reward_balances(20),
+            "loss-delta discount missing: {} >= {}",
             Rewards::reward_balances(10),
             Rewards::reward_balances(20)
         );
@@ -2663,18 +2663,11 @@ fn settle_epoch_rewards_updates_reputation() {
             8,
         ));
 
-        // HIGH-1/HIGH-2: reputation now follows the worker's OWN quality
-        // factor (batch-size independent) and is no longer floored at
-        // DEFAULT_REPUTATION. This worker is unregistered in the task
-        // registry, so it settles with the default reliability (5_000 in the
-        // mock) and no audits; its quality factor is
-        //   (1 + 0)/(1 + 0 + 0) * (5_000 + 5_000/2) * 10_000 / best
-        //     = 75_000_000 / (1 * 10_000 * 16_000)
-        //     = 4_687 bps,
-        // and the blended update is (7_000*7 + 4_687*3)/10 = 6_306.
+        // Neutral quality is the reliability factor (7_500), without a
+        // maximum-performance denominator discount: EMA = 7_150.
         let updated_rep = Rewards::reputation_scores(10);
-        assert_eq!(updated_rep, 6_306);
-        assert!(updated_rep < DEFAULT_REPUTATION);
+        assert_eq!(updated_rep, 7_150);
+        assert!(updated_rep > DEFAULT_REPUTATION);
     });
 }
 
@@ -3165,5 +3158,85 @@ fn worker_unbond_claim_succeeds_after_settlement() {
             7
         )));
         assert_eq!(Balances::reserved_balance_named(&WORKER_RESERVE_ID, &7), 0);
+    });
+}
+
+#[test]
+fn neutral_quality_pays_full_reliable_base_reward() {
+    let mut score = base_score(7, 256, 50, 1, 1, 10_000);
+    score.reliability_bps = 10_000;
+    score.loss_delta_milli = 0;
+    score.audit_failures = 0;
+    assert_eq!(crate::quality_factor_bps(&score, MAX_LOSS_DELTA), 10_000);
+    score.loss_delta_milli = MAX_LOSS_DELTA as i32;
+    score.alignment_bps = 10_000;
+    assert_eq!(crate::quality_factor_bps(&score, MAX_LOSS_DELTA), 10_000);
+    score.alignment_bps = 0;
+    assert!(crate::quality_factor_bps(&score, MAX_LOSS_DELTA) < 10_000);
+}
+
+#[test]
+fn missing_reveal_shares_failure_escalation_without_recording_fraud() {
+    use frame_support::traits::NamedReservableCurrency;
+    use pallet_task_registry::WORKER_RESERVE_ID;
+    new_test_ext().execute_with(|| {
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(7),
+            16,
+            1_000,
+            9_900,
+            1
+        ));
+        assert!(<Rewards as FlPowObserver<u64>>::on_audit_reveal_missed(
+            1, &7
+        ));
+        assert_eq!(Rewards::slash_count(7), 1);
+        assert_eq!(
+            Balances::reserved_balance_named(&WORKER_RESERVE_ID, &7),
+            900
+        );
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(123, 2, &7, false);
+        assert_eq!(Rewards::slash_count(7), 2);
+        let after_failure = Balances::reserved_balance_named(&WORKER_RESERVE_ID, &7);
+        assert!(<Rewards as FlPowObserver<u64>>::on_audit_reveal_missed(
+            3, &7
+        ));
+        assert_eq!(Rewards::slash_count(7), 3);
+        assert_eq!(
+            Balances::reserved_balance_named(&WORKER_RESERVE_ID, &7),
+            after_failure - Perbill::from_percent(15) * after_failure
+        );
+        assert!(FlPow::audit_results(123).is_empty());
+        assert_eq!(
+            Rewards::reputation_of(&7),
+            DEFAULT_REPUTATION.saturating_sub(6_000)
+        );
+    });
+}
+
+#[test]
+fn neutral_reliable_settlement_does_not_burn_base_funding() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(7),
+            16,
+            1_000,
+            9_900,
+            1
+        ));
+        pallet_task_registry::WorkerCapabilities::<Test>::mutate(7, |worker| {
+            worker.as_mut().unwrap().reliability_bps = 10_000;
+        });
+        let task = create_funded_task(100_000);
+        note_commitment(task, 1, 7, 0, 256, 50, false);
+        let burned = Rewards::total_rewards_burned();
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8
+        ));
+        assert_eq!(Rewards::reward_balances(7), 100);
+        assert_eq!(Rewards::total_rewards_burned(), burned);
+        assert_eq!(Rewards::reward_pot_balance(), Rewards::backed_liability());
     });
 }

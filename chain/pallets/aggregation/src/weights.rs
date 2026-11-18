@@ -62,8 +62,8 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
         // benchmark rerun with the shutdown path enabled.
         let n = participants as u64;
         T::DbWeight::get()
-            .reads_writes(10, 6u64.saturating_add(n))
-            .saturating_add(Weight::from_parts(75_000_000, 16 * 1024))
+            .reads_writes(12u64.saturating_add(n), 8u64.saturating_add(n))
+            .saturating_add(Weight::from_parts(75_000_000, 256 * 1024))
     }
 
     fn close_commits() -> Weight {
@@ -139,10 +139,10 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
         // (flat conservative bound of MAX_ASSUMED_OPENERS pending real
         // benchmarks), plus survivor/dropped set reconciliation.
         T::DbWeight::get()
-            .reads_writes(6, 3)
+            .reads_writes(6 + 24 * MAX_ASSUMED_OPENERS, 5 + 12 * MAX_ASSUMED_OPENERS)
             .saturating_add(Weight::from_parts(
-                MAX_ASSUMED_OPENERS.saturating_mul(100_000_000),
-                16 * 1024,
+                MAX_ASSUMED_OPENERS.saturating_mul(200_000_000),
+                2 * 1024 * 1024,
             ))
     }
 

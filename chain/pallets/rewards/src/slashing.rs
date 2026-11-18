@@ -22,12 +22,15 @@ pub enum SlashReason {
     SketchMismatch,
     PayloadInconsistency,
     MissingSketchOpening,
+    /// Attributable silence, distinct from a committee fraud verdict.
+    MissingAuditReveal,
 }
 
 impl SlashReason {
     pub fn base_bps(&self) -> u16 {
         match self {
             Self::AuditFailure => 1_000,
+            Self::MissingAuditReveal => 1_000,
             Self::ByzantineGradient => 3_500,
             Self::MalformedProof => 1_500,
             Self::Inactivity => 200,
@@ -40,6 +43,7 @@ impl SlashReason {
     pub fn escalation_bps(&self) -> u16 {
         match self {
             Self::AuditFailure => 250,
+            Self::MissingAuditReveal => 250,
             Self::ByzantineGradient => 500,
             Self::MalformedProof => 300,
             Self::Inactivity => 50,
@@ -52,6 +56,7 @@ impl SlashReason {
     pub fn reputation_penalty(&self) -> u32 {
         match self {
             Self::AuditFailure => 2_000,
+            Self::MissingAuditReveal => 2_000,
             Self::ByzantineGradient => 4_000,
             Self::MalformedProof => 2_500,
             Self::Inactivity => 750,
