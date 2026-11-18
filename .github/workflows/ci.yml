@@ -49,7 +49,7 @@ jobs:
       # "No space left on device" building cranelift-codegen on spec 16).
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
-      CARGO_TARGET_DIR: ${{ inputs.github_hosted_linux && format('{0}/flchain-target', runner.temp) || '/home/runner/cache/flchain-target' }}
+      CARGO_TARGET_DIR: ${{ inputs.github_hosted_linux && '/tmp/flchain-target' || '/home/runner/cache/flchain-target' }}
       CARGO_BUILD_JOBS: ${{ inputs.github_hosted_linux && '2' || '6' }}
 
     steps:
@@ -305,7 +305,7 @@ jobs:
     runs-on: ${{ fromJSON(inputs.github_hosted_linux && '"ubuntu-24.04"' || '["self-hosted","patrick-wsl"]') }}
     timeout-minutes: ${{ inputs.github_hosted_linux && 75 || 40 }}
     env:
-      CARGO_TARGET_DIR: ${{ inputs.github_hosted_linux && format('{0}/flchain-target', runner.temp) || '/home/runner/cache/flchain-target' }}
+      CARGO_TARGET_DIR: ${{ inputs.github_hosted_linux && '/tmp/flchain-target' || '/home/runner/cache/flchain-target' }}
       CARGO_BUILD_JOBS: ${{ inputs.github_hosted_linux && '2' || '6' }}
 
     steps:
