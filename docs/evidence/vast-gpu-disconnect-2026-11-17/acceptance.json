@@ -1,0 +1,287 @@
+{
+  "chain_genesis": "0x13ef516639f60b8a6d546738ffcf918f7dc988fbdc37186fc9c8760070d24b20",
+  "chain_runtime": 51,
+  "cleanup": {
+    "absence_verified": true,
+    "escrow_obligation": 0,
+    "instance_ids": [
+      61144949,
+      61144948
+    ],
+    "liabilities": {
+      "Bob": 0,
+      "Dave": 0,
+      "Eve": 0
+    },
+    "rental_deadline_minutes": 90
+  },
+  "date": "2026-11-17 America/Chicago",
+  "duplicate_claim_rejected": true,
+  "executor_image_digest": "sha256:3d0d074e558a3ae501449ecba417c8f9f81a7342c7c37155c592050f45a52e6b",
+  "executor_recovery_source_sha256": {
+    "fl/flchain_fl/compute_gang_transport.py": "aeec01f4e8088694c8d91770fbeb7a6a6434746b724428cdc1ea0f1cd6cef280",
+    "fl/flchain_fl/compute_general_gpu.py": "e50187e8112e93c66e262a68bc2fbf09a652c564f187539bded8b1c0e8480f92"
+  },
+  "model": "gpt2",
+  "outage": {
+    "checkpoint_step": 25,
+    "completed_step": 50,
+    "dropped_tcp_packets": 130,
+    "rank_observations": [
+      [
+        {
+          "checkpoint_manifest_sha256": "d833d04f6bec71fb15cc42691f1eae2735e06e382cc2cc3c95ea14b99294d40e",
+          "observed": 1794959823.0363848,
+          "states": {
+            ".training-attempt-0": true,
+            ".training-attempt-1": false,
+            "training/result.json": false
+          }
+        },
+        {
+          "checkpoint_manifest_sha256": "d833d04f6bec71fb15cc42691f1eae2735e06e382cc2cc3c95ea14b99294d40e",
+          "observed": 1794959904.6688168,
+          "states": {
+            ".training-attempt-0": true,
+            ".training-attempt-1": true,
+            "training/result.json": false
+          }
+        },
+        {
+          "checkpoint_manifest_sha256": "d833d04f6bec71fb15cc42691f1eae2735e06e382cc2cc3c95ea14b99294d40e",
+          "observed": 1794959908.4790895,
+          "states": {
+            ".training-attempt-0": true,
+            ".training-attempt-1": false,
+            "training/result.json": true
+          }
+        }
+      ],
+      [
+        {
+          "checkpoint_manifest_sha256": "d833d04f6bec71fb15cc42691f1eae2735e06e382cc2cc3c95ea14b99294d40e",
+          "observed": 1794959822.6333733,
+          "states": {
+            ".training-attempt-0": true,
+            ".training-attempt-1": false,
+            "training/result.json": false
+          }
+        },
+        {
+          "checkpoint_manifest_sha256": "d833d04f6bec71fb15cc42691f1eae2735e06e382cc2cc3c95ea14b99294d40e",
+          "observed": 1794959904.8309915,
+          "states": {
+            ".training-attempt-0": true,
+            ".training-attempt-1": true,
+            "training/result.json": false
+          }
+        },
+        {
+          "checkpoint_manifest_sha256": "d833d04f6bec71fb15cc42691f1eae2735e06e382cc2cc3c95ea14b99294d40e",
+          "observed": 1794959908.6392894,
+          "states": {
+            ".training-attempt-0": true,
+            ".training-attempt-1": false,
+            "training/result.json": true
+          }
+        }
+      ]
+    ],
+    "seconds": 91
+  },
+  "private_archive_sha256": {
+    "rank-0-private.tar.gz": "f20919a623ad6c9ca52426d1e296b78fba00a5f218ca2d16b75bc0ffdc571ec9",
+    "rank-1-private.tar.gz": "642c3510e340795730fdf7cd570e645d90d70cdc7b7b17d3de386bb5ce7b913a"
+  },
+  "recovery": {
+    "cleanup_counts": {
+      "active_resource_leases": 0,
+      "admission_cache": 0,
+      "artifact_obligations": 0,
+      "open_service_artifacts": 0,
+      "service_slots": 0,
+      "unfinished_terminal_cleanup": 0
+    },
+    "finalized_block": "0x7d9887eb7c1d90bf6fb315f5f28451d66fdb74d84f3c7df3b5f671bb1eb9f0ce",
+    "job_id": "0xea20a685d2a62c5180a9c92f16f3de812d32864df11f4ca8ae4aec3e14e2b68c",
+    "ledger": {
+      "available": 0,
+      "cancelled": false,
+      "claimable": 0,
+      "customer": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+      "deposited": 3000000000000,
+      "locked": 0,
+      "pending": 0,
+      "protocol_funded": false,
+      "refunded": 2000000000000,
+      "spec_hash": "0x3e30c6299a45aacb51aceb36f106aae542ff197e02f827913fe2aee1b75d2c53",
+      "test_job": true,
+      "withdrawn": 1000000000000
+    },
+    "signed_intents": [
+      {
+        "payload_sha256": "d63e298ae3a3fbbd00c515bf27a1ae005360784c6d7c542d490a26743f826f29",
+        "public_key": "e80827f6ece52dd98aef5ce6d7c0b5a66021a15daaf061c437de9197e56cc153",
+        "signature_verified": true
+      }
+    ],
+    "state": "Paid",
+    "transactions": [
+      {
+        "block_hash": "0xdd531a5196d138408077499f4207165403c5c4a9d2926e57e6184a19ac071768",
+        "extrinsic_hash": "0xa9e1bba6af9ccb53403e2587fb007f41cb578d86290c4ac375bdfd76c0347150",
+        "success": true
+      },
+      {
+        "block_hash": "0x377cd1b1c62518b81485e9388cf33d1d555fc57bbea5061a54e964ae9f2c5a4f",
+        "extrinsic_hash": "0x6aea5d0897c78b87b931b687deee4bab5a0539fee8adee3e7f33578678b9ae02",
+        "success": true
+      },
+      {
+        "block_hash": "0x384794606261cad93a27b2759d0c8f8c42b672c1429141b7812c06d9d7ffe7f4",
+        "extrinsic_hash": "0xdbaa356bcffe489ba64499ab7acb8759306e86b334d429cab436afe97985bbe5",
+        "success": true
+      },
+      {
+        "block_hash": "0xf17eb119f58652c7723b2b6bcbdcf926e0a36b401f76d29720fde4008c4d3821",
+        "extrinsic_hash": "0x21bf963b6ba6870e499255ce936d09ee9635ffb92b280158109cc0a956aaa781",
+        "success": true
+      },
+      {
+        "block_hash": "0xf24c76e512696a458be52325bfec0b8f8e2fae0b5cb3369e3f429f474e86dec4",
+        "extrinsic_hash": "0x70f27d632c20d710ec1dfc4d0a0343ba63d837273d56e42b8820cb75816c3cd5",
+        "success": true
+      },
+      {
+        "block_hash": "0x44a3dfb6a0ee91bf9a9f493ef0a549293568752e758f345cbb44c08054cfa8d1",
+        "extrinsic_hash": "0xc519bd2323aa47c59f9cb151be58a987a6de6c3e4286d3fac41cccb60a473397",
+        "success": true
+      },
+      {
+        "block_hash": "0x52dd466ab57170f98e7917fe2f40ffe2a58ebb61ce604f771f89b0ab047123e6",
+        "extrinsic_hash": "0x4086b13ff6446c6eda06021b2280645d4f98abca722a78d33478c246e48c2c14",
+        "success": true
+      },
+      {
+        "block_hash": "0xfb38e3f245d90dc1629965bf5fa515ff6899513564cb2fe84d6e79e3e5014b86",
+        "extrinsic_hash": "0x7bd4e3e97198eb1867362bb12b9e811886094ce149b5b2a605f66599308f5f83",
+        "success": true
+      },
+      {
+        "block_hash": "0x7b67e35cec4af88195bf6332f574c5164215bab0cfd42044e0435f3aba5a8854",
+        "extrinsic_hash": "0xafa0e9dd4fd8f0473e707882ff03c1cca2386fd6f3cc334b4879a08bae47d450",
+        "success": true
+      },
+      {
+        "block_hash": "0x057bfb1e0c15028f6884e635bdc10d8dca2ced53c920170efd402ce05e140002",
+        "extrinsic_hash": "0xbd88094f1a2da9cd175d6313852511e9282a0feee9dea496c33987f380af3ad1",
+        "success": false
+      },
+      {
+        "block_hash": "0x1fd7fedcd676d8493f9d68ade383a90d426782b68fca2863612f3639ad338f36",
+        "extrinsic_hash": "0xaf2205212b03b34d171bcd2ff71365b8763ac8fe924955fe70fea2195cdf6f0c",
+        "success": true
+      }
+    ],
+    "unit_id": "0xaf0344695c79aaed10deb0b167bc42efaa84afb3ac18a84d7e704ee29a686047"
+  },
+  "scope": "two physical Linux GPU hosts, one CUDA DDP rank per host, isolated reference replay, Development-chain settlement",
+  "status": "PASS",
+  "timeout_refund": {
+    "cleanup_counts": {
+      "active_resource_leases": 0,
+      "admission_cache": 0,
+      "artifact_obligations": 0,
+      "open_service_artifacts": 0,
+      "service_slots": 0,
+      "unfinished_terminal_cleanup": 0
+    },
+    "finalized_block": "0x7d9887eb7c1d90bf6fb315f5f28451d66fdb74d84f3c7df3b5f671bb1eb9f0ce",
+    "job_id": "0x8abdab6ab9bd8ea83672f36c7407997c5a2c00eb7d40529538bbe16afb24a4c0",
+    "ledger": {
+      "available": 0,
+      "cancelled": true,
+      "claimable": 0,
+      "customer": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+      "deposited": 3000000000000,
+      "locked": 0,
+      "pending": 0,
+      "protocol_funded": false,
+      "refunded": 3000000000000,
+      "spec_hash": "0x42b5a4feae44c1e00270cab045d3c8d9849f457dcf31d83b2b49b6ee0fbe6599",
+      "test_job": true,
+      "withdrawn": 0
+    },
+    "signed_intents": [],
+    "state": "Refunded",
+    "transactions": [
+      {
+        "block_hash": "0xc48299686715050747158d9ce5a8ef360d09c73c306bd9204fd362af5000fab6",
+        "extrinsic_hash": "0xb60ff830d1ae3fa07866168877643c813d0373742dd4b35cc99f57f5038eb5d7",
+        "success": true
+      },
+      {
+        "block_hash": "0x2b8214be8bf9faddbdbd87ebe98a8df46a71fb65746562b6881c9ac3719ee9a3",
+        "extrinsic_hash": "0x6c4a9fc0d6c5001db38af48fcb2976c85776bd871b4aab4eba2c99eb3221ab0b",
+        "success": true
+      },
+      {
+        "block_hash": "0xbe4212728f1af876c7352300c4e11c67baa5da4e3b81062c67a0591416a02947",
+        "extrinsic_hash": "0x932cb433f86e3e111b2983977d6cf5b5acc396c7c9c98b175d701e6da02a99d6",
+        "success": true
+      },
+      {
+        "block_hash": "0x5dc0318a0abf1b046d727da163674e1aac6b14bc8de150140c472c828f093786",
+        "extrinsic_hash": "0x721c4089a00c82f200099bcba8ddd4bfe7cff82857c35e4e1709ee0ed9b6014f",
+        "success": true
+      }
+    ],
+    "unit_id": "0xeae9e9ddc6bb3a984054376dc84155a666a7a7997bb017ed3f8b808e12b8faac"
+  },
+  "topology": {
+    "bandwidth_mbps": 212.0354439114531,
+    "gpu_uuids": [
+      [
+        "GPU-2deb6fca-2603-22cf-1767-c8c5c77122af"
+      ],
+      [
+        "GPU-fcc453a5-b41b-7808-e7f1-ab10fc0a513d"
+      ]
+    ],
+    "gpus": [
+      {
+        "gpu_name": "RTX 3090",
+        "machine_id": 21320
+      },
+      {
+        "gpu_name": "RTX 3090",
+        "machine_id": 156725
+      }
+    ],
+    "rtt_ms": 4.474
+  },
+  "training_profile": {
+    "cpus": 2,
+    "id": "general-lm-tiny-gpt2-gpu-v1",
+    "max_bytes": 268435456,
+    "memory_mib": 4096,
+    "seconds": 180,
+    "spec": {
+      "batch_size": 2,
+      "context": 4,
+      "device": "cuda",
+      "learning_rate": 0.001,
+      "max_grad_norm": 1.0,
+      "model_files": {
+        "config.json": "c61f84b7b4b924a86e0b74909baf44db8c82a86ed442a32df7aced292e3f8de2",
+        "generation_config.json": "f0fbd59fa0ac70a180770d0b883dc916c6266aed67a1f15ddb10dc9fb636a1f7",
+        "model.safetensors": "5d260d8bf12adae39d913294fb4507fd42ee53d52caf44705441221cccf1469d"
+      },
+      "parallelism": "ddp",
+      "seed": 7,
+      "steps": 50,
+      "tokens_sha256": "2122c138ee1e5207ea45f0af7d6e71633e0faf9ac6ff1b49b00a5e37d311ba08",
+      "world_size": 2
+    }
+  }
+}
