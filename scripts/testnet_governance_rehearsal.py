@@ -25,7 +25,7 @@ def governed_spec(document, council, safety):
     patch["balances"]["balances"].extend(
         [member.ss58_address, BALANCE] for member in (*council, *safety)
     )
-    patch[GOVERNANCE[0].lower() + GOVERNANCE[1:]] = {
+    patch["computeGovernance"] = {
         "councilMembers": [member.ss58_address for member in council],
         "safetyMembers": [member.ss58_address for member in safety],
         "trackPolicies": [
@@ -38,7 +38,16 @@ def governed_spec(document, council, safety):
 
 class GovernanceChecks:
     def __init__(self, endpoint):
-        self.api = SubstrateInterface(url=endpoint, ws_options={"timeout": 35})
+        # The host reaches the private bridge directly. Use the node's allowed
+        # localhost authority since the ephemeral bridge IP is not a public RPC host.
+        self.api = SubstrateInterface(
+            url=endpoint,
+            ws_options={
+                "timeout": 35,
+                "host": "localhost:9944",
+                "suppress_origin": True,
+            },
+        )
         self.transactions = []
 
     def finalized(self):
