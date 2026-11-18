@@ -2,7 +2,13 @@
 
 import time
 
-from substrateinterface import Keypair, SubstrateInterface
+from substrateinterface import ExtrinsicReceipt, Keypair, SubstrateInterface
+
+from flchain_fl.chain_client import (
+    _account_identity_bytes,
+    _bounded_vec,
+    _find_extrinsic_index,
+)
 
 GOVERNANCE = "ComputeGovernance"
 SETTLEMENT = "ComputeSettlement"
@@ -65,7 +71,20 @@ class GovernanceChecks:
         tx = self.api.create_signed_extrinsic(
             call=call, keypair=signer, era={"period": 64}
         )
-        receipt = self.api.submit_extrinsic(tx, wait_for_finalization=True)
+        included = self.api.submit_extrinsic(tx, wait_for_finalization=True)
+        block = included.block_hash
+        assert block, label
+        # Latest substrate-interface returns raw extrinsics as byte arrays.
+        # Resolve their index without invoking the incompatible block decoder.
+        raw = self.api.rpc_request("chain_getBlock", [block])
+        index = _find_extrinsic_index(raw, included.extrinsic_hash)
+        assert index is not None, label
+        receipt = ExtrinsicReceipt(
+            self.api,
+            extrinsic_hash=included.extrinsic_hash,
+            block_hash=block,
+            extrinsic_idx=index,
+        )
         error = receipt.error_message
         if rejected is None:
             assert receipt.is_success, (label, error)
@@ -75,6 +94,7 @@ class GovernanceChecks:
         assert block and self.api.get_block_number(block) <= self.height(), label
         record = {
             "check": label,
+            "signer": signer.ss58_address,
             "extrinsic_hash": receipt.extrinsic_hash,
             "finalized_block": block,
             "height": self.api.get_block_number(block),
@@ -117,7 +137,9 @@ class GovernanceChecks:
             ("CouncilMembers", council),
             ("SafetyMembers", safety),
         ]:
-            assert self.read(GOVERNANCE, storage) == [m.ss58_address for m in members]
+            roster = self.read(GOVERNANCE, storage)
+            accounts = [_account_identity_bytes(account) for account in roster]
+            assert accounts == [m.public_key for m in members], (storage, roster)
         self.sudo_pause(old_sudo, "CallFiltered")
         self.transact(
             "direct root call by safety member",
@@ -138,7 +160,7 @@ class GovernanceChecks:
                     "id": identifier(number),
                     "action": action,
                     "evidence": identifier(99),
-                    "declared_conflicts": [],
+                    "declared_conflicts": _bounded_vec([]),
                 },
                 rejected,
             )

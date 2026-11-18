@@ -73,7 +73,7 @@ jobs:
         if: matrix.component == 'node' && matrix.platform == 'amd64'
         run: |
           python3 -m venv "$RUNNER_TEMP/governance-venv"
-          "$RUNNER_TEMP/governance-venv/bin/python" -m pip install 'substrate-interface>=1.0'
+          "$RUNNER_TEMP/governance-venv/bin/python" -m pip install -e 'fl[substrate]'
           "$RUNNER_TEMP/governance-venv/bin/python" scripts/testnet_release_preflight.py \
             flchain-preflight/node:local "$RUNNER_TEMP/testnet-preflight"
 
