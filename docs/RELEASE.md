@@ -88,6 +88,30 @@ spec checksum and finalized hashes. Release keys must never be substituted
 for the disposable keys. The rehearsal JSON can be retained as evidence but
 its raw spec is unsuitable for deployment.
 
+### Isolated governance cutover
+
+The preflight starts two disposable networks with separate raw genesis hashes.
+The control network demonstrates a successful signed Sudo call. The replacement
+network removes the genesis Sudo key and initializes the existing typed
+`ComputeGovernance` pallet. The former Sudo signer is funded on both sides so
+its rejection on the replacement chain tests dispatch permissions.
+
+The rehearsal uses four distinct council accounts and four separate safety
+accounts. A routine proposal requires two approvals from accounts other than
+the proposer, then ten blocks of delay. A separate signer executes it. An
+emergency proposal also needs two independent approvals, drawn from the safety
+roster, with zero extra block delay. Anyone eligible to relay a fully approved
+action can execute it once the timing gate is satisfied. The permission to
+relay is distinct from the authority to propose or approve.
+
+The emergency track temporarily pauses new compute-market work and can resume
+it for the matching incident. The rehearsal verifies that refunding existing
+escrow remains available during the pause. The legacy global FL aggregation
+pause is a separate Root call and is rejected without Root. The production
+genesis checker continues to reject the isolated governed profile. This
+procedure uses a fresh genesis and confers no migration or deployment approval
+for an existing chain.
+
 ### Operator handoff
 
 - Generate the sudo key offline under the release operators' documented custody.

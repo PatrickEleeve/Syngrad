@@ -11,6 +11,8 @@ import sys
 import time
 import uuid
 
+from testnet_governance_rehearsal import GovernanceChecks, governed_spec, new_signer
+
 
 def docker(*args, data=None, check=True):
     return subprocess.run(
@@ -78,7 +80,7 @@ def wait_for_finality(containers, minimum, expected_peers):
     raise RuntimeError(f"network did not agree on finalized block {minimum}")
 
 
-def rehearse(image, evidence):
+def rehearse(image, evidence, old_sudo, *, council=(), safety=()):
     prefix = f"release-testnet-{uuid.uuid4().hex[:10]}"
     containers = [
         f"{prefix}-{name}"
@@ -86,6 +88,7 @@ def rehearse(image, evidence):
     ]
     volumes = [f"{name}-data" for name in containers]
     evidence.mkdir(parents=True, exist_ok=True)
+    governed = bool(council)
     spec = evidence / "chain-raw.json"
     spec_mount = f"{spec}:/spec/chain-raw.json:ro"
 
@@ -166,6 +169,8 @@ def rehearse(image, evidence):
         ]
         if authority:
             args.append("--validator")
+        else:
+            args.append("--rpc-external")
         docker(*args)
 
     docker("network", "create", "--internal", prefix)
@@ -182,7 +187,7 @@ def rehearse(image, evidence):
         if len(set(peers)) != len(peers):
             raise RuntimeError("repeated node peer identity")
 
-        sudo, _ = key("sr25519")
+        sudo = "0x" + old_sudo.public_key.hex()
         validators, secrets = [], []
         for _ in containers[1:]:
             account, _ = key("sr25519")
@@ -206,9 +211,23 @@ def rehearse(image, evidence):
             "-e",
             f"FLCHAIN_BOOTNODES={boot}",
         ]
-        command = (image, "build-spec", "--chain", "testnet", "--raw")
-        raw = docker("run", "--rm", "--network", "none", *flags, *command).stdout
-        if raw != docker("run", "--rm", "--network", "none", *flags, *command).stdout:
+        plain_args = ("run", "--rm", "--network", "none", *flags)
+        command = (image, "build-spec", "--chain", "testnet")
+        if governed:
+            document = json.loads(docker(*plain_args, *command).stdout)
+            plain = evidence / "governed-spec-input.json"
+            plain.write_text(json.dumps(governed_spec(document, council, safety)))
+            plain_args = (
+                "run",
+                "--rm",
+                "--network",
+                "none",
+                "-v",
+                f"{plain}:/spec/input.json:ro",
+            )
+            command = (image, "build-spec", "--chain", "/spec/input.json")
+        raw = docker(*plain_args, *command, "--raw").stdout
+        if raw != docker(*plain_args, *command, "--raw").stdout:
             raise RuntimeError(
                 "raw genesis differs across builds with the same public inputs"
             )
@@ -225,7 +244,11 @@ def rehearse(image, evidence):
             *flags,
             "-e",
             "FLCHAIN_TESTNET_SUDO_SEED=unused",
-            *command,
+            image,
+            "build-spec",
+            "--chain",
+            "testnet",
+            "--raw",
             check=False,
         )
         if invalid.returncode == 0 or "must not be combined" not in invalid.stderr:
@@ -244,10 +267,19 @@ def rehearse(image, evidence):
             raise RuntimeError(
                 "strict genesis check did not reject the uncalibrated seed policy"
             )
-        subprocess.run(
-            [sys.executable, str(checker), "--allow-seed-audit-policy", str(spec)],
-            check=True,
-        )
+        if governed:
+            if (
+                "activation requires separate production governance approval"
+                not in strict.stdout + strict.stderr
+            ):
+                raise RuntimeError(
+                    "production genesis check did not reject rehearsal governance"
+                )
+        else:
+            subprocess.run(
+                [sys.executable, str(checker), "--allow-seed-audit-policy", str(spec)],
+                check=True,
+            )
 
         for volume, key_pair in zip(volumes[1:], secrets, strict=True):
             for (scheme, kind), phrase in zip(
@@ -345,6 +377,24 @@ def rehearse(image, evidence):
         )
         if rpc(containers[0], "system_localPeerId") != peers[0]:
             raise RuntimeError("bootnode peer identity changed on restart")
+        address = docker(
+            "inspect",
+            "--format",
+            "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
+            containers[0],
+        ).stdout.strip()
+        checks = GovernanceChecks(f"ws://{address}:9944")
+        try:
+            transactions = (
+                checks.governed(old_sudo, council, safety)
+                if governed
+                else checks.baseline(old_sudo)
+            )
+        finally:
+            (evidence / "governance-transactions.json").write_text(
+                json.dumps(checks.transactions, indent=2) + "\n"
+            )
+            checks.api.close()
         (evidence / "result.json").write_text(
             json.dumps(
                 {
@@ -352,6 +402,8 @@ def rehearse(image, evidence):
                     "raw_spec_sha256": hashlib.sha256(raw.encode()).hexdigest(),
                     "strict_calibrated_genesis": "BLOCKED: seed audit policy",
                     "bootnode": boot,
+                    "governance_active": governed,
+                    "finalized_governance_checks": len(transactions),
                     "peer_ids": peers,
                     "initial_finality": first,
                     "post_restart_finality": after,
@@ -379,7 +431,16 @@ if __name__ == "__main__":
     parser.add_argument("evidence", type=Path)
     options = parser.parse_args()
     try:
-        rehearse(options.image, options.evidence.resolve())
+        evidence = options.evidence.resolve()
+        sudo = new_signer()
+        rehearse(options.image, evidence / "sudo-baseline", sudo)
+        rehearse(
+            options.image,
+            evidence / "governed-genesis",
+            sudo,
+            council=[new_signer() for _ in range(4)],
+            safety=[new_signer() for _ in range(4)],
+        )
     except subprocess.CalledProcessError as exc:
         # Subcommand output can contain key material.
         print(

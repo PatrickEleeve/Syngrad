@@ -5,6 +5,7 @@ on:
     paths:
       - ".github/workflows/release-preflight.yml"
       - "scripts/testnet_release_preflight.py"
+      - "scripts/testnet_governance_rehearsal.py"
       - "docker/Dockerfile.*"
       - "docker/configure-*-mirror.sh"
       - "docker/entrypoint-node.sh"
@@ -70,7 +71,11 @@ jobs:
 
       - name: Rehearse genesis and bootnode discovery
         if: matrix.component == 'node' && matrix.platform == 'amd64'
-        run: python3 scripts/testnet_release_preflight.py flchain-preflight/node:local "$RUNNER_TEMP/testnet-preflight"
+        run: |
+          python3 -m venv "$RUNNER_TEMP/governance-venv"
+          "$RUNNER_TEMP/governance-venv/bin/python" -m pip install 'substrate-interface>=1.0'
+          "$RUNNER_TEMP/governance-venv/bin/python" scripts/testnet_release_preflight.py \
+            flchain-preflight/node:local "$RUNNER_TEMP/testnet-preflight"
 
       - name: Upload public rehearsal evidence
         if: always() && matrix.component == 'node' && matrix.platform == 'amd64'
@@ -78,8 +83,9 @@ jobs:
         with:
           name: testnet-rehearsal-evidence
           path: |
-            ${{ runner.temp }}/testnet-preflight/chain-raw.json
-            ${{ runner.temp }}/testnet-preflight/result.json
-            ${{ runner.temp }}/testnet-preflight/*.log
+            ${{ runner.temp }}/testnet-preflight/*/chain-raw.json
+            ${{ runner.temp }}/testnet-preflight/*/result.json
+            ${{ runner.temp }}/testnet-preflight/*/*.log
+            ${{ runner.temp }}/testnet-preflight/*/governance-transactions.json
           if-no-files-found: ignore
           retention-days: 7
