@@ -160,6 +160,9 @@ def rehearse(image, evidence):
             "9944",
             "--no-telemetry",
             "--no-prometheus",
+            "--no-mdns",
+            "--allow-private-ip",
+            "--discover-local",
         ]
         if authority:
             args.append("--validator")
