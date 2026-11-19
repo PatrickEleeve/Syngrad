@@ -6,6 +6,9 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+- Add public-only, read-only reward-free testnet validator acceptance tooling,
+  external-observer finality/restart evidence, and an independent-operator runbook.
+
 ### Mathematical review (runtime 52 / FL 13)
 
 - Share attributable reveal-miss and failed-audit offence escalation without
