@@ -158,7 +158,8 @@ def check_inputs(m, raw_spec=None, *, information=None):
         require(a["purpose"] == "real-acceptance", "not acceptance: purpose must be real-acceptance")
         require(isinstance(a["approved_by"], str) and bool(a["approved_by"].strip()), "missing approver")
         u = urlsplit(a["approval_reference"])
-        require(u.scheme in ("http", "https") and bool(u.hostname) and not u.username and not u.password,
+        require(u.scheme in ("http", "https") and bool(u.hostname) and public_host(u.hostname)
+                and not u.username and not u.password,
                 "approval_reference must be a public URL")
         approved = datetime.fromisoformat(a["approved_at"].replace("Z", "+00:00"))
         require(approved.tzinfo is not None, "approved_at must include timezone")

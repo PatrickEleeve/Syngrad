@@ -429,3 +429,16 @@ def test_valid_peer_multihashes():
     # Public Alice ed25519 key encoded as libp2p's inline protobuf public key.
     assert acceptance.valid_peer_id(base58(b"\x00\x24\x08\x01\x12\x20" + bytes.fromhex(
         "88dc3417d5058ec4b4503e0c12ea1a0a89be200fe98922423d4334014fa6b0ee")))
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "10.0.0.1", "169.254.1.1", "192.168.1.1",
+                                 "[::1]", "[fc00::1]", "localhost", "approval.localhost"])
+def test_nonpublic_approval_reference(manifest, host):
+    manifest["authorization"]["approval_reference"] = f"http://{host}/approval"
+    assert "approval_reference must be a public URL" in acceptance.check_inputs(manifest)[0]
+
+
+@pytest.mark.parametrize("host", ["approval.public.org", "8.8.8.8", "[2606:4700:4700::1111]"])
+def test_public_approval_reference(manifest, host):
+    manifest["authorization"]["approval_reference"] = f"https://{host}/approval"
+    assert acceptance.check_inputs(manifest) == ([], [])
