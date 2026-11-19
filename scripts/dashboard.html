@@ -292,16 +292,19 @@ function render(s) {
     );
 
   // pipeline strip
-  const a = s.audits || { pending: 0, passed: 0, failed: 0 };
+  const a = s.audits || {};
+  const auditUnavailable = !s.audits || a.available === false;
   const stages = [
     { t: "submitted → verified", n: commits.length, s: "on-chain NIZK checks passed", color: null },
     { t: "audits pending", n: a.pending, s: a.pending ? "⏳ awaiting re-execution" : "— none queued", color: a.pending ? "--status-warning" : null },
     { t: "audits passed", n: a.passed, s: a.passed ? "✓ re-execution matched" : "— none yet", color: a.passed ? "--status-good" : null },
     { t: "audits failed", n: a.failed, s: a.failed ? "✗ slashable" : "✓ none", color: a.failed ? "--status-critical" : null },
   ];
-  $("pipeline").innerHTML = stages.map((st) =>
-    `<div class="stage"><div class="n">${fmt(st.n)}</div><div class="t">${st.t}</div>` +
-    `<div class="s"${st.color ? ` style="color:var(${st.color})"` : ""}>${st.s}</div></div>`).join("");
+  $("pipeline").innerHTML = stages.map((st, i) => {
+    const unavailable = auditUnavailable && i > 0;
+    return `<div class="stage"><div class="n">${unavailable ? "—" : fmt(st.n)}</div><div class="t">${st.t}</div>` +
+      `<div class="s"${!unavailable && st.color ? ` style="color:var(${st.color})"` : ""}>${unavailable ? "Audit statistics unavailable" : st.s}</div></div>`;
+  }).join("");
 
   // charts
   const byEpoch = groupByEpoch(commits);
