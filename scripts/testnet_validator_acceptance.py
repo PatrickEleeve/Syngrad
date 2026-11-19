@@ -43,13 +43,27 @@ ecccf9cddf1b329b7c6554e78b0a34ba760de390e351b0ee450a42955fb18470
 0d019dc808608c7bc80f3111e2b020d4b2e8c77ae5438c293e3da7e805d6a433
 """.split())
 HEX32 = re.compile(r"0x[0-9a-fA-F]{64}\Z")
-PEER = re.compile(r"[1-9A-HJ-NP-Za-km-z]{32,128}\Z")
+BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 SCOPE = {"scope": "network-consensus-acceptance",
          "reward_bearing_admission": "not assessed: separate operator restriction"}
 
 
 def storage_key(pallet, item):
     return (twox128(pallet.encode()) + twox128(item.encode())).hex()
+
+
+def valid_peer_id(value):
+    if not isinstance(value, str) or not 2 <= len(value) <= 128:
+        return False
+    number = 0
+    for char in value:
+        if char not in BASE58:
+            return False
+        number = number * 58 + BASE58.index(char)
+    data = b"\x00" * (len(value) - len(value.lstrip("1"))) + number.to_bytes((number.bit_length() + 7) // 8, "big")
+    if len(data) < 3 or data[0] not in (0x00, 0x12) or data[1] != len(data) - 2:
+        return False
+    return data[1] == 32 if data[0] == 0x12 else 0 < data[1] <= 42
 
 
 def secret_like(value):
@@ -92,7 +106,7 @@ def boot_peer(addr):
     if not m:
         return None
     kind, host, port, peer = m.groups()
-    if not public_host(host) or not 0 < int(port) < 65536 or not PEER.fullmatch(peer):
+    if not public_host(host) or not 0 < int(port) < 65536 or not valid_peer_id(peer):
         return None
     if kind.startswith("ip"):
         try:
@@ -156,7 +170,7 @@ def check_inputs(m, raw_spec=None, *, information=None):
             require(len(set(vals)) == len(vals), "duplicate validator " + k)
         for v in vs:
             require(public_host(v["host"]) and ":" not in v["host"] and not re.fullmatch(r"[0-9.]+", v["host"]), "validator host must be public DNS")
-            require(bool(PEER.fullmatch(v["peer_id"])), "invalid validator peer_id")
+            require(valid_peer_id(v["peer_id"]), "invalid validator peer_id")
             for k in ("account_id", "aura_public_key", "grandpa_public_key"):
                 require(bool(HEX32.fullmatch(v[k])), "invalid 32-byte hex " + k)
                 require(v[k][2:].lower() not in set(DEV_ACCOUNT_NAMES) | DEV_GRANDPA_KEYS,
@@ -164,7 +178,7 @@ def check_inputs(m, raw_spec=None, *, information=None):
         peers = [boot_peer(b) for b in m["bootnodes"]]
         require(bool(peers) and all(peers), "bootnodes must be public TCP multiaddrs with peer IDs")
         require(len(set(m["bootnodes"])) == len(m["bootnodes"]), "duplicate bootnode")
-        require(bool(PEER.fullmatch(o["peer_id"])), "invalid observer peer_id")
+        require(valid_peer_id(o["peer_id"]), "invalid observer peer_id")
         require(o["peer_id"] not in peers + [v["peer_id"] for v in vs], "observer must have independent peer_id")
         require(o["operator"].strip().casefold() not in [v["operator"].strip().casefold() for v in vs],
                 "observer operator must be independent")

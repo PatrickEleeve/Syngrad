@@ -18,8 +18,18 @@ from scripts import testnet_validator_acceptance as acceptance  # noqa: E402
 from scripts.check_prod_spec import _audit_policy_map_storage_key, _encode_scale_audit_policy  # noqa: E402
 
 
+def base58(data):
+    number = int.from_bytes(data, "big")
+    encoded = ""
+    while number:
+        number, digit = divmod(number, 58)
+        encoded = acceptance.BASE58[digit] + encoded
+    return "1" * (len(data) - len(data.lstrip(b"\x00"))) + encoded
+
+
 def peer(n):
-    return "12D3KooW" + str(n) * 44
+    # Identity multihash wrapping a protobuf ed25519 public key.
+    return base58(b"\x00\x24\x08\x01\x12\x20" + bytes([n]) * 32)
 
 
 def key(n):
@@ -401,3 +411,21 @@ def test_finalized_authority_sets(manifest, rpc_server, raw_spec, pallet, value,
 def test_grandpa_scale_weight():
     assert acceptance.decode_grandpa_authorities("0x04" + key(22)[2:] + "0200000000000000") == [
         {"public_key": key(22), "weight": 2}]
+
+
+@pytest.mark.parametrize("value", ["1" * 32, "0OIl", "", base58(b"\x12\x20" + b"a" * 31),
+                                  base58(b"\x13\x20" + b"a" * 32), base58(b"\x00\x00"),
+                                  base58(b"\x00\x25" + b"a" * 36)])
+def test_invalid_peer_multihash(manifest, value):
+    assert not acceptance.valid_peer_id(value)
+    manifest["observer"]["peer_id"] = value
+    assert "invalid observer peer_id" in acceptance.check_inputs(manifest)[0]
+    assert acceptance.boot_peer(f"/dns4/boot.public.org/tcp/30333/p2p/{value}") is None
+
+
+def test_valid_peer_multihashes():
+    assert acceptance.valid_peer_id(peer(1))
+    assert acceptance.valid_peer_id(base58(b"\x12\x20" + b"a" * 32))
+    # Public Alice ed25519 key encoded as libp2p's inline protobuf public key.
+    assert acceptance.valid_peer_id(base58(b"\x00\x24\x08\x01\x12\x20" + bytes.fromhex(
+        "88dc3417d5058ec4b4503e0c12ea1a0a89be200fe98922423d4334014fa6b0ee")))
