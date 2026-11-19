@@ -2,7 +2,8 @@
 """
 Game-theoretic equilibrium analysis for FLChain incentive mechanism.
 
-Simulates rational and Byzantine workers to validate:
+Simulates rational and Byzantine workers to examine the following outcomes
+under assumed detection rates:
   1. Honest workers earn more than cheaters in expectation
   2. Slashing makes cheating negative-EV
   3. Shapley weights correctly attribute contribution
@@ -57,8 +58,8 @@ class IncentiveConfig:
     gamma: float = 0.2              # Stake
     # Detection and slashing
     audit_probability: float = 0.25       # 25% (matches chain AUDIT_PROBABILITY)
-    byzantine_detect_prob: float = 0.90   # VSS catches 90% of bad proofs
-    free_rider_detect_prob: float = 0.30  # Harder to detect
+    byzantine_detect_prob: float = 0.90   # Synthetic model parameter
+    free_rider_detect_prob: float = 0.30  # Synthetic model parameter
     # Slashing rates (basis points) — mirror chain/pallets/rewards/src/slashing.rs
     audit_slash_bps: int = 1000                       # AuditFailure::base_bps
     byzantine_slash_bps: int = 3500                   # ByzantineGradient::base_bps
@@ -119,11 +120,9 @@ def detect_and_slash(
     detected = False
 
     if worker.strategy == WorkerStrategy.BYZANTINE:
-        # VSS proof verification catches most Byzantine behavior
         if random.random() < config.byzantine_detect_prob:
             detected = True
     elif worker.strategy == WorkerStrategy.FREE_RIDER:
-        # Free riders are harder to catch (statistical anomaly detection)
         if random.random() < config.free_rider_detect_prob:
             detected = True
         # Probabilistic audit catches more
@@ -303,6 +302,8 @@ def print_summary(agg: dict[str, dict], config: IncentiveConfig, num_seeds: int)
     print("=" * 65)
     print(f"  Epochs: {config.num_epochs} | Honest: {config.num_honest} | "
           f"Free-riders: {config.num_free_riders} | Byzantine: {config.num_byzantine}")
+    print(f"  Assumed detection rates: Byzantine {config.byzantine_detect_prob:.0%}, "
+          f"free-rider {config.free_rider_detect_prob:.0%} (synthetic model)")
     print(f"  Seeds: {num_seeds} (reported as mean ± 95% CI)")
     print()
     print(f"  {'Metric':<22} {'Honest':>16} {'Free-rider':>16} {'Byzantine':>16}")
@@ -331,9 +332,9 @@ def print_summary(agg: dict[str, dict], config: IncentiveConfig, num_seeds: int)
     print()
 
     if honest_ev > fr_ev and honest_ev > byz_ev:
-        print("  EQUILIBRIUM: Honest strategy is dominant (positive-EV)")
+        print("  Honest strategy had the highest modeled mean expected value.")
     else:
-        print("  WARNING: Honest strategy is NOT dominant — adjust slashing params!")
+        print("  The modeled mean expected value did not strictly favor the honest strategy.")
 
     print("=" * 65)
 
