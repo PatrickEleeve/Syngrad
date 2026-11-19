@@ -6,6 +6,25 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+## [v0.5.0] - 2026-11-19
+
+### Testnet candidate scope
+
+- This is an **uncalibrated, no-reward testnet candidate** for synthetic
+  workloads and operational rehearsals. Do not admit reward-bearing tasks or
+  enable production compute incentives. The seed audit policy does not form
+  audit committees; it is not a switch that disables rewards. Reward-bearing
+  operation requires a spec verified against an eligible B4 fleet calibration
+  manifest and matching bonded verifiers.
+- The candidate requires runtime spec **52** and FL protocol **13**. The
+  Python client accepts spec 52 only. Move the node and all daemons together;
+  for an existing testnet, drain outstanding audits, contributions and rounds
+  before upgrading, or explicitly reset the chain. Regenerate fingerprints
+  and use schema-2 calibration evidence for this protocol (see `docs/COMPAT.md`).
+- Compute and settlement results below are development evidence, not approval
+  to enable production admission or payments. These notes do not signal that
+  the release has been published or a public network has been deployed.
+
 ### Mathematical review (runtime 52 / FL 13)
 
 - Share attributable reveal-miss and failed-audit offence escalation without
