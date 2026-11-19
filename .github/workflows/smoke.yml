@@ -173,12 +173,13 @@ jobs:
       - name: Install smoke build
         run: |
           chmod +x smoke-build/flchain-node
-          pip install --no-deps smoke-build/*.whl
+          python -m venv .venv
+          .venv/bin/python -m pip install --no-deps smoke-build/*.whl
 
       - name: Install FL stack (CPU torch)
         run: |
-          pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install -e "fl[substrate,privacy,dev]"
+          .venv/bin/python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          .venv/bin/python -m pip install -e "fl[substrate,privacy,dev]"
 
       - name: Run three-daemon smoke
         env:
@@ -191,9 +192,9 @@ jobs:
           # CI deliberately exercises the checked-out Python sources while
           # reusing the release node built above. Production/runtime helpers
           # otherwise require a manifest-verified role virtualenv.
+          # Leave FLCHAIN_PYTHON unset to exercise project virtualenv selection.
           FLCHAIN_BUILD_FROM_SOURCE=1 \
           FLCHAIN_NODE_BIN="$GITHUB_WORKSPACE/smoke-build/flchain-node" \
-          FLCHAIN_PYTHON="$(which python)" \
           SMOKE_TIMEOUT_SECONDS=600 \
           bash scripts/three_daemon_smoke.sh
 
