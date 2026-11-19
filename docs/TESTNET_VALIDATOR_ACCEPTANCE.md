@@ -81,7 +81,8 @@ This is not reward-bearing admission approval or hardware calibration evidence.
 A PASS requires valid real-acceptance inputs, an independent non-authority
 observer on the expected Live genesis, sufficient peers and no syncing at every
 sample, all declared accounts in the finalized Session validator set (at least
-three), and increasing GRANDPA finality
+three), exact finalized Aura and GRANDPA public-key sets matching the manifest
+with no development keys, and increasing GRANDPA finality
 between chronological samples. Thresholds cannot lower the three-validator
 floor or allow zero peer/finality progress. RPC failures, missing data and
 unknown required consensus data yield INCONCLUSIVE, not worker FAIL. Optional `system_peers`

@@ -62,7 +62,8 @@ def raw_spec(manifest, tmp_path):
 
 @pytest.fixture
 def rpc_server(manifest):
-    state = {"height": 10, "error": None, "compute": "0x00", "compute_error": False}
+    state = {"height": 10, "error": None, "compute": "0x00", "compute_error": False,
+             "authority_override": {}}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -83,6 +84,13 @@ def rpc_server(manifest):
             compute_request = method == "state_getStorage" and request["params"][0] == "0x" + acceptance.storage_key("ComputeSettlement", "Enabled")
             if compute_request:
                 values[method] = state["compute"]
+            if method == "state_getStorage":
+                for pallet, field in (("Aura", "aura_public_key"), ("Grandpa", "grandpa_public_key")):
+                    if request["params"][0] == "0x" + acceptance.storage_key(pallet, "Authorities"):
+                        assert request["params"][1] == key(state["height"])
+                        values[method] = state["authority_override"].get(pallet, "0x0c" + "".join(
+                            v[field][2:] + ("0100000000000000" if pallet == "Grandpa" else "")
+                            for v in manifest["validators"]))
             body = {"jsonrpc": "2.0", "id": 1}
             if state["error"] == method or compute_request and state["compute_error"]:
                 body["error"] = {"code": -32601, "message": "unavailable"}
@@ -371,3 +379,25 @@ def test_input_output_scope(manifest, raw_spec, tmp_path, monkeypatch, capsys):
     assert result["scope"] == "network-consensus-acceptance"
     assert result["reward_bearing_admission"] == "not assessed: separate operator restriction"
     assert result["compute_settlement_enabled"] == "0x00"
+
+
+@pytest.mark.parametrize("pallet", ["Aura", "Grandpa"])
+@pytest.mark.parametrize("value,expected", [(None, "INCONCLUSIVE"), ("0x04", "INCONCLUSIVE"),
+                                           ("other", "FAIL"), ("dev", "FAIL")])
+def test_finalized_authority_sets(manifest, rpc_server, raw_spec, pallet, value, expected):
+    is_dev = value == "dev"
+    if value in ("other", "dev"):
+        public_key = key(88)[2:] if value == "other" else (
+            next(iter(acceptance.DEV_ACCOUNT_NAMES)) if pallet == "Aura" else sorted(acceptance.DEV_GRANDPA_KEYS)[0])
+        value = "0x04" + public_key + ("0100000000000000" if pallet == "Grandpa" else "")
+    rpc_server[1]["authority_override"][pallet] = value
+    obs = snapshots(manifest, rpc_server)
+    result = acceptance.verdict(manifest, obs, raw_spec, ["before", "after"])
+    assert result["verdict"] == expected, result
+    if is_dev:
+        assert "well-known on-chain development authority key rejected" in result["violations"]
+
+
+def test_grandpa_scale_weight():
+    assert acceptance.decode_grandpa_authorities("0x04" + key(22)[2:] + "0200000000000000") == [
+        {"public_key": key(22), "weight": 2}]

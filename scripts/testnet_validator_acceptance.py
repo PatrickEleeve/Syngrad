@@ -190,16 +190,26 @@ def check_inputs(m, raw_spec=None, *, information=None):
     return errors, unknown
 
 
-def decode_validators(value):
+def decode_records(value, record_size):
     data = bytes.fromhex(value.removeprefix("0x"))
     mode = data[0] & 3
     if mode == 3:
         raise ValueError("oversized SCALE vector")
     size = (1, 2, 4)[mode]
     count = int.from_bytes(data[:size], "little") >> 2
-    if len(data) != size + count * 32:
+    if len(data) != size + count * record_size:
         raise ValueError("invalid SCALE vector")
-    return ["0x" + data[i:i+32].hex() for i in range(size, len(data), 32)]
+    return [data[i:i+record_size] for i in range(size, len(data), record_size)]
+
+
+def decode_validators(value):
+    return ["0x" + record.hex() for record in decode_records(value, 32)]
+
+
+def decode_grandpa_authorities(value):
+    return [{"public_key": "0x" + record[:32].hex(),
+             "weight": int.from_bytes(record[32:], "little")}
+            for record in decode_records(value, 40)]
 
 
 def observe(m, rpc_url, label):
@@ -243,6 +253,16 @@ def observe(m, rpc_url, label):
     except (ValueError, TypeError, AttributeError, IndexError):
         result["validators"] = None
         result["errors"].append("Session.Validators: unavailable")
+    for field, pallet, decoder in (("aura_authorities", "Aura", decode_validators),
+                                   ("grandpa_authorities", "Grandpa", decode_grandpa_authorities)):
+        try:
+            if result["finalized_hash"] is None:
+                raise ValueError("missing finalized head")
+            result[field] = decoder(rpc("state_getStorage", "0x" + storage_key(pallet, "Authorities"),
+                                        result["finalized_hash"]))
+        except (ValueError, TypeError, AttributeError, IndexError):
+            result[field] = None
+            result["errors"].append(pallet + ".Authorities: unavailable")
     result["peers"] = rpc("system_peers", optional=True) or "unavailable"
     result["compute_settlement_enabled"] = rpc(
         "state_getStorage", "0x" + storage_key("ComputeSettlement", "Enabled"), result["finalized_hash"], optional=True)
@@ -287,13 +307,22 @@ def verdict(m, observations, raw_spec, restart_between=None):
             if o["errors"]:
                 unknown.append("RPC errors in observation")
             required = ("genesis", "chain", "chain_type", "roles", "peer_id", "health", "finalized_hash",
-                        "finalized_height", "best_height", "validators", "time", "manifest_sha256")
+                        "finalized_height", "best_height", "validators", "time", "manifest_sha256",
+                        "aura_authorities", "grandpa_authorities")
             if any(o[k] is None for k in required):
                 raise ValueError("missing data")
             if not HEX32.fullmatch(o["genesis"]) or not HEX32.fullmatch(o["finalized_hash"]):
                 raise ValueError("invalid hash")
             if not isinstance(o["validators"], list) or not all(HEX32.fullmatch(v) for v in o["validators"]):
                 raise ValueError("invalid validators")
+            if not isinstance(o["aura_authorities"], list) or not all(HEX32.fullmatch(v) for v in o["aura_authorities"]):
+                raise ValueError("invalid Aura authorities")
+            if not isinstance(o["grandpa_authorities"], list) or not all(
+                    HEX32.fullmatch(v["public_key"]) and type(v["weight"]) is int and 0 < v["weight"] < 2**64
+                    for v in o["grandpa_authorities"]):
+                raise ValueError("invalid GRANDPA authorities")
+            aura_keys = [v.lower() for v in o["aura_authorities"]]
+            grandpa_keys = [v["public_key"].lower() for v in o["grandpa_authorities"]]
             if not isinstance(o["roles"], list) or not o["roles"] or not all(r in ("Full", "Light", "Authority") for r in o["roles"]):
                 raise ValueError("unknown roles")
             if type(o["health"]["peers"]) is not int or type(o["health"]["isSyncing"]) is not bool:
@@ -304,6 +333,12 @@ def verdict(m, observations, raw_spec, restart_between=None):
             if now.tzinfo is None:
                 raise ValueError("unknown timestamp")
             checks = [
+                (len(aura_keys) == len(set(aura_keys)) and set(aura_keys) ==
+                 {v["aura_public_key"].lower() for v in m["validators"]}, "Aura authority set mismatch"),
+                (len(grandpa_keys) == len(set(grandpa_keys)) and set(grandpa_keys) ==
+                 {v["grandpa_public_key"].lower() for v in m["validators"]}, "GRANDPA authority set mismatch"),
+                (not any(v[2:] in set(DEV_ACCOUNT_NAMES) | DEV_GRANDPA_KEYS for v in aura_keys + grandpa_keys),
+                 "well-known on-chain development authority key rejected"),
                 (o["manifest_sha256"] == digest(m), "observation manifest mismatch"),
                 (o["genesis"].lower() == m["network"]["expected_genesis_hash"].lower(), "genesis mismatch"),
                 (o["chain_type"] == "Live", "chain is not Live"),
