@@ -62,7 +62,7 @@ def raw_spec(manifest, tmp_path):
 
 @pytest.fixture
 def rpc_server(manifest):
-    state = {"height": 10, "error": None}
+    state = {"height": 10, "error": None, "compute": "0x00", "compute_error": False}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -80,10 +80,11 @@ def rpc_server(manifest):
                 "chain_getHeader": {"number": hex(state["height"])},
                 "state_getStorage": "0x0c" + "".join(v["account_id"][2:] for v in manifest["validators"]),
             }
-            if method == "state_getStorage" and request["params"][0] == "0x" + acceptance.storage_key("ComputeSettlement", "Enabled"):
-                values[method] = "0x00"
+            compute_request = method == "state_getStorage" and request["params"][0] == "0x" + acceptance.storage_key("ComputeSettlement", "Enabled")
+            if compute_request:
+                values[method] = state["compute"]
             body = {"jsonrpc": "2.0", "id": 1}
-            if state["error"] == method:
+            if state["error"] == method or compute_request and state["compute_error"]:
                 body["error"] = {"code": -32601, "message": "unavailable"}
             else:
                 body["result"] = values[method]
@@ -117,6 +118,9 @@ def test_happy_path(manifest, rpc_server, raw_spec):
     assert result["verdict"] == "PASS", result
     assert result["restart"]["status"] == "declared"
     assert result["raw_spec_sha256"] == manifest["network"]["raw_spec_sha256"]
+    assert result["scope"] == "network-consensus-acceptance"
+    assert result["reward_bearing_admission"] == "not assessed: separate operator restriction"
+    assert result["compute_settlement_enabled"] == "0x00"
 
 
 def test_rehearsal_not_acceptance(manifest, rpc_server, raw_spec):
@@ -228,9 +232,11 @@ def test_raw_spec_gates(manifest, tmp_path, monkeypatch):
     assert called == [{"allow_seed_audit_policy": True}]
     del raw["genesis"]["raw"]["top"]["0x" + acceptance.storage_key("ComputeSettlement", "Enabled")]
     path.write_text(json.dumps(raw))
-    errors, unknown = acceptance.check_inputs(manifest, path)
+    information = {}
+    errors, unknown = acceptance.check_inputs(manifest, path, information=information)
     assert "raw spec sha256 mismatch" in errors
-    assert unknown == ["compute settlement/rewards disabled: unknown"]
+    assert unknown == []
+    assert information == {"compute_settlement_enabled": "unknown"}
 
 
 def test_production_check_not_bypassed(manifest, tmp_path):
@@ -263,7 +269,7 @@ def test_duplicate_identity(manifest, field):
 
 
 @pytest.mark.parametrize("field", ["genesis", "chain_type", "roles", "peer_id", "health", "validators",
-                                 "compute_settlement_enabled", "time", "errors"])
+                                 "time", "errors"])
 def test_unknown_never_passes(manifest, rpc_server, raw_spec, field):
     obs = snapshots(manifest, rpc_server)
     obs[1][field] = None
@@ -290,7 +296,7 @@ def test_cli_roundtrip(manifest, rpc_server, raw_spec, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("change,expected", [("hash", "FAIL"), ("policy", "FAIL"),
-                                           ("missing", "INCONCLUSIVE"), ("unknown", "INCONCLUSIVE")])
+                                           ("missing", "INCONCLUSIVE"), ("unknown", "PASS")])
 def test_verdict_requires_valid_archived_spec(manifest, rpc_server, raw_spec, change, expected):
     obs = snapshots(manifest, rpc_server)
     if change == "hash":
@@ -306,6 +312,8 @@ def test_verdict_requires_valid_archived_spec(manifest, rpc_server, raw_spec, ch
             del top["0x" + acceptance.storage_key("ComputeSettlement", "Enabled")]
         raw_spec.write_text(json.dumps(spec))
         manifest["network"]["raw_spec_sha256"] = acceptance.hashlib.sha256(raw_spec.read_bytes()).hexdigest()
+        for observation in obs:
+            observation["manifest_sha256"] = acceptance.digest(manifest)
     result = acceptance.verdict(manifest, obs, raw_spec, ["before", "after"])
     assert result["verdict"] == expected, result
     assert result["raw_spec_sha256"] == (None if change == "missing" else
@@ -319,3 +327,47 @@ def test_cli_requires_raw_spec(monkeypatch, capsys):
         acceptance.main()
     assert error.value.code == 2
     assert "--raw-spec" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("value", ["0x00", "0x01", None, "0xgg"])
+def test_compute_storage_informational(manifest, rpc_server, raw_spec, value):
+    spec = json.loads(raw_spec.read_text())
+    top = spec["genesis"]["raw"]["top"]
+    storage = "0x" + acceptance.storage_key("ComputeSettlement", "Enabled")
+    if value is None:
+        del top[storage]
+    else:
+        top[storage] = value
+    raw_spec.write_text(json.dumps(spec))
+    manifest["network"]["raw_spec_sha256"] = acceptance.hashlib.sha256(raw_spec.read_bytes()).hexdigest()
+    rpc_server[1]["compute"] = value
+    obs = snapshots(manifest, rpc_server)
+    result = acceptance.verdict(manifest, obs, raw_spec, ["before", "after"])
+    assert result["verdict"] == "PASS", result
+    assert obs[0]["compute_settlement_enabled"] == value
+    assert result["compute_settlement_enabled"] == ("unknown" if value is None else value)
+
+
+def test_compute_rpc_error_informational(manifest, rpc_server, raw_spec):
+    rpc_server[1]["compute_error"] = True
+    obs = snapshots(manifest, rpc_server)
+    assert obs[0]["compute_settlement_enabled"] is None
+    assert acceptance.verdict(manifest, obs, raw_spec, ["before", "after"])["verdict"] == "PASS"
+
+
+@pytest.mark.parametrize("value", ["open", False, None])
+def test_operator_restriction_required(manifest, value):
+    manifest["network"]["reward_bearing_admission"] = value
+    assert "reward-bearing admission must be declared operator-restricted" in acceptance.check_inputs(manifest)[0]
+
+
+def test_input_output_scope(manifest, raw_spec, tmp_path, monkeypatch, capsys):
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(manifest))
+    monkeypatch.setattr(sys, "argv", ["acceptance", "check-inputs", "--manifest", str(path),
+                                     "--raw-spec", str(raw_spec)])
+    assert acceptance.main() == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["scope"] == "network-consensus-acceptance"
+    assert result["reward_bearing_admission"] == "not assessed: separate operator restriction"
+    assert result["compute_settlement_enabled"] == "0x00"

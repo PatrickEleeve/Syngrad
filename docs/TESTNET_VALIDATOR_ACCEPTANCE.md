@@ -1,4 +1,11 @@
-# Reward-free public-testnet validator acceptance
+# Public-testnet network/consensus acceptance
+
+PASS covers **network/consensus acceptance only**, not safety for rewards.
+Verdict and input-check outputs declare `scope: network-consensus-acceptance`
+and `reward_bearing_admission: not assessed: separate operator restriction`.
+Reward-bearing tasks stay restricted by operators; opening them requires B4
+calibration plus matching verifiers. Neither the seed audit policy nor
+`ComputeSettlement::Enabled == false` is a chainwide reward kill switch.
 
 This read-only tool does not deploy nodes, provision keys, sign transactions,
 enable rewards, or contact validators. It uses only the external observer's
@@ -19,7 +26,9 @@ raw genesis and fixed public TCP bootnodes. Each operator sends only:
 The coordinator supplies the raw spec SHA-256 (hex without `0x`), expected
 genesis block hash (not the file hash), bootnode multiaddrs, and a public approval
 URL, approver, timezone-qualified approval timestamp and `real-acceptance`
-purpose. The manifest declares `rewards_enabled: false`. The independent
+purpose. The manifest requires `network.reward_bearing_admission` to be
+`operator-restricted`: an operator declaration, not a chain-enforced control.
+The independent
 observer supplies its operator identity and stable peer ID. Preserve its node
 identity and database across restart; do not submit its identity key to this tool.
 Names are operator declarations, not cryptographic proof of independent control.
@@ -61,20 +70,21 @@ manifest. It binds observations to the canonical JSON manifest SHA-256 and
 checks the actual observed genesis hash against the same manifest's expected
 genesis hash. It does not derive a genesis block hash from raw storage.
 Do not substitute a file hash for a
-genesis block hash. Missing/undecodable raw settlement storage is recorded as
-unknown, never a successful raw-spec check. Only the seed audit policy exception
-is allowed by the production-spec checker; this is not reward-enabled launch
-approval or hardware calibration evidence.
+genesis block hash. The raw and observed `ComputeSettlement::Enabled` storage
+values are recorded as informational only: missing, unknown or enabled values
+do not gate network/consensus PASS. The production-spec checker still checks
+all other policies, allowing the seed audit policy for this restricted testnet.
+This is not reward-bearing admission approval or hardware calibration evidence.
 
 ## Acceptance criteria and limits
 
 A PASS requires valid real-acceptance inputs, an independent non-authority
 observer on the expected Live genesis, sufficient peers and no syncing at every
 sample, all declared accounts in the finalized Session validator set (at least
-three), disabled on-chain compute settlement, and increasing GRANDPA finality
+three), and increasing GRANDPA finality
 between chronological samples. Thresholds cannot lower the three-validator
 floor or allow zero peer/finality progress. RPC failures, missing data and
-unknown state yield INCONCLUSIVE, not worker FAIL. Optional `system_peers`
+unknown required consensus data yield INCONCLUSIVE, not worker FAIL. Optional `system_peers`
 may be unavailable; the required peer count comes from `system_health`.
 
 Restart is **operator-declared**, not remotely proven. A verdict without

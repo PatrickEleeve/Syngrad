@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Public-only, read-only evidence collection for reward-free testnet acceptance."""
+"""Public-only network/consensus acceptance; PASS does not mean safe for rewards.
+
+Reward-bearing tasks stay operator-restricted. Opening them requires B4
+calibration and matching verifiers, assessed separately from this tool.
+"""
 
 import argparse
 from datetime import datetime, timezone
@@ -40,6 +44,8 @@ ecccf9cddf1b329b7c6554e78b0a34ba760de390e351b0ee450a42955fb18470
 """.split())
 HEX32 = re.compile(r"0x[0-9a-fA-F]{64}\Z")
 PEER = re.compile(r"[1-9A-HJ-NP-Za-km-z]{32,128}\Z")
+SCOPE = {"scope": "network-consensus-acceptance",
+         "reward_bearing_admission": "not assessed: separate operator restriction"}
 
 
 def storage_key(pallet, item):
@@ -100,7 +106,7 @@ def boot_peer(addr):
 def template():
     return {
         "network": {"chain_id": "flchain-testnet", "expected_genesis_hash": "REPLACE",
-                    "raw_spec_sha256": "REPLACE", "rewards_enabled": False},
+                    "raw_spec_sha256": "REPLACE", "reward_bearing_admission": "operator-restricted"},
         "authorization": {"approved_by": "REPLACE", "approval_reference": "REPLACE",
                           "approved_at": "REPLACE", "purpose": "real-acceptance"},
         "validators": [{k: "REPLACE" for k in ("operator", "host", "account_id", "aura_public_key",
@@ -110,8 +116,11 @@ def template():
     }
 
 
-def check_inputs(m, raw_spec=None):
+def check_inputs(m, raw_spec=None, *, information=None):
     errors, unknown = [], []
+    if information is None:
+        information = {}
+    information["compute_settlement_enabled"] = "unknown"
     if secret_like(m):
         return ["secret-looking input rejected (value not echoed)"], []
     def require(ok, message):
@@ -128,7 +137,8 @@ def check_inputs(m, raw_spec=None):
         require(fields(m), "missing values or placeholders")
         n, a, vs, o, t = (m[k] for k in ("network", "authorization", "validators", "observer", "thresholds"))
         require(n["chain_id"] == "flchain-testnet", "wrong chain_id")
-        require(n["rewards_enabled"] is False, "rewards must be disabled")
+        require(n["reward_bearing_admission"] == "operator-restricted",
+                "reward-bearing admission must be declared operator-restricted")
         require(bool(HEX32.fullmatch(n["expected_genesis_hash"])), "invalid genesis hash")
         require(bool(re.fullmatch(r"[0-9a-fA-F]{64}", n["raw_spec_sha256"])), "invalid raw spec sha256")
         require(a["purpose"] == "real-acceptance", "not acceptance: purpose must be real-acceptance")
@@ -166,13 +176,15 @@ def check_inputs(m, raw_spec=None):
             top = spec.get("genesis", {}).get("raw", {}).get("top")
             require(isinstance(top, dict) and bool(top), "raw genesis missing")
             require(set(spec.get("bootNodes", [])) == set(m["bootnodes"]), "raw spec bootnodes mismatch")
-            violations, _ = check_spec(spec, allow_seed_audit_policy=True)
-            errors.extend(violations)
             enabled = (top or {}).get("0x" + storage_key("ComputeSettlement", "Enabled"))
-            if enabled not in ("0x00", "0x01"):
-                unknown.append("compute settlement/rewards disabled: unknown")
-            else:
-                require(enabled == "0x00", "compute settlement/rewards enabled")
+            information["compute_settlement_enabled"] = enabled if enabled is not None else "unknown"
+            # This gate assesses consensus, not compute admission. Preserve the
+            # original value as evidence while checking all other spec policies.
+            security_spec = json.loads(json.dumps(spec))
+            if isinstance(top, dict):
+                security_spec["genesis"]["raw"]["top"]["0x" + storage_key("ComputeSettlement", "Enabled")] = "0x00"
+            violations, _ = check_spec(security_spec, allow_seed_audit_policy=True)
+            errors.extend(violations)
     except (KeyError, TypeError, ValueError, AttributeError, OSError):
         errors.append("missing, malformed, or unreadable input (values not echoed)")
     return errors, unknown
@@ -196,7 +208,7 @@ def observe(m, rpc_url, label):
         raise ValueError("RPC must be HTTP(S) without credentials, query or fragment")
     result = {"label": label, "time": datetime.now(timezone.utc).isoformat(),
               "manifest_sha256": digest(m), "errors": []}
-    def rpc(method, *params):
+    def rpc(method, *params, optional=False):
         try:
             req = Request(rpc_url, json.dumps({"jsonrpc": "2.0", "id": 1, "method": method,
                                                "params": params}).encode(), {"Content-Type": "application/json"})
@@ -206,7 +218,7 @@ def observe(m, rpc_url, label):
                 raise ValueError("RPC error")
             return body["result"]
         except Exception:
-            if method != "system_peers":
+            if not optional:
                 result["errors"].append(method + ": unavailable")
             return None
     for field, method, params in (
@@ -231,16 +243,17 @@ def observe(m, rpc_url, label):
     except (ValueError, TypeError, AttributeError, IndexError):
         result["validators"] = None
         result["errors"].append("Session.Validators: unavailable")
-    result["peers"] = rpc("system_peers") or "unavailable"
+    result["peers"] = rpc("system_peers", optional=True) or "unavailable"
     result["compute_settlement_enabled"] = rpc(
-        "state_getStorage", "0x" + storage_key("ComputeSettlement", "Enabled"), result["finalized_hash"])
+        "state_getStorage", "0x" + storage_key("ComputeSettlement", "Enabled"), result["finalized_hash"], optional=True)
     if secret_like(result):
         raise ValueError("secret-looking RPC response rejected (value not echoed)")
     return result
 
 
 def verdict(m, observations, raw_spec, restart_between=None):
-    errors, unknown = check_inputs(m, raw_spec)
+    information = {}
+    errors, unknown = check_inputs(m, raw_spec, information=information)
     try:
         raw_spec_sha256 = hashlib.sha256(Path(raw_spec).read_bytes()).hexdigest()
     except OSError:
@@ -249,6 +262,7 @@ def verdict(m, observations, raw_spec, restart_between=None):
     if raw_spec_sha256 is not None and raw_spec_sha256 != m.get("network", {}).get("raw_spec_sha256", "").lower():
         errors.append("raw spec sha256 mismatch")
     out = {"manifest_sha256": digest(m), "observations": observations,
+           **SCOPE, **information,
            "raw_spec_sha256": raw_spec_sha256,
            "violations": errors, "unknown": unknown, "restart": "not declared"}
     if m.get("authorization", {}).get("purpose") != "real-acceptance":
@@ -273,14 +287,11 @@ def verdict(m, observations, raw_spec, restart_between=None):
             if o["errors"]:
                 unknown.append("RPC errors in observation")
             required = ("genesis", "chain", "chain_type", "roles", "peer_id", "health", "finalized_hash",
-                        "finalized_height", "best_height", "validators", "time", "manifest_sha256",
-                        "compute_settlement_enabled")
+                        "finalized_height", "best_height", "validators", "time", "manifest_sha256")
             if any(o[k] is None for k in required):
                 raise ValueError("missing data")
             if not HEX32.fullmatch(o["genesis"]) or not HEX32.fullmatch(o["finalized_hash"]):
                 raise ValueError("invalid hash")
-            if o["compute_settlement_enabled"] not in ("0x00", "0x01"):
-                raise ValueError("unknown compute settlement state")
             if not isinstance(o["validators"], list) or not all(HEX32.fullmatch(v) for v in o["validators"]):
                 raise ValueError("invalid validators")
             if not isinstance(o["roles"], list) or not o["roles"] or not all(r in ("Full", "Light", "Authority") for r in o["roles"]):
@@ -294,7 +305,6 @@ def verdict(m, observations, raw_spec, restart_between=None):
                 raise ValueError("unknown timestamp")
             checks = [
                 (o["manifest_sha256"] == digest(m), "observation manifest mismatch"),
-                (o["compute_settlement_enabled"] == "0x00", "compute settlement/rewards enabled"),
                 (o["genesis"].lower() == m["network"]["expected_genesis_hash"].lower(), "genesis mismatch"),
                 (o["chain_type"] == "Live", "chain is not Live"),
                 ("Authority" not in o["roles"], "observer is authority"),
@@ -350,8 +360,9 @@ def main():
         else:
             m = load(args.manifest)
             if args.command == "check-inputs":
-                errors, unknown = check_inputs(m, args.raw_spec)
-                print(json.dumps({"violations": errors, "unknown": unknown,
+                information = {}
+                errors, unknown = check_inputs(m, args.raw_spec, information=information)
+                print(json.dumps({**SCOPE, **information, "violations": errors, "unknown": unknown,
                                   "verdict": "NOT_ACCEPTANCE" if m.get("authorization", {}).get("purpose") != "real-acceptance" else
                                   "INCONCLUSIVE" if unknown else "FAIL" if errors else "PASS"}, indent=2))
                 return int(bool(errors or unknown))
