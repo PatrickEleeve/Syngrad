@@ -1,4 +1,4 @@
-//! Ed25519 identity keys and signed unmask shares.
+//! Ed25519 identity keys and signed unmask shares — **V1 legacy path**.
 //!
 //! Each worker holds a long-lived Ed25519 *identity* keypair in addition to
 //! its per-epoch X25519 *masking* keypair. When a worker (the "dealer")
@@ -8,6 +8,17 @@
 //! tamper with, replay, or re-attribute a share: the signature binds the
 //! share to a specific `(round, dealer, holder)` and to the dealer's
 //! masking/identity public keys.
+//!
+//! **Legacy-only — do not use in production.** The V1 transcript in this
+//! module binds no adversarial context beyond `(round, dealer, holder)`: it
+//! does NOT bind the threshold, task, epoch, shard, genesis, cohort, attempt,
+//! or secret kind, so a valid V1 share can be replayed across those
+//! dimensions. Production threshold unmasking (ADR 0038, protocol ≥ 6) uses
+//! [`super::identity_v2`], whose transcript binds the full
+//! `KeyShareContextV2`. This module is retained only for the offline
+//! `ThresholdUnmaskCoordinator` test helper and its callers in
+//! `fl/tests/test_threshold_unmask.py`; [`generate_identity_keypair`] and
+//! [`identity_public_key`] are still shared infrastructure used by V2.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand::TryRngCore;
@@ -16,6 +27,9 @@ use crate::secure_agg::SecureAggError;
 use crate::secure_agg::shamir::{KeyShare, SECRET_LEN};
 
 /// Domain-separation tag for share-package signatures.
+///
+/// V1 legacy tag: unlike `KEY_SHARE_DOMAIN_V2` the transcript it prefixes
+/// carries no chain/cohort/threshold context — see the module docs.
 const SHARE_DOMAIN: &[u8] = b"flchain-secure-agg-keyshare-v1";
 
 /// An Ed25519 identity keypair (raw bytes for FFI friendliness).
@@ -26,6 +40,10 @@ pub struct IdentityKeypair {
 }
 
 /// A Shamir key share together with the dealer's signature over its package.
+///
+/// V1 legacy format: the signature binds only `(round, dealer, holder)` — no
+/// task/shard/genesis/cohort/threshold context. Do not use in production; see
+/// [`SignedKeyShareV2`](super::SignedKeyShareV2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SignedKeyShare {
     pub holder_id: u8,
@@ -34,6 +52,10 @@ pub struct SignedKeyShare {
 }
 
 /// Public description of a dealer (a worker that secret-shared its key).
+///
+/// V1 legacy shape; the V2 equivalent is
+/// [`DealerInfoV2`](super::DealerInfoV2), which also binds the dealer's chain
+/// account. Do not use in production.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DealerInfo {
     pub worker_id: String,
@@ -67,6 +89,11 @@ pub fn identity_public_key(signing_key: &[u8; 32]) -> [u8; 32] {
 /// Binding all of these fields prevents a share from being replayed across
 /// rounds, re-attributed to a different holder, or claimed for a different
 /// dealer or masking key.
+///
+/// V1 legacy transcript: it deliberately does NOT bind the threshold, task,
+/// epoch, shard, genesis hash, cohort hash, attempt, or secret kind — replay
+/// across those dimensions is possible. Production uses
+/// [`super::key_share_transcript_v2`].
 fn share_transcript(
     round: u64,
     dealer: &DealerInfo,
@@ -86,6 +113,9 @@ fn share_transcript(
 
 /// Sign every share in `shares` for the given `round` and dealer, returning
 /// the signed packages ready for distribution to holders.
+///
+/// V1 legacy path — no adversarial context binding (see module docs). Do not
+/// use in production; use [`super::sign_key_share_v2`].
 pub fn sign_key_shares(
     signing_key: &[u8; 32],
     round: u64,
@@ -114,6 +144,9 @@ pub fn sign_key_shares(
 }
 
 /// Verify a single signed share against the dealer's identity public key.
+///
+/// V1 legacy path — no adversarial context binding (see module docs). Do not
+/// use in production; use [`super::verify_key_share_v2`].
 pub fn verify_key_share(
     round: u64,
     dealer: &DealerInfo,

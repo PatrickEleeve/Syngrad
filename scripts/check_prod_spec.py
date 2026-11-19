@@ -23,6 +23,11 @@ Checks the genesis policies that MUST hold on any production FLChain network:
    exists — PoTT epsilon/runtime policy is chain-owned and snapshottable.
 8. ``FlPow.RequirePayloadRoot == true`` — every accepted production
    commitment binds the exact ordered masked-payload chunk set.
+9. No well-known Substrate dev account (``//Alice`` … ``//Ferdie`` and the
+   other ``account_id_from_seed`` names) may appear in ``sudo.key``, in a
+   ``session.keys`` stash/controller entry, or as an endowed ``balances``
+   key — their private keys are public, so a chain governed by them can be
+   taken over by anyone.
 
 Supports both spec styles:
 
@@ -87,6 +92,7 @@ from scripts.calibrate_audit_epsilon import (  # noqa: E402
     validate_candidate as validate_epsilon_candidate_artifact,
     validate_report as validate_calibration_report,
 )
+from scripts.faucet import ss58_account_id  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Pure-python xxHash64 / twox128 (no third-party deps)
@@ -212,6 +218,33 @@ PRODUCTION_NUMERIC_ENVIRONMENTS = (
         "FLCHAIN_PORTABLE_NUMERICS": "1",
     },
 )
+
+# The well-known Substrate development accounts — every name
+# ``chain_spec.rs``'s ``account_id_from_seed`` accepts — keyed by the
+# sr25519 public key their ``//name`` SURI derives. Those derivations are
+# public, so any of these pubkeys holding sudo, a session stash/controller
+# seat, or an endowed balance means the chain is governed by the world.
+# Keyed by pubkey bytes (not SS58 form) so the check is network-prefix
+# independent: re-encoding ``//Alice`` under a different prefix still
+# resolves to the same 32 bytes.
+DEV_ACCOUNT_NAMES: dict[str, str] = {
+    "d43593c715fdd31c61141abd04a99fd6822c8558854ccde39a5684e7a56da27d": "//Alice",
+    "8eaf04151687736326c9fea17e25fc5287613693c912909cb226aa4794f26a48": "//Bob",
+    "90b5ab205c6974c9ea841be688864633dc9ca8a357843eeacf2314649965fe22": "//Charlie",
+    "306721211d5404bd9da88e0204360a1a9ab8b87c66c1bc2fcdd37f3c2222cc20": "//Dave",
+    "e659a7a1628cdd93febc04a4e0646ea20e9f5f0ce097d9a05290d4a9e054df4e": "//Eve",
+    "1cbd2d43530a44705ad088af313e18f80b53ef16b36177cd4b77b846f2a5f07c": "//Ferdie",
+    "ac859f8a216eeb1b320b4c76d118da3d7407fa523484d0a980126d3b4d0d220a": "//One",
+    "1254f7017f0b8347ce7ab14f96d818802e7e9e0c0d1b7c9acb3c726b080e7a03": "//Two",
+    "9026941b7aa2328a8c5ea4e25bb747a2bf92a066fae0cc3722faf58cf44d3502": "//Three",
+    "4017e17f10cc5a98731de9f020dbb37986f6e575789152d7fadae2b32eea6c13": "//Four",
+    "b0521e374b0586d6829dad320753c62cdc6ef5edbd37ffdd36da0ae97c521819": "//Five",
+    "1880104772db7b947f3f8ccdcab3650d7179c44551d22dd0cca5dc852a140563": "//Six",
+    "3e13bdd9746739919767990d55d27adfec200de5b77e1b9b9b34b0edec638169": "//Seven",
+    "d4ddd1cfdcd4c2a2de4b0c19d9cb38ff3e1e176da6470d7c1deb06e9c0e36139": "//Eight",
+    "e48db39501cb149ea25cb6f27a6fb3d9dabceafa4de28c225c2f02754ba12900": "//Nine",
+    "ceb44a05328a768f30ced973a2195173fde68a19b3a0433a452426693c89fb77": "//Ten",
+}
 
 
 def _current_audited_steps_per_round() -> int:
@@ -475,6 +508,134 @@ def _check_seed_audit_policy(
         violations.append(message)
 
 
+# ---------------------------------------------------------------------------
+# Identity checks: no well-known dev accounts in genesis authority fields
+# ---------------------------------------------------------------------------
+
+
+def _dev_account_name(value: Any) -> str | None:
+    """Return the dev-seed name when *value* encodes a well-known dev account.
+
+    Accepts every JSON encoding an ``AccountId32`` takes in a chain spec: a
+    ``0x``-prefixed 32-byte hex string, a 32-element byte array, or an SS58
+    address under any network prefix (the checksum is verified, so the check
+    cannot be bypassed by re-encoding the same key under another prefix).
+    """
+    pubkey: bytes | None = None
+    if isinstance(value, str):
+        text = value.strip()
+        if text.startswith("0x"):
+            try:
+                decoded = bytes.fromhex(text[2:])
+            except ValueError:
+                decoded = b""
+            if len(decoded) == 32:
+                pubkey = decoded
+        else:
+            pubkey = ss58_account_id(text)
+    elif (
+        isinstance(value, list)
+        and len(value) == 32
+        and all(type(byte) is int and 0 <= byte <= 255 for byte in value)
+    ):
+        pubkey = bytes(value)
+    if pubkey is None:
+        return None
+    return DEV_ACCOUNT_NAMES.get(pubkey.hex())
+
+
+def _check_patch_identity_fields(
+    patch: dict[str, Any], violations: list[str]
+) -> None:
+    """Reject well-known dev accounts in ``sudo``/``session``/``balances``.
+
+    A missing field is not a finding — spec shapes differ — but a field that
+    resolves to a dev pubkey is: the matching private key is public, so the
+    account grants its authority to everyone.
+    """
+    sudo = patch.get("sudo")
+    if isinstance(sudo, dict):
+        name = _dev_account_name(sudo.get("key"))
+        if name is not None:
+            violations.append(
+                f"sudo.key is the well-known dev account {name}; production "
+                "identities must be operator-supplied"
+            )
+    session = patch.get("session")
+    keys = session.get("keys") if isinstance(session, dict) else None
+    if isinstance(keys, list):
+        for index, entry in enumerate(keys):
+            if not isinstance(entry, (list, tuple)):
+                continue
+            for position, field in ((0, "stash"), (1, "controller")):
+                if len(entry) <= position:
+                    continue
+                name = _dev_account_name(entry[position])
+                if name is not None:
+                    violations.append(
+                        f"session.keys[{index}] {field} is the well-known dev "
+                        f"account {name}; production identities must be "
+                        "operator-supplied"
+                    )
+    balances = patch.get("balances")
+    endowed = balances.get("balances") if isinstance(balances, dict) else None
+    if isinstance(endowed, list):
+        for index, entry in enumerate(endowed):
+            if not isinstance(entry, (list, tuple)) or not entry:
+                continue
+            name = _dev_account_name(entry[0])
+            if name is not None:
+                violations.append(
+                    f"balances.balances[{index}] endows the well-known dev "
+                    f"account {name}; production identities must be "
+                    "operator-supplied"
+                )
+
+
+def _check_raw_identity_fields(
+    raw_top: dict[str, str], violations: list[str]
+) -> None:
+    """Reject well-known dev accounts in raw genesis authority storage.
+
+    ``Sudo.Key`` stores the bare SCALE ``AccountId``; ``System.Account`` (the
+    endowed balances), ``Session.NextKeys`` (stash/controller validator ids)
+    and ``Session.KeyOwner`` are maps whose storage keys end with the account
+    or session public key under a concat hasher, so each key's trailing 32
+    bytes identify the account.
+    """
+    sudo_raw = raw_top.get("0x" + storage_key("Sudo", "Key"))
+    if sudo_raw is not None:
+        try:
+            sudo_bytes = bytes.fromhex(sudo_raw.removeprefix("0x"))
+        except ValueError:
+            sudo_bytes = b""
+        if len(sudo_bytes) != 32:
+            violations.append("raw Sudo.Key is not a 32-byte SCALE AccountId")
+        else:
+            name = DEV_ACCOUNT_NAMES.get(sudo_bytes.hex())
+            if name is not None:
+                violations.append(
+                    f"raw Sudo.Key is the well-known dev account {name}; "
+                    "production identities must be operator-supplied"
+                )
+    for pallet_item, label in (
+        (("System", "Account"), "System.Account endowed balance"),
+        (("Session", "NextKeys"), "Session.NextKeys stash/controller"),
+        (("Session", "KeyOwner"), "Session.KeyOwner session key"),
+    ):
+        prefix = "0x" + storage_key(*pallet_item)
+        for key in sorted(raw_top):
+            if not key.startswith(prefix):
+                continue
+            name = DEV_ACCOUNT_NAMES.get(key[-64:])
+            if name is not None:
+                violations.append(
+                    f"raw {label} entry is keyed by the well-known dev "
+                    f"account {name}; production identities must be "
+                    "operator-supplied"
+                )
+
+
 def check_spec(
     spec: dict[str, Any], *, allow_seed_audit_policy: bool = False
 ) -> tuple[list[str], list[str]]:
@@ -504,6 +665,24 @@ def check_spec(
                 )
                 return None, True
             return encoded == b"\x01", True
+
+        compute_enabled, _ = raw_bool("ComputeSettlement", "Enabled")
+        if compute_enabled is True:
+            violations.append("ComputeSettlement.Enabled must remain false pending compute production approval")
+        governance_active, _ = raw_bool("ComputeGovernance", "GovernanceAuthorityActive")
+        if governance_active is True:
+            violations.append("ComputeGovernance activation requires separate production governance approval")
+        for item in ("CouncilMembers", "SafetyMembers"):
+            raw_members = raw_top.get("0x" + storage_key("ComputeGovernance", item))
+            if raw_members is not None and raw_members != "0x00":
+                violations.append(f"ComputeGovernance.{item} must be empty before production governance approval")
+        policy_prefix = "0x" + storage_key("ComputeGovernance", "AdoptedTrackPolicies")
+        if any(key.startswith(policy_prefix) for key in raw_top):
+            violations.append("ComputeGovernance track policies require separate production governance approval")
+        if "0x" + storage_key("ComputeSupply", "FixedSupplyAdoptionV1") in raw_top:
+            violations.append("ComputeSupply adoption requires reviewed production issuance and migration approval")
+        if "0x" + storage_key("ComputeSupply", "FreshGovernedGenesisV1") in raw_top:
+            violations.append("ComputeSupply genesis provenance requires reviewed production governance approval")
 
         if "0x" + storage_key(*ALLOW_DEMO_KEY) in raw_top:
             violations.append(
@@ -652,12 +831,19 @@ def check_spec(
                 "TaskRegistry.AllowUnpriced is true (tasks may declare no round "
                 "cost, so the S8 bond condition cannot be checked for them)"
             )
+        _check_raw_identity_fields(raw_top, violations)
         return violations, warnings
 
     patch = _find_patch(spec)
     if patch is None:
         raise ValueError("spec has neither genesis.raw.top nor a runtimeGenesis patch")
 
+    compute = patch.get("computeSettlement", {})
+    if not isinstance(compute, dict) or compute.get("enabled", False) is not False:
+        violations.append("computeSettlement.enabled must remain false pending compute production approval")
+    governance = patch.get("computeGovernance", {})
+    if not isinstance(governance, dict) or any(governance.get(key, []) != [] for key in ("councilMembers", "safetyMembers", "trackPolicies")):
+        violations.append("computeGovernance members and policies require separate production governance approval")
     fl_pow = patch.get("flPow") or {}
     aggregation = patch.get("aggregation") or {}
     if not isinstance(fl_pow, dict):
@@ -744,6 +930,7 @@ def check_spec(
             "(otherwise tasks may declare no expected_round_cost and the S8 "
             "economic safety condition cannot be checked)"
         )
+    _check_patch_identity_fields(patch, violations)
     return violations, warnings
 
 
@@ -1399,8 +1586,8 @@ def check_calibration_provenance(
 
     if manifest.get("artifact") != CALIBRATION_MANIFEST_ARTIFACT:
         violations.append("calibration manifest has the wrong artifact type")
-    if manifest.get("schema_version") != CALIBRATION_ARTIFACT_SCHEMA_VERSION:
-        violations.append("calibration manifest schema_version must be 1")
+    if manifest.get("schema_version") != 2:
+        violations.append("calibration manifest schema_version must be 2")
     if manifest.get("production_eligible") is not True:
         violations.append("calibration manifest must set production_eligible=true")
     if manifest.get("blockers") != []:

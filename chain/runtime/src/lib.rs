@@ -2,9 +2,15 @@
 
 extern crate alloc;
 
+mod compute_governance;
+pub mod compute_supply;
+
 use alloc::string::String;
 use codec::Encode;
 use flchain_aggregation as pallet_aggregation;
+use flchain_compute_economics as pallet_compute_economics;
+use flchain_compute_governance as pallet_compute_governance;
+use flchain_compute_settlement as pallet_compute_settlement;
 use flchain_dpos as pallet_dpos;
 use flchain_fl_pow as pallet_fl_pow;
 use flchain_rewards as pallet_rewards;
@@ -21,7 +27,10 @@ use sp_consensus_aura::sr25519::AuthorityId as AuraId;
 use sp_core::OpaqueMetadata;
 use sp_runtime::{
     ApplyExtrinsicResult, MultiSignature, Perbill, generic, impl_opaque_keys,
-    traits::{BlakeTwo256, Block as BlockT, ConvertInto, IdentifyAccount, OpaqueKeys, Verify},
+    traits::{
+        AccountIdConversion, BlakeTwo256, Block as BlockT, ConvertInto, IdentifyAccount,
+        OpaqueKeys, Verify,
+    },
     transaction_validity::TransactionSource,
 };
 use sp_std::borrow::Cow;
@@ -114,7 +123,61 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // event are gone. Error indices are unchanged. `VerifiedCommitments`
     // changes SCALE layout with no migration: drain and reset (docs/COMPAT.md).
     // The call change bumps `transaction_version` to 2.
-    spec_version: 44,
+    // 45: FL_PROTOCOL_VERSION 10 (ADR 0056). `ConflictingProposal` challenge
+    // evidence now binds the leader's signature to a domain-separated digest
+    // of (round context ‖ alternative hash) instead of the raw hash, so a
+    // receipt signature can no longer be replayed as equivocation evidence.
+    // Attestation committees are snapshotted at round open; committee loss
+    // reports keep a fixed post-finalization window that `settle_round`
+    // cannot close early; `open_round` requires a verified-commitment shard;
+    // `create_task` rejects epoch 0; audit verdicts require the worker's
+    // committed reveal digest to be determinate; `UnbondingDelayBlocks`
+    // covers the full equivocation-provable window. Call indices unchanged.
+    // 46: FL_PROTOCOL_VERSION 10 (unchanged). Closes the RequireTranscript
+    // first-epoch deadlock: `commit_task_dataset` coverage starts at
+    // `task.epoch + 1`, so a fresh task's first epoch could never admit a
+    // commitment and `task.epoch` could never advance. Task-registry gains
+    // `TaskEpochStartedAt` (stamped at assignment and each epoch advance;
+    // additive storage, no migration — pre-spec-46 tasks get the stamp on
+    // their next advance). FlPow gains call 20 `skip_empty_task_epoch`, a
+    // permissionless crank that advances an epoch carrying ZERO verified
+    // commitments once `EmptyEpochGraceBlocks` has elapsed, and the
+    // `EmptyTaskEpochSkipped` event plus the `EpochNotEmpty`,
+    // `EpochGraceNotElapsed` and `EpochStartUnknown` errors.
+    // 47: FL_PROTOCOL_VERSION 10 (unchanged). A PoTT audit that closes
+    // INCONCLUSIVE because the audited worker never committed its
+    // `AuditRevealDigests` entry (call 19) is now attributable worker
+    // silence rather than free abstention (ADR 0058): `close_audit_vote`
+    // counts it in the new per-worker `MissedAuditReveals` map, feeds the
+    // chain-maintained reliability score a failed-audit observation, and
+    // slashes `MissedAuditRevealSlashBps` (500 bps) of the worker's
+    // `WORKER_RESERVE_ID` bond via task-registry's new `slash_worker_bond`.
+    // The "digest committed but unreachable/undecodable" inconclusive
+    // subpath stays penalty-free — off-chain fetch is infrastructure,
+    // never worker fault. New additive storage prefix `MissedAuditReveals`
+    // (zero-filled for pre-spec-47 workers), appended events
+    // `FlPow.AuditRevealMissed` and `TaskRegistry.WorkerBondSlashed`, one
+    // new Config constant. Call indices and `transaction_version` (2) are
+    // unchanged.
+    // 48: FL_PROTOCOL_VERSION 10 (unchanged). Closes the `num_samples`
+    // reward-inflation channel (ADR 0059): admission capped the
+    // self-reported count only by `MaxSamplesPerRound` and the dataset
+    // commitment's `n_records`, so a worker could claim `n_records`
+    // samples while training tiny batches — the audit re-executes
+    // selected steps, it does not recount samples. When the commitment
+    // carries the PoTT binding, `verify_commitment` now also requires
+    // `num_samples <= transcript_meta.num_leaves * MaxBatchSizePerStep`
+    // (runtime: 256, the audit reveal budget; a round whose per-step
+    // batch exceeds it can never be revealed). No meta, no new check.
+    // New appended error `NumSamplesExceedsStepBudget` and one new
+    // `#[pallet::constant]`; no storage, SCALE, call or wire change.
+    // 49: ADR 0060 permits cohort-qualified V2 bootstrap, freezes assigned
+    // shard expectations, and atomically closes empty rounds on epoch rescue.
+    // No storage/SCALE/call or receipt domain change; FL protocol stays 10.
+    // 50: DA admission, reserve/reliability gates and verifier liabilities (ADR 0061).
+    // 51: isolated native compute settlement and funded economic budgets.
+    // 52: shared audit-miss sanctions, economic/quality/alignment corrections (ADR 0084).
+    spec_version: 52,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 2,
@@ -166,7 +229,16 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
 /// mod proofs or norm scalar, and tasks no longer have RSA public parameters
 /// (ADR 0055). The `submit_commitment` SCALE layout and the protobuf
 /// `GradientCommitment` change, so v8 and v9 peers must refuse each other.
-pub const FL_PROTOCOL_VERSION: u32 = 9;
+///
+/// v10: aggregation challenge evidence for a conflicting proposal signs the
+/// domain-separated `conflict_evidence_digest` (round context ‖ alternative
+/// hash) rather than the bare hash, and the legacy secure-agg round id binds
+/// the shard (ADR 0056). A v9 verifier verifying the raw hash would accept
+/// replayed receipt signatures as equivocation proof, so v9 and v10 peers
+/// must refuse each other on the evidence plane.
+/// Protocol 11 adds genesis-bound worker signatures to vector preparation
+/// (ADR 0061). Payload, threshold and receipt subprotocols stay at version 8.
+pub const FL_PROTOCOL_VERSION: u32 = 13;
 
 /// A one-block post-settlement boundary keeps reward settlement and maturity
 /// independently observable. Audit/challenge finality is enforced before
@@ -185,7 +257,7 @@ pub const TASK_COMPLETION_COOLDOWN_BLOCKS: u64 = 1_400;
 /// Exported so the node's chain-spec parser and generated capability manifest
 /// validate an injected policy against the exact runtime limit instead of a
 /// duplicated literal.
-pub const AUDITED_STEPS_PER_ROUND: u32 = 3;
+pub const AUDITED_STEPS_PER_ROUND: u32 = 5;
 
 #[cfg(feature = "std")]
 pub fn native_version() -> sp_version::NativeVersion {
@@ -209,9 +281,12 @@ parameter_types! {
     /// pallet-session drives the DPoS election at every boundary.
     pub const SessionPeriod: u64 = 200;
     pub const SessionOffset: u64 = 0;
-    /// GRANDPA equivocation reports stay actionable for 7 sessions
-    /// (1400 blocks). The DPoS unbonding delay must be >= this so an
-    /// equivocator cannot withdraw stake before the report lands.
+    /// Mempool TTL for GRANDPA equivocation-report extrinsics — how long a
+    /// submitted report stays valid in the transaction pool, NOT how long an
+    /// equivocation remains provable. The provable window is
+    /// `MaxSetIdSessionEntries` sessions (168 × 200 = 33_600 blocks) and the
+    /// DPoS unbonding delay must be >= THAT so an equivocator cannot
+    /// withdraw stake before late-surfacing evidence can still be proven.
     pub const ReportLongevity: u64 = 1400;
 }
 
@@ -247,11 +322,15 @@ construct_runtime!(
         // M2: on-chain aggregation-round state machine (appended to keep
         // existing pallet/call indices stable).
         Aggregation: pallet_aggregation,
+        ComputeSettlement: pallet_compute_settlement,
+        ComputeEconomics: pallet_compute_economics,
+        ComputeGovernance: pallet_compute_governance,
     }
 );
 
 #[derive_impl(frame_system::config_preludes::SolochainDefaultConfig)]
 impl frame_system::Config for Runtime {
+    type BaseCallFilter = compute_supply::FixedSupplyFilter;
     type Block = Block;
     type Version = Version;
     type AccountData = pallet_balances::AccountData<Balance>;
@@ -331,7 +410,8 @@ impl pallet_session::Config for Runtime {
     // The DPoS election is the validator-set source; the historical wrapper
     // notes a merkle root of every session's validator set so GRANDPA
     // key-ownership proofs can reach back `ReportLongevity` blocks.
-    type SessionManager = pallet_session::historical::NoteHistoricalRoot<Runtime, Dpos>;
+    type SessionManager =
+        pallet_session::historical::NoteHistoricalRoot<Runtime, ComputeDposSessionManager>;
     type SessionHandler = <SessionKeys as OpaqueKeys>::KeyTypeIdProviders;
     type Keys = SessionKeys;
     type DisablingStrategy = ();
@@ -363,8 +443,9 @@ impl pallet_grandpa::Config for Runtime {
     type WeightInfo = ();
     type MaxAuthorities = ConstU32<32>;
     type MaxNominators = ConstU32<0>;
-    // Set-id -> session mappings kept for equivocation report validation;
-    // must cover at least ReportLongevity / SessionPeriod sessions.
+    // Set-id -> session mappings kept for equivocation report validation.
+    // This bounds the provable window (168 sessions = 33_600 blocks);
+    // UnbondingDelayBlocks is sized to it, not to ReportLongevity.
     type MaxSetIdSessionEntries = ConstU64<168>;
     type KeyOwnerProof = sp_session::MembershipProof;
     type EquivocationReportSystem =
@@ -411,9 +492,11 @@ impl pallet_dpos::Config for Runtime {
     type MaxActiveDelegates = ConstU32<21>;
     type MinCandidateStake = MinCandidateStake;
     type SessionKeyRegistered = SessionKeyFilter;
-    // 7 sessions (1400 blocks) >= ReportLongevity: released bonds stay
-    // reserved (slashable) until every possible equivocation report expires.
-    type UnbondingDelayBlocks = ConstU32<1_400>;
+    // 168 sessions (33_600 blocks) = MaxSetIdSessionEntries × SessionPeriod:
+    // released bonds stay reserved (slashable) for the entire window in
+    // which a GRANDPA equivocation can still be proven — not merely for the
+    // report's mempool TTL (ReportLongevity).
+    type UnbondingDelayBlocks = ConstU32<33_600>;
     type MaxUnbondingChunks = ConstU32<8>;
     // Bound per-call delegation cleanup on candidate unregister/slash so a
     // popular candidate cannot blow the fixed extrinsic weight (Codex P1);
@@ -443,6 +526,22 @@ impl pallet_task_registry::TaskCompletionGuard for RuntimeTaskCompletionGuard {
         !FlPow::has_unresolved_task_work(task_id)
             && !Rewards::has_unsettled_task_rewards(task_id)
             && !Aggregation::has_completion_work(task_id, drain_epoch)
+    }
+}
+
+/// A worker bond stays reserved while any audit or reward settlement that
+/// can still slash it is outstanding, regardless of `UnbondingDelay`.
+pub struct RuntimeWorkerUnbondGuard;
+impl pallet_task_registry::WorkerUnbondGuard<AccountId> for RuntimeWorkerUnbondGuard {
+    fn has_outstanding_liability(worker: &AccountId) -> bool {
+        FlPow::has_open_audit_work(worker) || Rewards::has_unsettled_contributions(worker)
+    }
+}
+
+pub struct RuntimeVerifierUnbondGuard;
+impl pallet_task_registry::VerifierUnbondGuard<AccountId> for RuntimeVerifierUnbondGuard {
+    fn has_outstanding_liability(verifier: &AccountId) -> bool {
+        FlPow::has_open_verifier_liability(verifier)
     }
 }
 
@@ -478,6 +577,8 @@ impl pallet_task_registry::Config for Runtime {
     type EpochProvider = DposEpochProvider;
     type TaskEpochObserver = FlPow;
     type TaskCompletionGuard = RuntimeTaskCompletionGuard;
+    type WorkerUnbondGuard = RuntimeWorkerUnbondGuard;
+    type VerifierUnbondGuard = RuntimeVerifierUnbondGuard;
     type TaskRuntimeFingerprint = FlPow;
     type TaskCompletionObserver = RuntimeTaskCompletionObserver;
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
@@ -499,6 +600,7 @@ impl pallet_task_registry::Config for Runtime {
     type EconomicSafetyMarginX100 = ConstU32<300>;
     type AuditProbabilityBps = ConstU16<2_500>;
     type AuditFailureSlashBps = ConstU16<1_000>;
+    type MaxRewardPerCommitment = <Runtime as pallet_rewards::Config>::BaseRewardPerCommitment;
     // MED-4: STRICT default. Unpriced tasks (expected_round_cost = 0) are
     // rejected unless genesis explicitly sets `allowUnpricedTasks: true` —
     // dev/local chain specs do that; `scripts/check_prod_spec.py` fails a
@@ -594,6 +696,9 @@ impl pallet_aggregation::AttestationCommitteeProvider<AccountId> for DposAttesta
     fn member_count() -> u32 {
         Dpos::active_delegates().len() as u32
     }
+    fn members() -> Vec<AccountId> {
+        Dpos::active_delegates().into_inner()
+    }
 }
 
 /// M4 adapter: detached sr25519 verification of leader signatures on
@@ -608,7 +713,30 @@ impl pallet_aggregation::LeaderSignatureVerifier<AccountId> for Sr25519LeaderSig
     }
 }
 
+pub struct EvidenceDrivenAudit;
+impl pallet_aggregation::AnomalyAuditProvider<AccountId> for EvidenceDrivenAudit {
+    fn request(
+        task: pallet_task_registry::TaskId,
+        epoch: u32,
+        shard: u16,
+        worker: &AccountId,
+    ) -> bool {
+        FlPow::request_anomaly_audit(task, worker, epoch, shard).is_ok()
+    }
+    fn verdict(
+        task: pallet_task_registry::TaskId,
+        epoch: u32,
+        shard: u16,
+        worker: &AccountId,
+    ) -> Option<bool> {
+        FlPow::final_audit_verdict(task, worker, epoch, shard)
+    }
+}
+
 impl pallet_aggregation::Config for Runtime {
+    type AnomalyAudit = EvidenceDrivenAudit;
+    // Includes delayed entropy, base vote, challenge window and second vote.
+    type AnomalyAuditTimeoutBlocks = ConstU32<1600>;
     // The FL application-protocol version is part of every RoundContext
     // domain separator.
     type FlProtocolVersion = ConstU32<FL_PROTOCOL_VERSION>;
@@ -618,6 +746,12 @@ impl pallet_aggregation::Config for Runtime {
     // ~2 minutes at 3 s blocks per live phase before the permissionless
     // crank may time an attempt out (matches the old rotation timeout).
     type PhaseTimeoutBlocks = ConstU32<40>;
+    // Committee loss reports stay accepted for 100 blocks (~5 min) after
+    // finalization regardless of when the permissionless settle runs.
+    type LossReportWindowBlocks = ConstU32<100>;
+    // Roster snapshots are pinned at round open; bound above
+    // MaxActiveDelegates (21) so a snapshot can never truncate.
+    type MaxAttestationCommitteeSize = ConstU32<64>;
     // Default target_round_interval_blocks between rounds (~30 s at 3 s
     // blocks, the FL-PoW target round time); per-task override via
     // `set_round_interval`.
@@ -641,7 +775,7 @@ impl pallet_aggregation::Config for Runtime {
     // Merkle depth 40 supports committed vectors of up to 2^40 coordinates.
     type MaxOpeningProofDepth = ConstU32<40>;
     type MaxOpeningSaltBytes = ConstU32<64>;
-    // Aligned with fl-pow's MaxVerifiedCommitmentsPerTask.
+    // Per-shard participant cap; the commitment cap also covers other shards.
     type MaxRoundParticipants = ConstU32<64>;
     // crank_round clears RoundOpenings up to this many entries; keep it
     // >= max(MaxRoundParticipants, MaxVerifiedCommitmentsPerTask).
@@ -650,16 +784,15 @@ impl pallet_aggregation::Config for Runtime {
     // (task-registry MaxCrtPrimes) — the per-epoch ledger must not fill up
     // after the first shard's participants (Codex P2).
     type MaxAlignmentEntriesPerEpoch = ConstU32<1024>;
-    // S6a robust outlier statistic (docs/FLPOW_SECURITY.md S6). OBSERVE-ONLY:
-    // flagged workers are published but still fold into the aggregate.
+    // S6 statistical flags request evidence for the whole cohort. They never
+    // authorize individual dropout recovery or establish malicious behavior.
     // 3.5 MAD is the conventional robust-z cutoff; a worker must exceed it on
     // more than 20% of the opened coordinates, because a couple of genuinely
     // large coordinates is normal and only a broad pattern is Byzantine.
     type OutlierTauX100 = ConstU32<350>;
     type OutlierCoordBudgetBps = ConstU16<2_000>;
     type OutlierMadFloorBps = ConstU16<100>;
-    // Median/MAD are not estimators below ~5 samples, so smaller cohorts are
-    // left UNSCORED rather than scored badly.
+    // Smaller cohorts remain unscored; this does not establish honest ownership.
     type MinRobustCohort = ConstU32<5>;
     // S5: clamp one coordinate at 4x the cohort's median magnitude, so a
     // single spike cannot buy an alignment score.
@@ -701,7 +834,19 @@ impl pallet_fl_pow::AuditCommitteeProvider<AccountId> for DposAuditCommittee {
     }
 }
 
+pub struct AggregationEmptyEpochCleanup;
+impl pallet_fl_pow::EmptyEpochCleanup for AggregationEmptyEpochCleanup {
+    fn cleanup(task_id: u64, epoch: u32) -> frame_support::dispatch::DispatchResult {
+        Aggregation::close_empty_epoch(task_id, epoch)
+    }
+
+    fn weight() -> frame_support::weights::Weight {
+        Aggregation::close_empty_epoch_weight()
+    }
+}
+
 impl pallet_fl_pow::Config for Runtime {
+    type EmptyEpochCleanup = AggregationEmptyEpochCleanup;
     type MaxVerifiedCommitmentsPerTask = ConstU32<64>;
     type MinTrainSteps = ConstU32<50>;
     type MaxTrainSteps = ConstU32<500>;
@@ -721,6 +866,15 @@ impl pallet_fl_pow::Config for Runtime {
     // Self-reported per-round sample count upper bound (MED-6): num_samples is
     // the reward-side contribution weight, so it must be positive and bounded.
     type MaxSamplesPerRound = ConstU32<1_000_000>;
+    // spec 48 (ADR 0059): when the commitment carries the PoTT binding,
+    // num_samples may not exceed num_leaves * MaxBatchSizePerStep. 256 is the
+    // audit reveal budget (MAX_AUDIT_RECORDS_PER_ROUND records per audited
+    // round): a round whose per-step batch exceeds it could never build a
+    // reveal, so no defensible commitment can claim more samples per step.
+    // The bound intentionally covers the whole budget, not budget /
+    // AuditedStepsPerRound, because the audit re-executes only m of k steps
+    // and unaudited steps may legitimately train on the whole budget.
+    type MaxBatchSizePerStep = ConstU32<256>;
     // Sanity ceiling for the committed vector length (vector_meta.vector_len),
     // well above the largest representable model-shard update vector this
     // chain targets (7B model / 4 shards ~ 1.75B coordinates).
@@ -772,6 +926,9 @@ impl pallet_fl_pow::Config for Runtime {
     type FailedChallengeSlashBps = ConstU32<1_000>;
     type WrongVerdictSlashBps = ConstU32<2_000>;
     type MissedRevealSlashBps = ConstU32<500>;
+    // Spec 52: production rewards applies the shared offence schedule.
+    // This 10% fallback also prevents a cheaper miss in standalone observers.
+    type MissedAuditRevealSlashBps = ConstU32<1_000>;
     type MaxAuditVotes = ConstU32<32>;
     // Epochs settle quickly (operator loop); keep 2 rounds of history before
     // permissionless pruning may reclaim the bounded buffers.
@@ -791,6 +948,11 @@ impl pallet_fl_pow::Config for Runtime {
     // exhaustion guarantee; multi-round tasks beyond that are a per-chain
     // deployment decision, not a runtime default.
     type MaxDpBudgetMilli = ConstU64<100_000>;
+    // spec 46: an empty epoch must live ~5 min (10 default round
+    // intervals) before the permissionless skip may advance it — long
+    // enough for honest workers to land a first commitment, short enough
+    // that a deadlock-rescue crank is not a DoS vector.
+    type EmptyEpochGraceBlocks = ConstU32<100>;
 }
 
 /// Settlement gate wiring: V2 contributions for epoch E only settle once the
@@ -800,11 +962,27 @@ impl pallet_fl_pow::Config for Runtime {
 pub struct AggregationRoundFinalized;
 impl pallet_rewards::RoundFinalizedProvider for AggregationRoundFinalized {
     fn is_finalized(task_id: pallet_task_registry::TaskId, epoch: u32) -> bool {
-        Aggregation::is_epoch_round_finalized(task_id, epoch)
+        !Aggregation::aborted_audit_epoch(task_id, epoch)
+            && Aggregation::is_epoch_round_finalized(task_id, epoch)
     }
 
     fn is_terminal_failure(task_id: pallet_task_registry::TaskId, epoch: u32) -> bool {
-        Aggregation::is_epoch_round_terminal_failure(task_id, epoch)
+        Aggregation::aborted_audit_epoch(task_id, epoch)
+            || Aggregation::is_epoch_round_terminal_failure(task_id, epoch)
+    }
+}
+
+/// Legacy V2.0 sketch-status authorization: only the live round leader of a
+/// shard the worker committed to, for a worker without V2.1 vector metadata.
+pub struct AggregationLegacySketchReporter;
+impl pallet_rewards::LegacySketchReporterProvider<AccountId> for AggregationLegacySketchReporter {
+    fn is_authorized(
+        task_id: pallet_task_registry::TaskId,
+        epoch: u32,
+        worker: &AccountId,
+        reporter: &AccountId,
+    ) -> bool {
+        Aggregation::is_legacy_sketch_reporter(task_id, epoch, worker, reporter)
     }
 }
 
@@ -869,6 +1047,7 @@ impl pallet_rewards::Config for Runtime {
     type RoundLoss = AggregationRoundLoss;
     type Alignment = AggregationAlignment;
     type ChainEpoch = DposEpochProvider;
+    type LegacySketchReporter = AggregationLegacySketchReporter;
 }
 
 // Reward funding crosses the task-registry/rewards pallet boundary as a real
@@ -1064,12 +1243,12 @@ pub fn new_test_ext() -> sp_io::TestExternalities {
 mod tests {
     use frame_support::{
         assert_noop, assert_ok,
-        traits::{Currency, ExistenceRequirement},
+        traits::{Currency, ExistenceRequirement, Get},
     };
 
     use super::{
-        AccountId, Aggregation, Balances, Dpos, FlPow, Rewards, Runtime, RuntimeOrigin, System,
-        TaskRegistry, new_test_ext,
+        AccountId, Aggregation, Balances, Dpos, FlPow, Rewards, Runtime, RuntimeEvent,
+        RuntimeOrigin, System, TaskRegistry, new_test_ext,
     };
     use flchain_rewards::SlashReason;
     use flchain_task_registry::{CreateTaskParams, SketchConfig, VerificationProfile};
@@ -1553,6 +1732,476 @@ mod tests {
                 Aggregation::finalize_unattested(RuntimeOrigin::signed(account(2)), 0),
                 flchain_aggregation::Error::<super::Runtime>::UnattestedFinalizeDisabled
             );
+        });
+    }
+
+    /// spec 46: the RequireTranscript first-epoch deadlock, reproduced across
+    /// the real pallet boundaries this tree ships. `commit_task_dataset`
+    /// coverage starts at `task.epoch + 1`, so a fresh task's first epoch can
+    /// never admit a commitment — every submission is refused as unauditable,
+    /// `VerifiedV2CommitmentShards` stays empty, `open_round` cannot mint a
+    /// participant set (`ShardWithoutCommitments`), and the epoch barrier
+    /// could never complete. `skip_empty_task_epoch` is the designed rescue:
+    /// a permissionless crank that advances a provably-empty epoch after its
+    /// `EmptyEpochGraceBlocks` window (runtime: 100 blocks), measured from
+    /// `TaskEpochStartedAt`.
+    #[test]
+    fn require_transcript_first_epoch_deadlock_and_empty_epoch_skip_rescue() {
+        use codec::Encode;
+        use sp_core::{Pair, crypto::VrfSecret};
+
+        new_test_ext().execute_with(|| {
+            System::set_block_number(1);
+            // Production-flavoured transcript binding plus a resolvable audit
+            // policy — the same shape the fl-pow genesis build would write.
+            flchain_fl_pow::RequireTranscript::<Runtime>::put(true);
+            let policy = flchain_fl_pow::AuditExecutionPolicyData {
+                epsilon_quantized: 8_000_000,
+                epsilon_scale: 6,
+                min_reexecuted_steps: 3,
+                model_runtime_fingerprint: [1u8; 32],
+                calibration_manifest_hash: [2u8; 32],
+            };
+            flchain_fl_pow::AuditPolicies::<Runtime>::insert(0u32, policy);
+            flchain_fl_pow::AuditPolicyCount::<Runtime>::put(1u32);
+            flchain_fl_pow::DefaultAuditPolicy::<Runtime>::put(0u32);
+
+            // One shard needs the three-worker cohort; each worker declares
+            // the policy's runtime fingerprint so assignment can place it
+            // (ADR 0050).
+            let workers = [account(70), account(71), account(72)];
+            for worker in &workers {
+                fund(worker, 1_000_000);
+                assert_ok!(TaskRegistry::register_worker(
+                    RuntimeOrigin::signed(worker.clone()),
+                    48,
+                    2_500,
+                    9_500,
+                    1,
+                ));
+                assert_ok!(TaskRegistry::set_worker_runtime_fingerprints(
+                    RuntimeOrigin::signed(worker.clone()),
+                    BoundedVec::try_from(vec![[1u8; 32]]).expect("one fingerprint fits"),
+                ));
+            }
+            // Worker 70 is the submitter: norm record + VRF key.
+            let vrf_pair = sp_core::sr25519::Pair::from_seed(&[77u8; 32]);
+            assert_ok!(FlPow::update_worker_record(
+                RuntimeOrigin::root(),
+                workers[0].clone(),
+                12_300,
+                100,
+            ));
+            assert_ok!(FlPow::register_vrf_key(
+                RuntimeOrigin::signed(workers[0].clone()),
+                vrf_pair.public().0,
+            ));
+            // A bonded aggregator so `open_round` can elect a leader.
+            let aggregator = account(9);
+            fund(&aggregator, 1_000_000);
+            assert_ok!(TaskRegistry::bond_aggregator(
+                RuntimeOrigin::signed(aggregator),
+                Some(b"aggregator:8080".to_vec()),
+            ));
+
+            let creator = account(50);
+            fund(&creator, 1_000_000);
+            assert_ok!(TaskRegistry::create_task(
+                RuntimeOrigin::signed(creator),
+                CreateTaskParams {
+                    task_profile: Default::default(),
+                    epoch: 1,
+                    model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
+                    parameter_count: 7_000_000_000,
+                    num_shards: 1,
+                    model_hash: [1u8; 32],
+                    min_train_steps: 50,
+                    crt_primes: BoundedVec::try_from(vec![59u64]).expect("crt primes"),
+                    verification_profile: VerificationProfile::V2Sketch,
+                    sketch_config: Some(v2_sketch_config()),
+                    expected_round_cost: 0,
+                    privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
+                },
+                10_000,
+            ));
+            assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
+            assert_eq!(
+                flchain_task_registry::TaskEpochStartedAt::<Runtime>::get(0),
+                Some(1u64)
+            );
+
+            // The worker pre-commits its dataset; by design coverage starts
+            // at `task.epoch + 1` = 2, never the current epoch 1.
+            assert_ok!(TaskRegistry::commit_task_dataset(
+                RuntimeOrigin::signed(workers[0].clone()),
+                0,
+                [7u8; 32],
+                500,
+            ));
+            assert_eq!(
+                TaskRegistry::worker_dataset_commitment(0, workers[0].clone())
+                    .expect("dataset commitment")
+                    .effective_from_epoch,
+                2
+            );
+
+            // The deadlock: epoch 1 must produce a verified commitment to
+            // advance, but no commitment can ever be admitted against it.
+            let build_commitment = |epoch: u32| {
+                let submission_context_hash = (
+                    b"FLCHAIN-AUDIT-SUBMISSION-CONTEXT-V1".as_slice(),
+                    System::parent_hash().as_ref() as &[u8],
+                    System::block_number(),
+                )
+                    .encode()
+                    .using_encoded(sp_io::hashing::blake2_256);
+                let vrf_input =
+                    flchain_fl_pow::construct_vrf_input(0, epoch, 0, &submission_context_hash);
+                let vrf_signature = vrf_pair.vrf_sign(&vrf_input.into_sign_data());
+                flchain_fl_pow::GradientCommitmentData::<AccountId> {
+                    worker: workers[0].clone(),
+                    task_id: 0,
+                    shard_index: 0,
+                    epoch,
+                    num_samples: 128,
+                    num_steps: 50,
+                    dp_sigma_quantized: 800_000,
+                    dp_noise_commitment: core::array::from_fn(|i| (i as u8).wrapping_mul(31)),
+                    vrf_output: flchain_fl_pow::encode_vrf_proof(&vrf_signature),
+                    submitted_at: 0,
+                    model_hash: [1u8; 32],
+                    verification_profile: VerificationProfile::V2Sketch,
+                    update_root: [5u8; 32],
+                    masked_payload_hash: [6u8; 32],
+                    params_id: [7u8; 32],
+                    vector_meta: None,
+                    dp_policy: Some(flchain_fl_pow::DpPolicyData {
+                        sample_rate_milli: 1_000,
+                        clip_norm_quantized: 1_000_000,
+                        accountant_id: flchain_fl_pow::DP_ACCOUNTANT_ID_RDP,
+                    }),
+                    transcript_meta: Some(flchain_fl_pow::TrainingTranscriptMetaData {
+                        training_commitment: [9u8; 32],
+                        transcript_root: [8u8; 32],
+                        num_leaves: 50,
+                        scale_log2: 16,
+                    }),
+                }
+            };
+            assert_noop!(
+                FlPow::submit_commitment(
+                    RuntimeOrigin::signed(workers[0].clone()),
+                    build_commitment(1),
+                ),
+                flchain_fl_pow::Error::<Runtime>::DatasetCommitmentMissing,
+            );
+            // Spec 49: the assigned cohort can obtain finalized preparation
+            // authority, but zero verified work cannot close commits.
+            let assignments = flchain_task_registry::TaskAssignments::<Runtime>::get(0);
+            for cohort in [assignments[..2].to_vec(), vec![assignments[0].clone(); 3]] {
+                flchain_task_registry::TaskAssignments::<Runtime>::insert(
+                    0,
+                    BoundedVec::try_from(cohort).unwrap(),
+                );
+                assert_noop!(
+                    Aggregation::crank_round(RuntimeOrigin::signed(account(42)), 0),
+                    flchain_aggregation::Error::<Runtime>::ShardWithoutCommitments
+                );
+                assert!(Aggregation::rounds(0, 0).is_none());
+                assert!(Aggregation::epoch_active_shards(0, 1).is_empty());
+            }
+            flchain_task_registry::TaskAssignments::<Runtime>::insert(0, assignments);
+            assert_ok!(Aggregation::crank_round(
+                RuntimeOrigin::signed(account(42)),
+                0
+            ));
+            let bootstrap = Aggregation::rounds(0, 0).unwrap();
+            assert_noop!(
+                Aggregation::close_commits(RuntimeOrigin::signed(bootstrap.leader), 0),
+                flchain_aggregation::Error::<Runtime>::ShardWithoutCommitments,
+            );
+
+            // The rescue is gated on the epoch's grace window (runtime: 100
+            // blocks from the block-1 assignment stamp).
+            assert_noop!(
+                FlPow::skip_empty_task_epoch(RuntimeOrigin::signed(account(42)), 0),
+                flchain_fl_pow::Error::<Runtime>::EpochGraceNotElapsed,
+            );
+            System::set_block_number(101);
+            let state = Aggregation::rounds(0, 0).unwrap();
+            let attempt_limit: u32 =
+                <Runtime as flchain_aggregation::Config>::MaxAttemptsPerRound::get();
+            let record = flchain_aggregation::AttemptRecordData {
+                attempt: state.attempt,
+                leader: state.leader,
+                reached_phase: state.phase,
+                final_phase: flchain_aggregation::RoundPhase::TimedOut,
+                opened_at: state.opened_at,
+                closed_at: 101,
+            };
+            flchain_aggregation::AttemptHistory::<Runtime>::insert(
+                (0, 0, state.round_id),
+                BoundedVec::try_from(vec![record; attempt_limit as usize]).unwrap(),
+            );
+            assert_noop!(
+                FlPow::skip_empty_task_epoch(RuntimeOrigin::signed(account(42)), 0),
+                flchain_aggregation::Error::<Runtime>::TooManyAttempts
+            );
+            flchain_aggregation::AttemptHistory::<Runtime>::remove((0, 0, state.round_id));
+            flchain_task_registry::Tasks::<Runtime>::mutate(0, |task| {
+                task.as_mut().unwrap().epoch = u32::MAX
+            });
+            assert_noop!(
+                FlPow::skip_empty_task_epoch(RuntimeOrigin::signed(account(42)), 0),
+                flchain_task_registry::Error::<Runtime>::EpochOverflow
+            );
+            flchain_task_registry::Tasks::<Runtime>::mutate(0, |task| {
+                task.as_mut().unwrap().epoch = 1
+            });
+            assert_ok!(FlPow::skip_empty_task_epoch(
+                RuntimeOrigin::signed(account(42)),
+                0
+            ));
+            assert_eq!(TaskRegistry::tasks(0).expect("task").epoch, 2);
+            assert_eq!(
+                Aggregation::rounds(0, 0).unwrap().phase,
+                flchain_aggregation::RoundPhase::Closed
+            );
+            assert_eq!(
+                Aggregation::round_outcomes((0, 0, 1)).unwrap().task_epoch,
+                Some(1)
+            );
+            assert!(!Aggregation::is_epoch_round_finalized(0, 1));
+            assert!(Aggregation::canonical_checkpoint(0, 0).is_none());
+            assert_eq!(
+                flchain_task_registry::TaskEpochStartedAt::<Runtime>::get(0),
+                Some(101u64)
+            );
+            assert!(System::events().iter().any(|record| matches!(
+                record.event,
+                RuntimeEvent::FlPow(flchain_fl_pow::Event::EmptyTaskEpochSkipped {
+                    task_id: 0,
+                    skipped_epoch: 1,
+                    epoch: 2,
+                })
+            )));
+
+            // Epoch 2 IS covered by the dataset commitment: the worker lands
+            // a normal verified V2 commitment, the shard index reports shard
+            // 0, and the aggregation cadence can open a real round — the
+            // task is unbricked without bypassing the epoch barrier.
+            System::set_block_number(111);
+            assert_ok!(FlPow::submit_commitment(
+                RuntimeOrigin::signed(workers[0].clone()),
+                build_commitment(2),
+            ));
+            assert_eq!(FlPow::v2_commitment_shards(0, 2), vec![0u16]);
+            assert_ok!(Aggregation::crank_round(
+                RuntimeOrigin::signed(account(42)),
+                0
+            ));
+            assert!(Aggregation::rounds(0, 0).is_some());
+            assert_eq!(Aggregation::rounds(0, 0).unwrap().round_id, 2);
+        });
+    }
+}
+
+// Compute admission is opt-in at genesis; production defaults remain disabled.
+parameter_types! {
+    pub const ComputeEscrowId: PalletId = PalletId(*b"cmp/escr");
+    pub const ComputeBondId: PalletId = PalletId(*b"cmp/bond");
+    pub const ComputeDisputeId: PalletId = PalletId(*b"cmp/disp");
+    pub ComputeRevenueAccount: AccountId = ComputeEconomics::account(pallet_compute_economics::PROTOCOL_REVENUE);
+    pub ComputeValidatorRevenueAccount: AccountId = ComputeEconomics::account(pallet_compute_economics::VALIDATOR_FEES);
+    pub ComputeRiskAccount: AccountId = PalletId(*b"cmp/risk").into_account_truncating();
+    pub const ComputeBudgetId: PalletId = PalletId(*b"cmp/budg");
+    pub ComputeGamma: sp_runtime::Permill = sp_runtime::Permill::from_parts(250_000);
+    pub ComputeEta: sp_runtime::Permill = compute_governance::delivery_eta();
+}
+impl pallet_compute_settlement::Config for Runtime {
+    type Currency = Balances;
+    type Enable = compute_governance::ComputeAdmissionGate;
+    type EscrowId = ComputeEscrowId;
+    type BondId = ComputeBondId;
+    type DisputeId = ComputeDisputeId;
+    type RevenueAccount = ComputeRevenueAccount;
+    type ValidatorRevenueAccount = ComputeValidatorRevenueAccount;
+    type RiskAccount = ComputeRiskAccount;
+    type Gamma = ComputeGamma;
+    type ValidationLiability = ConstU128<1_000_000_000_000>;
+    type MaxContractDuration = ConstU64<43_200>;
+    type EmergencyOrigin = frame_system::EnsureRoot<AccountId>;
+    type MaxPause = ConstU64<43_200>;
+}
+impl pallet_compute_economics::Config for Runtime {
+    type Currency = Balances;
+    type Policy = compute_governance::ComputeBudgetPolicy;
+    type GovernanceOrigin = frame_system::EnsureRoot<AccountId>;
+    type PalletId = ComputeBudgetId;
+    type BlocksPerYear = ConstU64<5_256_000>;
+    type GrantDelay = ConstU64<100_800>;
+    type MaxRecipients = ConstU32<64>;
+    type Eta = ComputeEta;
+    type SettlementEligibility = ComputeDeliveryEligibility;
+    type SessionServiceOrigin = frame_system::EnsureRoot<AccountId>;
+    type SafetyOrigin = frame_system::EnsureRoot<AccountId>;
+    type CompletedSessions = ComputeEconomics;
+    type MaxPauseBlocks = ConstU64<43_200>;
+}
+
+/// Preserve the elected set and historical proofs; record ended membership only.
+pub struct ComputeDposSessionManager;
+impl pallet_session::SessionManager<AccountId> for ComputeDposSessionManager {
+    fn new_session(index: u32) -> Option<Vec<AccountId>> {
+        <Dpos as pallet_session::SessionManager<AccountId>>::new_session(index)
+    }
+    fn start_session(index: u32) {
+        <Dpos as pallet_session::SessionManager<AccountId>>::start_session(index)
+    }
+    fn end_session(index: u32) {
+        ComputeEconomics::record_session_snapshot_or_failure(index, Session::validators());
+        <Dpos as pallet_session::SessionManager<AccountId>>::end_session(index)
+    }
+}
+impl pallet_session::historical::SessionManager<AccountId, ()> for ComputeDposSessionManager {
+    fn new_session(index: u32) -> Option<Vec<(AccountId, ())>> {
+        <Dpos as pallet_session::historical::SessionManager<AccountId, ()>>::new_session(index)
+    }
+    fn start_session(index: u32) {
+        <Dpos as pallet_session::historical::SessionManager<AccountId, ()>>::start_session(index)
+    }
+    fn end_session(index: u32) {
+        ComputeEconomics::record_session_snapshot_or_failure(index, Session::validators());
+        <Dpos as pallet_session::historical::SessionManager<AccountId, ()>>::end_session(index)
+    }
+}
+/// V0 commercial review is explicit; only actually paid protocol fees qualify.
+/// Runtime eta is zero pending an approved policy. Customer funds never subsidize.
+pub struct ComputeDeliveryEligibility;
+impl pallet_compute_economics::DeliveryEligibility<AccountId> for ComputeDeliveryEligibility {
+    fn finalized_reward(
+        job: [u8; 32],
+    ) -> Option<pallet_compute_economics::RewardEvidence<AccountId>> {
+        let job = sp_core::H256::from(job);
+        let fee = ComputeSettlement::eligible_net_fee(job)?;
+        let cap = ComputeEta::get().mul_floor(fee);
+        if cap == 0 {
+            return None;
+        }
+        let mut compute: alloc::collections::BTreeMap<AccountId, u128> = Default::default();
+        let mut audit: alloc::collections::BTreeMap<AccountId, u128> = Default::default();
+        for unit in pallet_compute_settlement::JobUnits::<Runtime>::get(job) {
+            let unit = pallet_compute_settlement::Units::<Runtime>::get(job, unit)?;
+            if unit.state != pallet_compute_settlement::State::Paid {
+                continue;
+            }
+            let map = match unit.terms.service {
+                pallet_compute_settlement::ServiceKind::Compute => &mut compute,
+                pallet_compute_settlement::ServiceKind::Audit => &mut audit,
+                _ => continue,
+            };
+            let entry = map.entry(unit.terms.beneficiary).or_default();
+            *entry = entry.checked_add(unit.terms.price)?;
+        }
+        let mut rewards: alloc::collections::BTreeMap<AccountId, u128> = Default::default();
+        for (roles, parts) in [(compute, 900_000u32), (audit, 100_000u32)] {
+            let total = roles
+                .values()
+                .try_fold(0u128, |sum, v| sum.checked_add(*v))?;
+            if total == 0 {
+                continue;
+            }
+            let pool = sp_runtime::Permill::from_parts(parts).mul_floor(cap);
+            for (who, amount) in roles {
+                let share = sp_runtime::Perquintill::from_rational(amount, total).mul_floor(pool);
+                let entry = rewards.entry(who).or_default();
+                *entry = entry.checked_add(share)?;
+            }
+        }
+        if rewards.len() > 64 {
+            return None;
+        }
+        Some((
+            fee,
+            sp_runtime::Permill::one(),
+            rewards.into_iter().filter(|(_, v)| *v > 0).collect(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod compute_integration_tests {
+    use super::*;
+    use codec::Encode;
+    use pallet_compute_economics::{BudgetPolicy, CompletedSessions, DeliveryEligibility};
+
+    #[test]
+    fn new_compute_indices_preserve_old_runtime_layout() {
+        let call = RuntimeCall::ComputeSettlement(pallet_compute_settlement::Call::refund {
+            job: sp_core::H256::repeat_byte(1),
+        });
+        assert_eq!(call.encode()[0], 16);
+        let call = RuntimeCall::ComputeEconomics(pallet_compute_economics::Call::fund {
+            pool: 0,
+            amount: 1,
+        });
+        assert_eq!(call.encode()[0], 17);
+    }
+
+    #[test]
+    fn compute_accounts_are_separate_and_production_spending_is_disabled() {
+        sp_io::TestExternalities::default().execute_with(|| {
+            assert!(!pallet_compute_settlement::Enabled::<Runtime>::get());
+            assert_eq!(ComputeEta::get(), sp_runtime::Permill::zero());
+            assert_eq!(<() as BudgetPolicy>::principal(0), 0);
+            let accounts = [
+                ComputeSettlement::escrow_account(),
+                ComputeSettlement::bond_account(),
+                ComputeSettlement::dispute_account(),
+                ComputeSettlement::revenue_account(),
+                ComputeValidatorRevenueAccount::get(),
+                ComputeRiskAccount::get(),
+            ];
+            for i in 0..accounts.len() {
+                for j in i + 1..accounts.len() {
+                    assert_ne!(accounts[i], accounts[j]);
+                }
+            }
+            assert_eq!(
+                ComputeSettlement::revenue_account(),
+                ComputeEconomics::account(pallet_compute_economics::PROTOCOL_REVENUE)
+            );
+            assert!(ComputeDeliveryEligibility::finalized_reward([1; 32]).is_none());
+        });
+    }
+
+    #[test]
+    fn failed_session_snapshot_is_visible_and_never_payment_eligible() {
+        sp_io::TestExternalities::default().execute_with(|| {
+            System::set_block_number(1);
+            ComputeEconomics::record_session_snapshot_or_failure(5, Vec::new());
+            assert!(<ComputeEconomics as CompletedSessions<AccountId>>::authorities(5).is_none());
+            assert!(!System::events().is_empty());
+        });
+    }
+}
+
+#[cfg(test)]
+mod anomaly_settlement_tests {
+    use super::*;
+    use pallet_rewards::RoundFinalizedProvider;
+    #[test]
+    fn aborted_anomaly_overrides_even_a_completed_epoch_barrier() {
+        sp_io::TestExternalities::default().execute_with(|| {
+            pallet_aggregation::FinalizedEpochRounds::<Runtime>::insert(
+                7u64,
+                1u32,
+                frame_support::BoundedVec::default(),
+            );
+            assert!(AggregationRoundFinalized::is_finalized(7, 1));
+            pallet_aggregation::AbortedAuditEpochs::<Runtime>::insert(7u64, 1u32, true);
+            assert!(!AggregationRoundFinalized::is_finalized(7, 1));
+            assert!(AggregationRoundFinalized::is_terminal_failure(7, 1));
         });
     }
 }

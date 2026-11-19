@@ -6,6 +6,9 @@ license.workspace = true
 build = "build.rs"
 
 [dependencies]
+flchain-compute-settlement = { path = "../pallets/compute-settlement", default-features = false }
+flchain-compute-economics = { path = "../pallets/compute-economics", default-features = false }
+flchain-compute-governance = { path = "../pallets/compute-governance", default-features = false }
 codec.workspace = true
 frame-executive.workspace = true
 frame-support.workspace = true
@@ -51,6 +54,9 @@ substrate-wasm-builder.workspace = true
 [features]
 default = ["std"]
 std = [
+    "flchain-compute-settlement/std",
+    "flchain-compute-economics/std",
+    "flchain-compute-governance/std",
     "codec/std",
     "frame-executive/std",
     "frame-support/std",

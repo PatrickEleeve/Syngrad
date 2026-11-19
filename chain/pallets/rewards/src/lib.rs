@@ -72,6 +72,33 @@ pub trait RoundLossProvider {
     fn loss_delta_milli(task_id: flchain_task_registry::TaskId, epoch: u32) -> Option<i32>;
 }
 
+/// Who may file a legacy V2.0 sketch status through
+/// [`Pallet::record_epoch_sketch_status`]. The runtime wires this to
+/// `flchain_aggregation::Pallet::is_legacy_sketch_reporter`: only the live
+/// round leader of a shard the worker committed to, and only for a worker
+/// whose commitments carry no V2.1 vector metadata.
+///
+/// The `()` implementation authorizes nobody (fail closed).
+pub trait LegacySketchReporterProvider<AccountId> {
+    fn is_authorized(
+        task_id: flchain_task_registry::TaskId,
+        epoch: u32,
+        worker: &AccountId,
+        reporter: &AccountId,
+    ) -> bool;
+}
+
+impl<AccountId> LegacySketchReporterProvider<AccountId> for () {
+    fn is_authorized(
+        _task_id: flchain_task_registry::TaskId,
+        _epoch: u32,
+        _worker: &AccountId,
+        _reporter: &AccountId,
+    ) -> bool {
+        false
+    }
+}
+
 impl RoundLossProvider for () {
     fn loss_delta_milli(_task_id: flchain_task_registry::TaskId, _epoch: u32) -> Option<i32> {
         None
@@ -245,9 +272,9 @@ pub mod pallet {
 
     use super::{
         AlignmentProvider, AuditFinalityProvider, ContributionScore, DEFAULT_REPUTATION,
-        MAX_REPUTATION, PendingRewardData, RewardId, RoundFinalizedProvider, RoundLossProvider,
-        SketchVerificationStatus, SlashReason, SlashRecord, TaskContributionScore, apply_slash,
-        quality_factor_bps, update_reputation,
+        LegacySketchReporterProvider, MAX_REPUTATION, PendingRewardData, RewardId,
+        RoundFinalizedProvider, RoundLossProvider, SketchVerificationStatus, SlashReason,
+        SlashRecord, TaskContributionScore, apply_slash, quality_factor_bps, update_reputation,
     };
 
     #[pallet::config]
@@ -329,6 +356,11 @@ pub mod pallet {
         /// windows compare this clock, not per-task training epochs, which
         /// are independent across tasks.
         type ChainEpoch: Get<u32>;
+
+        /// Authorization source for the legacy V2.0
+        /// `record_epoch_sketch_status` path (wired to the aggregation
+        /// pallet's live round leader in the runtime).
+        type LegacySketchReporter: LegacySketchReporterProvider<Self::AccountId>;
     }
 
     #[pallet::pallet]
@@ -631,6 +663,14 @@ pub mod pallet {
         ContributionScore<T::AccountId>,
         OptionQuery,
     >;
+
+    /// Number of epochs with a live [`EpochContributions`] entry per worker.
+    /// Settlement may still slash the worker bond for these, so
+    /// task-registry's worker-unbond guard keeps the bond reserved.
+    #[pallet::storage]
+    #[pallet::getter(fn unsettled_epochs_by_worker)]
+    pub type UnsettledEpochsByWorker<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, u32, ValueQuery>;
 
     /// Last contribution key inspected by bounded reward settlement for an
     /// epoch.
@@ -986,6 +1026,13 @@ pub mod pallet {
         /// The epoch's aggregate pool contains currency that was not drawn
         /// into the sovereign pot by the spec-34 funding path.
         EpochRewardPoolBackingMismatch,
+        /// Only the live round leader of a shard the worker committed to may
+        /// report a legacy V2.0 sketch status, and only for a worker whose
+        /// commitments carry no V2.1 vector metadata.
+        NotLegacySketchReporter,
+        /// The epoch's aggregation round already reached a terminal outcome;
+        /// legacy sketch statuses are frozen.
+        SketchRoundTerminal,
     }
 
     #[pallet::call]
@@ -1027,7 +1074,12 @@ pub mod pallet {
         // cannot inject contributions or forge audit results.
 
         /// Report a legacy V2.0 sketch verification outcome for one
-        /// `(task, epoch, worker)`. Only bonded aggregators may report.
+        /// `(task, epoch, worker)`.
+        ///
+        /// Only the bonded leader of the live round that aggregates the
+        /// worker's shard may report, only for a worker whose commitments
+        /// carry no V2.1 vector metadata, and only before the epoch's round
+        /// is terminal (see [`Config::LegacySketchReporter`]).
         ///
         /// V2.1 rounds are chain-verified via
         /// [`Pallet::note_epoch_sketch_verified`]; this path cannot overwrite
@@ -1053,6 +1105,15 @@ pub mod pallet {
             ensure!(
                 EpochTaskContributions::<T>::contains_key((task_id, epoch, &worker)),
                 Error::<T>::ContributionNotTracked
+            );
+            ensure!(
+                !T::RoundFinalized::is_finalized(task_id, epoch)
+                    && !T::RoundFinalized::is_terminal_failure(task_id, epoch),
+                Error::<T>::SketchRoundTerminal
+            );
+            ensure!(
+                T::LegacySketchReporter::is_authorized(task_id, epoch, &worker, &who),
+                Error::<T>::NotLegacySketchReporter
             );
             EpochSketchStatus::<T>::insert((task_id, epoch, &worker), status);
             Self::deposit_event(Event::EpochSketchStatusRecorded {
@@ -1750,6 +1811,11 @@ pub mod pallet {
                     *maybe_score = Some(score);
                 });
             }
+            if !EpochContributions::<T>::contains_key(epoch, &worker) {
+                UnsettledEpochsByWorker::<T>::mutate(&worker, |count| {
+                    *count = count.saturating_add(1);
+                });
+            }
             EpochContributions::<T>::mutate(epoch, &worker, |maybe_score| {
                 let mut score = maybe_score.take().unwrap_or(ContributionScore {
                     account: worker.clone(),
@@ -1807,6 +1873,11 @@ pub mod pallet {
             tasks
         }
 
+        /// O(1) worker-unbond gate: an epoch contribution awaiting settlement.
+        pub fn has_unsettled_contributions(worker: &T::AccountId) -> bool {
+            UnsettledEpochsByWorker::<T>::get(worker) > 0
+        }
+
         pub(crate) fn remove_epoch_worker_state(epoch: u32, account: &T::AccountId) {
             for task_id in Self::indexed_epoch_worker_tasks(epoch, account) {
                 EpochAuditFailures::<T>::remove((task_id, epoch, account.clone()));
@@ -1823,7 +1894,12 @@ pub mod pallet {
             EpochWorkerTasksOverflow::<T>::remove(epoch, account);
             EpochAuditFailedTasks::<T>::remove(epoch, account);
             EpochAuditFailedTasksOverflow::<T>::remove(epoch, account);
-            EpochContributions::<T>::remove(epoch, account);
+            if EpochContributions::<T>::take(epoch, account).is_some() {
+                UnsettledEpochsByWorker::<T>::mutate_exists(account, |maybe_count| {
+                    let remaining = maybe_count.unwrap_or_default().saturating_sub(1);
+                    *maybe_count = (remaining > 0).then_some(remaining);
+                });
+            }
             EpochWorkerCommitments::<T>::remove(epoch, account);
             // Idempotency markers survive so late audit verdicts cannot stack
             // slashes for an already-settled `(task, epoch, worker)`.
@@ -2486,6 +2562,11 @@ impl<T: pallet::Config> flchain_fl_pow::FlPowObserver<T::AccountId> for pallet::
                 }
             }
         }
+    }
+
+    fn on_audit_reveal_missed(epoch: u32, worker: &T::AccountId) -> bool {
+        Self::slash_account_for_reason(worker.clone(), SlashReason::MissingAuditReveal, epoch);
+        true
     }
 
     fn on_audit_inconclusive(

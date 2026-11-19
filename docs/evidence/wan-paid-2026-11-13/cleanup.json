@@ -1,0 +1,14 @@
+{
+  "status": "PASS",
+  "owned_node_stopped": true,
+  "rpc_closed": true,
+  "paid_instances_created": 0,
+  "wsl_restarted": false,
+  "runner_labels_changed": false,
+  "mac_rust_compiled": false,
+  "artifact_obligations": {
+    "0x2f196c687a18a3c6b8a1a6400a08eb185cd541e6a7710f65e4ac062a8e085a90": 0,
+    "0xeae4dbb0f4290a5bfc22670eb9206eda266207cada327748569379885b597ad7": 0
+  },
+  "mac_relay_stopped": true
+}

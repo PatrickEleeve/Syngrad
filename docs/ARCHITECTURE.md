@@ -7,12 +7,12 @@ architecture, component interactions, and design decisions.
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
 | Capability | Value |
 |---|---:|
-| Runtime `spec_version` | `44` |
-| FL protocol version | `9` |
+| Runtime `spec_version` | `52` |
+| FL protocol version | `13` |
 | Consensus | `aura, grandpa` |
 | Validator source | `dpos-session` |
 | Audit probability (bps) | `2500` |
-| Audited PoTT steps per round | `3` |
+| Audited PoTT steps per round | `5` |
 | Base audit committee size | `7` |
 | Minimum eligible audit verifiers | `7` |
 | Minimum assigned workers per shard | `3` |
@@ -48,11 +48,11 @@ architecture, component interactions, and design decisions.
 | Creator reward escrow accounting | `aggregate-named-reserve-equality` |
 | Creator reward escrow storage | `TaskRegistry.CreatorRewardEscrowTotal` |
 | Commitment profiles | `v1-dev, v2-legacy, v2.1` |
-| Runtime pallets | `System, Balances, TransactionPayment, Sudo, Dpos, TaskRegistry, FlPow, Rewards, Timestamp, Authorship, Session, Historical, Aura, Grandpa, Offences, Aggregation` |
+| Runtime pallets | `System, Balances, TransactionPayment, Sudo, Dpos, TaskRegistry, FlPow, Rewards, Timestamp, Authorship, Session, Historical, Aura, Grandpa, Offences, Aggregation, ComputeSettlement, ComputeEconomics, ComputeGovernance` |
 | Protobuf package | `flchain.v1` |
 | Protobuf `protocol_version` fields | `18` |
 | Protobuf `protocol_version` read defaults | `0` |
-| Python min supported runtime spec | `44` |
+| Python min supported runtime spec | `52` |
 | PoTT required in production | `True` |
 | Payload root required in production | `True` |
 | Default audit policy configured in production | `True` |
@@ -124,7 +124,7 @@ chain/
 | `fl-pow` | Verify commitments, schedule PoTT audits, manage bonded committee votes and chain-owned audit policies | `submit_commitment`, `set_audit_execution_policy`, `assign_task_audit_policy` |
 | `task-registry` | Task lifecycle, two-phase guarded completion, assignments, dataset commitments, reward escrow, and worker/aggregator/verifier bonds | `create_task`, `assign_task`, `request_task_completion`, `complete_task`, `register_worker`, `commit_task_dataset`, `bond_aggregator`, `bond_verifier` |
 | `aggregation` | Per-shard round state machine, openings, proposals, attestations, challenges, and epoch barrier | `crank_round`, `submit_openings`, `propose_aggregate`, `attest_round` |
-| `rewards` | Sovereign-pot-backed reward settlement, maturity, claims, slashing, and reputation | `settle_epoch_rewards_batch`, `mature_rewards` (permissionless cranks), `claim_rewards` (beneficiary), `record_epoch_sketch_status` (bonded aggregator), `slash_account` (Root) |
+| `rewards` | Sovereign-pot-backed reward settlement, maturity, claims, slashing, and reputation | `settle_epoch_rewards_batch`, `mature_rewards` (permissionless cranks), `claim_rewards` (beneficiary), `record_epoch_sketch_status` (live round leader, legacy V2.0 only), `slash_account` (Root) |
 | `dpos` | Elect the Session validator set used by Aura and GRANDPA | `register_candidate`, `delegate`, `run_election` |
 
 ### Privacy Library (`privacy/`)

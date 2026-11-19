@@ -1,0 +1,41 @@
+{
+  "implementation_commit": "21d4a8a198f28bb6c7bdb1aa6d4fc2181ed7a41f",
+  "baseline_config": {
+    "workload": "byte-lm-train-v1",
+    "device": "cuda",
+    "dataset": {
+      "name": "train.txt",
+      "sha256": "7629e8146dde773a12c2a5d0d59dcecaf594bbee8da2ed1ae74a998e29758b70"
+    },
+    "model": {
+      "context": 128,
+      "width": 512,
+      "heads": 8,
+      "layers": 4,
+      "seed": 42
+    },
+    "training": {
+      "steps": 50,
+      "batch_size": 1,
+      "learning_rate": 0.001,
+      "max_grad_norm": 1.0
+    }
+  },
+  "original_checkpoint_sha256": "aaf1f9622f98c94af2c0c76afc130dff0f5b014189e27ed88a2b43bbbe001953",
+  "original_result_sha256": "fd9dfadc6a35bfb96a04eaf120461ee92d4b2daa8fd5a2de4a1deb9185e5a0ce",
+  "dataset_bytes": 149,
+  "dataset_sha256": "7629e8146dde773a12c2a5d0d59dcecaf594bbee8da2ed1ae74a998e29758b70",
+  "cuda_python": "3.12.3 (main, Aug 31 2026, 10:18:26) [GCC 13.3.0]",
+  "torch": "2.10.0+cu128",
+  "cuda": "12.8",
+  "gpu_name": "NVIDIA GeForce RTX 3070 Laptop GPU",
+  "capability": [
+    8,
+    6
+  ],
+  "gpu_inventory": "GPU-9fd26de2-4395-06e2-79ad-5617aba4597c, NVIDIA GeForce RTX 3070 Laptop GPU, 610.74, 8192 MiB",
+  "comparison_torch": "2.10.0+cpu",
+  "receipt_or_chain_settlement": "NOT_RUN",
+  "experiments_A_through_D": "NOT_RUN",
+  "baseline_config_sha256": "b84a660385b3baffd7e75ee9fe3b812878d9c605beff1706e32d6c20e2bc03e9"
+}

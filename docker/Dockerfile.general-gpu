@@ -1,0 +1,17 @@
+# Required reviewed CUDA 12.8 / torch 2.10.0 base; build on Linux amd64 only.
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+USER root
+RUN python -m venv --without-pip --system-site-packages /opt/flchain-venv
+ENV PATH=/opt/flchain-venv/bin:$PATH
+COPY docker/requirements.general-cpu.lock /opt/flchain-build/general.lock
+COPY wheels /opt/flchain-build/wheels
+RUN python -m pip install --no-index --only-binary=:all: --require-hashes \
+    --find-links=/opt/flchain-build/wheels -r /opt/flchain-build/general.lock \
+    && rm -rf /opt/flchain-build/wheels \
+    && python -c 'import torch; assert torch.__version__ == "2.10.0+cu128"'
+COPY fl/flchain_fl /opt/flchain/flchain_fl
+RUN chmod -R a+rX /opt/flchain
+ENV PYTHONPATH=/opt/flchain OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+    OPENBLAS_NUM_THREADS=1 CUBLAS_WORKSPACE_CONFIG=:4096:8 HOME=/tmp
+USER 65534:65534

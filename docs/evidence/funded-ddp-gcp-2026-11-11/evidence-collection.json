@@ -1,0 +1,9 @@
+{
+  "saved_at_unix": 1794379902.9414499,
+  "hosts": [
+    "flchain-ddp-a",
+    "flchain-ddp-b"
+  ],
+  "verified": true,
+  "private_pki_exported": false
+}

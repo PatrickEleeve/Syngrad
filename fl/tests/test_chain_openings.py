@@ -22,6 +22,9 @@ def _drive_to_seed_finalized(client: InMemoryChainClient, task_id: int = 0):
     client.create_task(task_id, "aa" * 32)
     client.bond_aggregator()
     client.crank_round(task_id)
+    client.submit_commitment(
+        task_id, {"epoch": client.get_task_epoch(task_id), "shard_index": 0}
+    )
     client.close_commits(task_id)
     client.finalize_seed(task_id)
     return client.get_round(task_id)
@@ -60,6 +63,7 @@ def test_poll_submits_derived_openings_once_seed_is_finalized():
     assert submitter.poll() is None  # no round yet
     client.crank_round(0)
     assert submitter.poll() is None  # Open: commits still accepted
+    client.submit_commitment(0, {"epoch": client.get_task_epoch(0), "shard_index": 0})
     client.close_commits(0)
     assert submitter.poll() is None  # CommitClosed: no seed yet
     client.finalize_seed(0)
@@ -134,7 +138,9 @@ def test_duplicate_opening_rejection_marks_the_attempt_done():
 
 def test_retain_prunes_old_epochs_and_ignores_malformed_updates():
     client = _CtxChain()
-    submitter = ChainOpeningsSubmitter(client, 0, sketch_dim=SKETCH_DIM, retain_epochs=2)
+    submitter = ChainOpeningsSubmitter(
+        client, 0, sketch_dim=SKETCH_DIM, retain_epochs=2
+    )
     for epoch in range(1, 6):
         submitter.retain(epoch, _v2_update())
     assert sorted(submitter._retained) == [4, 5]

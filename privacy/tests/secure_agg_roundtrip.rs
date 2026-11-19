@@ -9,8 +9,8 @@ use flchain_privacy::{
 
 #[test]
 fn pairwise_masks_match_from_both_sides() {
-    let alice = generate_dh_keypair();
-    let bob = generate_dh_keypair();
+    let alice = generate_dh_keypair().expect("os rng");
+    let bob = generate_dh_keypair().expect("os rng");
 
     let alice_mask = derive_pairwise_mask(&alice.private_key, &bob.public_key, 7, 6).unwrap();
     let bob_mask = derive_pairwise_mask(&bob.private_key, &alice.public_key, 7, 6).unwrap();
@@ -23,7 +23,10 @@ fn masked_vectors_cancel_coordinatewise_to_plaintext_sum() {
     // Three workers mask a vector each; summing the masked vectors coordinate-
     // wise (mod 2^64) must recover the plaintext coordinate sums.
     let workers = ["w-a", "w-b", "w-c"];
-    let keys: Vec<_> = workers.iter().map(|_| generate_dh_keypair()).collect();
+    let keys: Vec<_> = workers
+        .iter()
+        .map(|_| generate_dh_keypair().expect("os rng"))
+        .collect();
     let pubkeys: HashMap<String, [u8; 32]> = workers
         .iter()
         .zip(&keys)
@@ -75,8 +78,8 @@ fn masked_vectors_cancel_coordinatewise_to_plaintext_sum() {
 
 #[test]
 fn context_bound_pairwise_masks_match_only_for_same_pair() {
-    let alice = generate_dh_keypair();
-    let bob = generate_dh_keypair();
+    let alice = generate_dh_keypair().expect("os rng");
+    let bob = generate_dh_keypair().expect("os rng");
 
     let alice_mask = derive_pairwise_mask_with_context(
         &alice.private_key,
@@ -148,7 +151,7 @@ fn masked_values_cancel_to_plaintext_sum() {
     let mut public_keys = HashMap::new();
 
     for (worker_id, value) in workers {
-        let keypair = generate_dh_keypair();
+        let keypair = generate_dh_keypair().expect("os rng");
         values.insert(worker_id.clone(), value);
         private_keys.insert(worker_id.clone(), keypair.private_key);
         public_keys.insert(worker_id, keypair.public_key);
@@ -175,7 +178,7 @@ fn masked_values_cancel_with_threshold_dropout() {
     let mut public_keys = HashMap::new();
 
     for worker_id in all_workers {
-        let keypair = generate_dh_keypair();
+        let keypair = generate_dh_keypair().expect("os rng");
         public_keys.insert(worker_id.to_string(), keypair.public_key);
         if let Some((_, value)) = active_workers
             .iter()
@@ -203,7 +206,7 @@ fn masked_values_reject_below_threshold_dropout() {
     let mut public_keys = HashMap::new();
 
     for worker_id in all_workers {
-        let keypair = generate_dh_keypair();
+        let keypair = generate_dh_keypair().expect("os rng");
         public_keys.insert(worker_id.to_string(), keypair.public_key);
         if let Some((_, value)) = active_workers
             .iter()
@@ -233,14 +236,14 @@ fn minimum_threshold_requires_two_thirds_participation() {
 /// 64-bit width (regression against the old 48-bit, non-modular scheme).
 #[test]
 fn single_masked_value_is_a_full_width_uniform_pad() {
-    let own = generate_dh_keypair();
+    let own = generate_dh_keypair().expect("os rng");
     let round = 7u64;
     let v1: i64 = 12_345;
     let v2: i64 = 9_876_543;
 
     let mut saw_high_bits = false;
     for _ in 0..64 {
-        let peer = generate_dh_keypair();
+        let peer = generate_dh_keypair().expect("os rng");
         // Use a peer id that sorts after "self" so the sign is deterministic.
         let mut peers = HashMap::new();
         peers.insert("zzz-peer".to_string(), peer.public_key);
@@ -278,7 +281,7 @@ fn masked_values_cancel_for_various_n() {
 
         for i in 0..n {
             let worker_id = format!("worker-{i:02}");
-            let keypair = generate_dh_keypair();
+            let keypair = generate_dh_keypair().expect("os rng");
             // Mix of positive and negative values.
             let value = if i % 2 == 0 {
                 (i as i64 + 1) * 1_000
@@ -311,7 +314,7 @@ fn center_lift_zero_modulus_does_not_panic() {
 
 #[test]
 fn low_order_or_non_canonical_peer_public_key_is_rejected() {
-    let own = generate_dh_keypair();
+    let own = generate_dh_keypair().expect("os rng");
     let round = 7u64;
 
     // All-zero public key (the u = 0 low-order point).
@@ -359,7 +362,7 @@ fn masked_values_cancel_with_one_dropout_modular() {
 
     let participants: Vec<P> = (0..n)
         .map(|i| {
-            let dh = generate_dh_keypair();
+            let dh = generate_dh_keypair().expect("os rng");
             let idk = generate_identity_keypair().unwrap();
             P {
                 id: format!("w{i}"),

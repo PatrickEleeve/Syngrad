@@ -1,0 +1,9 @@
+{
+  "no_signature_intents": true,
+  "journals": [
+    {
+      "journal": "e80827f6ece52dd98aef5ce6d7c0b5a66021a15daaf061c437de9197e56cc153.sqlite",
+      "intents": 0
+    }
+  ]
+}

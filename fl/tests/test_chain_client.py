@@ -4,6 +4,7 @@ from dataclasses import FrozenInstanceError
 from types import MappingProxyType, SimpleNamespace
 
 import pytest
+from flchain_fl import audit_reveal_v5
 from flchain_fl.audit_committee import audit_key
 from flchain_fl.chain_client import (
     REWARD_POT_ACCOUNT_ID_HEX,
@@ -1309,8 +1310,13 @@ class _FlakySubstrate:
         assert address == "5Alice"
         return 0
 
-    def create_signed_extrinsic(self, *, call, keypair, nonce):
-        return {"call": call, "keypair": keypair.ss58_address, "nonce": nonce}
+    def create_signed_extrinsic(self, *, call, keypair, nonce, era=None):
+        return {
+            "call": call,
+            "keypair": keypair.ss58_address,
+            "nonce": nonce,
+            "era": era,
+        }
 
     RAW_EXTRINSIC = "0xdeadbeef"
 
@@ -1490,13 +1496,13 @@ def test_in_memory_audit_reveal_context_is_immutable_and_digest_is_write_once():
 
     context = client.get_audit_reveal_context(*scope)
     assert isinstance(context, AuditRevealContext)
-    assert context.protocol_version == 5
+    assert context.protocol_version == audit_reveal_v5.FL_PROTOCOL_VERSION
     assert len(context.genesis_hash) == 32
     assert len(context.worker_account) == 32
     assert context.audit_key == audit_key(7, context.worker_account, 9, 2)
     assert context.beacon == b"b" * 32
     assert context.num_leaves == 8
-    assert context.selected_steps == tuple(derive_audit_steps(b"b" * 32, 8, 3))
+    assert context.selected_steps == tuple(derive_audit_steps(b"b" * 32, 8, 5))
     assert context.audit_policy_id == 11
     assert isinstance(context.audit_policy, AuditExecutionPolicy)
     assert context.audit_policy.epsilon_quantized == 125_000
@@ -1539,6 +1545,68 @@ def test_in_memory_audit_reveal_context_is_immutable_and_digest_is_write_once():
     commitment["transcript_meta"]["num_leaves"] = 7
     with pytest.raises(AuditRevealContextError, match="disagree on num_leaves"):
         client.get_audit_reveal_context(*scope)
+
+
+def test_audit_reveal_context_feeds_the_real_v5_encoder():
+    """Regression: the chain client's context must survive the envelope gate.
+
+    Every other v5 test injects ``SimpleNamespace(protocol_version=8)``; only
+    this test pipes the real ``AuditRevealContext`` produced by
+    ``get_audit_reveal_context`` through ``canonical_audit_reveal_v5_context``.
+    A pinned-literal drift (the spec-36 ``protocol_version = 5``) previously
+    made every production reveal raise ``AuditRevealStoreError``.
+    """
+    client = InMemoryChainClient()
+    client.create_task(7, "model")
+    worker = "worker-7"
+    scope = (7, worker, 9, 2)
+    client.tasks[7].submissions.append(
+        {
+            "worker_id": worker,
+            "epoch": 9,
+            "shard_index": 2,
+            "update_root": bytearray(b"u" * 32),
+            "masked_payload_hash": bytearray(b"m" * 32),
+            "transcript_meta": {
+                "training_commitment": bytearray(b"c" * 32),
+                "transcript_root": bytearray(b"t" * 32),
+                "num_leaves": 8,
+            },
+            "vector_meta": {"payload_root": bytearray(b"p" * 32)},
+        }
+    )
+    client.audit_beacons[scope] = (b"b" * 32, 8)
+    client.audit_policy_epsilons[scope] = 0.125
+    client.audit_policy_ids[scope] = 11
+    client.audit_policy_fingerprints[scope] = b"f" * 32
+
+    context = client.get_audit_reveal_context(*scope)
+    canonical = audit_reveal_v5.canonical_audit_reveal_v5_context(context)
+    assert canonical["num_leaves"] == 8
+    assert canonical["selected_steps"] == list(derive_audit_steps(b"b" * 32, 8, 5))
+    assert canonical["audit_key"] == audit_key(7, context.worker_account, 9, 2).hex()
+
+    from flchain_fl.settlement import AuditReveal
+
+    encoded = audit_reveal_v5.encode_audit_reveal_envelope_v5(
+        worker,
+        7,
+        9,
+        2,
+        AuditReveal(
+            dp_noise_seed=b"n" * 32,
+            dp_sigma=0.3,
+            local_entropy=b"l" * 32,
+            chain_beacon=b"b" * 32,
+            beacon_block=42,
+            dp_vrf_pre_output=b"p" * 32,
+            dp_vrf_proof=b"v" * 64,
+            transcript={"steps": [{"index": 2, "batch": [b"record"]}]},
+        ),
+        context=context,
+        signer=lambda payload: b"x" * 64,
+    )
+    assert audit_reveal_v5.audit_reveal_v5_digest(encoded)
 
 
 def test_rpc_audit_reveal_context_pins_all_chain_reads_to_one_finalized_hash():
@@ -1694,19 +1762,61 @@ def test_rpc_audit_reveal_digest_read_is_finalized_and_commit_shape_is_strict():
         client.commit_audit_reveal_digest(7, "5Worker", 9, 2, b"short")
 
 
-def test_protocol_v9_chain_client_requires_runtime_spec_44():
-    # Spec 44 carries protocol 9 (ADR 0055): the VSS fields left the
-    # submission layout, so spec 43 cannot decode this client's commitments.
-    assert SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION == 44
-    assert SubstrateRPCClient.MAX_SUPPORTED_SPEC_VERSION == 44
+def test_chain_client_requires_runtime_spec_52():
+    # Spec 52 changes FL economic and alignment semantics.
+    assert SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION == 52
+    assert SubstrateRPCClient.MAX_SUPPORTED_SPEC_VERSION == 52
+
+
+def test_skip_empty_task_epoch_composes_flpow_call_20():
+    calls = []
+
+    class _ComposeSubstrate:
+        def compose_call(self, **kwargs):
+            calls.append(kwargs)
+            return "call-20"
+
+    client = object.__new__(SubstrateRPCClient)
+    client._substrate = _ComposeSubstrate()
+    client._signer = object()
+    client._submit_call = lambda call, keypair=None: f"submitted:{call}"
+    assert client.skip_empty_task_epoch(7) == "submitted:call-20"
+    assert calls == [
+        {
+            "call_module": "FlPow",
+            "call_function": "skip_empty_task_epoch",
+            "call_params": {"task_id": 7},
+        }
+    ]
+
+
+def test_in_memory_skip_empty_task_epoch_gates_on_current_epoch_commitments():
+    client = InMemoryChainClient()
+    client.create_task(7, "ab" * 32)
+    task = client.tasks[7]
+    task.epoch = 3
+
+    # No verified commitment at epoch 3 -> the rescue advances the task.
+    assert client.skip_empty_task_epoch(7) == "skipped"
+    assert task.epoch == 4
+
+    # A verified CURRENT-epoch commitment makes the epoch non-empty — the
+    # normal advance path owns it, exactly like the chain's EpochNotEmpty.
+    task.submissions.append({"epoch": 4, "worker": "w", "shard_index": 0})
+    with pytest.raises(ValueError, match="not empty"):
+        client.skip_empty_task_epoch(7)
+    assert task.epoch == 4
+
+    with pytest.raises(KeyError):
+        client.skip_empty_task_epoch(999)
 
 
 @pytest.mark.parametrize(
     ("spec_version", "error"),
     [
-        (43, "older than"),
-        (44, None),
-        (45, "newer than"),
+        (51, "older than"),
+        (52, None),
+        (53, "newer than"),
     ],
 )
 def test_runtime_capability_enforces_exact_supported_window(
@@ -2360,3 +2470,18 @@ def test_inclusion_wait_retries_transient_rpc_scan_failure():
         "0xabc", previous_head="h0", timeout=0.1, interval=0
     )
     assert attempts == 2
+
+
+def test_in_memory_bootstrap_demo_state_uses_configured_shard_count():
+    client = InMemoryChainClient()
+    client.bootstrap_demo_state(
+        task_id=1,
+        model_hash="0x" + "11" * 32,
+        crt_primes=(59, 61, 67, 71),
+        worker_id="worker-a",
+    )
+    assert client.tasks[1].num_shards == 4
+    client.aggregator_bonded = True
+    client.crank_round(1, shard_index=3)
+    with pytest.raises(ValueError, match="unknown shard"):
+        client.crank_round(1, shard_index=4)

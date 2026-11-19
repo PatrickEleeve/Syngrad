@@ -2277,6 +2277,50 @@ dependencies = [
 ]
 
 [[package]]
+name = "flchain-compute-economics"
+version = "0.1.0"
+dependencies = [
+ "frame-support",
+ "frame-system",
+ "pallet-balances",
+ "parity-scale-codec",
+ "scale-info",
+ "sp-io",
+ "sp-runtime",
+ "sp-std",
+]
+
+[[package]]
+name = "flchain-compute-governance"
+version = "0.1.0"
+dependencies = [
+ "frame-support",
+ "frame-system",
+ "parity-scale-codec",
+ "scale-info",
+ "serde",
+ "sp-io",
+ "sp-runtime",
+ "sp-std",
+]
+
+[[package]]
+name = "flchain-compute-settlement"
+version = "0.1.0"
+dependencies = [
+ "frame-support",
+ "frame-system",
+ "pallet-balances",
+ "parity-scale-codec",
+ "proptest",
+ "scale-info",
+ "serde_json",
+ "sp-core",
+ "sp-io",
+ "sp-runtime",
+]
+
+[[package]]
 name = "flchain-dpos"
 version = "0.1.0"
 dependencies = [
@@ -2397,6 +2441,9 @@ name = "flchain-runtime"
 version = "0.1.0"
 dependencies = [
  "flchain-aggregation",
+ "flchain-compute-economics",
+ "flchain-compute-governance",
+ "flchain-compute-settlement",
  "flchain-dpos",
  "flchain-fl-pow",
  "flchain-rewards",

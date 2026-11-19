@@ -117,7 +117,7 @@ Production validation also requires:
   `FLCHAIN_DP_AUDIT_REVEAL_DIR` limited to an explicitly acknowledged
   `FLCHAIN_SINGLE_HOST_REHEARSAL=1`; do not export the POSIX mailbox as a
   production multi-host bridge.
-- Run runtime spec 39, FL protocol 6 workers, and a protocol-6 aggregator as
+- Run runtime spec 46, FL protocol 10 workers, and a protocol-10 aggregator as
   one coordinated deployment. The aggregator's unmask-plan provider must read
   one GRANDPA-finalized chain decision and persist the finality reference,
   exact survivor/dropped sets and plan hash. Best-head or timeout-local dropout
@@ -169,8 +169,12 @@ Production validation also requires:
   admission also requires the bonded aggregator receipt signer; missing or
   failing signer material must abort before state is persisted or ACKed.
 - Never set `FLCHAIN_ALLOW_INSECURE_UNMASK=1` in production. The legacy
-  value-based `RevealUnmaskShares` and per-coordinate `RevealVectorUnmask`
-  encodings are not fallbacks for a protocol-6 round.
+  non-threshold unmask path accepts a raw 8-byte signed share with no DH
+  commitment binding, so a revealer can blind-inject arbitrary coordinate
+  values — it has no adversarial security and exists for dev/test fixtures
+  only (see `_verify_unmask_share_locked` in `fl/flchain_fl/aggregator.py`).
+  The value-based `RevealUnmaskShares` and per-coordinate
+  `RevealVectorUnmask` encodings are not fallbacks for a protocol-6 round.
 
 ## Required Replacements
 

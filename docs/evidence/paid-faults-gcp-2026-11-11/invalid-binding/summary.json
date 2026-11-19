@@ -1,0 +1,106 @@
+{
+  "status": "PASS",
+  "expected": "refunded-no-receipt",
+  "final_snapshot": {
+    "finalized": true,
+    "block_hash": "0x5461bcf837e58edf042e03ead22156596d3cec4080c60c5fb6de5de753fe748b",
+    "ledger": {
+      "customer": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+      "spec_hash": "0x4d41e127620ac6f4cec3164e67612fe3013c62bfcc2819da47e6b95a143cebe9",
+      "cancelled": true,
+      "protocol_funded": false,
+      "test_job": true,
+      "deposited": 3000000000000,
+      "available": 0,
+      "locked": 0,
+      "pending": 0,
+      "claimable": 0,
+      "withdrawn": 0,
+      "refunded": 3000000000000
+    },
+    "units": {
+      "0x6f8004fdce09ef49891baa2a01c6ee3a4d35b8dec34edad10deb96bfc6806bf1": {
+        "terms": {
+          "service": "Compute",
+          "maturity": "SuccessOnly",
+          "provider": "14E5nqKAp3oAJcmzgZhUD2RcptBeUBScxKHgJKU4HPNcKVf3",
+          "signing_key": "0xe80827f6ece52dd98aef5ce6d7c0b5a66021a15daaf061c437de9197e56cc153",
+          "beneficiary": "14E5nqKAp3oAJcmzgZhUD2RcptBeUBScxKHgJKU4HPNcKVf3",
+          "verifier": "126TwBzBM4jUEK2gTphmW4oLoBWWnYvPp8hygmduTr4uds57",
+          "arbitrator": "16D2eVuK5SWfwvtFD3gVdBC2nc2BafK31BY6PrbZHBAGew7L",
+          "quote_hash": "0xe3f43b1e5a4fbb3c7b415f6fa92aa6a992351b550213d8638dd2f34a673f2800",
+          "image_digest": "0x97613ff6887c67fedc4873d7ef4001a6cb5d4c2bca0fb64f76ad94e09f85fea0",
+          "input_manifest_hash": "0xd637ed20e26537ad8ead50e82940142446d6a7de71e910f3e14ef2b761d34031",
+          "parent_unit": null,
+          "audit_scope": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "parent_receipt": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "required_audits": 0,
+          "generation": 1,
+          "price": 1000000000000,
+          "liability": 1000000000000,
+          "submit_by": 3320,
+          "verify_by": 3340,
+          "challenge_period": 20,
+          "arbitrate_by": 3380,
+          "challenge_deposit": 1000
+        },
+        "state": "Refunded",
+        "receipt_hash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "outcome": "Inconclusive",
+        "challenge_until": 0,
+        "challenger": null,
+        "verification_evidence": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "challenge_evidence": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "challenge_reason": 0,
+        "arbitration_evidence": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "verifier_liability": 1000000000000,
+        "arbitrator_liability": 1000000000000
+      }
+    }
+  },
+  "liabilities": {
+    "Bob": 0,
+    "Dave": 0,
+    "Eve": 0
+  },
+  "audit": {
+    "coordinator": {
+      "owner": "fault-invalid-binding",
+      "epoch": 1,
+      "expires": 1794393845
+    },
+    "database_cleanup_pass": true,
+    "units": [
+      {
+        "unit_id": "unit",
+        "attempt": 1,
+        "epoch": 1,
+        "output": "sha256:db72c7dfaf6f328e5d0aabdd303313d21e0309cce90c7370c1489caaabff6521",
+        "execution": "completed",
+        "artifact": "published",
+        "verification": "rejected",
+        "settlement": "closed"
+      }
+    ],
+    "queue": {
+      "phase": "settled",
+      "receipt_id": null,
+      "errors": 0,
+      "last_error": null
+    },
+    "unreleased_resource_leases": 0,
+    "service_slots": 0,
+    "cleanup": [
+      {
+        "state": "done"
+      }
+    ],
+    "intents": [],
+    "expected": "refunded-no-receipt",
+    "container_cleanup": "CHECK_ON_BOTH_HOSTS_SEPARATELY"
+  },
+  "container_cleanup": {
+    "flchain-ddp-a": [],
+    "flchain-ddp-b": []
+  }
+}

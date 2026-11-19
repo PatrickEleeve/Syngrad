@@ -16,12 +16,12 @@ name: Live smoke
 #                    + signed transport and protocol-6 completion receipts
 #   * shard-ranges — two shards / six workers, concurrent per-shard rounds +
 #                    the all-shards epoch barrier (spec 22)
+#   * empty-epoch  — permissionless recovery after a zero-work epoch
 # plus the in-memory 3-worker e2e suite (fl/tests/test_e2e.py — excluded
 # from the per-push CI pytest, wired here instead).
 #
-# Runs on the self-hosted WSL runner (patrick-wsl) under the same rules as
-# ci.yml: no sudo, persistent build tree, no GitHub cache service (the runner
-# reaches GitHub through a metered proxy). GitHub-hosted minutes ran out.
+# Build once on GitHub-hosted Ubuntu. Each live variant runs on its own
+# runner so its fixed localhost ports and daemon state are isolated.
 
 on:
   schedule:
@@ -30,7 +30,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -39,7 +39,7 @@ env:
 jobs:
   e2e-inmemory:
     name: In-memory e2e (3 workers, pure Python)
-    runs-on: [self-hosted, patrick-wsl]
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -54,50 +54,29 @@ jobs:
       - name: Run in-memory e2e suite
         run: python -m pytest fl/tests/test_e2e.py -v
 
-  three-daemon-smoke:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - variant: default
-            streaming: "0"
-            shard_ranges: "0"
-            num_shards: "1"
-            workers: "3"
-          - variant: streaming
-            streaming: "1"
-            shard_ranges: "0"
-            num_shards: "1"
-            workers: "3"
-          - variant: shard-ranges
-            streaming: "0"
-            shard_ranges: "1"
-            num_shards: "2"
-            workers: "6"
-    name: Three-daemon smoke (${{ matrix.variant }})
-    runs-on: [self-hosted, patrick-wsl]
+  build:
+    name: Build Linux smoke artifacts
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
       CARGO_PROFILE_RELEASE_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
-      # Same persistent build tree as ci.yml (outside the workspace, so
-      # checkout's `git clean -ffdx` does not wipe it); release/ sits beside
-      # CI's debug/ and reuses the downloaded registry.
-      CARGO_TARGET_DIR: /home/runner/cache/flchain-target
-      CARGO_BUILD_JOBS: "6"
+      CARGO_TARGET_DIR: /tmp/flchain-target
+      CARGO_BUILD_JOBS: "2"
 
     steps:
       - uses: actions/checkout@v4
 
-      # Self-hosted: never sudo/apt from CI. The host is provisioned once.
-      - name: Check host prerequisites
+      - name: Prepare hosted Linux Rust build
+        timeout-minutes: 15
         run: |
-          df -h .
-          command -v protoc >/dev/null || { echo "install protobuf-compiler on the runner host" >&2; exit 1; }
-          command -v cargo >/dev/null || { echo "install the Rust toolchain on the runner host" >&2; exit 1; }
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y protobuf-compiler libclang-dev libssl-dev pkg-config
+          df -h "$RUNNER_TEMP"
 
       - name: Build release node
-        run: cargo build -p flchain-node --release
+        run: cargo build --locked -p flchain-node --release
 
       # The built-in `--chain testnet` spec is a runnable production
       # template, so its genesis must satisfy the same policy checks the
@@ -126,11 +105,75 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Build and install flchain_privacy wheel
+      - name: Build flchain_privacy wheel
         run: |
           pip install maturin
-          maturin build -m privacy/python/Cargo.toml --release -o dist/
-          pip install --force-reinstall --no-deps dist/flchain_privacy_python-*.whl
+          maturin build --locked -m privacy/python/Cargo.toml --release -o smoke-build/
+
+      - name: Stage release node
+        run: cp "$CARGO_TARGET_DIR/release/flchain-node" smoke-build/flchain-node
+
+      - name: Upload release node and wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-smoke-linux-build
+          path: smoke-build/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 2
+
+  three-daemon-smoke:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: default
+            streaming: "0"
+            shard_ranges: "0"
+            num_shards: "1"
+            workers: "3"
+          - variant: streaming
+            streaming: "1"
+            shard_ranges: "0"
+            num_shards: "1"
+            workers: "3"
+          - variant: shard-ranges
+            streaming: "0"
+            shard_ranges: "1"
+            num_shards: "2"
+            workers: "6"
+          # Dedicated spec-46 recovery acceptance: workers register and the
+          # task is Assigned, but no worker daemon runs, so the first epoch
+          # stays provably empty and the operator crank must fire the
+          # permissionless skip. The happy-path variants do not traverse
+          # that path (V2 bootstrap admits first-epoch commitments).
+          - variant: empty-epoch
+            streaming: "0"
+            shard_ranges: "0"
+            num_shards: "1"
+            workers: "3"
+            empty_epoch: "1"
+    name: Three-daemon smoke (${{ matrix.variant }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Download release node and wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: live-smoke-linux-build
+          path: smoke-build/
+
+      - name: Install smoke build
+        run: |
+          chmod +x smoke-build/flchain-node
+          pip install --no-deps smoke-build/*.whl
 
       - name: Install FL stack (CPU torch)
         run: |
@@ -143,12 +186,13 @@ jobs:
           SMOKE_SHARD_RANGES: ${{ matrix.shard_ranges }}
           SMOKE_NUM_SHARDS: ${{ matrix.num_shards }}
           SMOKE_WORKERS: ${{ matrix.workers }}
+          SMOKE_EMPTY_EPOCH: ${{ matrix.empty_epoch }}
         run: |
           # CI deliberately exercises the checked-out Python sources while
           # reusing the release node built above. Production/runtime helpers
           # otherwise require a manifest-verified role virtualenv.
           FLCHAIN_BUILD_FROM_SOURCE=1 \
-          FLCHAIN_NODE_BIN="$CARGO_TARGET_DIR/release/flchain-node" \
+          FLCHAIN_NODE_BIN="$GITHUB_WORKSPACE/smoke-build/flchain-node" \
           FLCHAIN_PYTHON="$(which python)" \
           SMOKE_TIMEOUT_SECONDS=600 \
           bash scripts/three_daemon_smoke.sh

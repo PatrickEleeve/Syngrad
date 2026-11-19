@@ -17,12 +17,12 @@ worker-chosen scalar and nothing in production verified it after spec 40.
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
 | Capability | Value |
 |---|---:|
-| Runtime `spec_version` | `44` |
-| FL protocol version | `9` |
+| Runtime `spec_version` | `52` |
+| FL protocol version | `13` |
 | Consensus | `aura, grandpa` |
 | Validator source | `dpos-session` |
 | Audit probability (bps) | `2500` |
-| Audited PoTT steps per round | `3` |
+| Audited PoTT steps per round | `5` |
 | Base audit committee size | `7` |
 | Minimum eligible audit verifiers | `7` |
 | Minimum assigned workers per shard | `3` |
@@ -58,11 +58,11 @@ worker-chosen scalar and nothing in production verified it after spec 40.
 | Creator reward escrow accounting | `aggregate-named-reserve-equality` |
 | Creator reward escrow storage | `TaskRegistry.CreatorRewardEscrowTotal` |
 | Commitment profiles | `v1-dev, v2-legacy, v2.1` |
-| Runtime pallets | `System, Balances, TransactionPayment, Sudo, Dpos, TaskRegistry, FlPow, Rewards, Timestamp, Authorship, Session, Historical, Aura, Grandpa, Offences, Aggregation` |
+| Runtime pallets | `System, Balances, TransactionPayment, Sudo, Dpos, TaskRegistry, FlPow, Rewards, Timestamp, Authorship, Session, Historical, Aura, Grandpa, Offences, Aggregation, ComputeSettlement, ComputeEconomics, ComputeGovernance` |
 | Protobuf package | `flchain.v1` |
 | Protobuf `protocol_version` fields | `18` |
 | Protobuf `protocol_version` read defaults | `0` |
-| Python min supported runtime spec | `44` |
+| Python min supported runtime spec | `52` |
 | PoTT required in production | `True` |
 | Payload root required in production | `True` |
 | Default audit policy configured in production | `True` |
@@ -74,9 +74,10 @@ worker-chosen scalar and nothing in production verified it after spec 40.
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:END -->
 
 The table above is generated from `protocol/current-capabilities.json` and
-describes this unreleased source tree. The release being prepared is `v0.5.0`,
-cut from the runtime spec 44 / FL protocol 9 freeze line (VSS removed,
-ADR 0055; PoTT v4 from ADR 0052 unchanged).
+describes this unreleased source tree. The release being prepared is `v0.5.0`;
+its freeze target is stated in `docs/RELEASE.md` and resolves to the
+`spec_version` / `FL_PROTOCOL_VERSION` recorded in
+`protocol/current-capabilities.json` on the tag commit.
 
 > **Release status (2026-10-25): `v0.5.0` is not published yet.** The setup
 > scripts and Compose files in this checkout default to `v0.5.0`, but its tag,
@@ -126,8 +127,9 @@ safer RPC defaults.
 > keys rotate atomically from the DPoS-elected session set.
 >
 > **Security semantics, honestly stated** (see `docs/THREAT_MODEL.md`): the
-> V1Norm profile is a research prototype — its NIZKs prove range/consistency of
-> worker-selected scalar telemetry only, not the gradient vector and not training
+> V1Norm profile is a research prototype — it carries only worker-selected scalar
+> telemetry with no proof attached (the VSS NIZKs were removed in spec 44), and
+> nothing in it establishes the gradient vector or training
 > correctness (that is probabilistic audit + economics). The DP layer is a
 > policy *attestation* over the norm path, not enforced per-sample DP-SGD. A
 > V2 round record is an accountable claim by a bonded, leader-elected
@@ -446,6 +448,13 @@ for ports, Compose project names (`-p`) and memory notes.
 
 ## Deployment
 
+Training modes have separate admission: ordinary synchronous FL has no gigabit
+requirement; the local experimental engine supports durable synchronous and
+buffered asynchronous weights; Gloo/DDP uses reviewed gang placement plus either
+a legacy performance profile or a workload/deadline communication budget.
+Production secure aggregation remains chain-round synchronous. See
+[mode support, limits and runnable local commands](docs/FEDERATED_MODES.md).
+
 For a local macOS, Linux, or WSL2 deployment, the host helper uses the verified
 v0.5.0 release by default:
 
@@ -605,3 +614,22 @@ worker health probe on top of the earlier non-root and localhost-bind changes.
 See [ARCHITECTURE.md](docs/ARCHITECTURE.md), [PRIVACY.md](docs/PRIVACY.md), [API.md](docs/API.md),
 [DEPLOYMENT_SECURITY.md](docs/DEPLOYMENT_SECURITY.md), and [BENCHMARKING.md](docs/BENCHMARKING.md)
 for the current protocol, interface, deployment, and weights documentation.
+
+## General compute development
+
+The [general compute foundation](docs/GENERAL_COMPUTE.md) includes local
+byte-level language-model pretraining and extensible model registration.
+The development runtime also includes native compute escrow, signed receipts,
+disputes, collateral and funded incentive pools, backed by a PostgreSQL control
+plane and an isolated OCI executor. See the [compute API](docs/COMPUTE_API.md),
+[worker service](docs/COMPUTE_SERVICE.md) and
+[design coverage](docs/COMPUTE_DESIGN_COVERAGE.md). Reproduction commands and
+recorded results are in [compute validation](docs/COMPUTE_VALIDATION.md).
+
+The native settlement integration uses a deterministic CPU batch fixture on a
+local development chain. The [remote compute extension](docs/COMPUTE_REMOTE.md)
+adds HTTPS worker/artifact transport, pinned workload adapters, language-model
+training/resume/inference and explicit GPU device leases. Actual GPU and
+multi-host acceptance, distributed training, arbitrary-model verification and
+production economics still require work. Production compute admission and
+incentive spending remain disabled by default.

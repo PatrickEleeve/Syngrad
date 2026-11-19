@@ -485,3 +485,15 @@ def test_v4_frozen_root_binds_names_shapes_and_bytes():
     assert frozen_root_digest([]) != base
     with pytest.raises(ValueError):
         frozen_root_digest([("b", "x", (), b""), ("a", "x", (), b"")])
+
+
+def test_rollout_selection_preserves_uniform_anchors_and_cross_language_vectors():
+    for byte in range(256):
+        beacon = bytes([byte]) * 32
+        anchors = derive_audit_steps(beacon, 50, 3)
+        selected = derive_audit_steps(beacon, 50, 5)
+        assert len(selected) == len(set(selected)) == 5
+        assert set(anchors) <= set(selected)
+        assert any(i + 1 in selected and i + 2 in selected for i in selected)
+    assert derive_audit_steps(bytes([1]) * 32, 50, 5) == [20, 23, 34, 35, 36]
+    assert derive_audit_steps(bytes([0xab]) * 32, 500, 5) == [192, 193, 194, 358, 479]

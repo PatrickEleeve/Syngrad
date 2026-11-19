@@ -59,6 +59,11 @@ pub const MAX_AGGREGATOR_ENDPOINT_LEN: u32 = 128;
 /// backed by task funding instead of becoming an unbacked internal IOU.
 pub const TASK_RESERVE_ID: [u8; 8] = *b"fltaskrw";
 
+/// Named-reserve identifier for per-commitment audit collateral. Each admitted
+/// commitment earmarks its own amount, so a penalty on one commitment can never
+/// consume the deterrent that backs another one.
+pub const COMMITMENT_COLLATERAL_ID: [u8; 8] = *b"flcollat";
+
 /// Balance type of the pallet's staking currency.
 pub type BalanceOf<T> = <<T as pallet::Config>::Currency as frame_support::traits::Currency<
     <T as frame_system::Config>::AccountId,
@@ -74,6 +79,32 @@ pub trait TaskCompletionGuard {
 impl TaskCompletionGuard for () {
     fn is_drained(_task_id: TaskId, _drain_epoch: u32) -> bool {
         true
+    }
+}
+
+/// Runtime-owned view over a worker's outstanding slashable liabilities
+/// (unresolved audits and unsettled reward epochs) in other FL pallets. A
+/// worker bond stays reserved while either can still produce a slash, so an
+/// audit that outlives `UnbondingDelay` cannot be escaped by unbonding.
+pub trait WorkerUnbondGuard<AccountId> {
+    fn has_outstanding_liability(worker: &AccountId) -> bool;
+}
+
+impl<AccountId> WorkerUnbondGuard<AccountId> for () {
+    fn has_outstanding_liability(_worker: &AccountId) -> bool {
+        false
+    }
+}
+
+/// Runtime-owned verifier liability gate. Counts live and provisional votes,
+/// including challenge obligations, until terminal audit settlement.
+pub trait VerifierUnbondGuard<AccountId> {
+    fn has_outstanding_liability(verifier: &AccountId) -> bool;
+}
+
+impl<AccountId> VerifierUnbondGuard<AccountId> for () {
+    fn has_outstanding_liability(_verifier: &AccountId) -> bool {
+        false
     }
 }
 
@@ -224,6 +255,11 @@ pub mod pallet {
         /// aggregation, audit-selection/audit, or pre-settlement reward work.
         type TaskCompletionGuard: super::TaskCompletionGuard;
 
+        /// Blocks worker bond release while an audit or reward settlement
+        /// that can still slash the bond is outstanding.
+        type WorkerUnbondGuard: super::WorkerUnbondGuard<Self::AccountId>;
+        type VerifierUnbondGuard: super::VerifierUnbondGuard<Self::AccountId>;
+
         /// Snapshots and later removes cross-pallet completion-drain state.
         type TaskCompletionObserver: super::TaskCompletionObserver;
 
@@ -237,7 +273,7 @@ pub mod pallet {
         /// Permit V1 norm-only tasks.
         ///
         /// Production runtimes should set this to `false`; local/demo tests can
-        /// enable it for backwards-compatible VSS-only flows.
+        /// enable it for backwards-compatible V1 norm-only flows.
         #[pallet::constant]
         type AllowV1Tasks: Get<bool>;
 
@@ -281,6 +317,10 @@ pub mod pallet {
         /// `SlashReason::AuditFailure::base_bps()` in the rewards pallet.
         #[pallet::constant]
         type AuditFailureSlashBps: Get<u16>;
+
+        /// Maximum funded payout per commitment; wired to rewards in runtime.
+        #[pallet::constant]
+        type MaxRewardPerCommitment: Get<u128>;
 
         /// S8: permit tasks that declare no round cost. Dev/testnet only —
         /// production genesis must set this false, and
@@ -359,6 +399,12 @@ pub mod pallet {
     const ACTIVE_TASK_MIGRATE_LIMIT: u32 = 64;
     #[cfg(test)]
     const ACTIVE_TASK_MIGRATE_LIMIT: u32 = 2;
+
+    /// Persistent audit reliability, independent of active registration.
+    /// Existing capabilities supply the initial value on a drained upgrade.
+    #[pallet::storage]
+    pub type WorkerReliability<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, u16, OptionQuery>;
 
     #[pallet::hooks]
     impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
@@ -666,10 +712,29 @@ pub mod pallet {
     pub type TaskCompletionRequests<T: Config> =
         StorageMap<_, Blake2_128Concat, TaskId, super::TaskCompletionOf<T>, OptionQuery>;
 
-    // NOTE(M2): `RoundLeaderRotation`, `TaskEpochStartedAt` and
-    // `RoundRecords` migrated to the flchain-aggregation pallet (testnet
-    // reset; no storage migration). Round anchoring is now the aggregation
-    // round state machine (`Rounds` / `RoundOutcomes` / `CanonicalCheckpoint`).
+    // NOTE(M2): `RoundLeaderRotation` and `RoundRecords` migrated to the
+    // flchain-aggregation pallet (testnet reset; no storage migration).
+    // Round anchoring is now the aggregation round state machine
+    // (`Rounds` / `RoundOutcomes` / `CanonicalCheckpoint`).
+
+    /// Block at which the task's CURRENT training epoch started.
+    ///
+    /// Spec 46 re-introduces a map of this name (the pre-M2 one keyed round
+    /// anchoring and was deleted with it — this is a fresh prefix on a reset
+    /// chain, no migration). It is stamped when the task flips to
+    /// `Assigned` and again on every successful
+    /// [`Pallet::advance_task_epoch_unchecked`], so fl-pow's permissionless
+    /// `skip_empty_task_epoch` can enforce the
+    /// `EmptyEpochGraceBlocks` submission window before advancing a
+    /// provably-empty epoch. Absent on a task assigned before spec 46 —
+    /// an unknown epoch age is never proof of staleness, so the skip
+    /// fails closed for such tasks until they advance once (or the chain
+    /// is reset, matching the pre-existing deployment posture). Removed
+    /// when the task completes.
+    #[pallet::storage]
+    #[pallet::getter(fn task_epoch_started_at)]
+    pub type TaskEpochStartedAt<T: Config> =
+        StorageMap<_, Blake2_128Concat, TaskId, BlockNumberFor<T>, OptionQuery>;
 
     #[pallet::event]
     #[pallet::generate_deposit(pub(super) fn deposit_event)]
@@ -825,6 +890,16 @@ pub mod pallet {
             account: T::AccountId,
             count: u32,
         },
+        /// spec 47: part of a worker's `WORKER_RESERVE_ID` bond was slashed
+        /// because an audit closed inconclusive on a missing reveal digest —
+        /// silence the worker alone could have ended inside a window that is
+        /// provably closed on chain. Appended to preserve every pre-spec-47
+        /// event index.
+        WorkerBondSlashed {
+            account: T::AccountId,
+            amount: super::BalanceOf<T>,
+            remaining: super::BalanceOf<T>,
+        },
     }
 
     #[pallet::error]
@@ -941,6 +1016,16 @@ pub mod pallet {
         InvalidRuntimeFingerprint,
         /// ADR 0050: the same runtime fingerprint was declared twice.
         DuplicateRuntimeFingerprint,
+        /// spec 45: `epoch` 0 is the chain's pre-start sentinel. Rewards
+        /// settlement never revisits epoch 0 (`settle_epoch_rewards_batch`
+        /// skips `prev_epoch == 0`), so commitments admitted against an
+        /// epoch-0 task could never settle — the task's escrow and reward
+        /// pool would lock forever.
+        InvalidEpoch,
+        /// The worker still has an unresolved audit or an unsettled reward
+        /// epoch that may slash its bond; retry once those resolve.
+        WorkerLiabilityOutstanding,
+        VerifierLiabilityOutstanding,
     }
 
     #[pallet::call]
@@ -972,26 +1057,17 @@ pub mod pallet {
             ensure!(_reliability_bps <= 10_000, Error::<T>::InvalidReliability);
             ensure!(max_concurrent_shards > 0, Error::<T>::InvalidShardCapacity);
 
-            // Reserve the registration bond (idempotent: only on first
-            // registration, when no capabilities record exists yet). A
-            // re-registration during a pending unbond CANCELS the unbond —
-            // the reserve never left, so only a shortfall (post-slash) is
-            // topped up.
-            if !WorkerCapabilities::<T>::contains_key(&who) {
-                let pending = PendingWorkerUnbonds::<T>::take(&who).is_some();
-                let held = <T::Currency as frame_support::traits::NamedReservableCurrency<
-                    T::AccountId,
-                >>::reserved_balance_named(&WORKER_RESERVE_ID, &who);
-                let target = T::MinWorkerBond::get();
-                if held < target {
-                    <T::Currency as frame_support::traits::NamedReservableCurrency<T::AccountId>>::reserve_named(
-                        &WORKER_RESERVE_ID,
-                        &who,
-                        target.saturating_sub(held),
-                    )
-                    .map_err(|_| Error::<T>::InsufficientBond)?;
-                }
-                let _ = pending; // cancelled above; nothing else to restore
+            // Every registration/update replenishes slashable backing.
+            // Cancelling a pending exit never clears outstanding liabilities.
+            PendingWorkerUnbonds::<T>::remove(&who);
+            let held = <T::Currency as frame_support::traits::NamedReservableCurrency<
+                T::AccountId,
+            >>::reserved_balance_named(&WORKER_RESERVE_ID, &who);
+            let target = T::MinWorkerBond::get();
+            if held < target {
+                <T::Currency as frame_support::traits::NamedReservableCurrency<T::AccountId>>::reserve_named(
+                    &WORKER_RESERVE_ID, &who, target.saturating_sub(held),
+                ).map_err(|_| Error::<T>::InsufficientBond)?;
             }
 
             ActiveWorkers::<T>::try_mutate(|workers| -> DispatchResult {
@@ -1003,7 +1079,10 @@ pub mod pallet {
                 Ok(())
             })?;
 
-            let reliability_bps = T::InitialWorkerReliabilityBps::get().min(10_000);
+            let reliability_bps = WorkerReliability::<T>::get(&who)
+                .or_else(|| WorkerCapabilities::<T>::get(&who).map(|c| c.reliability_bps))
+                .unwrap_or_else(|| T::InitialWorkerReliabilityBps::get().min(10_000));
+            WorkerReliability::<T>::insert(&who, reliability_bps);
             WorkerCapabilities::<T>::insert(
                 &who,
                 super::WorkerCapabilityData {
@@ -1109,6 +1188,9 @@ pub mod pallet {
             );
             // LOW-14: a zero-step task trains nothing; refuse it.
             ensure!(params.min_train_steps > 0, Error::<T>::InvalidMinTrainSteps);
+            // spec 45: rewards settlement never revisits epoch 0, so an
+            // epoch-0 task's escrow and reward pool would lock forever.
+            ensure!(params.epoch > 0, Error::<T>::InvalidEpoch);
             // MED-7: CRT primes must be pairwise distinct and prime. Since spec
             // 44 (ADR 0055) nothing consumes them beyond the shard count, but
             // the admission rule is kept so the legacy field stays well formed
@@ -1243,6 +1325,9 @@ pub mod pallet {
             task.status = TaskStatus::Assigned;
             let task_epoch = task.epoch;
             Tasks::<T>::insert(task_id, task);
+            // spec 46: the first training epoch's grace window starts at
+            // assignment — the moment workers can act on it.
+            TaskEpochStartedAt::<T>::insert(task_id, frame_system::Pallet::<T>::block_number());
             let num_assignments = assignments.len() as u32;
             TaskAssignments::<T>::insert(task_id, assignments);
             Self::remove_pending_task(task_epoch, task_id);
@@ -1413,6 +1498,9 @@ pub mod pallet {
             // roll the task status and every cleanup write back instead of
             // deleting the only metadata that can recover the stranded funds.
             TaskAssignments::<T>::remove(task_id);
+            // spec 46: terminal state has no current epoch; reclaim the
+            // epoch-start stamp alongside the other per-task index storage.
+            TaskEpochStartedAt::<T>::remove(task_id);
             let creator =
                 TaskCreators::<T>::get(task_id).ok_or(Error::<T>::EscrowInvariantViolated)?;
             ensure!(
@@ -1516,11 +1604,17 @@ pub mod pallet {
                     workers.remove(index);
                 }
             });
+            if let Some(capability) = WorkerCapabilities::<T>::get(&who) {
+                WorkerReliability::<T>::insert(&who, capability.reliability_bps);
+            }
             WorkerCapabilities::<T>::remove(&who);
             WorkerRuntimeFingerprints::<T>::remove(&who);
 
             let delay = UnbondingDelay::<T>::get();
-            if delay.is_zero() {
+            // A zero delay releases instantly only when nothing can still
+            // slash the bond; otherwise park it for `claim_unbonded_worker`.
+            let liable = <T::WorkerUnbondGuard as super::WorkerUnbondGuard<T::AccountId>>::has_outstanding_liability(&who);
+            if delay.is_zero() && !liable {
                 let reserved = <T::Currency as frame_support::traits::NamedReservableCurrency<
                     T::AccountId,
                 >>::reserved_balance_named(&WORKER_RESERVE_ID, &who);
@@ -1550,6 +1644,10 @@ pub mod pallet {
             ensure!(
                 frame_system::Pallet::<T>::block_number() >= release_at,
                 Error::<T>::UnbondingDelayActive
+            );
+            ensure!(
+                !<T::WorkerUnbondGuard as super::WorkerUnbondGuard<T::AccountId>>::has_outstanding_liability(&who),
+                Error::<T>::WorkerLiabilityOutstanding
             );
             PendingWorkerUnbonds::<T>::remove(&who);
             let reserved = <T::Currency as frame_support::traits::NamedReservableCurrency<
@@ -1656,11 +1754,7 @@ pub mod pallet {
         pub fn bond_verifier(origin: OriginFor<T>) -> DispatchResult {
             let who = ensure_signed(origin)?;
             // A verifier waiting out its unbond may re-bond, cancelling it.
-            let rebonding = PendingVerifierUnbonds::<T>::take(&who).is_some();
-            ensure!(
-                rebonding || !VerifierBonds::<T>::contains_key(&who),
-                Error::<T>::VerifierAlreadyBonded
-            );
+            PendingVerifierUnbonds::<T>::remove(&who);
 
             let bond = T::MinVerifierBond::get();
             let held = <T::Currency as frame_support::traits::NamedReservableCurrency<
@@ -1737,6 +1831,10 @@ pub mod pallet {
             ensure!(
                 frame_system::Pallet::<T>::block_number() >= release_at,
                 Error::<T>::UnbondingDelayActive
+            );
+            ensure!(
+                !<T::VerifierUnbondGuard as super::VerifierUnbondGuard<T::AccountId>>::has_outstanding_liability(&who),
+                Error::<T>::VerifierLiabilityOutstanding
             );
             PendingVerifierUnbonds::<T>::remove(&who);
             VerifierBonds::<T>::remove(&who);
@@ -2087,20 +2185,52 @@ pub mod pallet {
                 return Ok(());
             }
             let bond: u128 = T::MinWorkerBond::get().saturated_into();
-            // bond·P·f/10^8 >= λ_x100·C/100
-            //   <=> bond·P·f·100 >= λ_x100·C·10^8
-            let deterrent = bond
-                .saturating_mul(T::AuditProbabilityBps::get() as u128)
-                .saturating_mul(T::AuditFailureSlashBps::get() as u128)
-                .saturating_mul(100);
-            let required = (T::EconomicSafetyMarginX100::get() as u128)
-                .saturating_mul(expected_round_cost)
-                .saturating_mul(100_000_000);
+            let probability = u128::from(T::AuditProbabilityBps::get());
+            let slash = u128::from(T::AuditFailureSlashBps::get());
+            ensure!(
+                probability <= 10_000 && slash <= 10_000,
+                Error::<T>::InsufficientBondForRoundCost
+            );
+            let checked = || -> Option<(u128, u128)> {
+                let deterrent = bond
+                    .checked_mul(probability)?
+                    .checked_mul(slash)?
+                    .checked_mul(100)?;
+                let cost = expected_round_cost.checked_mul(10_000)?;
+                let reward = T::MaxRewardPerCommitment::get().checked_mul(10_000 - probability)?;
+                let required = u128::from(T::EconomicSafetyMarginX100::get())
+                    .checked_mul(cost.max(reward))?
+                    .checked_mul(10_000)?;
+                Some((deterrent, required))
+            };
+            let (deterrent, required) =
+                checked().ok_or(Error::<T>::InsufficientBondForRoundCost)?;
             ensure!(
                 deterrent >= required,
                 Error::<T>::InsufficientBondForRoundCost
             );
             Ok(())
+        }
+
+        /// Collateral one commitment on `task_id` must earmark: the smallest K
+        /// with `P * K >= lambda * max(C, (1 - P) * R)`, rounded up. Forfeiting
+        /// K on its own FAIL or missing reveal makes full fabrication a
+        /// negative-expectation move per commitment, independent of how many
+        /// other commitments the same worker has outstanding. `None` means the
+        /// task is unknown or the arithmetic would overflow (fail closed).
+        pub fn commitment_collateral(task_id: TaskId) -> Option<BalanceOf<T>> {
+            let task = Tasks::<T>::get(task_id)?;
+            let probability = u128::from(T::AuditProbabilityBps::get());
+            if probability == 0 || probability > 10_000 {
+                return None;
+            }
+            let cost = task.expected_round_cost.checked_mul(10_000)?;
+            let reward = T::MaxRewardPerCommitment::get().checked_mul(10_000 - probability)?;
+            let numerator =
+                u128::from(T::EconomicSafetyMarginX100::get()).checked_mul(cost.max(reward))?;
+            let denominator = probability.checked_mul(100)?;
+            let amount = numerator.checked_add(denominator - 1)? / denominator;
+            Some(amount.saturated_into())
         }
 
         /// The `(data_root, n_records)` this worker had committed for `epoch`
@@ -2241,6 +2371,57 @@ pub mod pallet {
             amount
         }
 
+        /// Slash `bps` of a worker's remaining `WORKER_RESERVE_ID` bond
+        /// (spec 47). Returns the amount actually slashed (zero when the
+        /// account holds no reserve or `bps` is zero — a miss must never be
+        /// an error the audit close path would have to special-case).
+        ///
+        /// Called by fl-pow's `close_audit_vote` when an audit ends
+        /// inconclusive because the audited worker never committed its
+        /// `AuditRevealDigests` entry — a fact only the worker's own missing
+        /// extrinsic explains inside a window that is provably closed on
+        /// chain. Unlike the rewards-pallet stake slash there is no
+        /// `WorkerBonds` ledger entry to keep in sync: the named reserve
+        /// itself is the record, so this reads and burns it directly.
+        ///
+        /// Works while the bond is still reserved, whether the worker is
+        /// registered or waiting out its unbond delay —
+        /// `deregister_worker` keeps the reserve until
+        /// `claim_unbonded_worker` precisely so this stays reachable, the
+        /// same posture as [`Self::slash_verifier_bond`]. A chain running
+        /// with a zero unbonding delay lets a worker release the bond before
+        /// a late close; that is an accepted dev-only posture, identical to
+        /// the existing audit-failure stake slash.
+        pub fn slash_worker_bond(who: &T::AccountId, bps: u32) -> super::BalanceOf<T> {
+            if bps == 0 {
+                return Zero::zero();
+            }
+            let reserved = <T::Currency as frame_support::traits::NamedReservableCurrency<
+                T::AccountId,
+            >>::reserved_balance_named(&WORKER_RESERVE_ID, who);
+            if reserved.is_zero() {
+                return Zero::zero();
+            }
+            let fraction = sp_runtime::Perbill::from_rational(bps.min(10_000), 10_000u32);
+            let amount = fraction * reserved;
+            if amount.is_zero() {
+                return Zero::zero();
+            }
+            let (_imbalance, remainder) =
+                <T::Currency as frame_support::traits::NamedReservableCurrency<
+                    T::AccountId,
+                >>::slash_reserved_named(&WORKER_RESERVE_ID, who, amount);
+            let actual = amount.saturating_sub(remainder);
+            if !actual.is_zero() {
+                Self::deposit_event(Event::WorkerBondSlashed {
+                    account: who.clone(),
+                    amount: actual,
+                    remaining: reserved.saturating_sub(actual),
+                });
+            }
+            actual
+        }
+
         /// Update a worker's chain-maintained reliability score from an
         /// audit outcome (spec 23).
         ///
@@ -2252,12 +2433,15 @@ pub mod pallet {
         /// verdicts (pass -> 10_000, fail -> 0, weight 1/8) makes it a real
         /// signal without letting a single verdict dominate.
         pub fn note_worker_audit(who: &T::AccountId, passed: bool) {
+            let current = WorkerReliability::<T>::get(who)
+                .or_else(|| WorkerCapabilities::<T>::get(who).map(|c| c.reliability_bps))
+                .unwrap_or_else(|| T::InitialWorkerReliabilityBps::get().min(10_000));
+            let target: u32 = if passed { 10_000 } else { 0 };
+            let updated = ((u32::from(current) * 7 + target) / 8).min(10_000) as u16;
+            WorkerReliability::<T>::insert(who, updated);
             WorkerCapabilities::<T>::mutate(who, |maybe| {
                 if let Some(capability) = maybe {
-                    let target: u32 = if passed { 10_000 } else { 0 };
-                    let current = capability.reliability_bps as u32;
-                    let updated = (current.saturating_mul(7).saturating_add(target)) / 8;
-                    capability.reliability_bps = updated.min(10_000) as u16;
+                    capability.reliability_bps = updated;
                 }
             });
         }
@@ -2341,7 +2525,22 @@ pub mod pallet {
         /// ADR 0050: whether `who` is a pooled verifier that declared
         /// `fingerprint`. fl-pow uses this to filter audit committees.
         pub fn verifier_declares_fingerprint(who: &T::AccountId, fingerprint: &[u8; 32]) -> bool {
-            VerifierRuntimeFingerprints::<T>::get(who).contains(fingerprint)
+            Self::verifier_bond_is_sufficient(who)
+                && !PendingVerifierUnbonds::<T>::contains_key(who)
+                && VerifierRuntimeFingerprints::<T>::get(who).contains(fingerprint)
+        }
+
+        pub fn worker_bond_is_sufficient(who: &T::AccountId) -> bool {
+            <T::Currency as frame_support::traits::NamedReservableCurrency<T::AccountId>>::reserved_balance_named(
+                &WORKER_RESERVE_ID, who,
+            ) >= T::MinWorkerBond::get()
+        }
+
+        pub fn verifier_bond_is_sufficient(who: &T::AccountId) -> bool {
+            VerifierBonds::<T>::contains_key(who)
+                && <T::Currency as frame_support::traits::NamedReservableCurrency<T::AccountId>>::reserved_balance_named(
+                    &VERIFIER_RESERVE_ID, who,
+                ) >= T::MinVerifierBond::get()
         }
 
         fn validate_runtime_fingerprints(
@@ -2427,6 +2626,9 @@ pub mod pallet {
                 task.epoch = task.epoch.checked_add(1).ok_or(Error::<T>::EpochOverflow)?;
                 Ok(task.epoch)
             })?;
+            // spec 46: stamp the NEW epoch's start — the empty-epoch skip's
+            // grace window measures from here.
+            TaskEpochStartedAt::<T>::insert(task_id, frame_system::Pallet::<T>::block_number());
             Self::deposit_event(Event::TaskEpochAdvanced { task_id, epoch });
             T::TaskEpochObserver::on_task_epoch_advanced(task_id, finished_epoch);
             Ok(epoch)
@@ -2519,6 +2721,9 @@ pub mod pallet {
 
                 task.status = TaskStatus::Assigned;
                 Tasks::<T>::insert(task_id, task);
+                // spec 46: the first training epoch's grace window starts
+                // at assignment — the moment workers can act on it.
+                TaskEpochStartedAt::<T>::insert(task_id, frame_system::Pallet::<T>::block_number());
                 let num_assignments = bounded.len() as u32;
                 TaskAssignments::<T>::insert(task_id, bounded);
                 Self::remove_pending_task(epoch, task_id);

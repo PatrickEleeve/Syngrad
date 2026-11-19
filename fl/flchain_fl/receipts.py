@@ -44,6 +44,7 @@ __all__ = [
     "COMPLETION_RECEIPT_INDEX",
     "COMPLETION_RECEIPT_PROTOCOL_VERSION",
     "COMPLETION_RECEIPT_PROTOCOL_VERSIONS",
+    "CONFLICT_EVIDENCE_DOMAIN",
     "PROPOSAL_BINDING_DOMAIN",
     "RECEIPT_DOMAIN",
     "RECEIPT_V3_DOMAIN",
@@ -53,6 +54,7 @@ __all__ = [
     "ReceiptStore",
     "blake2_256",
     "completion_receipt_digest",
+    "conflict_evidence_digest",
     "proposal_binding_hash",
     "receipt_digest",
     "receipt_digest_v3",
@@ -72,6 +74,12 @@ RECEIPT_V3_DOMAIN = b"FLCHAIN-AGG-RECEIPT-V3"
 #: Domain prefix of the canonical proposal binding hash. Rust twin:
 #: ``flchain_aggregation::PROPOSAL_BINDING_DOMAIN``.
 PROPOSAL_BINDING_DOMAIN = b"FLCHAIN-AGG-PROPOSAL-V1"
+#: Domain prefix of conflicting-proposal challenge evidence (spec 45).
+#: Rust twin: ``flchain_aggregation::CONFLICT_EVIDENCE_DOMAIN``. Binding
+#: the verified message to the challenged attempt's RoundContext hash stops
+#: everyday leader signatures — plain sr25519 over a 32-byte receipt
+#: digest — from being replayed as equivocation evidence.
+CONFLICT_EVIDENCE_DOMAIN = b"FLCHAIN-AGG-CONFLICT-V1"
 
 #: Receipt scope discriminants (Rust ``RECEIPT_SCOPE_CHUNK`` / ``_OPENING``).
 SCOPE_CHUNK = 0
@@ -438,6 +446,28 @@ def proposal_binding_hash(
         + bytes(da_manifest_hash)
     )
     return blake2_256(preimage)
+
+
+def conflict_evidence_digest(
+    round_ctx_hash: bytes,
+    alternative_proposal_hash: bytes,
+) -> bytes:
+    """The 32-byte message a leader signature over ``alternative_proposal_hash``
+    must carry to be valid conflicting-proposal evidence (spec 45).
+
+    ``blake2_256(CONFLICT_EVIDENCE_DOMAIN ‖ round_ctx_hash(32) ‖
+    alternative_proposal_hash(32))`` where ``round_ctx_hash`` is the
+    challenged attempt's ``RoundContext.hash()`` — the same context hash
+    that feeds :func:`proposal_binding_hash`. Byte-for-byte the Rust
+    ``flchain_aggregation::Pallet::conflict_evidence_digest``.
+    """
+    _bytes32(round_ctx_hash, "round_ctx_hash")
+    _bytes32(alternative_proposal_hash, "alternative_proposal_hash")
+    return blake2_256(
+        CONFLICT_EVIDENCE_DOMAIN
+        + bytes(round_ctx_hash)
+        + bytes(alternative_proposal_hash)
+    )
 
 
 @dataclass(slots=True)

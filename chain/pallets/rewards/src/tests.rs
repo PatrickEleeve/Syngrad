@@ -55,6 +55,8 @@ impl pallet_task_registry::Config for Test {
     type EpochProvider = ConstU32<0>;
     type TaskEpochObserver = ();
     type TaskCompletionGuard = ();
+    type WorkerUnbondGuard = TestWorkerUnbondGuard;
+    type VerifierUnbondGuard = ();
     type TaskRuntimeFingerprint = ();
     type TaskCompletionObserver = ();
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
@@ -65,6 +67,7 @@ impl pallet_task_registry::Config for Test {
     type EconomicSafetyMarginX100 = ConstU32<300>;
     type AuditProbabilityBps = ConstU16<2_500>;
     type AuditFailureSlashBps = ConstU16<1_000>;
+    type MaxRewardPerCommitment = frame_support::traits::ConstU128<1>;
     type AllowUnpricedTasks = frame_support::traits::ConstBool<true>;
     type MinAggregatorBond = ConstU128<5_000>;
     type DefaultUnbondingDelayBlocks = frame_support::traits::ConstU64<0>;
@@ -97,6 +100,7 @@ impl pallet_fl_pow::AuditCommitteeProvider<u64> for TestCommittee {
 }
 
 impl pallet_fl_pow::Config for Test {
+    type EmptyEpochCleanup = ();
     type MaxAuditCommittee = ConstU32<7>;
     type MaxChallengeCommittee = ConstU32<14>;
     type MinAuditCommitteeSize = ConstU32<3>;
@@ -111,6 +115,9 @@ impl pallet_fl_pow::Config for Test {
     type FailedChallengeSlashBps = ConstU32<1_000>;
     type WrongVerdictSlashBps = ConstU32<2_000>;
     type MissedRevealSlashBps = ConstU32<500>;
+    // spec 47: worker-side audit-reveal miss slash (ADR 0058), same 500bps
+    // as the verifier missed-reveal constant and the production runtime.
+    type MissedAuditRevealSlashBps = ConstU32<1_000>;
     type MaxVerifiedCommitmentsPerTask = ConstU32<16>;
     type MinTrainSteps = ConstU32<50>;
     type MaxTrainSteps = ConstU32<500>;
@@ -121,6 +128,8 @@ impl pallet_fl_pow::Config for Test {
     type MinDpSigmaQuantized = ConstU64<0>;
     type MaxDpSigmaQuantized = ConstU64<5_000_000>;
     type MaxSamplesPerRound = ConstU32<1_000_000>;
+    // spec 48: production's per-step sample ceiling (ADR 0059).
+    type MaxBatchSizePerStep = ConstU32<256>;
     type MaxVectorLen = ConstU32<2_000_000_000>;
     type WeightInfo = ();
     type AuditEntropyDelayBlocks = ConstU32<1>;
@@ -130,6 +139,7 @@ impl pallet_fl_pow::Config for Test {
     type MaxAuditVotes = ConstU32<8>;
     type PruneRetentionEpochs = ConstU32<2>;
     type MaxDpBudgetMilli = ConstU64<0>;
+    type EmptyEpochGraceBlocks = ConstU32<10>;
 }
 
 std::thread_local! {
@@ -178,6 +188,14 @@ impl crate::AuditFinalityProvider<u64> for TestAuditFinality {
     }
 }
 
+/// Mirrors the runtime worker-unbond guard over real FL-PoW and rewards state.
+pub struct TestWorkerUnbondGuard;
+impl flchain_task_registry::WorkerUnbondGuard<u64> for TestWorkerUnbondGuard {
+    fn has_outstanding_liability(worker: &u64) -> bool {
+        FlPow::has_open_audit_work(worker) || Rewards::has_unsettled_contributions(worker)
+    }
+}
+
 fn take_audit_finality_queries() -> u32 {
     AUDIT_FINALITY_QUERIES.with(|count| {
         let observed = count.get();
@@ -221,6 +239,29 @@ fn set_round_loss(task_id: u64, epoch: u32, delta_milli: i32) {
     });
 }
 
+std::thread_local! {
+    /// (task_id, epoch, worker) -> the account the aggregation pallet would
+    /// accept as that worker's legacy sketch reporter (live round leader).
+    static LEGACY_SKETCH_REPORTERS: std::cell::RefCell<
+        std::collections::BTreeMap<(u64, u32, u64), u64>,
+    > = const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+/// Mock of the aggregation pallet's legacy sketch-reporter authorization.
+pub struct TestLegacySketchReporter;
+impl crate::LegacySketchReporterProvider<u64> for TestLegacySketchReporter {
+    fn is_authorized(task_id: u64, epoch: u32, worker: &u64, reporter: &u64) -> bool {
+        LEGACY_SKETCH_REPORTERS
+            .with(|map| map.borrow().get(&(task_id, epoch, *worker)) == Some(reporter))
+    }
+}
+
+fn set_legacy_sketch_reporter(task_id: u64, epoch: u32, worker: u64, reporter: u64) {
+    LEGACY_SKETCH_REPORTERS.with(|map| {
+        map.borrow_mut().insert((task_id, epoch, worker), reporter);
+    });
+}
+
 impl crate::Config for Test {
     type MaxRewardRecipients = ConstU32<8>;
     type MaxSlashHistory = ConstU32<4>;
@@ -238,12 +279,14 @@ impl crate::Config for Test {
     // is byte-identical to the pre-S5 weighting.
     type Alignment = ();
     type ChainEpoch = TestChainEpoch;
+    type LegacySketchReporter = TestLegacySketchReporter;
 }
 
 fn new_test_ext() -> sp_io::TestExternalities {
     FINALIZED_ROUNDS.with(|set| set.borrow_mut().clear());
     TERMINAL_FAILED_ROUNDS.with(|set| set.borrow_mut().clear());
     ROUND_LOSS.with(|map| map.borrow_mut().clear());
+    LEGACY_SKETCH_REPORTERS.with(|map| map.borrow_mut().clear());
     CHAIN_EPOCH.with(|cell| cell.set(0));
     AUDIT_FINALITY_QUERIES.with(|cell| cell.set(0));
     let mut storage = frame_system::GenesisConfig::<Test>::default()
@@ -1895,6 +1938,109 @@ fn legacy_sketch_report_cannot_clobber_chain_verified_status() {
 }
 
 #[test]
+fn legacy_sketch_report_requires_round_leader_and_live_round() {
+    // An unrelated bonded aggregator must not whitewash a worker that never
+    // opened its sketch (nor slash an honest one): only the live round
+    // leader the aggregation pallet authorizes may report.
+    new_test_ext().execute_with(|| {
+        const LEADER: u64 = 98;
+        const MALLORY: u64 = 99;
+        for who in [LEADER, MALLORY] {
+            assert_ok!(TaskRegistry::bond_aggregator(
+                RuntimeOrigin::signed(who),
+                None
+            ));
+        }
+        let task = create_funded_task(100_000);
+        note_commitment(task, 1, 7, 0, 256, 90, true);
+        note_commitment(task, 1, 10, 0, 256, 90, true);
+        set_legacy_sketch_reporter(task, 1, 7, LEADER);
+        set_legacy_sketch_reporter(task, 1, 10, LEADER);
+
+        for (worker, status) in [
+            (7, SketchVerificationStatus::Verified),
+            (10, SketchVerificationStatus::SketchMismatch),
+        ] {
+            assert_noop!(
+                Rewards::record_epoch_sketch_status(
+                    RuntimeOrigin::signed(MALLORY),
+                    task,
+                    1,
+                    worker,
+                    status,
+                ),
+                crate::Error::<Test>::NotLegacySketchReporter,
+            );
+        }
+        // No authorization source at all (e.g. a V2.1 worker outside the
+        // verified opening set) fails closed.
+        note_commitment(task, 1, 11, 0, 256, 90, true);
+        assert_noop!(
+            Rewards::record_epoch_sketch_status(
+                RuntimeOrigin::signed(LEADER),
+                task,
+                1,
+                11,
+                SketchVerificationStatus::Verified,
+            ),
+            crate::Error::<Test>::NotLegacySketchReporter,
+        );
+        assert!(Rewards::epoch_sketch_status((task, 1, 7)).is_none());
+        assert!(Rewards::epoch_sketch_status((task, 1, 10)).is_none());
+        assert!(Rewards::epoch_sketch_status((task, 1, 11)).is_none());
+
+        assert_ok!(Rewards::record_epoch_sketch_status(
+            RuntimeOrigin::signed(LEADER),
+            task,
+            1,
+            10,
+            SketchVerificationStatus::Verified,
+        ));
+
+        // Statuses freeze once the round is terminal, even for the leader.
+        mark_round_finalized(task, 1);
+        assert_noop!(
+            Rewards::record_epoch_sketch_status(
+                RuntimeOrigin::signed(LEADER),
+                task,
+                1,
+                7,
+                SketchVerificationStatus::Verified,
+            ),
+            crate::Error::<Test>::SketchRoundTerminal,
+        );
+
+        let task_b = create_funded_task(100_000);
+        note_commitment(task_b, 1, 7, 0, 256, 90, true);
+        set_legacy_sketch_reporter(task_b, 1, 7, LEADER);
+        mark_round_terminal_failure(task_b, 1);
+        assert_noop!(
+            Rewards::record_epoch_sketch_status(
+                RuntimeOrigin::signed(LEADER),
+                task_b,
+                1,
+                7,
+                SketchVerificationStatus::SketchMismatch,
+            ),
+            crate::Error::<Test>::SketchRoundTerminal,
+        );
+
+        // At settlement the unreported worker is still slashed for the
+        // missing opening; the leader-verified one is paid.
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+        assert_eq!(
+            Rewards::slash_history(7)[0].reason,
+            SlashReason::MissingSketchOpening
+        );
+        assert_eq!(Rewards::slash_count(10), 0);
+    });
+}
+
+#[test]
 fn settlement_reads_round_loss_from_provider() {
     new_test_ext().execute_with(|| {
         // Two V2 workers on two tasks in the same epoch; only task A has a
@@ -1907,8 +2053,8 @@ fn settlement_reads_round_loss_from_provider() {
         mark_round_finalized(task_b, 1);
         Rewards::note_epoch_sketch_verified(task_a, 1, &10);
         Rewards::note_epoch_sketch_verified(task_b, 1, &20);
-        // Task A's round improved validation loss; task B unreported.
-        set_round_loss(task_a, 1, 800);
+        // Task A's round worsened validation loss; task B is neutral.
+        set_round_loss(task_a, 1, -800);
 
         assert_ok!(Rewards::settle_epoch_rewards_batch(
             RuntimeOrigin::root(),
@@ -1916,11 +2062,10 @@ fn settlement_reads_round_loss_from_provider() {
             8,
         ));
 
-        // Identical base contributions, but worker 10 carries the positive
-        // performance term.
+        // Aligned work on a harmful round is discounted; neutral is the base.
         assert!(
-            Rewards::reward_balances(10) > Rewards::reward_balances(20),
-            "loss-delta boost missing: {} <= {}",
+            Rewards::reward_balances(10) < Rewards::reward_balances(20),
+            "loss-delta discount missing: {} >= {}",
             Rewards::reward_balances(10),
             Rewards::reward_balances(20)
         );
@@ -2272,15 +2417,14 @@ fn settle_epoch_rewards_v2_verified_sketch_contributor() {
     new_test_ext().execute_with(|| {
         let task = create_funded_task(100_000);
         note_commitment(task, 1, 7, 0, 256, 90, true);
-        // Both settlement gates must hold: the aggregation round for the
-        // epoch is Finalized AND the sketch status is Verified.
-        mark_round_finalized(task, 1);
 
-        // Sketch statuses are reported by bonded aggregators, not Root.
+        // Legacy sketch statuses are reported by the round's bonded leader,
+        // not Root, and only while the round is still live.
         assert_ok!(TaskRegistry::bond_aggregator(
             RuntimeOrigin::signed(9),
             None
         ));
+        set_legacy_sketch_reporter(task, 1, 7, 9);
         assert_noop!(
             Rewards::record_epoch_sketch_status(
                 RuntimeOrigin::signed(11),
@@ -2298,6 +2442,9 @@ fn settle_epoch_rewards_v2_verified_sketch_contributor() {
             7,
             SketchVerificationStatus::Verified,
         ));
+        // Both settlement gates must hold: the aggregation round for the
+        // epoch is Finalized AND the sketch status is Verified.
+        mark_round_finalized(task, 1);
 
         assert_ok!(Rewards::settle_epoch_rewards_batch(
             RuntimeOrigin::root(),
@@ -2328,6 +2475,7 @@ fn settle_epoch_defers_v2_contribution_until_round_is_terminal() {
             RuntimeOrigin::signed(9),
             None
         ));
+        set_legacy_sketch_reporter(task, 1, 7, 9);
         assert_ok!(Rewards::record_epoch_sketch_status(
             RuntimeOrigin::signed(9),
             task,
@@ -2468,12 +2616,12 @@ fn settle_epoch_slashes_v2_sketch_mismatch() {
         fund_backed_reward(7, 10_000);
         let task = create_funded_task(100_000);
         note_commitment(task, 1, 7, 0, 256, 90, true);
-        mark_round_finalized(task, 1);
 
         assert_ok!(TaskRegistry::bond_aggregator(
             RuntimeOrigin::signed(9),
             None
         ));
+        set_legacy_sketch_reporter(task, 1, 7, 9);
         assert_ok!(Rewards::record_epoch_sketch_status(
             RuntimeOrigin::signed(9),
             task,
@@ -2481,6 +2629,7 @@ fn settle_epoch_slashes_v2_sketch_mismatch() {
             7,
             SketchVerificationStatus::SketchMismatch,
         ));
+        mark_round_finalized(task, 1);
 
         assert_ok!(Rewards::settle_epoch_rewards_batch(
             RuntimeOrigin::root(),
@@ -2514,18 +2663,11 @@ fn settle_epoch_rewards_updates_reputation() {
             8,
         ));
 
-        // HIGH-1/HIGH-2: reputation now follows the worker's OWN quality
-        // factor (batch-size independent) and is no longer floored at
-        // DEFAULT_REPUTATION. This worker is unregistered in the task
-        // registry, so it settles with the default reliability (5_000 in the
-        // mock) and no audits; its quality factor is
-        //   (1 + 0)/(1 + 0 + 0) * (5_000 + 5_000/2) * 10_000 / best
-        //     = 75_000_000 / (1 * 10_000 * 16_000)
-        //     = 4_687 bps,
-        // and the blended update is (7_000*7 + 4_687*3)/10 = 6_306.
+        // Neutral quality is the reliability factor (7_500), without a
+        // maximum-performance denominator discount: EMA = 7_150.
         let updated_rep = Rewards::reputation_scores(10);
-        assert_eq!(updated_rep, 6_306);
-        assert!(updated_rep < DEFAULT_REPUTATION);
+        assert_eq!(updated_rep, 7_150);
+        assert!(updated_rep > DEFAULT_REPUTATION);
     });
 }
 
@@ -2939,4 +3081,162 @@ fn neutral_alignment_reproduces_the_pre_s5_weighting() {
         crate::quality_factor_bps(&doubled, MAX_LOSS_DELTA),
         with_alignment
     );
+}
+
+#[test]
+fn worker_bond_stays_slashable_until_contribution_and_audit_resolve() {
+    use flchain_task_registry::WORKER_RESERVE_ID;
+    use frame_support::traits::NamedReservableCurrency;
+    new_test_ext().execute_with(|| {
+        System::set_block_number(10);
+        flchain_task_registry::UnbondingDelay::<Test>::put(10u64);
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(7),
+            48,
+            2_500,
+            9_500,
+            3
+        ));
+        let task = create_funded_task(1_000);
+        note_commitment(task, 1, 7, 0, 256, 90, false);
+        assert!(Rewards::has_unsettled_contributions(&7));
+        // State left by FL-PoW's delayed-selection queue (covered in fl-pow).
+        flchain_fl_pow::PendingSelectionsByEpochWorker::<Test>::insert(1, 7, 1);
+        flchain_fl_pow::OpenAuditWorkByWorker::<Test>::insert(7, 1);
+        assert!(FlPow::has_open_audit_work(&7));
+
+        assert_ok!(TaskRegistry::deregister_worker(RuntimeOrigin::signed(7)));
+        System::set_block_number(System::block_number() + 11);
+        assert_noop!(
+            TaskRegistry::claim_unbonded_worker(RuntimeOrigin::signed(7)),
+            flchain_task_registry::Error::<Test>::WorkerLiabilityOutstanding
+        );
+        assert!(Balances::reserved_balance_named(&WORKER_RESERVE_ID, &7) > 0);
+
+        // Settlement waits for the open audit, so neither gate is bypassed.
+        let _ = Rewards::settle_epoch_rewards_batch(RuntimeOrigin::signed(99), 1, 8);
+        assert!(Rewards::has_unsettled_contributions(&7));
+        assert_noop!(
+            TaskRegistry::claim_unbonded_worker(RuntimeOrigin::signed(7)),
+            flchain_task_registry::Error::<Test>::WorkerLiabilityOutstanding
+        );
+    });
+}
+
+#[test]
+fn worker_unbond_claim_succeeds_after_settlement() {
+    use flchain_task_registry::WORKER_RESERVE_ID;
+    use frame_support::traits::NamedReservableCurrency;
+    new_test_ext().execute_with(|| {
+        System::set_block_number(10);
+        flchain_task_registry::UnbondingDelay::<Test>::put(10u64);
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(7),
+            48,
+            2_500,
+            9_500,
+            3
+        ));
+        let task = create_funded_task(1_000);
+        for (worker, shard) in [(7, 0), (8, 1), (9, 2)] {
+            note_commitment(task, 1, worker, shard, 256, 90, false);
+        }
+        assert_ok!(TaskRegistry::deregister_worker(RuntimeOrigin::signed(7)));
+        System::set_block_number(System::block_number() + 11);
+        assert_noop!(
+            TaskRegistry::claim_unbonded_worker(RuntimeOrigin::signed(7)),
+            flchain_task_registry::Error::<Test>::WorkerLiabilityOutstanding
+        );
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::signed(99),
+            1,
+            8,
+        ));
+        assert!(!Rewards::has_unsettled_contributions(&7));
+        assert_eq!(Rewards::unsettled_epochs_by_worker(8), 0);
+        assert_ok!(TaskRegistry::claim_unbonded_worker(RuntimeOrigin::signed(
+            7
+        )));
+        assert_eq!(Balances::reserved_balance_named(&WORKER_RESERVE_ID, &7), 0);
+    });
+}
+
+#[test]
+fn neutral_quality_pays_full_reliable_base_reward() {
+    let mut score = base_score(7, 256, 50, 1, 1, 10_000);
+    score.reliability_bps = 10_000;
+    score.loss_delta_milli = 0;
+    score.audit_failures = 0;
+    assert_eq!(crate::quality_factor_bps(&score, MAX_LOSS_DELTA), 10_000);
+    score.loss_delta_milli = MAX_LOSS_DELTA as i32;
+    score.alignment_bps = 10_000;
+    assert_eq!(crate::quality_factor_bps(&score, MAX_LOSS_DELTA), 10_000);
+    score.alignment_bps = 0;
+    assert!(crate::quality_factor_bps(&score, MAX_LOSS_DELTA) < 10_000);
+}
+
+#[test]
+fn missing_reveal_shares_failure_escalation_without_recording_fraud() {
+    use frame_support::traits::NamedReservableCurrency;
+    use pallet_task_registry::WORKER_RESERVE_ID;
+    new_test_ext().execute_with(|| {
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(7),
+            16,
+            1_000,
+            9_900,
+            1
+        ));
+        assert!(<Rewards as FlPowObserver<u64>>::on_audit_reveal_missed(
+            1, &7
+        ));
+        assert_eq!(Rewards::slash_count(7), 1);
+        assert_eq!(
+            Balances::reserved_balance_named(&WORKER_RESERVE_ID, &7),
+            900
+        );
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(123, 2, &7, false);
+        assert_eq!(Rewards::slash_count(7), 2);
+        let after_failure = Balances::reserved_balance_named(&WORKER_RESERVE_ID, &7);
+        assert!(<Rewards as FlPowObserver<u64>>::on_audit_reveal_missed(
+            3, &7
+        ));
+        assert_eq!(Rewards::slash_count(7), 3);
+        assert_eq!(
+            Balances::reserved_balance_named(&WORKER_RESERVE_ID, &7),
+            after_failure - Perbill::from_percent(15) * after_failure
+        );
+        assert!(FlPow::audit_results(123).is_empty());
+        assert_eq!(
+            Rewards::reputation_of(&7),
+            DEFAULT_REPUTATION.saturating_sub(6_000)
+        );
+    });
+}
+
+#[test]
+fn neutral_reliable_settlement_does_not_burn_base_funding() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(7),
+            16,
+            1_000,
+            9_900,
+            1
+        ));
+        pallet_task_registry::WorkerCapabilities::<Test>::mutate(7, |worker| {
+            worker.as_mut().unwrap().reliability_bps = 10_000;
+        });
+        let task = create_funded_task(100_000);
+        note_commitment(task, 1, 7, 0, 256, 50, false);
+        let burned = Rewards::total_rewards_burned();
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8
+        ));
+        assert_eq!(Rewards::reward_balances(7), 100);
+        assert_eq!(Rewards::total_rewards_burned(), burned);
+        assert_eq!(Rewards::reward_pot_balance(), Rewards::backed_liability());
+    });
 }

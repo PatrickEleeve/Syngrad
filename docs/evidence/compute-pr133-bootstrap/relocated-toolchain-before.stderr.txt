@@ -1,0 +1,37 @@
+old-child stdout=
+old-child stderr=Could not find platform independent libraries <prefix>
+Could not find platform dependent libraries <exec_prefix>
+Python path configuration:
+  PYTHONHOME = (not set)
+  PYTHONPATH = '/workspace/FLChain/fl'
+  program name = '/tmp/pytest-of-agent/pytest-350/test_native_shared_library_pre0/bin/python'
+  isolated = 0
+  environment = 1
+  user site = 0
+  safe_path = 0
+  import site = 1
+  is in build tree = 0
+  stdlib dir = '/opt/hostedtoolcache/Python/3.11.18/x64/lib/python3.11'
+  sys._base_executable = '/tmp/pytest-of-agent/pytest-350/test_native_shared_library_pre0/bin/python'
+  sys.base_prefix = '/opt/hostedtoolcache/Python/3.11.18/x64'
+  sys.base_exec_prefix = '/opt/hostedtoolcache/Python/3.11.18/x64'
+  sys.platlibdir = 'lib'
+  sys.executable = '/tmp/pytest-of-agent/pytest-350/test_native_shared_library_pre0/bin/python'
+  sys.prefix = '/opt/hostedtoolcache/Python/3.11.18/x64'
+  sys.exec_prefix = '/opt/hostedtoolcache/Python/3.11.18/x64'
+  sys.path = [
+    '/workspace/FLChain/fl',
+    '/opt/hostedtoolcache/Python/3.11.18/x64/lib/python311.zip',
+    '/opt/hostedtoolcache/Python/3.11.18/x64/lib/python3.11',
+    '/opt/hostedtoolcache/Python/3.11.18/x64/lib/python3.11/lib-dynload',
+  ]
+Fatal Python error: init_fs_encoding: failed to get the Python codec of the filesystem encoding
+Python runtime state: core initialized
+ModuleNotFoundError: No module named 'encodings'
+
+Current thread 0x00007f949d4e0340 (most recent call first):
+  <no Python frame>
+
+Traceback (most recent call last):
+  File "<string>", line 14, in <module>
+RuntimeError: old-child failed: exit=1

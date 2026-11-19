@@ -31,6 +31,7 @@ pytest.importorskip("grpc")
 import grpc  # noqa: E402
 from google.protobuf import descriptor as pb_descriptor  # noqa: E402
 
+from flchain_fl._encoding import worker_registration_digest  # noqa: E402
 from flchain_fl.aggregator import AggregatorGrpcServer  # noqa: E402
 from flchain_fl.chain_client import InMemoryChainClient  # noqa: E402
 from flchain_fl.payload_manifest import (  # noqa: E402
@@ -201,22 +202,28 @@ def _health_check(worker_stub, chain: InMemoryChainClient, tag: str) -> None:
     matter how far fuzzing pushed it."""
     max_epoch = 2**32 - 1
     worker_id = "healthy-canary"
-    chain_key = hashlib.sha256(worker_id.encode()).digest()
-    register = worker_stub.Register(
-        worker_pb2.WorkerRegisterRequest(
+    # The server requires payload commitments, so registration needs a
+    # chain key that signs the registration digest.
+    substrate = pytest.importorskip("substrateinterface")
+    account = substrate.Keypair.create_from_uri("//HealthyCanary")
+    chain_key = bytes(account.public_key)
+    register_request = worker_pb2.WorkerRegisterRequest(
+        worker_id=worker_id,
+        epoch=max_epoch,
+        chain_pubkey=chain_key,
+        capability=flchain_pb2.WorkerCapability(
             worker_id=worker_id,
-            epoch=max_epoch,
-            chain_pubkey=chain_key,
-            capability=flchain_pb2.WorkerCapability(
-                worker_id=worker_id,
-                gpu_memory_gb=8,
-                bandwidth_mbps=100,
-                reliability_bps=10_000,
-                max_concurrent_shards=1,
-                active=True,
-            ),
-        )
+            gpu_memory_gb=8,
+            bandwidth_mbps=100,
+            reliability_bps=10_000,
+            max_concurrent_shards=1,
+            active=True,
+        ),
     )
+    register_request.registration_signature = bytes(
+        account.sign(worker_registration_digest(register_request))
+    )
+    register = worker_stub.Register(register_request)
     assert register.accepted is True
     task_id = 999
     shard_index = int(register.assignment.shard_index)
@@ -235,8 +242,8 @@ def _health_check(worker_stub, chain: InMemoryChainClient, tag: str) -> None:
     chain.task_assignments[task_id] = [
         {"worker_id": chain_key, "shard_index": shard_index}
     ]
-    prepared = worker_stub.PrepareVectorUpload(
-        worker_pb2.VectorPrepareRequest(
+    from flchain_fl._encoding import vector_prepare_digest
+    request = worker_pb2.VectorPrepareRequest(
             worker_id=worker_id,
             task_id=task_id,
             epoch=max_epoch,
@@ -246,7 +253,11 @@ def _health_check(worker_stub, chain: InMemoryChainClient, tag: str) -> None:
             total_chunks=1,
             protocol_version=PAYLOAD_PROTOCOL_VERSION,
         )
-    )
+    genesis = bytes(chain.get_genesis_hash())
+    prepared = worker_stub.PrepareVectorUpload(request, metadata=[
+        ("flchain-vector-prepare-genesis-bin", genesis),
+        ("flchain-vector-prepare-signature-bin", bytes(account.sign(vector_prepare_digest(request, genesis)))),
+    ])
     assert prepared.ready is True, f"{tag}: {prepared.message}"
     if chain.get_vector_commitment(task_id, chain_key, max_epoch, shard_index) is None:
         chain.submit_commitment(

@@ -6,10 +6,399 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
-## [v0.5.0] - 2026-10-27
+### Mathematical review (runtime 52 / FL 13)
+
+- Share attributable reveal-miss and failed-audit offence escalation without
+  manufacturing a fraud verdict; include unearned rewards in economic admission.
+- Pay the funded neutral base before reliability/performance discounts, and
+  normalize alignment against own magnitude with a cohort floor.
+- Make MAD trigger cohort-wide audits only. Freeze aggregation until final
+  evidence; abort unresolved/failed rounds without statistical slashing or
+  individual mask recovery. Explicitly withhold aborted-epoch rewards.
+- Preserve three uniform audit anchors and add a continuous three-step replay
+  window using five authenticated openings; bound branching and raw disclosure.
+- Calibrate the same rollout metric on warmed/scaled or exact model/optimizer
+  checkpoints; bind regimes and require new schema-2 calibration evidence.
+- Preserve false-positive targets: reputation helper, Shapley utility and
+  cohort size/capacity defaults. Partial replay is not full training proof.
+- Reserve per-commitment audit collateral, forfeited only by that commitment's
+  own final FAIL or missing reveal, so concurrency cannot dilute deterrence.
+  Selections without an audit slot withhold their contribution.
+- See ADR 0084 and MATH_REVIEW_2026-11-12 for verified claims and rollout limits.
+
+### Experimental general two-host GPU candidate
+
+- Add private rank checkpoint exchange, distinct replay mTLS gangs and immutable
+  reference binding through existing delivery and settlement interfaces.
+- Restrict the unqualified adapter to local-dev; missing/tampered replay abstains.
+  Two physical RTX 3090 hosts passed tiny GPT-2 training/replay, checkpoint restore,
+  mTLS/OCI signing and Development-chain payment; five failed cases fully refunded.
+  Forged 49-as-50 CUDA output abstained; duplicate payment and cleanup audits passed.
+- Fix verified-byte input staging, measured fabric metadata and resumable deployment
+  budgets. Document internal overlay anchors and GPU control-container stability.
+- Preserve fixed CUDA baseline, numerical tolerances and chain/receipt protocols.
+
+### General CPU configured service
+
+- Add opt-in pinned model profiles, exact manifest/resource admission and bounded
+  rank-local delivery to the remote service and worker.
+- Add independent same-image OCI replay and dedicated-journal expiry recovery;
+  reuse existing mTLS grants, durable signatures and finalized settlement.
+- Add a real PostgreSQL/mTLS/OCI development-chain acceptance driver. Original
+  CUDA baseline, tolerances and receipt/runtime protocols remain unchanged.
+
+### General-model settlement fault acceptance
+
+- Extend the real CPU development-chain driver with signer-process SIGKILL and
+  journal recovery, cancellation preserving Pending payment rights, dispute to
+  Inconclusive refund, and Reserved cancellation/real-block expiry.
+- Require exact rejection errors, conserved ledgers and terminal local cleanup;
+  preserve production admission, receipt formats and numerical tolerances.
+  See ADR0080 and the source-pinned fault evidence.
+
+### Finalized general-model development settlement
+
+- Add a concrete CPU development signing gate binding finalized chain terms to
+  accepted CAS output and the current durable attempt, including lease expiry
+  during slow RPC reads. Add contract substitution/cancel/takeover regressions.
+- Add a real finalized development-chain driver for resumed GPT2/Llama CPU DDP,
+  fresh replay, journal restart, single claim, full/partial refunds, duplicate
+  receipt/payment protection and terminal control/artifact cleanup. See ADR0079.
+  Production generic admission and GPU/FSDP v2 qualification remain separate gates.
+
+### Rank-local checkpoints and development receipt adapter
+
+- Add opt-in per-rank model/Adam/RNG snapshots, strict same-layout recovery and
+  full fresh replay across all rank files. Preserve v1 default and byte/tolerance
+  limits; FSDP v2 hardware qualification remains NOT_RUN.
+- Bind complete v2 outputs and attempts through existing checkpoint CAS to CPU
+  development replay, durable sr25519 receipts and ordinary settlement delivery.
+  Add corrupt/partial/forged-step and lost-response/duplicate-signing regressions.
+  Real CPU development-chain settlement is covered by ADR0079; production
+  admission remains gated.
+
+### Experimental general causal-model execution
+
+- Add an offline, hash-pinned Transformers/safetensors training CLI with explicit
+  single/DDP/FSDP topology, FP32 execution and per-rank evidence. GPT-2 and Llama
+  CPU training regressions pass; tiny full-state dual-3090 qualification is recorded
+  under docs/evidence/dual-gpu-2026-11-12; large-model acceptance remains NOT_RUN.
+  This runner does not grant paid verification or modify the fixed CUDA policy.
+- Add complete atomic snapshots, strict same-contract resume, fresh-process CPU
+  replay and supervised descendant cleanup. Missing/tampered/incompatible evidence
+  and replay failures abstain; CUDA qualification and paid integration stay gated.
+
+### Compute fault recovery
+
+- Keep cancelled, not-yet-authorized local units in financial reconciliation
+  until the settlement port confirms closure; do not abandon funded reservations.
+
+- Recover stale compute WebSocket reads once without replaying ambiguous
+  submissions; preserve durable journal reconciliation after lease takeover.
+- Generate strict-validation-compatible development certificate chains without
+  disabling TLS verification or peer pins.
+- Archive finalized transaction headers/events before development-state pruning,
+  retaining known transaction outcomes when evidence reads fail. See ADR0075.
+
+### Bounded funded CPU DDP replay
+
+- Add independent full two-rank CPU replay and exact workload/policy routing;
+  compare all training state, rank RNG/cursors and completion bindings.
+- Add configured gang orchestration with actual two-node resource admission,
+  existing mTLS/chain/PG fences, v2 output and ordinary signer/settlement gates.
+  Existing 13M CUDA baseline and tolerances are unchanged. See ADR0074.
+- Separate capacity reservation horizons from the unchanged 30-second finalized
+  admission cache; fix the gang Substrate RPC constructor keyword. Real GCP
+  two-host 50-step CPU DDP, independent replay, mTLS, signed receipt, development-
+  chain payment, replay protection and refund passed on 2026-11-11.
+
+### CPU/Gloo deployment
+
+- Add `--check-executor` to inspect each local Docker daemon and pinned image
+  before funding. Funded runs automatically perform these checks.
+- Allow CPU/Gloo jobs to select a shorter communication timeout within their
+  declared execution window. See ADR0073.
+
+### Local federated weight transport
+
+- Add opt-in lossless XOR/Zstd packets to local sync/async snapshot and update
+  transfer, with exact base/context/target binding, byte-size-based full fallback,
+  one full retry after receiver cache loss, and unchanged aggregation/replay checks.
+  CPU encoding needs no GPU-specific decompression or Rust build. See ADR0072.
+
+### Fixed training result verification
+
+- Add separately funded `byte-lm-13m-cuda-replay-v2`: supervised, independently
+  seeded CUDA replay compares the complete model, optimizer and loss at the
+  unchanged v1 tolerances. Keep the original CUDA baseline and v1 CPU policy
+  intact. Static operator configuration shares GPU ownership with worker
+  executions and requires at least 600-second leases; unavailable references
+  abstain. See ADR0071 and the hardware acceptance evidence.
+
+- Add opt-in `byte-lm-13m-replay-v1` for the fixed 13M/50-step byteLM fixture:
+  bounded independent CPU replay checks all model/optimizer state and result
+  bindings before the existing remote observation/signing path. Missing evidence
+  and numerical disagreement abstain. This feature left wire formats unchanged
+  on its original spec51/FL12 baseline. Real two-host chain settlement for this
+  fixed fixture remains outstanding. See ADR0070.
+- Provide an offline-bundle WSL2 verification runner with historical checkpoint
+  checksum validation, isolated CPU dependencies and preserved verdict/provenance
+  reports; it never changes the original CUDA baseline or submits receipts.
+
+### Compute PR review corrections
+
+- Retry signer-journal initialization contention within one bounded budget,
+  closing failed connections and preserving atomic provider identity binding and
+  the existing sign-once receipt semantics. Retain spec51/FL12; see ADR0069.
+- Isolate wrong-installation tests from the checkout working directory; make the
+  shared-library fixture use complete private baseline/selected installations and
+  preserve bounded subprocess diagnostics without weakening runtime guards.
+- Declare NumPy for Torch checkpoint serialization, validate the actual byte bridge
+  before native launch, and install CI dependencies into isolated job environments.
+- Protect global tenant/route/request-id identity together with logical admission;
+  fence registration and response completion, preserving the original response
+  and recovery-only behavior for unknown broadcasts. See ADR0068.
+- Persist exact reservation/generation cleanup intent before authorization drain,
+  then recover resource, validation-slot and artifact duties independently of
+  live-contract selection or a newer generation's workflow.
+- Derive native libpython loader paths from the selected interpreter's verified
+  installation and record bounded diagnostics before Torch import, without
+  inheriting ambient loader variables or relaxing restricted imports.
+- Require strictly increasing replacement generations with exact retries,
+  all-history finalized-rights checks and atomic admission; durably deliver adopted
+  bindings across the API/control database boundary.
+- Let resident workers discover accepted replacement bindings, verify finalized
+  terms and requeue a drained task while retaining prior reservation history.
+- Preflight native ranks with their actual Python interpreter and restricted
+  environment, including Torch/backend imports and reviewed code origins. Missing
+  dependencies remain infrastructure failures. Use static rendezvous to preserve
+  authenticated node ranks and checkpoint ownership. Retain spec51/FL12; see ADR0067.
+- Require verifier/arbitrator consent to each exact quote and liability before
+  provider acceptance can lock their collateral; cap the full contract horizon.
+- Make cancellation durable across the OCI launch boundary and retain unconfirmed
+  resource claims. Persist v1 output plans before grants so lost results and late
+  uploads remain discoverable for obligation-aware cleanup.
+- Give replacement generations independent chain units and retain contract,
+  receipt and service-journal history instead of reusing old settlement keys.
+- Keep delayed grants/session awards charged to their approval-year budgets and
+  reserve aggregate commitments across years. Seal funded closed-year delivery
+  allocations before public keepers can settle them.
+- Connect commercial, team, session and sealed-period operations to bounded
+  delayed governance actions while retaining the Sudo ban. Add CI rank diagnostics
+  and a local real-chain timeout/replacement acceptance driver. See ADR0066.
+
+### Compute governance and optional fixed supply
+
+- Append identified-member ComputeGovernance at index 18 with immutable
+  electorate/policy snapshots, multiparty role separation, related-party recusal,
+  per-track live proposal bounds, timelocks, expiry and atomic execution.
+- Add admission-only emergency overlays and delayed recovery; normal settlement
+  exits and previously locked order terms remain available. Exact-hash bounded
+  runtime upgrades use a separate checked execution path.
+- Add one-time, typed fixed-supply adoption only for fresh governed genesis after
+  a complete raw account/reference/issuance audit. Legacy adoption is blocked
+  pending a separate migration. Adoption issues nothing; known mint, raw-storage
+  and privileged bypass routes are filtered, and burns never reopen minting.
+- Keep governance membership/policies and supply adoption disabled by default.
+  Candidate 1B CMP/pool allocations remain unapproved; the entire source bundle
+  remains unreleased runtime51/FL12. See ADR0065 and
+  `docs/COMPUTE_SUPPLY_GOVERNANCE.md` for upgrade-authority and migration limits.
+
+### Remote compute execution
+
+- Add certificate-pinned HTTPS worker pull, durable assignment/result journals,
+  scoped expiring artifact transfers, and a local development PKI generator.
+- Add trusted pinned-image workload registration, CPU batch execution and
+  byte-level language-model training, checkpoint resume and inference. Model
+  execution does not automatically authorize payment or verification PASS.
+- Add explicit NVIDIA GPU UUID allocation, architecture/capability checks and
+  durable device exclusion shared by managed worker processes. Real GPU and
+  cross-host acceptance remain separate validation work.
+- Add immutable provider receipt signing intents and cross-process signature
+  replay protection after authoritative output acceptance.
+- Add a non-root workload image and actual HTTPS/OCI integration harness;
+  see `docs/COMPUTE_REMOTE.md` for limits and configuration.
+
+### Native compute market (development)
+
+- Append native funded compute settlement and budgeting pallets, independent
+  collateral/escrow/dispute balances, signed immutable receipts, bounded disputes,
+  cancellation draining, direct exits and commercially reviewed incentive caps.
+- Add PostgreSQL control/inventory, gang leases, authenticated Job API, immutable
+  artifacts, pinned OCI execution and independent crash-recovery lease reaper.
+- Coordinate runtime51/FL envelope12; production compute and incentive spending
+  remain disabled. See `docs/COMPUTE_DESIGN_COVERAGE.md` for acceptance evidence.
+
+### Local compute development
+
+- Add explicit local trainer registration, from-scratch byte-LM text pretraining
+  with evaluation/checkpoint recovery, and offline resource/topology-aware gang
+  placement planning. These are local foundations, not generic on-chain jobs or
+  production-calibrated model support; see `docs/GENERAL_COMPUTE.md`.
+
+### Operations
+
+- Calibration gzip artifacts are decompressed in bounded chunks instead of
+  requesting an allocation at the full 8 GiB artifact cap, which could raise
+  `MemoryError` even for a tiny valid bundle on a small VM. Compressed and
+  expanded size limits and artifact hash/format checks remain unchanged.
+- Live smoke serializes the fixed-port matrix on the shared self-hosted WSL
+  machine, and serializes workflow runs across refs. Separate runner agents
+  and workspaces do not isolate localhost services; overlapping variants
+  could register workers or assign tasks on another variant's chain.
+- Live smoke adds an `SMOKE_EMPTY_EPOCH=1` variant: it records a finalized
+  Assigned epoch-1 baseline before the grace deadline, starts only the
+  operator role daemon, and requires a finalized `EmptyTaskEpochSkipped`
+  transition from 1 to 2 after the deadline with zero verified
+  contributions and no checkpoint. Missing or unreadable evidence fails
+  the job. This dev-chain test does not close the
+  RequireTranscript-specific production acceptance gate.
+- The standard operator now automatically rescues entirely empty task epochs
+  through the existing permissionless `skip_empty_task_epoch` call (spec 46),
+  including the RequireTranscript first-epoch case. It preflights all gates at
+  one finalized block, runs once per task rather than per shard, and bounds
+  retries with `OPERATOR_EMPTY_EPOCH_RETRY_BLOCKS` (default 20). Unknown state
+  does not authorize a skip; runtime gates remain authoritative. This operator-loop
+  change alone needs no runtime/protocol bump or calibration fingerprint change;
+  the spec-49 bootstrap/client changes below have their own upgrade boundary.
+
+### Security
+
+- Spec 50 / FL protocol 11: require production DA commitments and abstain when
+  DA cannot be verified; bind manifest checkpoint CID to the proposal.
+- Require actual worker/verifier minimum reserves for new work; allow bond
+  replenishment and retain worker reliability across registration changes.
+- Retain verifier/challenger liabilities until terminal audit settlement;
+  unbond timers alone no longer release liable reserves. Live upgrades require
+  a full drain or testnet reset (ADR 0061).
+- Authenticate vector preparation with a genesis-bound worker signature and
+  authenticate threshold setup before bounded, expiring bootstrap polling.
+- Regression tests added but not executed; compilation/live acceptance pending.
+
+- Spec 49: a worker can no longer release its bond while an audit or reward
+  settlement that may slash it is outstanding. `claim_unbonded_worker` fails
+  with `WorkerLiabilityOutstanding` until `FlPow::OpenAuditWorkByWorker` and
+  `Rewards::UnsettledEpochsByWorker` are zero; previously an audit left
+  pending past `UnbondingDelay` (e.g. by a short verifier pool) let the
+  worker unbond and escape the later audit-failure slash. Upgrading a live
+  spec-48 chain requires draining open audits/settlements or a reset.
+- Aggregation `complete_epoch_barrier` propagates a failed task-epoch advance
+  instead of discarding it.
+
+- Aggregator `Register` now requires a 32-byte `chain_pubkey` to carry an
+  sr25519 `registration_signature` over the worker_id, epoch, key and declared
+  shard, and keeps a worker_id bound to its chain identity across retained
+  epochs. A holder of the shared `AGGREGATOR_AUTH_TOKEN` can no longer claim
+  another worker's worker_id or chain key and lock it out of a round.
+  Production (payload commitments required) rejects registrations without a
+  signed account key. Substrate-backed workers and aggregators must upgrade
+  together (`WorkerRegisterRequest` field 6, see `docs/COMPAT.md`).
 
 ### Protocol
 
+- Runtime spec 49 / FL protocol 10 (unchanged), ADR 0060: V2 shards with a
+  qualifying assigned cohort can bootstrap finalized preparation authority
+  before commitment. Opening freezes unopened assigned siblings into the epoch
+  barrier; closing commits still needs verified work. Empty attempts never mint
+  a checkpoint/reward or slash a leader, completion cannot bootstrap new work,
+  and empty-epoch rescue atomically archives live empty rounds. No storage,
+  SCALE, call or receipt-domain change. Upgrade runtime and clients together.
+- Worker/verifier fingerprint declarations use canonical H256 hex accepted by
+  the actual Substrate SCALE codec, with shared Rust/Python golden coverage.
+  This client-source change invalidates old calibration fingerprints; rerun
+  fleet calibration after the final source/image/profile freeze.
+
+- Runtime spec 48 / FL protocol 10 (unchanged): closes the `num_samples`
+  reward-inflation channel (ADR 0059). The field is the reward-side
+  contribution weight, yet admission bounded it only by
+  `MaxSamplesPerRound` and the dataset commitment's `n_records` — nothing
+  tied the claim to actual training volume, because the PoTT audit
+  re-executes selected steps and never recounts samples. A worker could
+  declare `num_samples = n_records` while training tiny batches and
+  inflate its contribution score. When the commitment carries the PoTT
+  binding, `num_leaves` provably equals `num_steps`, so
+  `verify_commitment` now also requires
+  `num_samples <= transcript_meta.num_leaves * MaxBatchSizePerStep` —
+  new FlPow constant, runtime value 256 = `MAX_AUDIT_RECORDS_PER_ROUND`
+  (a round whose per-step batch exceeds the reveal budget could never
+  open an audit, so no defensible commitment can claim more samples per
+  step). The whole budget is used rather than `budget /
+  AuditedStepsPerRound` because the audit re-executes only `m` steps and
+  an unaudited step may legitimately train on a full-budget batch.
+  Commitments without `transcript_meta` skip the check, preserving legacy
+  acceptance on non-`RequireTranscript` chains. New appended error
+  `NumSamplesExceedsStepBudget`; no storage, SCALE layout, call index,
+  event or wire-format change — `transaction_version` (2) and the
+  protocol version are unchanged and every existing error index is
+  stable. The Python client supports exactly spec 48 and mirrors the
+  bound in `_encode_transcript_meta` so an indefensible claim fails
+  locally instead of burning a submission.
+- Runtime spec 47 / FL protocol 10 (unchanged): an audit-selected worker
+  that never submits `commit_audit_reveal` is no longer a free
+  `INCONCLUSIVE` (ADR 0058). `close_audit_vote` splits the inconclusive
+  branch: a MISSING `AuditRevealDigests` entry is attributable worker
+  silence — only the worker can write the digest and its whole
+  first-write window is provably closed by the time the tally runs — so
+  it now increments the new per-worker `MissedAuditReveals` map
+  (saturating u32), feeds `note_worker_audit` a failed-audit observation
+  into the chain reliability EMA, and slashes
+  `MissedAuditRevealSlashBps` (500 bps) of the worker's
+  `WORKER_RESERVE_ID` reserve via task-registry's new
+  `slash_worker_bond`. A committed digest whose votes never reach quorum
+  stays a pure inconclusive — envelope fetch/re-execution is off-chain
+  infrastructure, never worker fault, so both hard invariants hold: the
+  miss is priced but never becomes a fabricated FAIL, and the
+  transport-failure path is untouched. New additive storage prefix
+  `MissedAuditReveals` (drain-and-reset), appended events
+  `FlPow.AuditRevealMissed` / `TaskRegistry.WorkerBondSlashed`, one new
+  FlPow constant. Call indices, `transaction_version` (2) and the
+  protocol version are unchanged. The Python client supports exactly
+  spec 47.
+- Runtime spec 46 / FL protocol 10 (unchanged): closes the
+  `requireTranscript` first-epoch deadlock (ADR 0057). Dataset
+  pre-commitments take effect at `task.epoch + 1` by design, so a fresh
+  task's first epoch could never admit a commitment — every submission
+  was refused as unauditable, `VerifiedV2CommitmentShards` stayed empty,
+  `open_round` could never mint a participant set, and `task.epoch`
+  could never advance. Task-registry adds `TaskEpochStartedAt`, stamped
+  on assignment (manual and auto-assign) and re-stamped inside the
+  single `advance_task_epoch_unchecked` path every advance shares, then
+  reclaimed on `complete_task`. FlPow call index 20
+  `skip_empty_task_epoch` is a permissionless crank that advances an
+  `Assigned` task whose CURRENT epoch carries zero verified commitments
+  once `EmptyEpochGraceBlocks` (runtime: 100 blocks ≈ 5 min) has
+  elapsed — the exact inverse of `advance_task_epoch`'s gate, so it can
+  never move an epoch that produced work and never bypasses a
+  completion-request drain (`TaskCompletionPending`). New errors
+  `EpochNotEmpty` / `EpochGraceNotElapsed` / `EpochStartUnknown` (a
+  missing stamp fails closed — pre-spec-46 tasks are unstamped until
+  their next advance) and the `EmptyTaskEpochSkipped` event. Call
+  indices, `transaction_version` (2) and the protocol version are
+  otherwise unchanged; the additive storage map needs no migration on a
+  fresh testnet. The Python client supports exactly spec 46.
+- Runtime spec 45 / FL protocol 10: evidence-domain and liveness hardening
+  (ADR 0056). `ConflictingProposal` challenge evidence signs
+  `conflict_evidence_digest` (`FLCHAIN-AGG-CONFLICT-V1` ‖ round context ‖
+  alternative hash) — replayed receipt signatures are no longer valid
+  equivocation evidence; the SCALE layout and all three evidence
+  discriminants are unchanged. `open_round` requires a
+  verified-commitment shard and dead shards now count toward the epoch
+  barrier instead of wedging it; zero-opening attempts skip the
+  withholding slash. Attestation committees are snapshotted at round open
+  (new `RoundAttestationRoster` storage; drain-and-reset, no migration).
+  Loss reports keep a 100-block post-finalization window that
+  `settle_round` cannot close early. `create_task` rejects epoch 0.
+  Determinate audit verdicts require the worker's `AuditRevealDigests`
+  entry — missing reveal material closes inconclusive.
+  `UnbondingDelayBlocks` is 33_600 (full equivocation-provable window);
+  challenges refuse while `Paused`. Python: extrinsics carry a 128-block
+  mortal era; malformed SS58/hex identities fail closed;
+  `FLCHAIN_TRUST_WORKER_SHARD` is production-forbidden; DA fetches cap at
+  64 MiB; the unverified legacy reveal peek is disabled in production;
+  registrations must declare `chain_pubkey` in production; the legacy
+  secure-agg round id binds the shard (`flchain-secagg-round-v2`);
+  `generate_dh_keypair` returns `Result` instead of panicking. The Python
+  client supports exactly spec 45.
 - Runtime spec 44 / FL protocol 9 removes VSS from the production profile
   (ADR 0055). `GradientCommitment` drops the integer commitment, range proof,
   both mod proofs and the on-chain `gradient_norm_quantized`; FlPow call 0
@@ -35,10 +424,25 @@ Version tags use the `vX.Y.Z` format.
   in production when that fails. The Python client supports exactly spec 42.
   Changes fingerprinted runtime sources: recalibrate.
 
+### Security
+
+- `Rewards::record_epoch_sketch_status` now accepts a legacy V2.0 sketch
+  status only from the bonded leader of the live round on a shard the worker
+  committed to, only for a worker with no V2.1 commitment, and only before the
+  epoch's round is finalized or terminally failed. Before this, any account
+  that posted an aggregator bond could mark any worker without on-chain
+  verification `Verified` (dodging the missing-opening slash) or
+  `SketchMismatch` (slashing an honest worker). New rewards `Config` item
+  `LegacySketchReporter` (runtime: `Aggregation::is_legacy_sketch_reporter`)
+  and appended errors `NotLegacySketchReporter` / `SketchRoundTerminal`. No
+  storage or call-signature change.
+
 ### Release
 
 - Release defaults move from the never-published `v0.4.0` to `v0.5.0`, the
-  release prepared for the runtime spec 43 / FL protocol 8 freeze line:
+  release whose freeze target resolves to the runtime spec / FL protocol in
+  `protocol/current-capabilities.json` on the tag commit (see
+  `docs/RELEASE.md` for the current posture):
   `scripts/lib/release-assets.sh`, `scripts/setup.ps1`, every Compose image
   default, `docker/compose.env.example` and `flchain-fl` 0.5.0. The package
   version is part of the runtime fingerprint, so this lands before B4
@@ -62,6 +466,24 @@ Version tags use the `vX.Y.Z` format.
 
 ### Security
 
+- `RoundCheckpoint.from_json` no longer calls an unbounded `gzip.decompress`
+  on leader-written DA checkpoints. Decompression streams through
+  `zlib.decompressobj(wbits=31)` with `max_length` and rejects output above
+  `MAX_CHECKPOINT_BYTES` (512 MiB, `FLCHAIN_DA_CHECKPOINT_MAX_BYTES`), so a
+  small gzip bomb can no longer exhaust a verifier's or leader's memory.
+  `fetch_manifest_checkpoint` checks the manifest's declared checkpoint and
+  chunk sizes against the same cap before fetching; an over-cap checkpoint
+  is `unavailable` (verifier abstains), never a DA `mismatch`.
+- `binding::verify_coordinate_opening` (pallet-aggregation
+  `submit_openings`) and its Python twin `sketch.verify_coordinate_opening`
+  now take `vector_len` and require a canonical path: `index < vector_len`,
+  exactly `ceil(log2(vector_len))` siblings (`merkle_proof_depth`) and a
+  self-paired odd node's sibling equal to itself. They used to walk a
+  sibling list of any length, so a worker could build an `update_root` that
+  embeds one coordinate index at several depths and choose which value to
+  open after the opening coordinates were derived. Honest proofs from
+  `coordinate_merkle_proof` are unchanged; no wire, storage or golden-vector
+  change.
 - `scripts/check_prod_spec.py` now rejects the public-testnet seed audit
   policy (`[1;32]` runtime fingerprint, `[2;32]` manifest hash) instead of
   warning about it. Since spec 42 no verifier declares the seed fingerprint,
@@ -3713,3 +4135,23 @@ Security-audit remediation (2026-06), one fix per finding:
 - `cd fl && uv run pytest` -> `48 passed, 6 skipped`
 - `maturin build -m privacy/python/Cargo.toml --release`
 - `scripts/local_testnet.sh smoke`
+
+### Operator two-host CPU preflight (2026-11-02)
+
+- Add read-only, pinned SSH inspection of the homogeneous Linux amd64 CPU/Gloo
+  runtime and a guarded entry point to the existing funded mTLS gang runner.
+- Reject missing runtime fields, mixed image/source/runtime profiles and unchanged
+  native topology qualification failures before launch. No CUDA tolerance or
+  public protocol changes. See `docs/COMPUTE_TWO_HOST_DEPLOYMENT.md` for acceptance
+  boundaries and the currently unqualified measured two-host network.
+
+### Local FL modes and workload-specific network admission (2026-11-02)
+
+- Audit and document secure synchronous rounds, simulation Flower, local buffered
+  async aggregation and per-step DDP as separate capabilities.
+- Add local durable sync/async model aggregation with pinned schemas/base roots,
+  stale-version bounds, deduplication and atomic restart recovery; reject it in
+  production and on the chain-secure gRPC entry point.
+- Add operator-owned communication/deadline budgets, bound DDP estimates to actual
+  workloads, preserve topology/authorization/checkpoint checks and legacy gang
+  performance profiles. No universal gigabit requirement for FL.

@@ -86,6 +86,7 @@ def test_published_round_verifies_end_to_end_through_the_verifier(tmp_path):
     client.create_task(0, "aa" * 32)
     client.bond_aggregator()
     client.crank_round(0)
+    client.submit_commitment(0, {"epoch": client.get_task_epoch(0), "worker_id": "w1"})
     client.close_commits(0)
     client.finalize_seed(0)
     client.submit_openings(0, [{"value": 3}, {"value": -2}], worker_id="w1")
@@ -193,6 +194,7 @@ def test_compressed_checkpoint_verifies_end_to_end_through_the_verifier(tmp_path
     client.create_task(0, "aa" * 32)
     client.bond_aggregator()
     client.crank_round(0)
+    client.submit_commitment(0, {"epoch": client.get_task_epoch(0), "worker_id": "w1"})
     client.close_commits(0)
     client.finalize_seed(0)
     client.submit_openings(0, [{"value": 3}, {"value": -2}], worker_id="w1")
@@ -304,6 +306,7 @@ def _verifier_for(tmp_path, digest_setup):
     client.create_task(0, "aa" * 32)
     client.bond_aggregator()
     client.crank_round(0)
+    client.submit_commitment(0, {"epoch": client.get_task_epoch(0), "worker_id": "w1"})
     client.close_commits(0)
     client.finalize_seed(0)
     client.submit_openings(0, [{"value": 3}, {"value": -2}], worker_id="w1")
@@ -368,7 +371,9 @@ def test_corrupted_chunk_is_a_da_mismatch(tmp_path):
             checkpoint=_checkpoint([0.5] * 200),
             chunk_size=64,
         )
-        holder["key"] = entry_key(0, round_id, attempt, "chunks", "checkpoint.json.part-0001")
+        holder["key"] = entry_key(
+            0, round_id, attempt, "chunks", "checkpoint.json.part-0001"
+        )
         return digest
 
     verifier = _verifier_for(tmp_path, _setup)
@@ -393,7 +398,9 @@ def test_missing_chunk_makes_da_unverified_abstain(tmp_path):
             checkpoint=_checkpoint([0.5] * 200),
             chunk_size=64,
         )
-        holder["key"] = entry_key(0, round_id, attempt, "chunks", "checkpoint.json.part-0000")
+        holder["key"] = entry_key(
+            0, round_id, attempt, "chunks", "checkpoint.json.part-0000"
+        )
         return digest
 
     verifier = _verifier_for(tmp_path, _setup)
@@ -477,6 +484,7 @@ def test_publish_round_da_shard_layout_and_verifier_shard_crosscheck(tmp_path):
     client.create_task(0, "aa" * 32)
     client.bond_aggregator()
     client.crank_round(0)
+    client.submit_commitment(0, {"epoch": client.get_task_epoch(0), "worker_id": "w1"})
     client.close_commits(0)
     client.finalize_seed(0)
     client.submit_openings(0, [{"value": 3}, {"value": -2}], worker_id="w1")
@@ -493,3 +501,39 @@ def test_publish_round_da_shard_layout_and_verifier_shard_crosscheck(tmp_path):
     verdict = verifier.run_once()
     assert verdict.dimensions["da"] == "mismatch"
     assert verdict.approve is False
+
+
+def test_checkpoint_over_the_size_cap_makes_da_unverified_without_fetch(
+    tmp_path, monkeypatch
+):
+    from flchain_fl import da_checkpoint
+
+    store = LocalDirObjectStore(tmp_path)
+
+    def _setup(round_id, attempt):
+        _manifest, digest = publish_round_da(
+            store,
+            task_id=0,
+            round_id=round_id,
+            attempt=attempt,
+            epoch=1,
+            transcript={"round_id": round_id},
+            checkpoint=_checkpoint([0.5] * 200),
+        )
+        return digest
+
+    verifier = _verifier_for(tmp_path, _setup)
+    monkeypatch.setattr(da_checkpoint, "MAX_CHECKPOINT_BYTES", 16)
+    fetched = []
+    original_fetch = verifier._da_fetcher.fetch
+
+    def _tracking_fetch(key):
+        fetched.append(key)
+        return original_fetch(key)
+
+    monkeypatch.setattr(verifier._da_fetcher, "fetch", _tracking_fetch)
+    verdict = verifier.run_once()
+    # An over-cap checkpoint is a local resource refusal: abstain, never FAIL.
+    assert verdict.dimensions["da"] == "unverified"
+    assert verdict.approve is None
+    assert not any("checkpoint.json" in key for key in fetched)

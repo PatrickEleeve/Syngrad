@@ -1,0 +1,219 @@
+{
+  "scope": "diagnostic replay comparison, not an acceptance verdict",
+  "observed_at_utc": "2026-11-01T22:10:05.668061+00:00",
+  "candidate_revision": "e62946d770ab260b81c5cf9329fda34f49e67a45",
+  "python": "3.12.3",
+  "torch": "2.10.0+cu128",
+  "reference_device": "cuda",
+  "reference_elapsed_seconds": 2.4370325220006634,
+  "historical_config_device": "cuda",
+  "historical_config_digest": "b84a660385b3baffd7e75ee9fe3b812878d9c605beff1706e32d6c20e2bc03e9",
+  "policy_constants_unchanged": {
+    "rtol": 1e-05,
+    "atol": 1e-06
+  },
+  "historical_checkpoint_sha256_before": "aaf1f9622f98c94af2c0c76afc130dff0f5b014189e27ed88a2b43bbbe001953",
+  "historical_checkpoint_sha256_after": "aaf1f9622f98c94af2c0c76afc130dff0f5b014189e27ed88a2b43bbbe001953",
+  "reference_checkpoint_sha256": "aaf1f9622f98c94af2c0c76afc130dff0f5b014189e27ed88a2b43bbbe001953",
+  "structural_mismatches": [],
+  "model": {
+    "tensor_count": 53,
+    "elements": 12938240,
+    "failing_tensors": 0,
+    "outside_policy_elements": 0,
+    "bitwise_equal_tensors": 53,
+    "max_abs_error": 0.0,
+    "max_error_over_allowance": 0.0
+  },
+  "optimizer": {
+    "tensor_count": 53,
+    "elements": 12938240,
+    "failing_tensors": 0,
+    "outside_policy_elements": 0,
+    "bitwise_equal_tensors": 53,
+    "max_abs_error": 0.0,
+    "max_error_over_allowance": 0.0
+  },
+  "loss": {
+    "historical": 4.046609401702881,
+    "reference": 4.046609401702881,
+    "absolute_error": 0.0,
+    "policy_isclose": true
+  },
+  "worst_tensors": [
+    {
+      "path": "model.tokens.weight",
+      "shape": [
+        256,
+        512
+      ],
+      "elements": 131072,
+      "finite": true,
+      "bitwise_equal": true,
+      "policy_allclose": true,
+      "outside_policy_elements": 0,
+      "max_abs_error": 0.0,
+      "mean_abs_error": 0.0,
+      "max_error_over_allowance": 0.0
+    },
+    {
+      "path": "model.positions.weight",
+      "shape": [
+        128,
+        512
+      ],
+      "elements": 65536,
+      "finite": true,
+      "bitwise_equal": true,
+      "policy_allclose": true,
+      "outside_policy_elements": 0,
+      "max_abs_error": 0.0,
+      "mean_abs_error": 0.0,
+      "max_error_over_allowance": 0.0
+    },
+    {
+      "path": "model.blocks.0.self_attn.in_proj_weight",
+      "shape": [
+        1536,
+        512
+      ],
+      "elements": 786432,
+      "finite": true,
+      "bitwise_equal": true,
+      "policy_allclose": true,
+      "outside_policy_elements": 0,
+      "max_abs_error": 0.0,
+      "mean_abs_error": 0.0,
+      "max_error_over_allowance": 0.0
+    },
+    {
+      "path": "model.blocks.0.self_attn.in_proj_bias",
+      "shape": [
+        1536
+      ],
+      "elements": 1536,
+      "finite": true,
+      "bitwise_equal": true,
+      "policy_allclose": true,
+      "outside_policy_elements": 0,
+      "max_abs_error": 0.0,
+      "mean_abs_error": 0.0,
+      "max_error_over_allowance": 0.0
+    },
+    {
+      "path": "model.blocks.0.self_attn.out_proj.weight",
+      "shape": [
+        512,
+        512
+      ],
+      "elements": 262144,
+      "finite": true,
+      "bitwise_equal": true,
+      "policy_allclose": true,
+      "outside_policy_elements": 0,
+      "max_abs_error": 0.0,
+      "mean_abs_error": 0.0,
+      "max_error_over_allowance": 0.0
+    },
+    {
+      "path": "model.blocks.0.self_attn.out_proj.bias",
+      "shape": [
+        512
+      ],
+      "elements": 512,
+      "finite": true,
+      "bitwise_equal": true,
+      "policy_allclose": true,
+      "outside_policy_elements": 0,
+      "max_abs_error": 0.0,
+      "mean_abs_error": 0.0,
+      "max_error_over_allowance": 0.0
+    },
+    {
+      "path": "model.blocks.0.linear1.weight",
+      "shape": [
+        2048,
+        512
+      ],
+      "elements": 1048576,
+      "finite": true,
+      "bitwise_equal": true,
+      "policy_allclose": true,
+      "outside_policy_elements": 0,
+      "max_abs_error": 0.0,
+      "mean_abs_error": 0.0,
+      "max_error_over_allowance": 0.0
+    },
+    {
+      "path": "model.blocks.0.linear1.bias",
+      "shape": [
+        2048
+      ],
+      "elements": 2048,
+      "finite": true,
+      "bitwise_equal": true,
+      "policy_allclose": true,
+      "outside_policy_elements": 0,
+      "max_abs_error": 0.0,
+      "mean_abs_error": 0.0,
+      "max_error_over_allowance": 0.0
+    },
+    {
+      "path": "model.blocks.0.linear2.weight",
+      "shape": [
+        512,
+        2048
+      ],
+      "elements": 1048576,
+      "finite": true,
+      "bitwise_equal": true,
+      "policy_allclose": true,
+      "outside_policy_elements": 0,
+      "max_abs_error": 0.0,
+      "mean_abs_error": 0.0,
+      "max_error_over_allowance": 0.0
+    },
+    {
+      "path": "model.blocks.0.linear2.bias",
+      "shape": [
+        512
+      ],
+      "elements": 512,
+      "finite": true,
+      "bitwise_equal": true,
+      "policy_allclose": true,
+      "outside_policy_elements": 0,
+      "max_abs_error": 0.0,
+      "mean_abs_error": 0.0,
+      "max_error_over_allowance": 0.0
+    },
+    {
+      "path": "model.blocks.0.norm1.weight",
+      "shape": [
+        512
+      ],
+      "elements": 512,
+      "finite": true,
+      "bitwise_equal": true,
+      "policy_allclose": true,
+      "outside_policy_elements": 0,
+      "max_abs_error": 0.0,
+      "mean_abs_error": 0.0,
+      "max_error_over_allowance": 0.0
+    },
+    {
+      "path": "model.blocks.0.norm1.bias",
+      "shape": [
+        512
+      ],
+      "elements": 512,
+      "finite": true,
+      "bitwise_equal": true,
+      "policy_allclose": true,
+      "outside_policy_elements": 0,
+      "max_abs_error": 0.0,
+      "mean_abs_error": 0.0,
+      "max_error_over_allowance": 0.0
+    }
+  ]
+}

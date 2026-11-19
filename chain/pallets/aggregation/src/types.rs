@@ -304,6 +304,20 @@ pub struct OpeningRecordData<Sketch> {
 /// `flchain_fl.receipts.proposal_binding_hash`.
 pub const PROPOSAL_BINDING_DOMAIN: &[u8; 23] = b"FLCHAIN-AGG-PROPOSAL-V1";
 
+/// Domain-separation prefix of conflicting-proposal challenge evidence
+/// (spec 45).
+///
+/// `conflict_evidence_digest = blake2_256(FLCHAIN-AGG-CONFLICT-V1 ‖
+/// round_ctx_hash(32) ‖ alternative_proposal_hash(32))`, where
+/// `round_ctx_hash = RoundContext::hash()` of the challenged round attempt.
+/// Binding the verified message to this attempt's full context means a
+/// signature the leader issues for any other purpose — submission receipts
+/// (plain sr25519 over a 32-byte digest), threshold-share ACKs — can never
+/// be replayed as equivocation evidence, and evidence minted for one
+/// attempt cannot be transplanted onto another. Python twin:
+/// `flchain_fl.receipts.conflict_evidence_digest`.
+pub const CONFLICT_EVIDENCE_DOMAIN: &[u8; 23] = b"FLCHAIN-AGG-CONFLICT-V1";
+
 /// Domain-separation prefix of aggregator submission receipts (M4; V2
 /// layout since spec 21 — per-shard rounds).
 ///
@@ -396,9 +410,13 @@ pub enum AggregatorSlashReason {
 pub enum RoundChallengeEvidence<AccountId> {
     /// The current attempt's leader signed a SECOND proposal binding hash
     /// for the same round attempt (see [`PROPOSAL_BINDING_DOMAIN`]). The
-    /// chain verifies the sr25519 signature by the leader over
-    /// `alternative_proposal_hash` and that it differs from the stored
-    /// proposal's binding hash.
+    /// chain verifies the leader's sr25519 signature over
+    /// `Pallet::conflict_evidence_digest(round_ctx_hash, alternative_proposal_hash)`
+    /// — a domain-separated digest that also binds this attempt's
+    /// [`RoundContext`] — and that `alternative_proposal_hash` differs from
+    /// the stored proposal's binding hash. The domain binding (spec 45)
+    /// prevents everyday leader signatures (receipts, threshold shares)
+    /// from being replayed as equivocation evidence.
     ConflictingProposal {
         alternative_proposal_hash: [u8; 32],
         signature: [u8; 64],

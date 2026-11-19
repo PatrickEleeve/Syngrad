@@ -1,0 +1,61 @@
+{
+  "chain_authorization": "MOCKED_LOCAL_FIXTURE_NOT_CHAIN_ACCEPTANCE",
+  "chain_transactions": 0,
+  "container_runs": 1,
+  "coordinator_queue_reopened": true,
+  "docker_capabilities": {
+    "admitted_provider": true,
+    "architecture": "amd64",
+    "gpu_measurement_ttl": 30,
+    "gpu_runtime": false,
+    "gpus": [],
+    "linux": true,
+    "measured_at": 1793419859.2964857,
+    "resource_limits": true,
+    "rootless": false
+  },
+  "docker_returncode": 0,
+  "docker_stderr": "",
+  "docker_stdout": "{\"config_sha256\": \"fba28773e68e3e22c2999450ed988f999ce15ffc6e053f23c27bc36901ab03dd\", \"count\": 6, \"dataset_sha256\": \"df9b39a3e2b6375493eeafbf0b5d01ff727d83b6911c1b2ab8bbcf698ab94588\", \"device\": \"cpu\", \"sum\": 121, \"verification\": \"UNVERIFIED\", \"workload\": \"cpu-batch-v1\"}\n",
+  "execution_id": "sha256:d36d45e9527c443191345e3a7275605ff2e946b16c6c1dcac1c508add066e6c2",
+  "final_worker_state": "acknowledged",
+  "first_error": "RemoteDisconnected",
+  "first_worker_state": "uploaded",
+  "image": "localhost:5001/flchain-compute@sha256:6e1400040303240c29ba8e6042bb707a840ca871c68cd9d18415df36db59c968",
+  "independent_fixture_verification": {
+    "reason": "complete independent bounded integer reexecution",
+    "status": "PASS"
+  },
+  "limitations": [
+    "no real chain authorization or settlement",
+    "same host; no cross-host performance or GPU acceptance"
+  ],
+  "oci_execution": {
+    "architecture": "amd64",
+    "environment_digest": "sha256:861cd6680177516c59f8a41da4d894a078091c986793490d3ad1e67079abf95b",
+    "evidence": "process exit is not computation verification; architecture=amd64",
+    "gpu_devices": [],
+    "returncode": 0,
+    "status": "COMPLETED"
+  },
+  "outbox_events": 1,
+  "output": {
+    "config_sha256": "fba28773e68e3e22c2999450ed988f999ce15ffc6e053f23c27bc36901ab03dd",
+    "count": 6,
+    "dataset_sha256": "df9b39a3e2b6375493eeafbf0b5d01ff727d83b6911c1b2ab8bbcf698ab94588",
+    "device": "cpu",
+    "sum": 121,
+    "verification": "UNVERIFIED",
+    "workload": "cpu-batch-v1"
+  },
+  "output_grants": 1,
+  "output_manifest_hash": "d381215d47d71508c087a432c9ccec299fc70055c245f29e71b72d8272273739",
+  "payment_authorized": false,
+  "result_reply_dropped": true,
+  "status": "PASS",
+  "topology": "same host; actual HTTPS mTLS services and Docker OCI",
+  "transport_result_digest": "sha256:43a4b03b0e22888087af4ad6fc84726a5def15921df1dbcf33ec3ba0afb890bc",
+  "version": 1,
+  "worker_reopened": true,
+  "workload_manifest_hash": "6531dac9b553218d55cdb4d3012c2247ab38450eb7142622fb699dbc1e947243"
+}

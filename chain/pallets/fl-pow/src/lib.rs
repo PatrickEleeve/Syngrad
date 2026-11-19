@@ -45,6 +45,27 @@ pub use vrf::{
 /// carries no VSS integer commitment, range/mod proof or norm scalar.
 pub const VSS_IN_COMMITMENT: bool = false;
 
+/// Atomic cleanup of pre-commit aggregation authority before an empty epoch skip.
+pub trait EmptyEpochCleanup {
+    fn cleanup(
+        task_id: flchain_task_registry::TaskId,
+        epoch: u32,
+    ) -> frame_support::dispatch::DispatchResult;
+    fn weight() -> frame_support::weights::Weight;
+}
+
+impl EmptyEpochCleanup for () {
+    fn cleanup(
+        _: flchain_task_registry::TaskId,
+        _: u32,
+    ) -> frame_support::dispatch::DispatchResult {
+        Ok(())
+    }
+    fn weight() -> frame_support::weights::Weight {
+        frame_support::weights::Weight::zero()
+    }
+}
+
 /// Callback for downstream pallets (rewards) whenever FL-PoW produces an
 /// on-chain verified fact. This replaces the old flow where an off-chain
 /// operator mirrored these facts into the rewards pallet via Root extrinsics:
@@ -69,6 +90,13 @@ pub trait FlPowObserver<AccountId> {
         worker: &AccountId,
         passed: bool,
     );
+
+    /// Apply sanctions for an attributable missing reveal (not a fraud verdict).
+    /// Return true when the observer applied the shared offence schedule;
+    /// otherwise fl-pow applies its configured bond-only fallback.
+    fn on_audit_reveal_missed(_epoch: u32, _worker: &AccountId) -> bool {
+        false
+    }
 
     /// An audit closed without enough revealed votes to establish either
     /// PASS or FAIL. Downstream settlement must treat the contribution as
@@ -208,6 +236,27 @@ pub fn audit_step_indices(beacon: &[u8; 32], num_leaves: u32, count: u32) -> Vec
             break; // pathological guard, mirrors the Python
         }
     }
+    // Protocol 13: preserve the first count-2 uniform anchors, then include
+    // a three-step contiguous replay window at the first anchor. Fill any
+    // overlaps from the original draws so the disclosure budget stays exact.
+    if wanted >= 5 {
+        let mut selected = picked[..wanted - 2].to_vec();
+        let start = picked[0].min(num_leaves - 3);
+        for index in start..start + 3 {
+            if !selected.contains(&index) {
+                selected.push(index);
+            }
+        }
+        for index in picked {
+            if selected.len() == wanted {
+                break;
+            }
+            if !selected.contains(&index) {
+                selected.push(index);
+            }
+        }
+        picked = selected;
+    }
     picked.sort_unstable();
     picked
 }
@@ -285,9 +334,10 @@ pub mod pallet {
 
     use super::{
         AuditCommitteeProvider, AuditExecutionPolicyData, AuditRequestOf, AuditResultOf,
-        AuditSelectionOf, FlPowObserver, GradientCommitmentOf, MAX_WORKER_STD_QUANTIZED,
-        NO_BASELINE_STD_SENTINEL, VerificationContext, VerificationError, WorkerRecord,
-        audit_submission_context_hash, derive_delayed_audit_output, evaluate, verify_commitment,
+        AuditSelectionOf, EmptyEpochCleanup, FlPowObserver, GradientCommitmentOf,
+        MAX_WORKER_STD_QUANTIZED, NO_BASELINE_STD_SENTINEL, VerificationContext, VerificationError,
+        WorkerRecord, audit_submission_context_hash, derive_delayed_audit_output, evaluate,
+        verify_commitment,
     };
     use crate::weights::WeightInfo;
 
@@ -295,6 +345,7 @@ pub mod pallet {
     pub trait Config:
         frame_system::Config<RuntimeEvent: From<Event<Self>>> + flchain_task_registry::Config
     {
+        type EmptyEpochCleanup: EmptyEpochCleanup;
         #[pallet::constant]
         type MaxVerifiedCommitmentsPerTask: Get<u32>;
 
@@ -346,6 +397,26 @@ pub mod pallet {
         /// contribution arbitrarily; zero (no data) must also be rejected.
         #[pallet::constant]
         type MaxSamplesPerRound: Get<u32>;
+
+        /// spec 48 (ADR 0059): per-step sample ceiling applied when the
+        /// commitment carries the PoTT binding.
+        ///
+        /// The remaining inflation channel after `MaxSamplesPerRound` and the
+        /// `n_records` cap was a worker declaring `num_samples = n_records`
+        /// while training tiny batches — the audit replays selected steps but
+        /// never recounts samples. Once `transcript_meta` is present,
+        /// `num_leaves` provably equals `num_steps`, so the declared count
+        /// may not exceed `num_leaves * MaxBatchSizePerStep`. The runtime
+        /// fixes this at the audit disclosure budget
+        /// (`MAX_AUDIT_RECORDS_PER_ROUND` = 256): any round whose per-step
+        /// batch exceeded it could never construct a reveal, so no
+        /// defensible commitment can claim more samples per step. The bound
+        /// deliberately covers the full budget rather than `budget /
+        /// AuditedStepsPerRound`, because the audit only re-executes `m`
+        /// steps — unaudited steps may legitimately train on the whole
+        /// budget as one batch.
+        #[pallet::constant]
+        type MaxBatchSizePerStep: Get<u32>;
 
         /// Upper bound on the committed vector length (`vector_meta.vector_len`).
         ///
@@ -478,6 +549,18 @@ pub mod pallet {
         #[pallet::constant]
         type MissedRevealSlashBps: Get<u32>;
 
+        /// spec 47: bps of the audited WORKER's `WORKER_RESERVE_ID` bond
+        /// slashed when `close_audit_vote` ends an audit inconclusive
+        /// because no `AuditRevealDigests` entry exists — the worker never
+        /// sent its own `commit_audit_reveal` inside the committee's commit
+        /// window, which that close call has already proved shut.
+        ///
+        /// Bond-only fallback for observers without a shared offence ledger.
+        /// Production rewards handles the miss with its AuditFailure-equivalent
+        /// schedule and shared SlashCount, while keeping an INCONCLUSIVE verdict.
+        #[pallet::constant]
+        type MissedAuditRevealSlashBps: Get<u32>;
+
         /// Epochs that must elapse past a task's current epoch before
         /// permissionless pruning may reclaim that epoch's bounded storage.
         #[pallet::constant]
@@ -497,6 +580,22 @@ pub mod pallet {
         /// proves that the declared mechanism executed.
         #[pallet::constant]
         type MaxDpBudgetMilli: Get<u64>;
+
+        /// spec 46: how long a task's CURRENT epoch must live before the
+        /// permissionless `skip_empty_task_epoch` may advance it while it
+        /// carries ZERO verified commitments.
+        ///
+        /// Measured from task-registry's `TaskEpochStartedAt` stamp
+        /// (assignment, then each epoch advance). The window exists so a
+        /// crank cannot churn through epochs faster than honest workers can
+        /// land their first commitment: skipping is only safe once an epoch
+        /// had a fair submission window and produced NOTHING. On a
+        /// `RequireTranscript` chain the first epoch can never produce one
+        /// (dataset coverage starts at `task.epoch + 1`), so the window is
+        /// also the price of each rescue skip; it must comfortably exceed
+        /// the workers' off-chain reaction loop (~one round interval).
+        #[pallet::constant]
+        type EmptyEpochGraceBlocks: Get<u32>;
     }
 
     #[pallet::pallet]
@@ -621,6 +720,15 @@ pub mod pallet {
     #[pallet::getter(fn unresolved_audits_by_epoch_worker)]
     pub type UnresolvedAuditsByEpochWorker<T: Config> =
         StorageDoubleMap<_, Blake2_128Concat, u32, Blake2_128Concat, T::AccountId, u32, ValueQuery>;
+
+    /// Per-worker total of [`PendingSelectionsByEpochWorker`] plus
+    /// [`UnresolvedAuditsByEpochWorker`] across all epochs. Task-registry's
+    /// worker-unbond guard reads it so a bond cannot be released while any
+    /// audit that may still slash it is open.
+    #[pallet::storage]
+    #[pallet::getter(fn open_audit_work_by_worker)]
+    pub type OpenAuditWorkByWorker<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, u32, ValueQuery>;
 
     /// Committee votes on a pending audit, keyed by
     /// (task, worker, epoch, shard). Each entry is (voter, passed, score_bps).
@@ -846,6 +954,12 @@ pub mod pallet {
         ValueQuery,
     >;
 
+    /// An inconclusive audit is terminal for this immutable commitment scope.
+    /// Keep its tombstone until the owning verified commitment is pruned.
+    #[pallet::storage]
+    pub type InconclusiveAuditKeys<T: Config> =
+        StorageMap<_, Blake2_128Concat, [u8; 32], (), OptionQuery>;
+
     #[pallet::storage]
     pub type EpochSubmissionRange<T: Config> = StorageDoubleMap<
         _,
@@ -986,6 +1100,38 @@ pub mod pallet {
     #[pallet::getter(fn audit_reveal_digest)]
     pub type AuditRevealDigests<T: Config> =
         StorageMap<_, Blake2_128Concat, [u8; 32], [u8; 32], OptionQuery>;
+
+    /// spec 47: per-worker count of audits that closed INCONCLUSIVE because
+    /// the worker never committed an [`AuditRevealDigests`] entry inside the
+    /// committee's commit window — the attributable half of an inconclusive
+    /// close.
+    ///
+    /// A saturating `u32`: deliberately cumulative rather than decaying,
+    /// because what matters is the total pattern (a worker whose miss count
+    /// keeps climbing is paying the observer's shared offence schedule per
+    /// audited miss AND sinking its reliability EMA). Decay lives in the
+    /// reliability score itself, which `note_worker_audit` moves back up on
+    /// later passing audits; this map stays the operator-visible evidence
+    /// ledger.
+    ///
+    /// Additive storage; a spec-46 chain reads it as all-zero until the
+    /// first post-upgrade miss (drain-and-reset per docs/COMPAT.md).
+    #[pallet::storage]
+    #[pallet::getter(fn missed_audit_reveals)]
+    pub type MissedAuditReveals<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, u32, ValueQuery>;
+
+    /// Per-commitment audit collateral, keyed by `audit_key`, reserved under
+    /// `COMMITMENT_COLLATERAL_ID` until that commitment's own audit fate is
+    /// final. `take` on every exit makes release/forfeit happen exactly once.
+    #[pallet::storage]
+    #[pallet::getter(fn commitment_collateral_of)]
+    pub type CommitmentCollaterals<T: Config> = StorageMap<
+        _,
+        Blake2_128Concat,
+        [u8; 32],
+        (T::AccountId, flchain_task_registry::BalanceOf<T>),
+    >;
 
     #[pallet::event]
     #[pallet::generate_deposit(pub(super) fn deposit_event)]
@@ -1166,6 +1312,45 @@ pub mod pallet {
             shard_index: u16,
             reveal_digest: [u8; 32],
         },
+        /// spec 46: the permissionless empty-epoch skip advanced a task
+        /// whose previous epoch carried ZERO verified commitments past its
+        /// `EmptyEpochGraceBlocks` window. `skipped_epoch` is the epoch
+        /// that produced nothing; `epoch` is the task's new epoch.
+        EmptyTaskEpochSkipped {
+            task_id: flchain_task_registry::TaskId,
+            skipped_epoch: u32,
+            epoch: u32,
+        },
+        /// spec 47: an audit closed INCONCLUSIVE because the audited worker
+        /// never committed its `AuditRevealDigests` entry inside the
+        /// committee's commit window — the attributable half of an
+        /// inconclusive close. The miss uses the observer's shared offence
+        /// schedule (or configured bond fallback) plus a reliability
+        /// decrement; `misses` is the worker's cumulative
+        /// `MissedAuditReveals` count after this close. Still not a FAIL:
+        /// no re-execution evidence exists either way.
+        AuditRevealMissed {
+            task_id: flchain_task_registry::TaskId,
+            worker: T::AccountId,
+            epoch: u32,
+            shard_index: u16,
+            misses: u32,
+        },
+        CommitmentCollateralLocked {
+            worker: T::AccountId,
+            key: [u8; 32],
+            amount: flchain_task_registry::BalanceOf<T>,
+        },
+        CommitmentCollateralReleased {
+            worker: T::AccountId,
+            key: [u8; 32],
+            amount: flchain_task_registry::BalanceOf<T>,
+        },
+        CommitmentCollateralForfeited {
+            worker: T::AccountId,
+            key: [u8; 32],
+            amount: flchain_task_registry::BalanceOf<T>,
+        },
     }
 
     #[pallet::error]
@@ -1335,6 +1520,30 @@ pub mod pallet {
         /// legacy pre-spec-38 state or corrupt storage; never accept work into
         /// a round that the secure aggregation path cannot unmask.
         InsufficientShardCohort,
+        /// spec 46: `skip_empty_task_epoch` refused — the task's CURRENT
+        /// epoch already carries at least one verified commitment, so only
+        /// the normal advance path (V1 crank / aggregation barrier) may
+        /// move it. The skip exists strictly for epochs that produced
+        /// nothing.
+        EpochNotEmpty,
+        /// spec 46: the current epoch is still inside its
+        /// `EmptyEpochGraceBlocks` submission window measured from
+        /// `TaskEpochStartedAt`; the empty-epoch skip is not yet allowed.
+        EpochGraceNotElapsed,
+        /// spec 46: the task's current-epoch start stamp is missing — the
+        /// task predates `TaskEpochStartedAt` or is unmigrated state. An
+        /// unknown epoch age is never proof of staleness: fail closed.
+        EpochStartUnknown,
+        /// spec 48 (ADR 0059): the commitment's PoTT binding fixes
+        /// `num_steps`, so the self-reported `num_samples` may not exceed
+        /// `num_leaves * MaxBatchSizePerStep` — the per-step batch ceiling
+        /// the audit's reveal budget already implies. A worker can no longer
+        /// claim `n_records` samples while training tiny batches.
+        NumSamplesExceedsStepBudget,
+        WorkerBondInsufficient,
+        /// The worker's free balance cannot earmark this commitment's audit
+        /// collateral, or the task's collateral is unknown or overflows.
+        InsufficientCommitmentCollateral,
     }
 
     #[pallet::genesis_config]
@@ -1388,6 +1597,21 @@ pub mod pallet {
             }
         }
     }
+
+    /// Union of parties still liable for this base audit, including both
+    /// challenge attempts. 7 + 2 * (14 + 1) = 37 in the runtime; bounded at 128.
+    #[pallet::storage]
+    pub type AuditLiableVerifiers<T: Config> = StorageMap<
+        _,
+        Blake2_128Concat,
+        [u8; 32],
+        BoundedVec<T::AccountId, frame_support::traits::ConstU32<128>>,
+        ValueQuery,
+    >;
+
+    #[pallet::storage]
+    pub type OpenVerifierLiabilities<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, u32, ValueQuery>;
 
     #[pallet::hooks]
     impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
@@ -1489,6 +1713,10 @@ pub mod pallet {
                 flchain_task_registry::WorkerCapabilities::<T>::contains_key(&who),
                 Error::<T>::WorkerNotRegistered
             );
+            ensure!(
+                flchain_task_registry::Pallet::<T>::worker_bond_is_sufficient(&who),
+                Error::<T>::WorkerBondInsufficient
+            );
             // A production-style chain enables the on-chain DP budget.  Such
             // submissions must use the spec-16 policy-bound attestation; if
             // `None` remained accepted, a worker could omit sample rate, clip
@@ -1546,6 +1774,7 @@ pub mod pallet {
                 min_dp_sigma_quantized: T::MinDpSigmaQuantized::get(),
                 max_dp_sigma_quantized: T::MaxDpSigmaQuantized::get(),
                 max_samples_per_round: T::MaxSamplesPerRound::get(),
+                max_batch_size_per_step: T::MaxBatchSizePerStep::get(),
                 max_vector_len: T::MaxVectorLen::get(),
                 block_hash: submission_context_hash,
                 worker_record,
@@ -1594,6 +1823,13 @@ pub mod pallet {
                     submission_block,
                 );
             }
+
+            Self::lock_commitment_collateral(
+                commitment.task_id,
+                &who,
+                commitment.epoch,
+                commitment.shard_index,
+            )?;
 
             let delay = T::AuditEntropyDelayBlocks::get().max(1) as u64;
             let resolve_at = submission_block.saturating_add(delay);
@@ -1845,10 +2081,14 @@ pub mod pallet {
                                 && audit.epoch == commitment.epoch
                                 && audit.shard_index == commitment.shard_index
                         });
-                        base_pending
+                        let retained = base_pending
                             || AuditVoteDeadlines::<T>::contains_key(key)
                             || SettledAuditVotes::<T>::contains_key(key)
-                            || AuditChallenges::<T>::contains_key(key)
+                            || AuditChallenges::<T>::contains_key(key);
+                        if !retained {
+                            InconclusiveAuditKeys::<T>::remove(key);
+                        }
+                        retained
                     });
 
                     let mut indexes = Vec::new();
@@ -1916,6 +2156,87 @@ pub mod pallet {
             ensure!(has_current_epoch_commitment, Error::<T>::EpochNotComplete);
             let epoch = flchain_task_registry::Pallet::<T>::advance_task_epoch_unchecked(task_id)?;
             Self::deposit_event(Event::TaskEpochAdvanced { task_id, epoch });
+            Ok(())
+        }
+
+        /// Advance an assigned task whose CURRENT epoch has produced no
+        /// verified commitments at all, once that epoch has lived past
+        /// `Config::EmptyEpochGraceBlocks` — the spec-46 rescue path for
+        /// the `RequireTranscript` first-epoch deadlock.
+        ///
+        /// Why this exists: `commit_task_dataset` coverage starts at
+        /// `task.epoch + 1` by design, so on a `RequireTranscript` chain a
+        /// fresh task's first epoch can NEVER admit a commitment — every
+        /// submission is refused as unauditable, `VerifiedV2CommitmentShards`
+        /// stays empty, the aggregation `ShardWithoutCommitments` gate can
+        /// never open a round for the epoch, and the epoch barrier can
+        /// never complete. The task sat at `params.epoch` forever.
+        ///
+        /// The gate is deliberately symmetric with `advance_task_epoch`:
+        /// that call requires at least one verified commitment in the
+        /// current epoch; this one requires EXACTLY ZERO. The skip can
+        /// therefore never bypass the commit → aggregate → settle loop of
+        /// an epoch that produced work. Empty V2 bootstrap rounds are
+        /// closed atomically by the runtime cleanup hook. It is also safe for V1:
+        /// the same emptiness check inverts `advance_task_epoch`'s gate.
+        ///
+        /// The grace window is the anti-churn bound: without it a crank
+        /// could skip epochs faster than workers can submit. Permissionless
+        /// like every epoch crank — the gate is on-chain state, so no
+        /// trust in the caller is required.
+        #[pallet::call_index(20)]
+        #[pallet::weight(<T as Config>::WeightInfo::skip_empty_task_epoch(
+            T::MaxVerifiedCommitmentsPerTask::get()
+        ).saturating_add(T::EmptyEpochCleanup::weight()))]
+        #[frame_support::transactional]
+        pub fn skip_empty_task_epoch(
+            origin: OriginFor<T>,
+            task_id: flchain_task_registry::TaskId,
+        ) -> DispatchResult {
+            ensure_signed(origin)?;
+            let task =
+                flchain_task_registry::Tasks::<T>::get(task_id).ok_or(Error::<T>::TaskNotFound)?;
+            ensure!(
+                task.status == TaskStatus::Assigned,
+                Error::<T>::TaskNotAssigned
+            );
+            // A completion request owns the epoch's drain bookkeeping
+            // (`drain_epoch == task.epoch` at request time). Skipping past
+            // it would strand the frozen drain frontier: every subsequent
+            // `open_round` is rejected while `task.epoch != drain_epoch`,
+            // so the drain could never finish and the escrow could never
+            // unlock. An EMPTY drain epoch is not stuck — the
+            // `begin_completion_drain` snapshot records no pending shards
+            // and `is_drained` reports it complete, so the task completes
+            // through the normal drain path instead of skipping.
+            ensure!(
+                flchain_task_registry::Pallet::<T>::task_accepts_new_work(task_id),
+                Error::<T>::TaskCompletionPending
+            );
+            let has_current_epoch_commitment = VerifiedCommitments::<T>::get(task_id)
+                .iter()
+                .any(|commitment| commitment.epoch == task.epoch);
+            ensure!(!has_current_epoch_commitment, Error::<T>::EpochNotEmpty);
+            // The epoch must have had a fair submission window. An absent
+            // stamp means the task predates the map — an unverifiable age
+            // is never proof of staleness, so fail closed rather than let
+            // anyone churn an epoch that merely looks young.
+            let started_at = flchain_task_registry::TaskEpochStartedAt::<T>::get(task_id)
+                .ok_or(Error::<T>::EpochStartUnknown)?;
+            let grace_end =
+                started_at.saturating_add(T::EmptyEpochGraceBlocks::get().saturated_into());
+            ensure!(
+                frame_system::Pallet::<T>::block_number() >= grace_end,
+                Error::<T>::EpochGraceNotElapsed
+            );
+            let skipped_epoch = task.epoch;
+            T::EmptyEpochCleanup::cleanup(task_id, skipped_epoch)?;
+            let epoch = flchain_task_registry::Pallet::<T>::advance_task_epoch_unchecked(task_id)?;
+            Self::deposit_event(Event::EmptyTaskEpochSkipped {
+                task_id,
+                skipped_epoch,
+                epoch,
+            });
             Ok(())
         }
 
@@ -2072,7 +2393,10 @@ pub mod pallet {
         ) -> DispatchResult {
             let challenger = ensure_signed(origin)?;
             ensure!(
-                flchain_task_registry::VerifierBonds::<T>::contains_key(&challenger),
+                flchain_task_registry::Pallet::<T>::verifier_bond_is_sufficient(&challenger)
+                    && !flchain_task_registry::PendingVerifierUnbonds::<T>::contains_key(
+                        &challenger
+                    ),
                 Error::<T>::NotBondedVerifier
             );
             let key = super::audit_key(task_id, &worker, epoch, shard_index);
@@ -2193,7 +2517,12 @@ pub mod pallet {
             let threshold = members.saturating_mul(2).div_ceil(3).max(1);
             let pass_votes = reveals.iter().filter(|(_, p, _)| *p).count() as u32;
             let fail_votes = reveals.len() as u32 - pass_votes;
-            let second_verdict = if pass_votes >= threshold {
+            // spec 45: same evidence rule as the base vote — a second
+            // committee that could not have re-executed any reveal cannot
+            // produce a determinate adjudication either.
+            let second_verdict = if !AuditRevealDigests::<T>::contains_key(key) {
+                None
+            } else if pass_votes >= threshold {
                 Some(true)
             } else if fail_votes >= threshold {
                 Some(false)
@@ -2361,7 +2690,30 @@ pub mod pallet {
             let threshold = members.saturating_mul(2).div_ceil(3).max(1);
             let pass_votes = reveals.iter().filter(|(_, p, _)| *p).count() as u32;
             let fail_votes = reveals.len() as u32 - pass_votes;
-            let verdict = if pass_votes >= threshold {
+            // spec 45: a determinate verdict claims the committee
+            // re-executed the worker's reveal. With no committed
+            // `AuditRevealDigests` entry there was never anything to
+            // re-execute, so either sign would be fabricated — a colluding
+            // committee could otherwise settle a PASS that no honest
+            // challenge could ever overturn. Evidence-free verdicts
+            // collapse to inconclusive (never a fabricated PASS, never a
+            // fabricated FAIL).
+            //
+            // spec 47: the two ways to reach `None` stay apart. A MISSING
+            // digest is attributable to the worker — call 19 is the
+            // worker's own extrinsic, the committee/beacon/policy binding
+            // it needed is already proved present by the committee check
+            // above, and reaching this point proves its whole first-write
+            // window (`AuditVoteCommitDeadlines` ⊂ `AuditVoteDeadlines`)
+            // has closed — so the miss is priced in the `None` branch
+            // below. A PRESENT digest whose votes never reach quorum is
+            // the non-attributable inconclusive case: fetching and
+            // re-executing the committed envelope runs over off-chain
+            // storage/transport, which stays penalty-free.
+            let reveal_missing = !AuditRevealDigests::<T>::contains_key(key);
+            let verdict = if reveal_missing {
+                None
+            } else if pass_votes >= threshold {
                 Some(true)
             } else if fail_votes >= threshold {
                 Some(false)
@@ -2432,12 +2784,38 @@ pub mod pallet {
                     AuditPolicySnapshots::<T>::remove(key);
                     AuditRevealDigests::<T>::remove(key);
                     InconclusiveAudits::<T>::mutate(|count| *count = count.saturating_add(1));
+                    InconclusiveAuditKeys::<T>::insert(key, ());
                     // An inconclusive audit is terminal, not retryable: the
                     // deadline and committee are already gone and no path
                     // re-draws them. Leaving the request in `PendingAudits`
                     // would permanently consume one of the task's bounded
                     // audit slots until later audits start being dropped.
                     T::CommitmentObserver::on_audit_inconclusive(task_id, epoch, &worker);
+                    Self::settle_commitment_collateral(key, reveal_missing);
+                    if reveal_missing {
+                        // Absence of a digest is attributable non-performance,
+                        // not evidence of fraudulent training. Price it through
+                        // the same offence counter as a failed audit so silence
+                        // cannot buy a cheaper sanction.
+                        let misses = MissedAuditReveals::<T>::mutate(&worker, |count| {
+                            *count = count.saturating_add(1);
+                            *count
+                        });
+                        flchain_task_registry::Pallet::<T>::note_worker_audit(&worker, false);
+                        if !T::CommitmentObserver::on_audit_reveal_missed(epoch, &worker) {
+                            flchain_task_registry::Pallet::<T>::slash_worker_bond(
+                                &worker,
+                                T::MissedAuditRevealSlashBps::get(),
+                            );
+                        }
+                        Self::deposit_event(Event::AuditRevealMissed {
+                            task_id,
+                            worker: worker.clone(),
+                            epoch,
+                            shard_index,
+                            misses,
+                        });
+                    }
                     Self::remove_pending_audit(task_id, &worker, epoch, shard_index)?;
                     Self::deposit_event(Event::AuditInconclusive {
                         task_id,
@@ -2709,6 +3087,7 @@ pub mod pallet {
         #[pallet::weight(<T as Config>::WeightInfo::retry_audit_committee(
             <T as flchain_task_registry::Config>::MaxVerifiers::get(),
         ))]
+        #[frame_support::transactional]
         pub fn retry_audit_committee(
             origin: OriginFor<T>,
             task_id: flchain_task_registry::TaskId,
@@ -2717,10 +3096,14 @@ pub mod pallet {
             shard_index: u16,
         ) -> DispatchResult {
             ensure_signed(origin)?;
-            let pending = PendingAudits::<T>::get(task_id).iter().any(|entry| {
-                entry.worker == worker && entry.epoch == epoch && entry.shard_index == shard_index
-            });
-            ensure!(pending, Error::<T>::AuditNotFound);
+            let pending = PendingAudits::<T>::get(task_id)
+                .into_iter()
+                .find(|entry| {
+                    entry.worker == worker
+                        && entry.epoch == epoch
+                        && entry.shard_index == shard_index
+                })
+                .ok_or(Error::<T>::AuditNotFound)?;
 
             let key = super::audit_key(task_id, &worker, epoch, shard_index);
             ensure!(
@@ -2748,6 +3131,34 @@ pub mod pallet {
                 AuditPolicySnapshots::<T>::contains_key(key),
                 Error::<T>::AuditPolicyNotFound
             );
+
+            // Bound infrastructure-only waiting by one entropy + vote +
+            // challenge horizon from the original request. Retrying cannot
+            // move this deadline. Never treat absent verifiers as worker fault.
+            let timeout = pending
+                .requested_at
+                .saturating_add(T::AuditEntropyDelayBlocks::get().max(1) as u64)
+                .saturating_add(T::AuditVoteDeadlineBlocks::get().max(1) as u64)
+                .saturating_add(T::ChallengeWindowBlocks::get() as u64);
+            let now = frame_system::Pallet::<T>::block_number().saturated_into::<u64>();
+            if now >= timeout {
+                AuditBeacons::<T>::remove(key);
+                AuditPolicySnapshots::<T>::remove(key);
+                AuditRevealDigests::<T>::remove(key);
+                InconclusiveAudits::<T>::mutate(|count| *count = count.saturating_add(1));
+                InconclusiveAuditKeys::<T>::insert(key, ());
+                T::CommitmentObserver::on_audit_inconclusive(task_id, epoch, &worker);
+                Self::settle_commitment_collateral(key, false);
+                Self::remove_pending_audit(task_id, &worker, epoch, shard_index)?;
+                Self::deposit_event(Event::AuditInconclusive {
+                    task_id,
+                    worker,
+                    epoch,
+                    shard_index,
+                    revealed: 0,
+                });
+                return Ok(());
+            }
 
             // `false` is intentionally not an extrinsic error: rolling the
             // transaction back would also erase the coverage event. Pending
@@ -2933,9 +3344,34 @@ pub mod pallet {
             Ok(())
         }
 
-        /// Remove exactly one scheduled audit and release its reward escrow
-        /// counter. Scheduling deduplicates the same coordinates, so finding
-        /// more than one would already be corrupt state.
+        /// Whether an account can still be slashed by any unresolved audit.
+        pub fn has_open_verifier_liability(who: &T::AccountId) -> bool {
+            OpenVerifierLiabilities::<T>::get(who) > 0
+        }
+
+        // Stage the complete bounded union before any write. Retain original
+        // voters and all challengers until the single terminal audit result.
+        fn retain_verifier_liabilities(key: [u8; 32], parties: &[T::AccountId]) -> bool {
+            let mut retained = AuditLiableVerifiers::<T>::get(key);
+            let mut added = Vec::new();
+            for party in parties {
+                if !retained.contains(party) {
+                    if retained.try_push(party.clone()).is_err()
+                        || OpenVerifierLiabilities::<T>::get(party) == u32::MAX
+                    {
+                        return false;
+                    }
+                    added.push(party.clone());
+                }
+            }
+            AuditLiableVerifiers::<T>::insert(key, retained);
+            for party in added {
+                OpenVerifierLiabilities::<T>::mutate(party, |count| *count += 1);
+            }
+            true
+        }
+
+        /// Release worker escrow and verifier duties only at terminal settlement.
         fn remove_pending_audit(
             task_id: flchain_task_registry::TaskId,
             worker: &T::AccountId,
@@ -2958,12 +3394,19 @@ pub mod pallet {
                 let remaining = maybe_count.unwrap_or_default().saturating_sub(1);
                 *maybe_count = (remaining > 0).then_some(remaining);
             });
+            Self::release_open_audit_work(worker);
+            let key = super::audit_key(task_id, worker, epoch, shard_index);
+            for party in AuditLiableVerifiers::<T>::take(key) {
+                OpenVerifierLiabilities::<T>::mutate_exists(party, |count| {
+                    *count = count.and_then(|n| n.checked_sub(1)).filter(|n| *n > 0);
+                });
+            }
             Ok(())
         }
 
         /// Record a committee-decided audit verdict: drop the pending audit,
         /// append the result, and notify the rewards observer.
-        fn finalize_audit(
+        pub(crate) fn finalize_audit(
             task_id: flchain_task_registry::TaskId,
             worker: T::AccountId,
             epoch: u32,
@@ -2988,6 +3431,7 @@ pub mod pallet {
             })?;
             T::CommitmentObserver::on_audit_resolved(task_id, epoch, &worker, passed);
             let key = super::audit_key(task_id, &worker, epoch, shard_index);
+            Self::settle_commitment_collateral(key, !passed);
             AuditRevealDigests::<T>::remove(key);
             Self::deposit_event(Event::AuditResolved {
                 task_id,
@@ -3021,6 +3465,9 @@ pub mod pallet {
                 VerificationError::DpSigmaTooLow => Error::<T>::DpSigmaTooLow,
                 VerificationError::DpSigmaTooHigh => Error::<T>::DpSigmaTooHigh,
                 VerificationError::InvalidNumSamples => Error::<T>::InvalidNumSamples,
+                VerificationError::NumSamplesExceedsStepBudget => {
+                    Error::<T>::NumSamplesExceedsStepBudget
+                }
                 VerificationError::WorkerNotRegistered => Error::<T>::WorkerRecordMissing,
                 VerificationError::StatisticalAnomaly => Error::<T>::StatisticalAnomaly,
                 VerificationError::VrfKeyMissing => Error::<T>::VrfKeyMissing,
@@ -3145,6 +3592,60 @@ pub mod pallet {
                 .using_encoded(sp_io::hashing::blake2_256)
         }
 
+        pub(crate) fn lock_commitment_collateral(
+            task_id: flchain_task_registry::TaskId,
+            worker: &T::AccountId,
+            epoch: u32,
+            shard_index: u16,
+        ) -> DispatchResult {
+            use frame_support::traits::NamedReservableCurrency;
+            let amount = flchain_task_registry::Pallet::<T>::commitment_collateral(task_id)
+                .ok_or(Error::<T>::InsufficientCommitmentCollateral)?;
+            let key = super::audit_key(task_id, worker, epoch, shard_index);
+            <T as flchain_task_registry::Config>::Currency::reserve_named(
+                &flchain_task_registry::COMMITMENT_COLLATERAL_ID,
+                worker,
+                amount,
+            )
+            .map_err(|_| Error::<T>::InsufficientCommitmentCollateral)?;
+            CommitmentCollaterals::<T>::insert(key, (worker.clone(), amount));
+            Self::deposit_event(Event::CommitmentCollateralLocked {
+                worker: worker.clone(),
+                key,
+                amount,
+            });
+            Ok(())
+        }
+
+        /// Release or forfeit the collateral of the commitment behind `key`;
+        /// a no-op once it has already been settled.
+        pub(crate) fn settle_commitment_collateral(key: [u8; 32], forfeit: bool) {
+            use frame_support::traits::NamedReservableCurrency;
+            let Some((worker, amount)) = CommitmentCollaterals::<T>::take(key) else {
+                return;
+            };
+            let id = &flchain_task_registry::COMMITMENT_COLLATERAL_ID;
+            if forfeit {
+                let _ = <T as flchain_task_registry::Config>::Currency::slash_reserved_named(
+                    id, &worker, amount,
+                );
+                Self::deposit_event(Event::CommitmentCollateralForfeited {
+                    worker,
+                    key,
+                    amount,
+                });
+            } else {
+                let _ = <T as flchain_task_registry::Config>::Currency::unreserve_named(
+                    id, &worker, amount,
+                );
+                Self::deposit_event(Event::CommitmentCollateralReleased {
+                    worker,
+                    key,
+                    amount,
+                });
+            }
+        }
+
         /// Queue one delayed audit decision and escrow this worker's epoch
         /// contribution until the entropy-dependent selection resolves.
         pub(crate) fn queue_audit_selection(
@@ -3165,6 +3666,7 @@ pub mod pallet {
             PendingSelectionsByEpochWorker::<T>::mutate(epoch, &worker, |count| {
                 *count = count.saturating_add(1);
             });
+            Self::note_open_audit_work(&worker);
             Ok(())
         }
 
@@ -3185,6 +3687,26 @@ pub mod pallet {
                 let remaining = count.saturating_sub(1);
                 *maybe_count = (remaining > 0).then_some(remaining);
             });
+            Self::release_open_audit_work(worker);
+        }
+
+        fn note_open_audit_work(worker: &T::AccountId) {
+            OpenAuditWorkByWorker::<T>::mutate(worker, |count| {
+                *count = count.saturating_add(1);
+            });
+        }
+
+        fn release_open_audit_work(worker: &T::AccountId) {
+            OpenAuditWorkByWorker::<T>::mutate_exists(worker, |maybe_count| {
+                let remaining = maybe_count.unwrap_or_default().saturating_sub(1);
+                *maybe_count = (remaining > 0).then_some(remaining);
+            });
+        }
+
+        /// O(1) worker-unbond gate: any delayed selection or scheduled /
+        /// provisional / challenged audit in any epoch.
+        pub fn has_open_audit_work(worker: &T::AccountId) -> bool {
+            OpenAuditWorkByWorker::<T>::get(worker) > 0
         }
 
         /// O(1) reward-settlement gate. Both an unresolved delayed draw and a
@@ -3216,14 +3738,23 @@ pub mod pallet {
             for selection in selections {
                 let audit_output = derive_delayed_audit_output(&selection, &entropy);
                 let audit_score = evaluate(&audit_output);
-                if audit_score <= T::AuditProbability::get() {
-                    Self::schedule_audit(
+                let selected = audit_score <= T::AuditProbability::get();
+                if selected
+                    && !Self::schedule_audit(
                         selection.task_id,
                         &selection.worker,
                         selection.epoch,
                         selection.shard_index,
                         audit_score.deconstruct(),
                         selection.submitted_at,
+                    )
+                {
+                    // Selected but no audit slot: the commitment escaped its
+                    // audit, so it must not earn the unaudited reward either.
+                    T::CommitmentObserver::on_audit_inconclusive(
+                        selection.task_id,
+                        selection.epoch,
+                        &selection.worker,
                     );
                 }
                 // Every pending audit for this submission gets a pinned beacon
@@ -3252,6 +3783,16 @@ pub mod pallet {
                         &selection.worker,
                         selection.epoch,
                         selection.shard_index,
+                    );
+                } else {
+                    Self::settle_commitment_collateral(
+                        super::audit_key(
+                            selection.task_id,
+                            &selection.worker,
+                            selection.epoch,
+                            selection.shard_index,
+                        ),
+                        false,
                     );
                 }
                 // The delayed decision is now known. A selected audit has its
@@ -3453,6 +3994,11 @@ pub mod pallet {
             if members.is_empty() {
                 return false;
             }
+            let mut liable = members.to_vec();
+            liable.push(challenger.clone());
+            if !Self::retain_verifier_liabilities(audit, &liable) {
+                return false;
+            }
             AuditCommittees::<T>::insert(challenge, members);
             Self::open_audit_vote_window(challenge);
             true
@@ -3593,6 +4139,9 @@ pub mod pallet {
                 return false;
             }
 
+            if !Self::retain_verifier_liabilities(key, &members) {
+                return false;
+            }
             let size = members.len() as u32;
             AuditCommittees::<T>::insert(key, members);
             Self::open_audit_vote_window(key);
@@ -3620,6 +4169,69 @@ pub mod pallet {
         ///   undrained audit queue rejected honest submissions outright.
         /// * **Never silent** — a dropped audit emits `AuditDropped`, so a
         ///   task whose effective audit rate has fallen to zero is visible.
+        /// Force a post-commitment audit from an on-chain anomaly gate. Reuse
+        /// final/pending evidence; never redraw a verdict or reset a deadline.
+        #[frame_support::transactional]
+        pub fn request_anomaly_audit(
+            task_id: flchain_task_registry::TaskId,
+            worker: &T::AccountId,
+            epoch: u32,
+            shard_index: u16,
+        ) -> DispatchResult {
+            let key = super::audit_key(task_id, worker, epoch, shard_index);
+            // Do not resurrect a terminal abstention with a new beacon under
+            // an already-published worker envelope / disclosure journal key.
+            if InconclusiveAuditKeys::<T>::contains_key(key) {
+                return Ok(());
+            }
+            if AuditResults::<T>::get(task_id)
+                .iter()
+                .any(|r| &r.worker == worker && r.epoch == epoch && r.shard_index == shard_index)
+                || PendingAudits::<T>::get(task_id).iter().any(|r| {
+                    &r.worker == worker && r.epoch == epoch && r.shard_index == shard_index
+                })
+            {
+                return Ok(());
+            }
+            let commitment = VerifiedCommitments::<T>::get(task_id)
+                .into_iter()
+                .find(|c| &c.worker == worker && c.epoch == epoch && c.shard_index == shard_index)
+                .ok_or(Error::<T>::TranscriptMetaMissing)?;
+            let num_leaves = commitment
+                .transcript_meta
+                .ok_or(Error::<T>::TranscriptMetaMissing)?
+                .num_leaves;
+            let now = frame_system::Pallet::<T>::block_number().saturated_into::<u64>();
+            ensure!(
+                Self::schedule_audit(task_id, worker, epoch, shard_index, 0, now),
+                Error::<T>::TooManyPendingAudits
+            );
+            Self::queue_audit_selection(
+                now.saturating_add(T::AuditEntropyDelayBlocks::get().max(1) as u64),
+                AuditSelectionOf::<T> {
+                    worker: worker.clone(),
+                    task_id,
+                    epoch,
+                    shard_index,
+                    vrf_pre_output: commitment.vrf_output.pre_output,
+                    submitted_at: now,
+                    num_leaves,
+                },
+            )
+        }
+
+        pub fn final_audit_verdict(
+            task_id: flchain_task_registry::TaskId,
+            worker: &T::AccountId,
+            epoch: u32,
+            shard_index: u16,
+        ) -> Option<bool> {
+            AuditResults::<T>::get(task_id)
+                .iter()
+                .find(|r| &r.worker == worker && r.epoch == epoch && r.shard_index == shard_index)
+                .map(|r| r.passed)
+        }
+
         pub(crate) fn schedule_audit(
             task_id: flchain_task_registry::TaskId,
             worker: &T::AccountId,
@@ -3649,6 +4261,7 @@ pub mod pallet {
                 UnresolvedAuditsByEpochWorker::<T>::mutate(epoch, worker, |count| {
                     *count = count.saturating_add(1);
                 });
+                Self::note_open_audit_work(worker);
                 // Snapshot only after the bounded queue accepted the audit.
                 // A full queue must not leave an orphan policy snapshot that
                 // makes an unscheduled audit look live to sidecars.

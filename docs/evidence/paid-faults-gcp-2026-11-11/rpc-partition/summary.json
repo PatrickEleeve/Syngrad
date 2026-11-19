@@ -1,0 +1,111 @@
+{
+  "status": "PASS",
+  "expected": "paid",
+  "final_snapshot": {
+    "finalized": true,
+    "block_hash": "0x42fcfab34e3fee64411058ca2d59665f4b61122bbd9efa4f8bc143e4ad7c26c1",
+    "ledger": {
+      "customer": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+      "spec_hash": "0xfbf1f88bce0e17776998222f33d128bd435ea99dc68a66be7161c627da7bdb84",
+      "cancelled": true,
+      "protocol_funded": false,
+      "test_job": true,
+      "deposited": 3000000000000,
+      "available": 0,
+      "locked": 0,
+      "pending": 0,
+      "claimable": 0,
+      "withdrawn": 1000000000000,
+      "refunded": 2000000000000
+    },
+    "units": {
+      "0x1b1f8bd6eb7d00d48ae767b79f15ee5d45dbd3ca7cda81b59a2cb1cc15f87441": {
+        "terms": {
+          "service": "Compute",
+          "maturity": "SuccessOnly",
+          "provider": "14E5nqKAp3oAJcmzgZhUD2RcptBeUBScxKHgJKU4HPNcKVf3",
+          "signing_key": "0xe80827f6ece52dd98aef5ce6d7c0b5a66021a15daaf061c437de9197e56cc153",
+          "beneficiary": "14E5nqKAp3oAJcmzgZhUD2RcptBeUBScxKHgJKU4HPNcKVf3",
+          "verifier": "126TwBzBM4jUEK2gTphmW4oLoBWWnYvPp8hygmduTr4uds57",
+          "arbitrator": "16D2eVuK5SWfwvtFD3gVdBC2nc2BafK31BY6PrbZHBAGew7L",
+          "quote_hash": "0xf168fb80f61bbe8166c1e53ea267ba5d589e7a9f9981b11690b47d782c89264e",
+          "image_digest": "0x97613ff6887c67fedc4873d7ef4001a6cb5d4c2bca0fb64f76ad94e09f85fea0",
+          "input_manifest_hash": "0x3633850425a9983ffb7dddf67afaa3e503516d5bd25bd81b6e27f8e9433023ee",
+          "parent_unit": null,
+          "audit_scope": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "parent_receipt": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "required_audits": 0,
+          "generation": 1,
+          "price": 1000000000000,
+          "liability": 1000000000000,
+          "submit_by": 1472,
+          "verify_by": 1492,
+          "challenge_period": 20,
+          "arbitrate_by": 1532,
+          "challenge_deposit": 1000
+        },
+        "state": "Paid",
+        "receipt_hash": "0x6371fb0e92eb3229c257e54fefe3c0a18117fdc33e1dee179745332cfdd236fd",
+        "outcome": "Pass",
+        "challenge_until": 1318,
+        "challenger": null,
+        "verification_evidence": "0xeceb16a11596bc55887ff332e63e27caecd0018f87d7730ea7504ec9117e942f",
+        "challenge_evidence": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "challenge_reason": 0,
+        "arbitration_evidence": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "verifier_liability": 1000000000000,
+        "arbitrator_liability": 1000000000000
+      }
+    }
+  },
+  "liabilities": {
+    "Bob": 0,
+    "Dave": 0,
+    "Eve": 0
+  },
+  "audit": {
+    "coordinator": {
+      "owner": "fault-rpc-partition",
+      "epoch": 1,
+      "expires": 1794387844
+    },
+    "database_cleanup_pass": true,
+    "units": [
+      {
+        "unit_id": "unit",
+        "attempt": 1,
+        "epoch": 1,
+        "output": "sha256:3a9773f9bc91863e6fba1eed8f6dd2dea8b22f78bfe15973d64eb20d3f198c17",
+        "execution": "completed",
+        "artifact": "published",
+        "verification": "accepted",
+        "settlement": "closed"
+      }
+    ],
+    "queue": {
+      "phase": "settled",
+      "receipt_id": "3b6bb29063cb5d2c11e4cf97d5e8df996f5bc56fea0371b145e404600064a63a",
+      "errors": 0,
+      "last_error": null
+    },
+    "unreleased_resource_leases": 0,
+    "service_slots": 0,
+    "cleanup": [
+      {
+        "state": "done"
+      }
+    ],
+    "intents": [
+      {
+        "payload_sha256": "7b280b47c9efdd6e55eabc8e2f371b1571f09bc1c39f2990509a561858d3536e",
+        "signature": "9c37bfb1e4c739ddf9d28c68df0c9bd61b6d4559229e2cfd07e82c2fd940fb2fb395ed54382a03cf0be8abf69084d1515218ae504becbac54032781900ae1984"
+      }
+    ],
+    "expected": "paid",
+    "container_cleanup": "CHECK_ON_BOTH_HOSTS_SEPARATELY"
+  },
+  "container_cleanup": {
+    "flchain-ddp-a": [],
+    "flchain-ddp-b": []
+  }
+}

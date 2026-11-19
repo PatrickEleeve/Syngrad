@@ -1035,3 +1035,113 @@ def test_closed_audit_commit_is_not_marked_committed():
     # A later pass must not try to reveal (which would abort the batch).
     later = voter.run_once(0)
     assert all(e.get("event") != "audit_vote_revealed" for e in later)
+
+
+def test_challenge_attempt_zero_is_a_real_attempt_not_an_error(tmp_path):
+    """A live attempt counter reading 0 is the first challenge — the vote
+    must proceed and be keyed to attempt 0, not abstain as "unavailable"."""
+    chain = _ChallengeChain()
+    chain.attempt = 0
+    voter = AuditCommitteeVoter(
+        chain,
+        account_pubkey=ME,
+        reveal_store=_Store(present=True),
+        auditor=_Auditor(passed=True),
+        state_path=str(tmp_path / "attempt-zero.json"),
+        grace_blocks=0,
+    )
+
+    events = voter.run_once(0)
+    assert events[0]["event"] == "audit_vote_committed"
+    assert len(chain.challenge_commits) == 1
+    scoped_hex = challenge_key(
+        audit_key(0, chain.account_pubkey("w1"), 1, 0)
+    ).hex()
+    assert voter._pending[scoped_hex].challenge_attempt == 0
+
+
+def test_challenge_vote_abstains_when_attempt_reader_is_missing(tmp_path):
+    """No `audit_challenge_attempt` RPC means the attempt is UNKNOWN — and a
+    fabricated 0 could rotate a live nonce, so the whole entry abstains."""
+
+    class _NoReader(_ChallengeChain):
+        audit_challenge_attempt = None  # present but not callable
+
+    chain = _NoReader()
+    voter = AuditCommitteeVoter(
+        chain,
+        account_pubkey=ME,
+        reveal_store=_Store(present=True),
+        auditor=_Auditor(passed=True),
+        state_path=str(tmp_path / "no-reader.json"),
+        grace_blocks=0,
+    )
+
+    events = voter.run_once(0)
+    assert events[0]["event"] == "audit_vote_abstained"
+    assert events[0]["challenge"] is True
+    assert events[0]["reason"] == "audit_challenge_attempt_rpc_unavailable"
+    assert chain.challenge_commits == []
+    assert chain.commits == []
+
+
+def test_challenge_vote_abstains_when_attempt_rpc_raises(tmp_path):
+    """An RPC failure is infrastructure, not attempt 0. The abstention is
+    non-destructive: the same entry commits once the reader recovers."""
+
+    class _Raising(_ChallengeChain):
+        raising = True
+
+        def audit_challenge_attempt(self, key):
+            if self.raising:
+                raise ConnectionError("attempt rpc down")
+            return super().audit_challenge_attempt(key)
+
+    chain = _Raising()
+    voter = AuditCommitteeVoter(
+        chain,
+        account_pubkey=ME,
+        reveal_store=_Store(present=True),
+        auditor=_Auditor(passed=True),
+        state_path=str(tmp_path / "raising.json"),
+        grace_blocks=0,
+    )
+
+    events = voter.run_once(0)
+    assert events[0]["event"] == "audit_vote_abstained"
+    assert events[0]["reason"] == "audit_challenge_attempt_rpc_unavailable"
+    assert chain.challenge_commits == []
+
+    chain.raising = False
+    events = voter.run_once(0)
+    assert events[0]["event"] == "audit_vote_committed"
+    assert len(chain.challenge_commits) == 1
+
+
+@pytest.mark.parametrize(
+    ("bad_attempt", "reason"),
+    [
+        (None, "audit_challenge_attempt_unavailable"),
+        ("garbage", "audit_challenge_attempt_malformed"),
+        (-1, "audit_challenge_attempt_malformed"),
+    ],
+)
+def test_challenge_vote_abstains_on_unreadable_attempt_value(
+    tmp_path, bad_attempt, reason
+):
+    """A malformed or absent attempt value is also not attempt 0."""
+    chain = _ChallengeChain()
+    chain.attempt = bad_attempt
+    voter = AuditCommitteeVoter(
+        chain,
+        account_pubkey=ME,
+        reveal_store=_Store(present=True),
+        auditor=_Auditor(passed=True),
+        state_path=str(tmp_path / "bad-attempt.json"),
+        grace_blocks=0,
+    )
+
+    events = voter.run_once(0)
+    assert events[0]["event"] == "audit_vote_abstained"
+    assert events[0]["reason"] == reason
+    assert chain.challenge_commits == []

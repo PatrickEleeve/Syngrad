@@ -1,0 +1,8 @@
+{
+  "image": "10.240.10.2:31981/runtime@sha256:97613ff6887c67fedc4873d7ef4001a6cb5d4c2bca0fb64f76ad94e09f85fea0",
+  "head": "0ff642badea1f90f0bf5520825130e5dc932887d",
+  "image_ids": [
+    "sha256:97613ff6887c67fedc4873d7ef4001a6cb5d4c2bca0fb64f76ad94e09f85fea0",
+    "sha256:97613ff6887c67fedc4873d7ef4001a6cb5d4c2bca0fb64f76ad94e09f85fea0"
+  ]
+}

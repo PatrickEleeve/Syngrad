@@ -1,0 +1,23 @@
+{
+  "signature_verified": true,
+  "tampered_signed_fields_rejected": {
+    "job_id": true,
+    "unit_id": true,
+    "reservation_id": true,
+    "quote_hash": true,
+    "image_digest": true,
+    "input_manifest_hash": true,
+    "output_manifest_hash": true,
+    "evidence_hash": true,
+    "charge_raw": true,
+    "generation": true
+  },
+  "durable_intents": [
+    {
+      "journal": "e80827f6ece52dd98aef5ce6d7c0b5a66021a15daaf061c437de9197e56cc153.sqlite",
+      "payload_sha256": "7ed64c095d40b0798bfa6db665166c35c97b928762ac2ea226d1890b05660e42",
+      "signature_matches_delivered_receipt": true
+    }
+  ],
+  "scope": "signature binding and durable journal; on-chain replay protection recorded separately"
+}

@@ -1,0 +1,21 @@
+{
+  "same_executable": true,
+  "parent": {
+    "executable": "/tmp/flchain-rank-import-9pwbl4cw/python/bin/python",
+    "torch_version": "2.10.0+cpu",
+    "torch_origin": "/workspace/flchain-venv/lib/python3.12/site-packages/torch/__init__.py"
+  },
+  "child_error": "native rank dependency preflight failed (exit=1, interpreter=/tmp/flchain-rank-import-9pwbl4cw/python/bin/python): Traceback (most recent call last):\n  File \"<string>\", line 3, in <module>\nModuleNotFoundError: No module named 'torch'\n",
+  "child_environment_keys": [
+    "MKL_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "PATH",
+    "PYTHONNOUSERSITE",
+    "PYTHONPATH",
+    "PYTHONUNBUFFERED",
+    "VECLIB_MAXIMUM_THREADS"
+  ],
+  "explanation": "Actual CPU Torch is importable only through the explicitly supplied parent PYTHONPATH; sanitized rank preflight rejects that incidental visibility."
+}

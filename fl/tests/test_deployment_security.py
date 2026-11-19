@@ -59,6 +59,39 @@ def test_compose_defaults_are_secure_by_default():
     assert "multiple --chain arguments" in entrypoint
 
 
+def test_daemon_loops_default_to_production_deployment_mode():
+    # The loops resolve FLCHAIN_DEPLOYMENT_MODE at import time. An operator
+    # who forgets the variable must get the production posture, never the
+    # single-daemon local behaviour (unattested finalize, plaintext reveal
+    # stores, missing-DA-store tolerance).
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key != "FLCHAIN_DEPLOYMENT_MODE"
+    }
+    env["PYTHONPATH"] = os.pathsep.join([str(ROOT), str(ROOT / "fl")])
+    code = (
+        "import scripts.auditor_settle_loop as operator, "
+        "scripts.leader_loop as leader; "
+        "print(operator.DEPLOYMENT_MODE, leader.DEPLOYMENT_MODE)"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(ROOT),
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.split() == ["production", "production"]
+    # verifier_loop resolves its mode inside main(); assert the same default.
+    verifier_source = (ROOT / "scripts" / "verifier_loop.py").read_text(
+        encoding="utf-8"
+    )
+    assert 'os.getenv("FLCHAIN_DEPLOYMENT_MODE", "production")' in verifier_source
+
+
 def test_single_node_example_env_uses_an_authoring_chain_spec():
     # A lone node on the three-authority `local` spec never authors (0 peers
     # => offline, force_authoring=false); the single-node example must use dev.
@@ -176,6 +209,19 @@ def test_production_data_plane_overlays_split_private_key_from_worker():
     assert "--alice" not in node
 
 
+def test_live_smoke_jobs_run_on_isolated_github_hosted_linux():
+    smoke = (ROOT / ".github" / "workflows" / "smoke.yml").read_text(encoding="utf-8")
+    runners = {
+        line.strip().removeprefix("runs-on:").strip()
+        for line in smoke.splitlines()
+        if line.strip().startswith("runs-on:")
+    }
+    assert runners == {"ubuntu-24.04"}
+    concurrency = smoke.split("\nconcurrency:", 1)[1].split("\nenv:", 1)[0]
+    assert "group: ${{ github.workflow }}-${{ github.ref }}" in concurrency
+    assert "cancel-in-progress: false" in concurrency
+
+
 def test_host_compose_persists_pott_and_supports_remote_reveal_mount():
     host = (ROOT / "docker" / "docker-compose.host.yml").read_text(encoding="utf-8")
     assert 'profiles: ["verifier"]' in host
@@ -217,6 +263,7 @@ def test_host_compose_persists_pott_and_supports_remote_reveal_mount():
     assert "OPERATOR_AUDIT_CLEANUP_STATE" in operator
     assert "OPERATOR_MATURE_BATCHES_PER_TICK" in operator
     assert "OPERATOR_MATURE_ITEMS_PER_BATCH" in operator
+    assert "OPERATOR_EMPTY_EPOCH_RETRY_BLOCKS" in operator
 
     aggregator_image = (ROOT / "docker" / "Dockerfile.aggregator").read_text(
         encoding="utf-8"
@@ -345,7 +392,7 @@ def _valid_calibrated_profile_env(tmp_path: Path) -> dict[str, str]:
     }
     manifest = {
         "artifact": "flchain-pott-calibration-manifest",
-        "schema_version": 1,
+        "schema_version": 2,
         "production_eligible": True,
         "blockers": [],
         "model_runtime_fingerprint": runtime_profile_fingerprint(runtime_profile),
@@ -353,9 +400,9 @@ def _valid_calibrated_profile_env(tmp_path: Path) -> dict[str, str]:
         "epsilon": "0.125",
         "epsilon_quantized": 125,
         "epsilon_scale": 3,
-        "min_reexecuted_steps": 3,
+        "min_reexecuted_steps": 5,
         "training_steps_per_round": 50,
-        "audited_steps_per_round": 3,
+        "audited_steps_per_round": 5,
         "runtime_profile": runtime_profile,
     }
     manifest["calibration_manifest_sha256"] = hashlib.sha256(

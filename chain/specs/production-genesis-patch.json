@@ -1,4 +1,6 @@
 {
+  "computeSettlement": {"enabled": false},
+  "computeGovernance": {"councilMembers": [], "safetyMembers": [], "trackPolicies": []},
   "flPow": {
     "dpBudgetLimitMilli": 100000,
     "requireTranscript": true,
@@ -6,7 +8,7 @@
     "defaultAuditPolicy": {
       "epsilonQuantized": 8000000,
       "epsilonScale": 6,
-      "minReexecutedSteps": 3,
+      "minReexecutedSteps": 5,
       "modelRuntimeFingerprint": [
         1,
         1,

@@ -50,6 +50,9 @@ pub trait WeightInfo {
     fn commit_audit_reveal() -> Weight;
     fn prune_verified_commitments(entries: u32) -> Weight;
     fn prune_audit_results(entries: u32) -> Weight;
+    /// `entries` = `MaxVerifiedCommitmentsPerTask` bound scanned for a
+    /// current-epoch commitment.
+    fn skip_empty_task_epoch(entries: u32) -> Weight;
     /// Weight of the `on_initialize` audit-resolution hook for up to `selections`
     /// pending audit selections at this block.
     fn on_initialize(selections: u32) -> Weight;
@@ -58,7 +61,7 @@ pub trait WeightInfo {
 /// `DbWeight`-derived conservative weights.
 pub struct SubstrateWeight<T>(PhantomData<T>);
 
-impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
+impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
     fn update_worker_record() -> Weight {
         T::DbWeight::get().reads_writes(1, 1)
     }
@@ -77,6 +80,11 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
                 SUBMIT_VERIFY_REF_TIME,
                 SUBMIT_PROOF_SIZE,
             ))
+            // Spec 50: reserve eligibility and bounded verifier liability accounting.
+            .saturating_add(T::DbWeight::get().reads(1))
+            // Spec 52: per-commitment collateral reserve (account, reserves,
+            // collateral record).
+            .saturating_add(T::DbWeight::get().reads_writes(2, 3))
     }
 
     fn register_vrf_key() -> Weight {
@@ -126,22 +134,40 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
                 8u64.saturating_mul(1024)
                     .saturating_add(n.saturating_add(q).saturating_mul(64)),
             ))
+            // Spec 50: reserve eligibility and bounded verifier liability accounting.
+            .saturating_add(
+                T::DbWeight::get()
+                    .reads_writes(257 + 4 * n, 129)
+                    .saturating_add(Weight::from_parts(50_000_000, 128 * 4096 + n * 4096)),
+            )
     }
 
     fn close_audit(votes: u32) -> Weight {
         let n = votes as u64;
         // Worst case slashes every committed non-revealer, then retains the
-        // provisional verdict, score and complete committee.
+        // provisional verdict, score and complete committee. spec 47 adds
+        // the attributable-miss path on top: `MissedAuditReveals`, the
+        // reliability `WorkerCapabilities` update and the worker-bond
+        // reserve read/slash — three extra reads and four extra writes.
         T::DbWeight::get()
             .reads_writes(
-                7u64.saturating_add(n.saturating_mul(4)),
-                11u64.saturating_add(n.saturating_mul(3)),
+                30u64.saturating_add(n.saturating_mul(4)),
+                36u64.saturating_add(n.saturating_mul(3)),
             )
             .saturating_add(Weight::from_parts(
-                50_000_000u64.saturating_add(n.saturating_mul(5_000_000)),
-                8u64.saturating_mul(1024)
+                100_000_000u64.saturating_add(n.saturating_mul(5_000_000)),
+                32u64
+                    .saturating_mul(1024)
                     .saturating_add(n.saturating_mul(256)),
             ))
+            // Spec 50: reserve eligibility and bounded verifier liability accounting.
+            .saturating_add(
+                T::DbWeight::get()
+                    .reads_writes(131, 131)
+                    .saturating_add(Weight::from_parts(50_000_000, 128 * 4096)),
+            )
+            // Spec 52: settle one commitment collateral record and reserve.
+            .saturating_add(T::DbWeight::get().reads_writes(3, 3))
     }
 
     fn close_audit_challenge(votes: u32, open_challenges: u32) -> Weight {
@@ -164,6 +190,14 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
                     .saturating_add(n.saturating_mul(512))
                     .saturating_add(q.saturating_mul(64)),
             ))
+            // Spec 50: reserve eligibility and bounded verifier liability accounting.
+            .saturating_add(
+                T::DbWeight::get()
+                    .reads_writes(131, 131)
+                    .saturating_add(Weight::from_parts(50_000_000, 128 * 4096)),
+            )
+            // Spec 52: settle one commitment collateral record and reserve.
+            .saturating_add(T::DbWeight::get().reads_writes(3, 3))
     }
 
     fn finalize_settled_audit() -> Weight {
@@ -173,6 +207,14 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
         T::DbWeight::get()
             .reads_writes(32, 33)
             .saturating_add(Weight::from_parts(250_000_000, 24 * 1024))
+            // Spec 50: reserve eligibility and bounded verifier liability accounting.
+            .saturating_add(
+                T::DbWeight::get()
+                    .reads_writes(131, 131)
+                    .saturating_add(Weight::from_parts(50_000_000, 128 * 4096)),
+            )
+            // Spec 52: settle one commitment collateral record and reserve.
+            .saturating_add(T::DbWeight::get().reads_writes(3, 3))
     }
 
     fn commit_audit_challenge_vote() -> Weight {
@@ -197,12 +239,18 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
             // Includes the O(1) provisional-verdict/challenge guards and the
             // second read that loads (rather than merely checks) the frozen
             // beacon used for sampling.
-            .reads_writes(14, 5)
+            .reads_writes(24, 18)
             .saturating_add(Weight::from_parts(
                 75_000_000u64.saturating_add(n.saturating_mul(250_000)),
                 8u64.saturating_mul(1024)
                     .saturating_add(n.saturating_mul(64)),
             ))
+            // Spec 50: reserve eligibility and bounded verifier liability accounting.
+            .saturating_add(
+                T::DbWeight::get()
+                    .reads_writes(257 + 4 * n, 129)
+                    .saturating_add(Weight::from_parts(50_000_000, 128 * 4096 + n * 4096)),
+            )
     }
 
     fn commit_audit_reveal() -> Weight {
@@ -224,7 +272,7 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
         T::DbWeight::get()
             .reads_writes(
                 2u64.saturating_add(n.saturating_mul(3)),
-                1u64.saturating_add(n),
+                1u64.saturating_add(n.saturating_mul(2)),
             )
             .saturating_add(Weight::from_parts(
                 20_000_000u64.saturating_add(n.saturating_mul(150_000)),
@@ -241,6 +289,22 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
             .saturating_add(Weight::from_parts(n.saturating_mul(10_000), 0))
     }
 
+    fn skip_empty_task_epoch(entries: u32) -> Weight {
+        let n = entries as u64;
+        // Reads: task record, completion request, the bounded
+        // verified-commitment vector (scanned for a current-epoch entry)
+        // and the epoch-start stamp. Writes: task epoch + start stamp plus
+        // the epoch observer's difficulty read/write and bounded cohort
+        // sweep.
+        T::DbWeight::get()
+            .reads_writes(6, 5)
+            .saturating_add(Weight::from_parts(
+                30_000_000u64.saturating_add(n.saturating_mul(50_000)),
+                4u64.saturating_mul(1024)
+                    .saturating_add(n.saturating_mul(64)),
+            ))
+    }
+
     fn on_initialize(selections: u32) -> Weight {
         let n = selections as u64;
         // Takes the per-block selection list and, per selection, derives audit
@@ -252,13 +316,36 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
         // the draw result before execution.
         T::DbWeight::get()
             .reads_writes(
-                n.saturating_mul(13).saturating_add(2),
-                n.saturating_mul(10).saturating_add(1),
+                // Spec 52: +3/+3 per selection to release its collateral or
+                // withhold a dropped selection's contribution.
+                n.saturating_mul(16).saturating_add(2),
+                n.saturating_mul(13).saturating_add(1),
             )
             .saturating_add(Weight::from_parts(
                 n.saturating_mul(100_000_000),
                 n.saturating_mul(16 * 1024),
             ))
+            // Spec 50: reserve eligibility and bounded verifier liability accounting.
+            .saturating_add(
+                T::DbWeight::get()
+                    .reads_writes(
+                        n.saturating_mul(
+                            257 + 4 * u64::from(
+                                <T as flchain_task_registry::Config>::MaxVerifiers::get(),
+                            ),
+                        ),
+                        n.saturating_mul(129),
+                    )
+                    .saturating_add(Weight::from_parts(
+                        n.saturating_mul(50_000_000),
+                        n.saturating_mul(
+                            128 * 4096
+                                + u64::from(
+                                    <T as flchain_task_registry::Config>::MaxVerifiers::get(),
+                                ) * 4096,
+                        ),
+                    )),
+            )
     }
 }
 
@@ -338,6 +425,13 @@ impl WeightInfo for () {
     }
     fn prune_audit_results(_entries: u32) -> Weight {
         Weight::from_parts(50_000_000, 0)
+    }
+    fn skip_empty_task_epoch(entries: u32) -> Weight {
+        Weight::from_parts(
+            30_000_000u64.saturating_add((entries as u64).saturating_mul(50_000)),
+            4u64.saturating_mul(1024)
+                .saturating_add((entries as u64).saturating_mul(64)),
+        )
     }
     fn on_initialize(selections: u32) -> Weight {
         Weight::from_parts(

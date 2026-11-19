@@ -1,0 +1,27 @@
+[W1113 13:46:46.350602982 TCPStore.cpp:125] [c10d] recvValue failed on SocketImpl(fd=3, addr=[localhost]:48258, remote=[localhost]:45797): Connection reset by peer
+Exception raised from recvBytes at /pytorch/torch/csrc/distributed/c10d/Utils.hpp:679 (most recent call first):
+frame #0: c10::Error::Error(c10::SourceLocation, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >) + 0x9d (0x70f697385f6d in /home/runner/actions-FLChain-3/_work/_temp/flchain-privacy-43372472834-1-tkeS4H/lib/python3.11/site-packages/torch/lib/libc10.so)
+frame #1: <unknown function> + 0x6ac8782 (0x70f6876c8782 in /home/runner/actions-FLChain-3/_work/_temp/flchain-privacy-43372472834-1-tkeS4H/lib/python3.11/site-packages/torch/lib/libtorch_cpu.so)
+frame #2: c10d::TCPStore::ping() + 0x11d (0x70f6876c527d in /home/runner/actions-FLChain-3/_work/_temp/flchain-privacy-43372472834-1-tkeS4H/lib/python3.11/site-packages/torch/lib/libtorch_cpu.so)
+frame #3: c10d::TCPStore::TCPStore(std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, c10d::TCPStoreOptions const&) + 0x538 (0x70f6876c5868 in /home/runner/actions-FLChain-3/_work/_temp/flchain-privacy-43372472834-1-tkeS4H/lib/python3.11/site-packages/torch/lib/libtorch_cpu.so)
+frame #4: <unknown function> + 0xdff5cf (0x70f696bff5cf in /home/runner/actions-FLChain-3/_work/_temp/flchain-privacy-43372472834-1-tkeS4H/lib/python3.11/site-packages/torch/lib/libtorch_python.so)
+frame #5: <unknown function> + 0x3ed73a (0x70f6961ed73a in /home/runner/actions-FLChain-3/_work/_temp/flchain-privacy-43372472834-1-tkeS4H/lib/python3.11/site-packages/torch/lib/libtorch_python.so)
+<omitting python frames>
+frame #12: <unknown function> + 0x3eb19b (0x70f6961eb19b in /home/runner/actions-FLChain-3/_work/_temp/flchain-privacy-43372472834-1-tkeS4H/lib/python3.11/site-packages/torch/lib/libtorch_python.so)
+frame #38: <unknown function> + 0x2a1ca (0x70f697e2a1ca in /lib/x86_64-linux-gnu/libc.so.6)
+frame #39: __libc_start_main + 0x8b (0x70f697e2a28b in /lib/x86_64-linux-gnu/libc.so.6)
+frame #40: _start + 0x25 (0x5d5b99bd8095 in /home/runner/actions-FLChain-3/_work/_temp/flchain-privacy-43372472834-1-tkeS4H/bin/python)
+
+[W1113 13:46:46.354696297 TCPStore.cpp:340] [c10d] TCP client failed to connect/validate to host 127.0.0.1:45797 - retrying (try=0, timeout=45000ms, delay=427ms): Connection reset by peer
+Exception raised from recvBytes at /pytorch/torch/csrc/distributed/c10d/Utils.hpp:679 (most recent call first):
+frame #0: c10::Error::Error(c10::SourceLocation, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >) + 0x9d (0x70f697385f6d in /home/runner/actions-FLChain-3/_work/_temp/flchain-privacy-43372472834-1-tkeS4H/lib/python3.11/site-packages/torch/lib/libc10.so)
+frame #1: <unknown function> + 0x6ac8782 (0x70f6876c8782 in /home/runner/actions-FLChain-3/_work/_temp/flchain-privacy-43372472834-1-tkeS4H/lib/python3.11/site-packages/torch/lib/libtorch_cpu.so)
+frame #2: c10d::TCPStore::ping() + 0x11d (0x70f6876c527d in /home/runner/actions-FLChain-3/_work/_temp/flchain-privacy-43372472834-1-tkeS4H/lib/python3.11/site-packages/torch/lib/libtorch_cpu.so)
+frame #3: c10d::TCPStore::TCPStore(std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, c10d::TCPStoreOptions const&) + 0x538 (0x70f6876c5868 in /home/runner/actions-FLChain-3/_work/_temp/flchain-privacy-43372472834-1-tkeS4H/lib/python3.11/site-packages/torch/lib/libtorch_cpu.so)
+frame #4: <unknown function> + 0xdff5cf (0x70f696bff5cf in /home/runner/actions-FLChain-3/_work/_temp/flchain-privacy-43372472834-1-tkeS4H/lib/python3.11/site-packages/torch/lib/libtorch_python.so)
+frame #5: <unknown function> + 0x3ed73a (0x70f6961ed73a in /home/runner/actions-FLChain-3/_work/_temp/flchain-privacy-43372472834-1-tkeS4H/lib/python3.11/site-packages/torch/lib/libtorch_python.so)
+<omitting python frames>
+frame #12: <unknown function> + 0x3eb19b (0x70f6961eb19b in /home/runner/actions-FLChain-3/_work/_temp/flchain-privacy-43372472834-1-tkeS4H/lib/python3.11/site-packages/torch/lib/libtorch_python.so)
+frame #38: <unknown function> + 0x2a1ca (0x70f697e2a1ca in /lib/x86_64-linux-gnu/libc.so.6)
+frame #39: __libc_start_main + 0x8b (0x70f697e2a28b in /lib/x86_64-linux-gnu/libc.so.6)
+frame #40: _start + 0x25 (0x5d5b99bd8095 in /home/runner/actions-FLChain-3/_work/_temp/flchain-privacy-43372472834-1-tkeS4H/bin/python)

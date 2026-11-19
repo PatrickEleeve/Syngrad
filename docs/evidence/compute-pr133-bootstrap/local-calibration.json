@@ -1,0 +1,204 @@
+{
+  "boundary": "local existing Python3.12 venv, not remote Python3.11 CI job completion",
+  "commands": [
+    {
+      "name": "dependencies",
+      "command": [
+        "/workspace/flchain-venv/bin/python",
+        "-c",
+        "import sys,opacus,torch; print(sys.version); print(torch.__version__,opacus.__version__)"
+      ],
+      "threads_limited_like_ci_step": false,
+      "exit_code": 0,
+      "elapsed_seconds": 2.787,
+      "log": "/workspace/pr133-calibration-local/dependencies.log"
+    },
+    {
+      "name": "trainer",
+      "command": [
+        "/workspace/flchain-venv/bin/python",
+        "-m",
+        "pytest",
+        "fl/tests/test_trainer.py",
+        "-v"
+      ],
+      "threads_limited_like_ci_step": false,
+      "exit_code": 0,
+      "elapsed_seconds": 4.05,
+      "log": "/workspace/pr133-calibration-local/trainer.log",
+      "pytest_summary": "32 passed in 2.67s"
+    },
+    {
+      "name": "dp_sgd",
+      "command": [
+        "/workspace/flchain-venv/bin/python",
+        "-m",
+        "pytest",
+        "fl/tests/test_dp_sgd.py",
+        "-v"
+      ],
+      "threads_limited_like_ci_step": false,
+      "exit_code": 0,
+      "elapsed_seconds": 5.298,
+      "log": "/workspace/pr133-calibration-local/dp_sgd.log",
+      "pytest_summary": "2 passed, 5 warnings in 3.30s"
+    },
+    {
+      "name": "model_zoo",
+      "command": [
+        "/workspace/flchain-venv/bin/python",
+        "-m",
+        "pytest",
+        "fl/tests/test_model_zoo.py",
+        "-v"
+      ],
+      "threads_limited_like_ci_step": false,
+      "exit_code": 0,
+      "elapsed_seconds": 4.266,
+      "log": "/workspace/pr133-calibration-local/model_zoo.log",
+      "pytest_summary": "10 passed, 2 skipped in 2.51s"
+    },
+    {
+      "name": "calibrate_audit_epsilon",
+      "command": [
+        "/workspace/flchain-venv/bin/python",
+        "-m",
+        "pytest",
+        "fl/tests/test_calibrate_audit_epsilon.py",
+        "-v"
+      ],
+      "threads_limited_like_ci_step": false,
+      "exit_code": 0,
+      "elapsed_seconds": 22.454,
+      "log": "/workspace/pr133-calibration-local/calibrate_audit_epsilon.log",
+      "pytest_summary": "43 passed in 20.99s"
+    },
+    {
+      "name": "finite_profile_gates",
+      "command": [
+        "/workspace/flchain-venv/bin/python",
+        "-m",
+        "pytest",
+        "fl/tests/test_transcript_audit.py::test_non_finite_reexecution_is_inconclusive_not_a_silent_pass",
+        "fl/tests/test_transcript_audit.py::test_non_finite_policy_epsilon_abstains",
+        "fl/tests/test_verifier_runtime_profile.py",
+        "-v"
+      ],
+      "threads_limited_like_ci_step": false,
+      "exit_code": 0,
+      "elapsed_seconds": 3.84,
+      "log": "/workspace/pr133-calibration-local/finite_profile_gates.log",
+      "pytest_summary": "29 passed in 2.46s"
+    },
+    {
+      "name": "opacus_api",
+      "command": [
+        "/workspace/flchain-venv/bin/python",
+        "-c",
+        "from opacus.accountants.analysis.rdp import compute_rdp,get_privacy_spent; assert callable(compute_rdp) and callable(get_privacy_spent)"
+      ],
+      "threads_limited_like_ci_step": false,
+      "exit_code": 0,
+      "elapsed_seconds": 2.155,
+      "log": "/workspace/pr133-calibration-local/opacus_api.log"
+    },
+    {
+      "name": "rdp_crosscheck",
+      "command": [
+        "/workspace/flchain-venv/bin/python",
+        "-m",
+        "pytest",
+        "fl/tests/test_rdp_accountant.py::TestSubsampledRdpIsConservative::test_at_least_as_conservative_as_opacus",
+        "-v"
+      ],
+      "threads_limited_like_ci_step": false,
+      "exit_code": 0,
+      "elapsed_seconds": 5.276,
+      "log": "/workspace/pr133-calibration-local/rdp_crosscheck.log",
+      "pytest_summary": "1 passed in 4.17s"
+    },
+    {
+      "name": "audit_campaign",
+      "command": [
+        "/workspace/flchain-venv/bin/python",
+        "-m",
+        "pytest",
+        "experiments/audit_campaign/test_campaign.py",
+        "-q",
+        "-ra"
+      ],
+      "threads_limited_like_ci_step": true,
+      "exit_code": 0,
+      "elapsed_seconds": 229.34,
+      "log": "/workspace/pr133-calibration-local/audit_campaign.log",
+      "pytest_summary": "27 passed in 227.49s (0:03:47)"
+    },
+    {
+      "name": "summarize_e0-20260910",
+      "command": [
+        "/workspace/flchain-venv/bin/python",
+        "-m",
+        "experiments.audit_campaign.summarize",
+        "/workspace/pr133-calibration-local/reports/e0-20260910"
+      ],
+      "threads_limited_like_ci_step": true,
+      "exit_code": 0,
+      "elapsed_seconds": 1.812,
+      "log": "/workspace/pr133-calibration-local/summarize_e0-20260910.log",
+      "output": "{\"phase\": \"e0\", \"rounds\": 20, \"verdicts\": {\"PASS\": 20}, \"production_eligible\": false}"
+    },
+    {
+      "name": "summarize_e2-20260910",
+      "command": [
+        "/workspace/flchain-venv/bin/python",
+        "-m",
+        "experiments.audit_campaign.summarize",
+        "/workspace/pr133-calibration-local/reports/e2-20260910"
+      ],
+      "threads_limited_like_ci_step": true,
+      "exit_code": 0,
+      "elapsed_seconds": 1.869,
+      "log": "/workspace/pr133-calibration-local/summarize_e2-20260910.log",
+      "output": "{\"phase\": \"e2\", \"rounds\": 16, \"verdicts\": {\"PASS\": 11, \"INCONCLUSIVE\": 5}, \"production_eligible\": false}"
+    }
+  ],
+  "summary_copies": [
+    {
+      "source": "/workspace/FLChain/reports/audit_campaign_v1/e0-20260910",
+      "copy": "/workspace/pr133-calibration-local/reports/e0-20260910",
+      "source_files_sha256": {
+        "completion.json": "6c43b406d784d44fbf03f8bd268c1930292509d6ddb91f991d41fee7badd46aa",
+        "manifest.json": "e2caff56adf38d5a82c3dc63ddc871a0f01203ac69e06b5e6738fe340c6d63ca",
+        "rounds.jsonl": "c83d699945308d913e0d0d023da1af5c611300abe386845b7514fbb2dfcd03ce",
+        "summary.json": "30e471c70b6d3fe044ce57a9970fa1e704424b0925e84a82ca0cdc0436fac8c5"
+      },
+      "source_unchanged": true,
+      "rebuilt_summary_sha256": "30e471c70b6d3fe044ce57a9970fa1e704424b0925e84a82ca0cdc0436fac8c5",
+      "rebuilt_matches_tracked_summary": true
+    },
+    {
+      "source": "/workspace/FLChain/reports/audit_campaign_v1/e2-20260910",
+      "copy": "/workspace/pr133-calibration-local/reports/e2-20260910",
+      "source_files_sha256": {
+        "completion.json": "8c30b3bb07744a723b3ecc46254117d78e4f3a6e3bfb8f31f5c81a4ae8918562",
+        "manifest.json": "409b1f043d2dacd46cc94c02a77110038f394204fcd23f7cfc663130495d79c1",
+        "rounds.jsonl": "083518ed34e24a2575d0643e6305160fea8ab6f402eba363a6ce2bae9be24464",
+        "summary.json": "6fedcb28638d4448ca05ab9f04bb50a197e7676441555eb1368be20ac5b023db"
+      },
+      "source_unchanged": true,
+      "rebuilt_summary_sha256": "6fedcb28638d4448ca05ab9f04bb50a197e7676441555eb1368be20ac5b023db",
+      "rebuilt_matches_tracked_summary": true
+    }
+  ],
+  "elapsed_seconds": 283.153,
+  "dependency_versions": [
+    "3.12.14 (main, Aug 25 2026, 14:00:49) [Clang 22.1.3 ]",
+    "2.10.0+cpu 1.5.4"
+  ],
+  "source_commit": "e608d3be2d5209198bf71ed608a4612d3a446184",
+  "validation_boundary": "Local existing Python 3.12.14 / CPU Torch 2.10.0+cpu / Opacus 1.5.4. Commands match calibration job except summarize uses identical evidence copies. Not remote Python 3.11 CI completion.",
+  "model_zoo_optional_dependencies": {
+    "transformers": false,
+    "peft": false
+  }
+}

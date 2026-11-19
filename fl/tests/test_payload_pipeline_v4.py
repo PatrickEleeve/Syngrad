@@ -16,6 +16,7 @@ from flchain_fl.aggregator import (  # noqa: E402
     AggregatorWorkerService,
     WorkerDataPlaneV2Service,
 )
+from flchain_fl._encoding import vector_prepare_digest, worker_registration_digest  # noqa: E402
 from flchain_fl.chain_client import InMemoryChainClient  # noqa: E402
 from flchain_fl.payload_manifest import (  # noqa: E402
     PAYLOAD_PROTOCOL_VERSION,
@@ -32,11 +33,36 @@ from flchain_fl.worker import (  # noqa: E402
 )
 
 
+try:
+    from substrateinterface import Keypair as _Keypair
+except ImportError:  # pragma: no cover - substrate extra not installed
+    _Keypair = None
+
+_KEYPAIRS: dict[bytes, object] = {}
+
+
+def _chain_key(uri: str, fallback: bytes) -> bytes:
+    if _Keypair is None:
+        return fallback
+    keypair = _Keypair.create_from_uri(uri)
+    _KEYPAIRS[bytes(keypair.public_key)] = keypair
+    return bytes(keypair.public_key)
+
+
+def _registration_signer(chain_key: bytes):
+    keypair = _KEYPAIRS.get(bytes(chain_key))
+    if keypair is None:
+        pytest.skip("signed worker registration requires substrateinterface")
+    return keypair.sign
+
+
 TASK_ID = 41
 EPOCH = 7
 SHARD = 0
 WORKER_ID = "worker-v4"
-CHAIN_KEY = b"\x91" * 32
+CHAIN_KEY = _chain_key("//WorkerV4", b"\x91" * 32)
+KEY_A = _chain_key("//WorkerA", b"\x61" * 32)
+KEY_B = _chain_key("//WorkerB", b"\x62" * 32)
 UPDATE_ROOT = b"\xA5" * 32
 VALUES = [7, -11, 19, 23]
 
@@ -49,11 +75,14 @@ class RpcAbort(RuntimeError):
 
 
 class FakeContext:
+    def __init__(self, metadata=()):
+        self.metadata = metadata
+
     def abort(self, code, details):
         raise RpcAbort(code, details)
 
     def invocation_metadata(self):
-        return []
+        return self.metadata
 
 
 class CountingSigner:
@@ -73,21 +102,23 @@ def _register(
     *,
     epoch: int = EPOCH,
     chain_key: bytes = CHAIN_KEY,
+    signer=None,
 ):
-    return service.Register(
-        worker_pb2.WorkerRegisterRequest(
+    request = worker_pb2.WorkerRegisterRequest(
+        worker_id=worker_id,
+        epoch=epoch,
+        chain_pubkey=chain_key,
+        chain_shard_index=SHARD,
+        capability=flchain_pb2.WorkerCapability(
             worker_id=worker_id,
-            epoch=epoch,
-            chain_pubkey=chain_key,
-            chain_shard_index=SHARD,
-            capability=flchain_pb2.WorkerCapability(
-                worker_id=worker_id,
-                max_concurrent_shards=1,
-                active=True,
-            ),
+            max_concurrent_shards=1,
+            active=True,
         ),
-        FakeContext(),
     )
+    request.registration_signature = bytes(
+        _registration_signer(chain_key)(worker_registration_digest(request))
+    )
+    return service.Register(request, FakeContext())
 
 
 def _prepare_request(
@@ -107,6 +138,16 @@ def _prepare_request(
         total_chunks=total_chunks,
         protocol_version=PAYLOAD_PROTOCOL_VERSION,
     )
+
+
+def _prepare(service, request):
+    record = service._workers_by_epoch[int(request.epoch)][request.worker_id]
+    genesis = bytes(service._chain_reader.get_genesis_hash())
+    signature = _registration_signer(record.chain_pubkey)(vector_prepare_digest(request, genesis))
+    return service.PrepareVectorUpload(request, FakeContext([
+        ("flchain-vector-prepare-genesis-bin", genesis),
+        ("flchain-vector-prepare-signature-bin", bytes(signature)),
+    ]))
 
 
 def _new_chain(*chain_keys: bytes) -> InMemoryChainClient:
@@ -170,7 +211,7 @@ def _strict_pipeline(*, masked_payload_hash: bytes | None = None):
         TASK_ID, 1, 0, shard_index=SHARD, task_epoch=EPOCH
     )
     _register(service)
-    prepared = service.PrepareVectorUpload(_prepare_request(), FakeContext())
+    prepared = _prepare(service, _prepare_request())
     assert prepared.ready
     _commit_payload(
         chain,
@@ -287,6 +328,7 @@ def test_prepare_payload_and_chain_metadata_bind_exact_masked_chunks(monkeypatch
             EPOCH,
             chain_pubkey=CHAIN_KEY,
             chain_shard_index=SHARD,
+            registration_signer=_registration_signer(CHAIN_KEY),
         )
         prepared = client.prepare_v2_payload(
             worker_id=WORKER_ID,
@@ -622,7 +664,7 @@ def test_prepared_payload_store_rejects_second_payload_for_logical_round(
 
 
 def test_prepare_waits_for_assigned_peers_then_freezes_keys_and_context():
-    key_a, key_b = b"\x61" * 32, b"\x62" * 32
+    key_a, key_b = KEY_A, KEY_B
     chain = _new_chain(key_a, key_b)
     service = AggregatorWorkerService(
         min_steps=1,
@@ -634,21 +676,21 @@ def test_prepare_waits_for_assigned_peers_then_freezes_keys_and_context():
     service.set_receipt_context(
         TASK_ID, 1, 0, shard_index=SHARD, task_epoch=EPOCH
     )
-    _register(service, "worker-a", chain_key=key_a)
+    _register(service, "worker-a", chain_key=key_a, signer=_registration_signer(key_a))
     request_a = _prepare_request(worker_id="worker-a", dh_key=b"\x71" * 32)
 
-    waiting_registration = service.PrepareVectorUpload(request_a, FakeContext())
+    waiting_registration = _prepare(service, request_a)
     assert not waiting_registration.ready
     assert "register" in waiting_registration.message
 
-    _register(service, "worker-b", chain_key=key_b)
-    waiting_key = service.PrepareVectorUpload(request_a, FakeContext())
+    _register(service, "worker-b", chain_key=key_b, signer=_registration_signer(key_b))
+    waiting_key = _prepare(service, request_a)
     assert not waiting_key.ready
     assert "DH key" in waiting_key.message
 
     request_b = _prepare_request(worker_id="worker-b", dh_key=b"\x72" * 32)
-    ready_b = service.PrepareVectorUpload(request_b, FakeContext())
-    ready_a = service.PrepareVectorUpload(request_a, FakeContext())
+    ready_b = _prepare(service, request_b)
+    ready_a = _prepare(service, request_a)
     assert ready_a.ready and ready_b.ready
     assert dict(ready_a.peer_public_keys) == {"worker-b": b"\x72" * 32}
     assert dict(ready_b.peer_public_keys) == {"worker-a": b"\x71" * 32}
@@ -657,7 +699,7 @@ def test_prepare_waits_for_assigned_peers_then_freezes_keys_and_context():
     rekeyed = deepcopy(request_a)
     rekeyed.dh_public_key = b"\x73" * 32
     with pytest.raises(RpcAbort) as excinfo:
-        service.PrepareVectorUpload(rekeyed, FakeContext())
+        _prepare(service, rekeyed)
     assert excinfo.value.code == grpc.StatusCode.ALREADY_EXISTS
 
     with pytest.raises(RpcAbort) as excinfo:
@@ -674,7 +716,7 @@ def test_prepare_waits_for_assigned_peers_then_freezes_keys_and_context():
     changed_context = deepcopy(request_a)
     changed_context.vector_length += 1
     with pytest.raises(RpcAbort) as excinfo:
-        service.PrepareVectorUpload(changed_context, FakeContext())
+        _prepare(service, changed_context)
     assert excinfo.value.code == grpc.StatusCode.ALREADY_EXISTS
 
 

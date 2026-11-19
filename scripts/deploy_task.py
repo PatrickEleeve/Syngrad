@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT_DIR))
+sys.path.insert(0, str(ROOT_DIR / "fl"))
 
 from flchain_fl import SubstrateRPCClient
 from flchain_fl.chain_client import default_task_params_id

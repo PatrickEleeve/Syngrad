@@ -1,23 +1,26 @@
 name: CI
 
-# Runs on the self-hosted runner `patrick-wsl` (WSL2 Ubuntu on the always-on Windows laptop). The runner has no sudo:
-# protoc/clang/cmake/libssl-dev and rustup are preinstalled, the Rust build tree lives in a persistent cache dir
-# outside the workspace, and the heavy jobs (rust, privacy-wheel, calibration) take a machine-wide lock via the
-# runner's job-started hook so only one of them runs at a time (10 GB memory cap).
-#
-# The runner reaches GitHub through a metered proxy (the China machines' airport plan, 100 GB shared), so: build
-# pushes to main and pull requests only (a pushed claude/feat/fix branch with an open PR used to build twice), and
-# don't use GitHub's cache service (setup-python's pip cache restores/saves over that proxy every job; the runner
-# keeps ~/.cache/pip on its own disk anyway).
+# Pushes and pull requests run on GitHub-hosted Ubuntu.
+# Manual dispatch can opt in to the self-hosted WSL runner, which has
+# preinstalled build dependencies and a persistent Cargo build tree.
 on:
   push:
     branches: ["main"]
   pull_request:
     branches: ["main"]
   workflow_dispatch:
+    inputs:
+      self_hosted_wsl:
+        description: Opt in to the self-hosted WSL runner
+        type: boolean
+        default: false
 
+# A newer commit on the same PR/branch cancels the older run so its jobs release
+# their runners. On main each run gets its own group (run_id): a shared group
+# would still cancel a *pending* run even with cancel-in-progress false, and back-to-back
+# merges used to cancel each other's main CI.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -28,7 +31,7 @@ jobs:
   # ─── Rust: check, lint, test ─────────────────────────────────────────────────
   rust:
     name: Rust tests
-    runs-on: [self-hosted, patrick-wsl]
+    runs-on: ${{ fromJSON(inputs.self_hosted_wsl && '["self-hosted","patrick-wsl"]' || '"ubuntu-24.04"') }}
     # Cold builds after a toolchain bump invalidate the build cache and the
     # full workspace (node client + consensus pallets) exceeds 40 minutes;
     # observed cancelled at 45m on the spec 9-11 merge.
@@ -40,11 +43,19 @@ jobs:
       # "No space left on device" building cranelift-codegen on spec 16).
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
-      CARGO_TARGET_DIR: /home/runner/cache/flchain-target
-      CARGO_BUILD_JOBS: "6"
+      CARGO_TARGET_DIR: ${{ !inputs.self_hosted_wsl && '/tmp/flchain-target' || '/home/runner/cache/flchain-target' }}
+      CARGO_BUILD_JOBS: ${{ !inputs.self_hosted_wsl && '2' || '6' }}
 
     steps:
       - uses: actions/checkout@v4
+
+      - name: Prepare hosted Linux Rust build
+        if: ${{ !inputs.self_hosted_wsl }}
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler libclang-dev libssl-dev pkg-config
+          df -h "$RUNNER_TEMP"
 
       - name: cargo fmt
         run: cargo fmt --all -- --check
@@ -77,8 +88,15 @@ jobs:
       - name: Build and validate public-testnet raw chain spec
         run: |
           cargo build -p flchain-node
-          FLCHAIN_TESTNET_SUDO_SEED="0x$(printf '11%.0s' {1..32})" \
-          FLCHAIN_TESTNET_VALIDATOR_SEEDS="0x$(printf '22%.0s' {1..32}),0x$(printf '33%.0s' {1..32}),0x$(printf '44%.0s' {1..32})" \
+          # Throwaway 32-byte hex SURIs, like smoke.yml: degenerate
+          # same-byte seeds (0x11..11 and friends) are rejected by the
+          # spec builder as trivially guessable.
+          SUDO="0x$(openssl rand -hex 32)"
+          V0="0x$(openssl rand -hex 32)"
+          V1="0x$(openssl rand -hex 32)"
+          V2="0x$(openssl rand -hex 32)"
+          FLCHAIN_TESTNET_SUDO_SEED="$SUDO" \
+          FLCHAIN_TESTNET_VALIDATOR_SEEDS="$V0,$V1,$V2" \
             "$CARGO_TARGET_DIR/debug/flchain-node" build-spec --chain testnet --raw \
             > /tmp/flchain-public-testnet-raw.json
           # The seed audit policy is allowed only until B4 calibration writes a
@@ -89,8 +107,8 @@ jobs:
   # ─── Python: lint, unit tests, operations tests ──────────────────────────────
   python:
     name: Python tests
-    runs-on: [self-hosted, patrick-wsl]
-    timeout-minutes: 10
+    runs-on: ${{ fromJSON(inputs.self_hosted_wsl && '["self-hosted","patrick-wsl"]' || '"ubuntu-24.04"') }}
+    timeout-minutes: ${{ !inputs.self_hosted_wsl && 30 || 10 }}
     defaults:
       run:
         working-directory: fl
@@ -102,11 +120,26 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Create isolated python test environment
+        run: |
+          flchain_ci_venv="$(mktemp -d "$RUNNER_TEMP/flchain-python-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-XXXXXX")"
+          python -m venv "$flchain_ci_venv"
+          echo "$flchain_ci_venv/bin" >> "$GITHUB_PATH"
+          echo "FLCHAIN_CI_PYTHON=$flchain_ci_venv/bin/python" >> "$GITHUB_ENV"
+
       - name: Install dependencies
         # The general suite owns the authenticated Substrate reveal tests.
-        # Torch/Opacus remain isolated in the calibration job below because
-        # their CPU wheels are large.
-        run: pip install -e ".[dev,substrate]"
+        # The real authenticated two-node test requires Torch in this exact
+        # interpreter, including its sanitized rank subprocess environment.
+        run: |
+          python -m pip install --no-user -e ".[dev,substrate,weights]" numpy==2.3.5
+          python -m pip install --no-user --index-url https://download.pytorch.org/whl/cpu torch==2.10.0
+          mkdir -p test-results
+          if ! python -m flchain_fl.compute_distributed preflight-native > test-results/native-preflight.json 2> test-results/native-preflight.stderr; then
+            cat test-results/native-preflight.stderr
+            exit 1
+          fi
+          cat test-results/native-preflight.json
 
       # F-class only (unused imports/variables, broken f-strings): E-class
       # module-level-import placement is intentionally violated by the
@@ -114,7 +147,7 @@ jobs:
       # proto stubs are excluded.
       - name: ruff (F-class lint)
         run: |
-          pip install ruff
+          python -m pip install --no-user ruff
           ruff check --select F --exclude flchain_fl/proto . ../scripts ../simulation
 
       - name: Validate checked-in production genesis policy
@@ -129,17 +162,36 @@ jobs:
         run: python3 ../scripts/update_docs_from_manifest.py --check
 
       - name: pytest (unit + integration, no live services)
+        env:
+          OMP_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+          FLCHAIN_GANG_DIAGNOSTICS_DIR: ${{ github.workspace }}/fl/test-results/compute-gang
         run: |
           python -m pytest tests/ -v \
             --ignore=tests/test_e2e.py \
-            --ignore=tests/test_ipfs_client.py
+            --ignore=tests/test_ipfs_client.py \
+            --junitxml=test-results/python.xml
+
+      - name: Upload Python and bounded gang diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: python-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            fl/test-results/python.xml
+            fl/test-results/compute-gang/
+            fl/test-results/native-preflight.json
+            fl/test-results/native-preflight.stderr
+          if-no-files-found: ignore
+          retention-days: 7
 
   # The core Python job intentionally omits optional Flower. Exercise the
   # adapter against its exact supported API so an abstract-class or wire-type
   # mismatch cannot be hidden behind an optional import.
   flower-contract:
     name: Flower 1.27 contract
-    runs-on: [self-hosted, patrick-wsl]
+    runs-on: ${{ fromJSON(inputs.self_hosted_wsl && '["self-hosted","patrick-wsl"]' || '"ubuntu-24.04"') }}
     timeout-minutes: 10
     defaults:
       run:
@@ -160,13 +212,16 @@ jobs:
           python -c "from importlib.metadata import version; v=version('flwr'); assert v.startswith('1.27.'), v"
           python -m pytest contract_tests/test_strategy_flower.py -v
 
-  # The general Python job intentionally stays torch-free. Keep the fleet
-  # calibration harness from being silently import-skipped by exercising its
-  # real CPU re-execution path in a small, explicit job.
+  # The general Python job exercises CPU gang training. This separate job
+  # explicitly installs Opacus and exercises training/privacy calibration and
+  # the fleet audit campaign's real CPU re-execution path.
   calibration:
     name: Training + privacy calibration (CPU torch)
-    runs-on: [self-hosted, patrick-wsl]
-    timeout-minutes: 10
+    runs-on: ${{ fromJSON(inputs.self_hosted_wsl && '["self-hosted","patrick-wsl"]' || '"ubuntu-24.04"') }}
+    # Run 41252150538 spent ~6m31 before checkout; local calibration takes
+    # ~4m43. Reserve startup/lock wait, the bounded steps below, and setup time.
+    # Cancellation cause is unconfirmed; the runner hook is managed off-repo.
+    timeout-minutes: ${{ !inputs.self_hosted_wsl && 45 || 25 }}
 
     steps:
       - uses: actions/checkout@v4
@@ -193,6 +248,14 @@ jobs:
             fl/tests/test_verifier_runtime_profile.py \
             -v
 
+      - name: General causal-model replay and crash recovery (CPU only)
+        timeout-minutes: 10
+        run: |
+          pip install --only-binary=:all: 'transformers==4.57.6' 'psutil>=7,<8' 'numpy==2.3.5' 'py-sr25519-bindings==0.2.4'
+          python -c "import transformers, psutil, torch; assert not torch.cuda.is_available()"
+          python -m pytest fl/tests/test_general_lm.py fl/tests/test_general_lm_capacity.py fl/tests/test_general_lm_shards.py fl/tests/test_general_lm_authorization.py fl/tests/test_compute_general_model.py fl/tests/test_compute_rpc.py -q -ra
+          PYTHONPATH=fl:experiments/dual_gpu_acceptance python -m pytest experiments/dual_gpu_acceptance/test_acceptance.py -q -ra
+
       - name: Cross-check RDP accounting against Opacus
         run: |
           python -c "from opacus.accountants.analysis.rdp import compute_rdp, get_privacy_spent; assert callable(compute_rdp) and callable(get_privacy_spent)"
@@ -200,15 +263,30 @@ jobs:
             fl/tests/test_rdp_accountant.py::TestSubsampledRdpIsConservative::test_at_least_as_conservative_as_opacus \
             -v
 
-      - name: Local audit campaign controls and public evidence integrity
+      - name: Local audit campaign controls
+        timeout-minutes: 10
         env:
           OMP_NUM_THREADS: "1"
           MKL_NUM_THREADS: "1"
           OPENBLAS_NUM_THREADS: "1"
         run: |
           python -m pytest experiments/audit_campaign/test_campaign.py -q -ra
-          python -m experiments.audit_campaign.summarize reports/audit_campaign_v1/e0-20260910
-          python -m experiments.audit_campaign.summarize reports/audit_campaign_v1/e2-20260910
+
+      - name: Summarize E0 public evidence
+        timeout-minutes: 2
+        env:
+          OMP_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+        run: python -m experiments.audit_campaign.summarize reports/audit_campaign_v1/e0-20260910
+
+      - name: Summarize E2 public evidence
+        timeout-minutes: 2
+        env:
+          OMP_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+        run: python -m experiments.audit_campaign.summarize reports/audit_campaign_v1/e2-20260910
 
   # ─── Privacy PyO3 wheel: production masking / VRF / threshold path ──────────
   # Vector secure aggregation, sr25519 VRF and threshold unmasking need the
@@ -218,11 +296,11 @@ jobs:
   # (The VSS bindings left in FL protocol 9, ADR 0055.)
   privacy-wheel:
     name: Privacy PyO3 wheel
-    runs-on: [self-hosted, patrick-wsl]
-    timeout-minutes: 40
+    runs-on: ${{ fromJSON(inputs.self_hosted_wsl && '["self-hosted","patrick-wsl"]' || '"ubuntu-24.04"') }}
+    timeout-minutes: ${{ !inputs.self_hosted_wsl && 75 || 40 }}
     env:
-      CARGO_TARGET_DIR: /home/runner/cache/flchain-target
-      CARGO_BUILD_JOBS: "6"
+      CARGO_TARGET_DIR: ${{ !inputs.self_hosted_wsl && '/tmp/flchain-target' || '/home/runner/cache/flchain-target' }}
+      CARGO_BUILD_JOBS: ${{ !inputs.self_hosted_wsl && '2' || '6' }}
 
     steps:
       - uses: actions/checkout@v4
@@ -231,25 +309,60 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Create isolated privacy test environment
+        run: |
+          flchain_ci_venv="$(mktemp -d "$RUNNER_TEMP/flchain-privacy-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-XXXXXX")"
+          python -m venv "$flchain_ci_venv"
+          echo "$flchain_ci_venv/bin" >> "$GITHUB_PATH"
+          echo "FLCHAIN_CI_PYTHON=$flchain_ci_venv/bin/python" >> "$GITHUB_ENV"
+
       - name: Build and install flchain_privacy wheel
         run: |
-          pip install maturin
-          maturin build -m privacy/python/Cargo.toml --release -o dist/
-          pip install --force-reinstall --no-deps dist/flchain_privacy_python-*.whl
+          python -m pip install --no-user maturin
+          maturin build -m privacy/python/Cargo.toml --release -o dist/ --interpreter "$FLCHAIN_CI_PYTHON"
+          python -m pip install --no-user --force-reinstall --no-deps dist/flchain_privacy_python-*.whl
 
       - name: Install FL package
-        run: pip install -e "fl[dev]"
+        # substrate: Rust-backed e2e tests register with signed sr25519 keys.
+        run: |
+          python -m pip install --no-user -e "fl[dev,substrate]" numpy==2.3.5
+          python -m pip install --no-user --index-url https://download.pytorch.org/whl/cpu torch==2.10.0
+          mkdir -p fl/test-results
+          if ! python -m flchain_fl.compute_distributed preflight-native > fl/test-results/native-preflight.json 2> fl/test-results/native-preflight.stderr; then
+            cat fl/test-results/native-preflight.stderr
+            exit 1
+          fi
+          cat fl/test-results/native-preflight.json
 
       - name: pytest (PyO3 bindings + Rust-backed privacy path)
+        env:
+          OMP_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+          FLCHAIN_GANG_DIAGNOSTICS_DIR: ${{ github.workspace }}/fl/test-results/compute-gang
         run: |
           python -m pytest privacy/python/tests/ fl/tests/ -v \
             --ignore=fl/tests/test_e2e.py \
-            --ignore=fl/tests/test_ipfs_client.py
+            --ignore=fl/tests/test_ipfs_client.py \
+            --junitxml=fl/test-results/privacy.xml
+
+      - name: Upload privacy and bounded gang diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: privacy-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            fl/test-results/privacy.xml
+            fl/test-results/compute-gang/
+            fl/test-results/native-preflight.json
+            fl/test-results/native-preflight.stderr
+          if-no-files-found: ignore
+          retention-days: 7
 
   # ─── Phase 4 operations: chaos + convergence ─────────────────────────────────
   phase4-ops:
     name: Phase 4 operations tests
-    runs-on: [self-hosted, patrick-wsl]
+    runs-on: ${{ fromJSON(inputs.self_hosted_wsl && '["self-hosted","patrick-wsl"]' || '"ubuntu-24.04"') }}
     timeout-minutes: 10
     defaults:
       run:
@@ -283,8 +396,10 @@ jobs:
   # ─── Docker compose config validation ────────────────────────────────────────
   docker-config:
     name: Docker Compose config
-    runs-on: [self-hosted, patrick-wsl]
-    timeout-minutes: 5
+    runs-on: ${{ fromJSON(inputs.self_hosted_wsl && '["self-hosted","patrick-wsl"]' || '"ubuntu-24.04"') }}
+    # 15, not 5: the job itself takes under a minute, but patrick-wsl can stall ~5 min
+    # around job completion, which used to trip the 5-minute limit (e.g. run 40393233372).
+    timeout-minutes: 15
 
     steps:
       - uses: actions/checkout@v4
@@ -409,8 +524,10 @@ jobs:
   # ─── Security audit ───────────────────────────────────────────────────────────
   security:
     name: Security audit
-    runs-on: [self-hosted, patrick-wsl]
-    timeout-minutes: 5
+    runs-on: ${{ fromJSON(inputs.self_hosted_wsl && '["self-hosted","patrick-wsl"]' || '"ubuntu-24.04"') }}
+    # 15, not 5: the job itself takes under a minute, but patrick-wsl can stall ~5 min
+    # around job completion, which used to trip the 5-minute limit (e.g. run 40393233372).
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: fl

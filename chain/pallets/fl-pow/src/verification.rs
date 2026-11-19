@@ -47,6 +47,12 @@ pub enum VerificationError {
     DpSigmaTooHigh,
     #[error("self-reported num_samples is zero or exceeds the per-round maximum")]
     InvalidNumSamples,
+    /// `num_samples` exceeds `num_leaves * MaxBatchSizePerStep`: the PoTT
+    /// binding fixes the step count, and the audit's reveal budget already
+    /// implies the per-step batch ceiling, so the declared sample count
+    /// cannot be defended. See ADR 0059.
+    #[error("self-reported num_samples exceeds the committed step batch budget")]
+    NumSamplesExceedsStepBudget,
     #[error("worker record is missing")]
     WorkerNotRegistered,
     /// Legacy error retained for stable pallet metadata. Spec 39 does not
@@ -211,6 +217,26 @@ fn validate_transcript_meta<AccountId>(
     // for f32/f64 parameters; `DEFAULT_SCALE_LOG2` is 16.
     if !(8..=40).contains(&meta.scale_log2) {
         return Err(VerificationError::TranscriptMetaInvalid);
+    }
+    // ADR 0059: `num_samples` is the reward-side contribution weight, and its
+    // only other bounds (`MaxSamplesPerRound`, the dataset commitment's
+    // `n_records`) never tied it to actual training volume — the audit
+    // re-executes selected steps but does not recount samples. With the
+    // binding present, `num_leaves` provably equals `num_steps`, and the
+    // audit's own reveal budget implies the per-step batch ceiling: a round
+    // whose per-step batch exceeds `MaxBatchSizePerStep` could never build a
+    // reveal, so any larger claim is indefensible by construction. Commitments
+    // without the binding skip this check (non-RequireTranscript chains keep
+    // their legacy acceptance rule; RequireTranscript already returned above).
+    let step_sample_budget = meta
+        .num_leaves
+        .checked_mul(context.max_batch_size_per_step)
+        // Overflow is unreachable with runtime constants (`num_leaves <=
+        // MaxTrainSteps`, `MaxBatchSizePerStep` = 256), but a budget that
+        // cannot be computed must fail closed rather than admit everything.
+        .ok_or(VerificationError::NumSamplesExceedsStepBudget)?;
+    if commitment.num_samples > step_sample_budget {
+        return Err(VerificationError::NumSamplesExceedsStepBudget);
     }
     Ok(())
 }

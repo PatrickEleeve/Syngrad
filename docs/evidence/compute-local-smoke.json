@@ -1,0 +1,588 @@
+{
+  "accounts": {
+    "arbitrator": "16D2eVuK5SWfwvtFD3gVdBC2nc2BafK31BY6PrbZHBAGew7L",
+    "customer": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+    "providers": [
+      "14E5nqKAp3oAJcmzgZhUD2RcptBeUBScxKHgJKU4HPNcKVf3",
+      "14Gjs1TD93gnwEBfDMHoCgsuf1s2TVKUP6Z1qKmAZnZ8cW5q"
+    ],
+    "relayer": "1egYCubF1U5CGWiXjQnsXduiJYP49KTs8eX1jn1JrTqCYyQ",
+    "verifier": "126TwBzBM4jUEK2gTphmW4oLoBWWnYvPp8hygmduTr4uds57"
+  },
+  "chain": {
+    "genesis_hash": "0xb87bed35c08361d7e9c37600dfe90f4e7cbaaf9a74d4806e7fd6cc3af38eed8d",
+    "name": "FLChain Development",
+    "runtime": {
+      "apis": [
+        [
+          "0xbc9d89904f5b923f",
+          1
+        ],
+        [
+          "0xab3c0572291feb8b",
+          1
+        ],
+        [
+          "0xd2bc9897eed08f15",
+          3
+        ],
+        [
+          "0x37e397fc7c91f5e4",
+          2
+        ],
+        [
+          "0xfbc577b9d747efd6",
+          1
+        ],
+        [
+          "0xed99c5acb25eedf5",
+          3
+        ],
+        [
+          "0xdd718d5cc53262d4",
+          1
+        ],
+        [
+          "0xdf6acb689907609b",
+          5
+        ],
+        [
+          "0x40fe3ad401f8959a",
+          6
+        ]
+      ],
+      "authoringVersion": 1,
+      "implName": "flchain-dev",
+      "implVersion": 1,
+      "specName": "flchain",
+      "specVersion": 51,
+      "stateVersion": 1,
+      "systemVersion": 1,
+      "transactionVersion": 2
+    },
+    "type": "Development"
+  },
+  "cli_reopen": {
+    "command": [
+      "python",
+      "-m",
+      "flchain_fl.compute.service",
+      "--config",
+      "worker-config.json",
+      "--once"
+    ],
+    "handoff": "completed dev fixture owner voluntarily released terminal coordinator lease",
+    "result": {
+      "progressed": 0,
+      "queued": 6,
+      "waiting": 0
+    },
+    "returncode": 0
+  },
+  "docker_capabilities": {
+    "admitted_provider": true,
+    "linux": true,
+    "resource_limits": true,
+    "rootless": false
+  },
+  "final_ledger": {
+    "available": 0,
+    "cancelled": true,
+    "claimable": 0,
+    "customer": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+    "deposited": 3000000000000,
+    "locked": 0,
+    "pending": 0,
+    "protocol_funded": false,
+    "refunded": 1000000000000,
+    "spec_hash": "0xfdd0a58c3fcefe71e7860aaaa39e30958975e6dc6c4b05cf2f1426caba1f74b2",
+    "test_job": true,
+    "withdrawn": 2000000000000
+  },
+  "inventory": [
+    {
+      "architecture": "amd64",
+      "capability_source": "local-os",
+      "cpus": 2,
+      "data_scopes": [
+        "smoke"
+      ],
+      "fabric": "",
+      "gpu_count": 0,
+      "gpu_memory_mib": 0,
+      "gpu_model": "",
+      "image_digests": [
+        "sha256:2e0b81d60597f449baa56dc25d355367869d2dca4cd57e866f1e2b52af3eb55f"
+      ],
+      "island_id": "island-a",
+      "measured_at": 1793409752,
+      "measurement_evidence_hash": "sha256:c070e23d49a97f2ed976d0ba4a9ec10298e88b7f5c89d4f7ff75f90133fe42b8",
+      "measurement_ttl": 600,
+      "node_id": "local-a72d115b71ab43f3f403",
+      "provider_id": "14E5nqKAp3oAJcmzgZhUD2RcptBeUBScxKHgJKU4HPNcKVf3",
+      "ram_mib": 16384,
+      "ready": true,
+      "region": "local",
+      "topology_measured_at": 0,
+      "topology_ttl": 0,
+      "trust_level": 1,
+      "trust_policies": [
+        "identified"
+      ],
+      "verification_policies": [
+        "sum-v0-v1"
+      ]
+    },
+    {
+      "architecture": "amd64",
+      "capability_source": "local-os",
+      "cpus": 2,
+      "data_scopes": [
+        "smoke"
+      ],
+      "fabric": "",
+      "gpu_count": 0,
+      "gpu_memory_mib": 0,
+      "gpu_model": "",
+      "image_digests": [
+        "sha256:2e0b81d60597f449baa56dc25d355367869d2dca4cd57e866f1e2b52af3eb55f"
+      ],
+      "island_id": "island-b",
+      "measured_at": 1793409769,
+      "measurement_evidence_hash": "sha256:7ae11a29c40779599828653ee2577fba2727f470eca63ee23768a423c7ca7530",
+      "measurement_ttl": 600,
+      "node_id": "local-ff2768d22cd5d85d611e",
+      "provider_id": "14Gjs1TD93gnwEBfDMHoCgsuf1s2TVKUP6Z1qKmAZnZ8cW5q",
+      "ram_mib": 16384,
+      "ready": true,
+      "region": "local",
+      "topology_measured_at": 0,
+      "topology_ttl": 0,
+      "trust_level": 1,
+      "trust_policies": [
+        "identified"
+      ],
+      "verification_policies": [
+        "sum-v0-v1"
+      ]
+    }
+  ],
+  "job_id": "0x756ff6a67a9d3f70942dfd94fbc70433c727fdfb2d15f2e25abf96532ac9ccfb",
+  "limitations": [
+    "single host; simulated islands",
+    "dev identities only",
+    "V0 designated acceptance plus deterministic fixture recompute",
+    "capacity and inventory are trusted local coordinator observations"
+  ],
+  "oci_image": "alpine@sha256:2e0b81d60597f449baa56dc25d355367869d2dca4cd57e866f1e2b52af3eb55f",
+  "outputs": [
+    {
+      "manifest_hash": "798ff766f51d9eb5c552780ff7270da89395b52ec38eb4cca85b8e56698ef481",
+      "persisted_receipt_id": "a89ab3374e77e283dac1158d0f98574434548608f40f7d37d228824e6b8e8797",
+      "provider_balance_gain_after_claim_fees": 999783685660,
+      "receipt_id": "0xd70cfff72143d6801fc64aadd9b293cc7c14b55114991b87255f60e2a2420a25",
+      "unit": "unit-a",
+      "worker_phase": "settled"
+    },
+    {
+      "manifest_hash": "798ff766f51d9eb5c552780ff7270da89395b52ec38eb4cca85b8e56698ef481",
+      "persisted_receipt_id": "607fbb5ea580fe643bdb90ff91b1077201d5dff3c4cba7b3d484ae2191de8a90",
+      "provider_balance_gain_after_claim_fees": 999783685660,
+      "receipt_id": "0x24a34434ebbc0b96c5e89039fb2e8f248a6e3794e0fea45a4d48e5829fda6928",
+      "unit": "unit-b",
+      "worker_phase": "settled"
+    }
+  ],
+  "postgres_schema": "compute_smoke_22f34f8cc09148a59e0ac4c6f911e599",
+  "run_id": "22f34f8cc09148a59e0ac4c6f911e599",
+  "service_dsn_environment": "COMPUTE_SERVICE_DSN (isolated schema compute_smoke_22f34f8cc09148a59e0ac4c6f911e599)",
+  "snapshots": [
+    {
+      "block_hash": "0x0195b119dc427b8a19f9a6d1519ccf855b65bc9139c8928bf296339447a9a215",
+      "escrow_balance": 3000000000000,
+      "escrow_obligation": 3000000000000,
+      "ledger": {
+        "available": 1000000000000,
+        "cancelled": false,
+        "claimable": 0,
+        "customer": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+        "deposited": 3000000000000,
+        "locked": 2000000000000,
+        "pending": 0,
+        "protocol_funded": false,
+        "refunded": 0,
+        "spec_hash": "0xfdd0a58c3fcefe71e7860aaaa39e30958975e6dc6c4b05cf2f1426caba1f74b2",
+        "test_job": true,
+        "withdrawn": 0
+      },
+      "stage": "accepted"
+    },
+    {
+      "block_hash": "0x084f85a4830d1dc49bd2d8130ae18eadccf353f1a4a4c138e9e1eaaa22c0836a",
+      "escrow_balance": 3000000000000,
+      "escrow_obligation": 3000000000000,
+      "ledger": {
+        "available": 1000000000000,
+        "cancelled": false,
+        "claimable": 0,
+        "customer": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+        "deposited": 3000000000000,
+        "locked": 0,
+        "pending": 2000000000000,
+        "protocol_funded": false,
+        "refunded": 0,
+        "spec_hash": "0xfdd0a58c3fcefe71e7860aaaa39e30958975e6dc6c4b05cf2f1426caba1f74b2",
+        "test_job": true,
+        "withdrawn": 0
+      },
+      "stage": "worker-receipts-and-verification"
+    },
+    {
+      "block_hash": "0x2c873e2a964a6523bcc5391cb3a26ed45fd851202eb69d8624b0c386675bf9d6",
+      "escrow_balance": 1000000000000,
+      "escrow_obligation": 1000000000000,
+      "ledger": {
+        "available": 1000000000000,
+        "cancelled": false,
+        "claimable": 0,
+        "customer": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+        "deposited": 3000000000000,
+        "locked": 0,
+        "pending": 0,
+        "protocol_funded": false,
+        "refunded": 0,
+        "spec_hash": "0xfdd0a58c3fcefe71e7860aaaa39e30958975e6dc6c4b05cf2f1426caba1f74b2",
+        "test_job": true,
+        "withdrawn": 2000000000000
+      },
+      "stage": "worker-settled-after-restart"
+    },
+    {
+      "block_hash": "0x080fce587e34c73d15384a0b31eb096c12d9f860e9e1027cf39f18e08568f0c9",
+      "escrow_balance": 1000000000000,
+      "escrow_obligation": 1000000000000,
+      "ledger": {
+        "available": 1000000000000,
+        "cancelled": false,
+        "claimable": 0,
+        "customer": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+        "deposited": 3000000000000,
+        "locked": 0,
+        "pending": 0,
+        "protocol_funded": false,
+        "refunded": 0,
+        "spec_hash": "0xfdd0a58c3fcefe71e7860aaaa39e30958975e6dc6c4b05cf2f1426caba1f74b2",
+        "test_job": true,
+        "withdrawn": 2000000000000
+      },
+      "stage": "paid-receipt-replay-unit-a"
+    },
+    {
+      "block_hash": "0x20464f7bd3c1be1b56c17877d007950758bedd0bdc54df9910728fe1b7abb7f0",
+      "escrow_balance": 1000000000000,
+      "escrow_obligation": 1000000000000,
+      "ledger": {
+        "available": 1000000000000,
+        "cancelled": false,
+        "claimable": 0,
+        "customer": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+        "deposited": 3000000000000,
+        "locked": 0,
+        "pending": 0,
+        "protocol_funded": false,
+        "refunded": 0,
+        "spec_hash": "0xfdd0a58c3fcefe71e7860aaaa39e30958975e6dc6c4b05cf2f1426caba1f74b2",
+        "test_job": true,
+        "withdrawn": 2000000000000
+      },
+      "stage": "duplicate-claim-rejected-unit-a"
+    },
+    {
+      "block_hash": "0x912213a7eb309162958eb8e2208b33bf561f6099ca8b474e9234322df0e818a5",
+      "escrow_balance": 1000000000000,
+      "escrow_obligation": 1000000000000,
+      "ledger": {
+        "available": 1000000000000,
+        "cancelled": false,
+        "claimable": 0,
+        "customer": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+        "deposited": 3000000000000,
+        "locked": 0,
+        "pending": 0,
+        "protocol_funded": false,
+        "refunded": 0,
+        "spec_hash": "0xfdd0a58c3fcefe71e7860aaaa39e30958975e6dc6c4b05cf2f1426caba1f74b2",
+        "test_job": true,
+        "withdrawn": 2000000000000
+      },
+      "stage": "paid-receipt-replay-unit-b"
+    },
+    {
+      "block_hash": "0xa058c84cd8fbfc925189e495828db7160e77226b29e6d28070652b011fd6bab4",
+      "escrow_balance": 1000000000000,
+      "escrow_obligation": 1000000000000,
+      "ledger": {
+        "available": 1000000000000,
+        "cancelled": false,
+        "claimable": 0,
+        "customer": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+        "deposited": 3000000000000,
+        "locked": 0,
+        "pending": 0,
+        "protocol_funded": false,
+        "refunded": 0,
+        "spec_hash": "0xfdd0a58c3fcefe71e7860aaaa39e30958975e6dc6c4b05cf2f1426caba1f74b2",
+        "test_job": true,
+        "withdrawn": 2000000000000
+      },
+      "stage": "duplicate-claim-rejected-unit-b"
+    },
+    {
+      "block_hash": "0x5e517e906d6bbb2768a4deb57089286f8f8d98c9003cff3496f8c4f8e522b66d",
+      "escrow_balance": 0,
+      "escrow_obligation": 0,
+      "ledger": {
+        "available": 0,
+        "cancelled": true,
+        "claimable": 0,
+        "customer": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+        "deposited": 3000000000000,
+        "locked": 0,
+        "pending": 0,
+        "protocol_funded": false,
+        "refunded": 1000000000000,
+        "spec_hash": "0xfdd0a58c3fcefe71e7860aaaa39e30958975e6dc6c4b05cf2f1426caba1f74b2",
+        "test_job": true,
+        "withdrawn": 2000000000000
+      },
+      "stage": "refunded"
+    },
+    {
+      "block_hash": "0xe37869ce6280128ec893f93ecba8eebdc0551646e1e5637e8590df0fa269497e",
+      "escrow_balance": 0,
+      "escrow_obligation": 0,
+      "ledger": {
+        "available": 0,
+        "cancelled": true,
+        "claimable": 0,
+        "customer": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+        "deposited": 3000000000000,
+        "locked": 0,
+        "pending": 0,
+        "protocol_funded": false,
+        "refunded": 1000000000000,
+        "spec_hash": "0xfdd0a58c3fcefe71e7860aaaa39e30958975e6dc6c4b05cf2f1426caba1f74b2",
+        "test_job": true,
+        "withdrawn": 2000000000000
+      },
+      "stage": "refund-replay"
+    }
+  ],
+  "status": "PASS",
+  "topology": "two logical islands on one local Docker host",
+  "transactions": [
+    {
+      "block_hash": "0xddc1795090fa4a486a8f5b8b172d51274cdb797002c119c6be87a1c35cb27196",
+      "error": null,
+      "extrinsic_hash": "0x4a264fecb09a9bcff3b1c6df54519edde7d1d39da56feca627fd19344c78dcda",
+      "success": true
+    },
+    {
+      "block_hash": "0x717c41deb3f289495e647a4925a3aecdbc0e76716728b824fc4a392ef5af1c3f",
+      "error": null,
+      "extrinsic_hash": "0x59e9682ff7783d35efc9716e3d7354bf305bbb4dc958d6a634e3c987478ae505",
+      "success": true
+    },
+    {
+      "block_hash": "0xc62fc540c85ade5f24645bf07413aba453a307ee1cd9bcc24e6ecdbbb009278f",
+      "error": null,
+      "extrinsic_hash": "0x056d6cca92275bb8a7da0e2b8f1fb0a37d00c7577a025a74cd7d506665bf95df",
+      "success": true
+    },
+    {
+      "block_hash": "0xdff7b090cc7e7e5b945b846b49e4129c0794ddb2199267c692a26efab2036c08",
+      "error": null,
+      "extrinsic_hash": "0xbbcfe4f7e26d5eb37c7d13591192c5e389c62d6dfb0a695fd4b7b1c4f7c38b2d",
+      "success": true
+    },
+    {
+      "block_hash": "0xea7daedad2a867c76af26a1734a4a411088436ffe479ca4a312011177e155cb2",
+      "error": null,
+      "extrinsic_hash": "0x6d464ca2e7f18662217705b11ca6f2e40ce448e2a239de232fe74e6d30af66e9",
+      "success": true
+    },
+    {
+      "block_hash": "0x1ef9839f26d4cde21d56919af89b1f4093e77c554fc87ebfc3103557f5ccbc21",
+      "error": null,
+      "extrinsic_hash": "0xb538480d086a6663817695aecb8e1a4f8a79c252ce2dd85b3c8072dc6a1486f3",
+      "success": true
+    },
+    {
+      "block_hash": "0xd83de18176b5f4b06ac8f56c5c6733f06cc2fad7f5441f060c9750ae2e13a219",
+      "error": null,
+      "extrinsic_hash": "0xc2b73bd7f3b93b6fff9ae322cda3c4f3ac3928ef3023038dd830e2569e90831c",
+      "success": true
+    },
+    {
+      "block_hash": "0xfbfa5eb1e7951233b08b601be8d1ceaa3f0030ca573261803655269e0e1bf2b7",
+      "error": null,
+      "extrinsic_hash": "0x0e5c92ed06dc90d7f2a5b312c4a9d43ad023285b4370c5f03cd5bdda2e8a76a7",
+      "success": true
+    },
+    {
+      "block_hash": "0x8373879a1e0cc9accb3f68fba4707f78dc50a24512269c38584b82d08cd5e18d",
+      "error": null,
+      "extrinsic_hash": "0xa53610700565650372d77249ba390e489cbae46a9398ed70b6261be3f3403e0d",
+      "success": true
+    },
+    {
+      "block_hash": "0x775ea1cad077a9bd5f72fa419ae0ed01a78e9f39013263f9394343529caa0b39",
+      "error": null,
+      "extrinsic_hash": "0x9087652d364a2f5c18466ffef7b7b35ba9a0690e93a13da3d16fd4495021771e",
+      "success": true
+    },
+    {
+      "block_hash": "0xa7e9ac8698906ea2b17b488b55df03696851a9a153235138187490e934333534",
+      "error": null,
+      "extrinsic_hash": "0x5758f4f2e69aa0d269d21eb9befcdd78c446a704b2ea491e6045dbc14ed428e8",
+      "success": true
+    },
+    {
+      "block_hash": "0x502f1974d74b2aed1840fc6ff333d16144b50d0e1409a2db5f340458607b2a2d",
+      "error": null,
+      "extrinsic_hash": "0xe8c708f070fc5853f4cab48772dec2c33f46d586fc68f9c0df7321dd02ce1112",
+      "success": true
+    },
+    {
+      "block_hash": "0x0195b119dc427b8a19f9a6d1519ccf855b65bc9139c8928bf296339447a9a215",
+      "error": null,
+      "extrinsic_hash": "0x9248dbc3999b150b6f817018c66ebb3888c732a0fc1b58a3d612b5e61733b3ed",
+      "success": true
+    },
+    {
+      "block_hash": "0x922233c18fa05ad35ea42e1cbd53b371b4ce6dd0b33ea20b351608a3d2c797bc",
+      "error": null,
+      "extrinsic_hash": "0xfd62861fc59a2ba07b30ef7af07f5dde11e42d41448fe79c68fa1517cfb7c598",
+      "success": true
+    },
+    {
+      "block_hash": "0x39b88922f97810df9cb668af217aea79e7518fa13fc498756b20255e721a38dc",
+      "error": null,
+      "extrinsic_hash": "0x4dd1117fd8193a74457dc4086af262471cba00ee154ccc0ae7b2b1eaabe3458b",
+      "success": true
+    },
+    {
+      "block_hash": "0x0562af16ec07c43b9c88f0cdc208659e694a9eb124007cc2bc94c590a6f04960",
+      "error": null,
+      "extrinsic_hash": "0x428eb30d82e607e92d6709f6f5cdea6d568189b1338415ae86f89b17644d38bf",
+      "success": true
+    },
+    {
+      "block_hash": "0x084f85a4830d1dc49bd2d8130ae18eadccf353f1a4a4c138e9e1eaaa22c0836a",
+      "error": null,
+      "extrinsic_hash": "0x2de278afc963b93de5463911d896d08fa748308110dcf8ef690aeda5c04901a6",
+      "success": true
+    },
+    {
+      "block_hash": "0xe52b476959b02f84b137c20560afcb0d44564de8ff7afafa6288a2f8c6509b34",
+      "error": null,
+      "extrinsic_hash": "0x784d685dd5a20e3cb108c01fd3eac6ac593b83ee7a2f2d3f0337ace01fbfeaa6",
+      "success": true
+    },
+    {
+      "block_hash": "0x19bb9f07f846b7c6455571b9ce97a78d1bb2bfc9941771432870bf4f54c9a5f9",
+      "error": null,
+      "extrinsic_hash": "0x6e981ad9e4ec1a8a36ada31fa924977506b0cd558ee3d21e8efd399c4970d7e1",
+      "success": true
+    },
+    {
+      "block_hash": "0x4d8953de2bc54bf70b4446ef27dbaf1c96d565ee120cbca643d661521533f5bc",
+      "error": null,
+      "extrinsic_hash": "0x1640be5fe225485c46b45fe833535e4e4eb3d2017dfa9908dc873c36b1c2bd52",
+      "success": true
+    },
+    {
+      "block_hash": "0x2c873e2a964a6523bcc5391cb3a26ed45fd851202eb69d8624b0c386675bf9d6",
+      "error": null,
+      "extrinsic_hash": "0x320101c2ccd0a7a0133fdf669a8f36ad6552c25694844689ea5e848e0b888a4d",
+      "success": true
+    },
+    {
+      "block_hash": "0x080fce587e34c73d15384a0b31eb096c12d9f860e9e1027cf39f18e08568f0c9",
+      "error": null,
+      "extrinsic_hash": "0x10f81351521ada297367ec0fe25de6fe0149a7fc5026ab1c8702799e544dcf40",
+      "success": true
+    },
+    {
+      "block_hash": "0x20464f7bd3c1be1b56c17877d007950758bedd0bdc54df9910728fe1b7abb7f0",
+      "error": "{'type': 'Module', 'name': 'InvalidState', 'docs': []}",
+      "expected_failure": "duplicate claim rejected",
+      "extrinsic_hash": "0xbcd7b75cfed6e0595ffd073db6146466f1c0ea9fe8b8557244e8a3eb9d9ec6d4",
+      "success": false
+    },
+    {
+      "block_hash": "0x912213a7eb309162958eb8e2208b33bf561f6099ca8b474e9234322df0e818a5",
+      "error": null,
+      "extrinsic_hash": "0x1efdab073f571e8ad3d0f7763874e564573e1d8e86b4a1ac4f038a4da95a9f54",
+      "success": true
+    },
+    {
+      "block_hash": "0xa058c84cd8fbfc925189e495828db7160e77226b29e6d28070652b011fd6bab4",
+      "error": "{'type': 'Module', 'name': 'InvalidState', 'docs': []}",
+      "expected_failure": "duplicate claim rejected",
+      "extrinsic_hash": "0x27a5f966e55d66d3f961b2d97f9657d2961d3d695085adf2fd611fcb5570f3ec",
+      "success": false
+    },
+    {
+      "block_hash": "0x5578f467d95b53cd9fafa7cf910619cc39b582ce884a6fa2e22aaa06818b7046",
+      "error": null,
+      "extrinsic_hash": "0x3f935ea95d9865ae2d9fef6008e466acd2eae057e82d95dc1a4c2b888cba1a4d",
+      "success": true
+    },
+    {
+      "block_hash": "0x5e517e906d6bbb2768a4deb57089286f8f8d98c9003cff3496f8c4f8e522b66d",
+      "error": null,
+      "extrinsic_hash": "0xd63c663388bda0fd6a3e637e17664abe6689064caf1eb65fc731dc5fb5a93740",
+      "success": true
+    },
+    {
+      "block_hash": "0xe37869ce6280128ec893f93ecba8eebdc0551646e1e5637e8590df0fa269497e",
+      "error": null,
+      "extrinsic_hash": "0xd645bb2f3802bb683f63dc6c71402c6394b0cfa903cd5287ccb65831860452ff",
+      "success": true
+    }
+  ],
+  "trust_model": "identified dev providers; designated V0 verifier and arbitrator; operator-reported inventory",
+  "units": {
+    "unit-a": "0xa2d34ce7e499c269b52b9243bda645f874e6f4e7561a3b6c177018a3cd9d4d6e",
+    "unit-b": "0xd93e7ca272165178eefb3e8818ef8fd0c315759835fa51f6d9fb8ff29c47e8e2"
+  },
+  "worker_config": "/workspace/compute-smoke/22f34f8cc09148a59e0ac4c6f911e599/worker-config.json",
+  "worker_first_iteration": {
+    "progressed": 2,
+    "queued": 2,
+    "waiting": 0
+  },
+  "worker_queue": [
+    {
+      "claim_until": 1793409812,
+      "errors": 0,
+      "job_id": "0x756ff6a67a9d3f70942dfd94fbc70433c727fdfb2d15f2e25abf96532ac9ccfb",
+      "last_error": null,
+      "owner_epoch": 1,
+      "phase": "settled",
+      "receipt_id": "a89ab3374e77e283dac1158d0f98574434548608f40f7d37d228824e6b8e8797",
+      "unit_id": "unit-a"
+    },
+    {
+      "claim_until": 1793409829,
+      "errors": 0,
+      "job_id": "0x756ff6a67a9d3f70942dfd94fbc70433c727fdfb2d15f2e25abf96532ac9ccfb",
+      "last_error": null,
+      "owner_epoch": 1,
+      "phase": "settled",
+      "receipt_id": "607fbb5ea580fe643bdb90ff91b1077201d5dff3c4cba7b3d484ae2191de8a90",
+      "unit_id": "unit-b"
+    }
+  ]
+}

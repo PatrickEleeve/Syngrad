@@ -1,0 +1,896 @@
+{
+  "version": 1,
+  "status": "PASS",
+  "scope": "two physical Linux GPU hosts, one CUDA DDP rank per host, isolated reference replay, Development-chain settlement",
+  "profile": {
+    "id": "general-lm-tiny-gpt2-gpu-v1",
+    "spec": {
+      "model_files": {
+        "config.json": "c61f84b7b4b924a86e0b74909baf44db8c82a86ed442a32df7aced292e3f8de2",
+        "generation_config.json": "f0fbd59fa0ac70a180770d0b883dc916c6266aed67a1f15ddb10dc9fb636a1f7",
+        "model.safetensors": "5d260d8bf12adae39d913294fb4507fd42ee53d52caf44705441221cccf1469d"
+      },
+      "tokens_sha256": "2122c138ee1e5207ea45f0af7d6e71633e0faf9ac6ff1b49b00a5e37d311ba08",
+      "context": 4,
+      "steps": 50,
+      "batch_size": 2,
+      "learning_rate": 0.001,
+      "max_grad_norm": 1.0,
+      "seed": 7,
+      "device": "cuda",
+      "parallelism": "ddp",
+      "world_size": 2
+    },
+    "cpus": 2,
+    "memory_mib": 4096,
+    "seconds": 180,
+    "max_bytes": 268435456
+  },
+  "image": "10.88.0.1:5001/flchain-general-gpu@sha256:9e308949f256dce158cafb4bd5f55461a49280ef246f6b1c02fdf5af9ef06638",
+  "descriptor_digest": "sha256:a1f2f7929ee91b6770787c27233902fd52f0fa0fcb44c155b9e6163bd1d22848",
+  "hardware": [
+    {
+      "instance_id": 60439935,
+      "machine_id": 55395,
+      "gpu": "RTX 3090",
+      "gpu_uuid": "GPU-1e8ea2b1-f247-777c-1d66-d2669411dc79"
+    },
+    {
+      "instance_id": 60440292,
+      "machine_id": 18284,
+      "gpu": "RTX 3090",
+      "gpu_uuid": "GPU-1daadb0b-293b-85e8-76bc-1781f63b3319"
+    }
+  ],
+  "normal_checks": {
+    "unpinned_client_rejected": true,
+    "missing_client_certificate_rejected": true,
+    "duplicate_claim_rejected": true,
+    "service_paid": true,
+    "refund_conserved": true
+  },
+  "normal_job_id": "0x985b9539d5efcef5a1db0c705f82933322f065db1ac64543b5ad6ced9270bc8f",
+  "normal_unit_id": "0x17e9fed1bb841a6b9476e304e928ab3e5305e597037780c1eb9c82c6e1a274d8",
+  "audit": {
+    "cases": {
+      "service-gpt2": {
+        "finalized_block": "0x63c289e23973f0373d81dd174b4642b69c47668e577363c5aaa074311f2d5b76",
+        "chain_state": "Refunded",
+        "ledger": {
+          "customer": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+          "spec_hash": "0x31a3757e8a1598a6647f72cd8d1c743a755e9806c9cda7fd30993c896721e0a3",
+          "cancelled": true,
+          "protocol_funded": false,
+          "test_job": true,
+          "deposited": 3000000000000,
+          "available": 0,
+          "locked": 0,
+          "pending": 0,
+          "claimable": 0,
+          "withdrawn": 0,
+          "refunded": 3000000000000
+        },
+        "local_state": "closed",
+        "counts": {
+          "active_resource_leases": 0,
+          "service_slots": 0,
+          "admission_cache": 0,
+          "open_service_artifacts": 0,
+          "unfinished_terminal_cleanup": 0,
+          "artifact_obligations": 0
+        },
+        "signed_intents": []
+      },
+      "service-gpt2-fixed": {
+        "finalized_block": "0x0abc4a34fe9bfc6ea3418d1514f30a2f5be0ec893720c50bf9f361d94f1b9c5b",
+        "chain_state": "Refunded",
+        "ledger": {
+          "customer": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+          "spec_hash": "0x4c4f89de346bdf6271da3487daa49776150ad92aa672bee5ff612de0e289ee9f",
+          "cancelled": true,
+          "protocol_funded": false,
+          "test_job": true,
+          "deposited": 3000000000000,
+          "available": 0,
+          "locked": 0,
+          "pending": 0,
+          "claimable": 0,
+          "withdrawn": 0,
+          "refunded": 3000000000000
+        },
+        "local_state": "closed",
+        "counts": {
+          "active_resource_leases": 0,
+          "service_slots": 0,
+          "admission_cache": 0,
+          "open_service_artifacts": 0,
+          "unfinished_terminal_cleanup": 0,
+          "artifact_obligations": 0
+        },
+        "signed_intents": []
+      },
+      "service-gpt2-paid": {
+        "finalized_block": "0x0abc4a34fe9bfc6ea3418d1514f30a2f5be0ec893720c50bf9f361d94f1b9c5b",
+        "chain_state": "Refunded",
+        "ledger": {
+          "customer": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+          "spec_hash": "0xa53ab8dd117eb76eb2003144565969df4bfb5431d94a02a2140e83ee50e29b4a",
+          "cancelled": true,
+          "protocol_funded": false,
+          "test_job": true,
+          "deposited": 3000000000000,
+          "available": 0,
+          "locked": 0,
+          "pending": 0,
+          "claimable": 0,
+          "withdrawn": 0,
+          "refunded": 3000000000000
+        },
+        "local_state": "closed",
+        "counts": {
+          "active_resource_leases": 0,
+          "service_slots": 0,
+          "admission_cache": 0,
+          "open_service_artifacts": 0,
+          "unfinished_terminal_cleanup": 0,
+          "artifact_obligations": 0
+        },
+        "signed_intents": []
+      },
+      "service-gpt2-acceptance": {
+        "finalized_block": "0x167ca8b2791b8ee0eb5a86efcb14a4802ea50cd9ed25166126b49745c1a6ed36",
+        "chain_state": "Refunded",
+        "ledger": {
+          "customer": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+          "spec_hash": "0x61f6c6f2a34b360990e375b7d0b9dcd3f7c181f724a7aaa83d13ee9c05d1eb43",
+          "cancelled": true,
+          "protocol_funded": false,
+          "test_job": true,
+          "deposited": 3000000000000,
+          "available": 0,
+          "locked": 0,
+          "pending": 0,
+          "claimable": 0,
+          "withdrawn": 0,
+          "refunded": 3000000000000
+        },
+        "local_state": "closed",
+        "counts": {
+          "active_resource_leases": 0,
+          "service_slots": 0,
+          "admission_cache": 0,
+          "open_service_artifacts": 0,
+          "unfinished_terminal_cleanup": 0,
+          "artifact_obligations": 0
+        },
+        "signed_intents": []
+      },
+      "service-gpt2-internal": {
+        "finalized_block": "0x01e76fe70d5285c96fa7138dc6e959e5e8f1ebe3b19435a88dd97ab884db8a8b",
+        "chain_state": "Refunded",
+        "ledger": {
+          "customer": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+          "spec_hash": "0xb7340257f9351470ae3045986f7b905d33dce4eda645eb7b5421745924fcca21",
+          "cancelled": true,
+          "protocol_funded": false,
+          "test_job": true,
+          "deposited": 3000000000000,
+          "available": 0,
+          "locked": 0,
+          "pending": 0,
+          "claimable": 0,
+          "withdrawn": 0,
+          "refunded": 3000000000000
+        },
+        "local_state": "closed",
+        "counts": {
+          "active_resource_leases": 0,
+          "service_slots": 0,
+          "admission_cache": 0,
+          "open_service_artifacts": 0,
+          "unfinished_terminal_cleanup": 0,
+          "artifact_obligations": 0
+        },
+        "signed_intents": []
+      },
+      "service-gpt2-qualified": {
+        "finalized_block": "0x01e76fe70d5285c96fa7138dc6e959e5e8f1ebe3b19435a88dd97ab884db8a8b",
+        "chain_state": "Paid",
+        "ledger": {
+          "customer": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+          "spec_hash": "0x16516fa28a6523cfce693e70049cfab5b3b7dd6eaecca04ee100d5c225b4a305",
+          "cancelled": false,
+          "protocol_funded": false,
+          "test_job": true,
+          "deposited": 3000000000000,
+          "available": 0,
+          "locked": 0,
+          "pending": 0,
+          "claimable": 0,
+          "withdrawn": 1000000000000,
+          "refunded": 2000000000000
+        },
+        "local_state": "closed",
+        "counts": {
+          "active_resource_leases": 0,
+          "service_slots": 0,
+          "admission_cache": 0,
+          "open_service_artifacts": 0,
+          "unfinished_terminal_cleanup": 0,
+          "artifact_obligations": 0
+        },
+        "signed_intents": [
+          {
+            "payload_sha256": "c549c2350ed49ca573c2ceb34bf7757eb957eae1b94d38e5c4e736ac74d1cbf7",
+            "public_key": "e80827f6ece52dd98aef5ce6d7c0b5a66021a15daaf061c437de9197e56cc153",
+            "signature_verified": true
+          }
+        ]
+      }
+    },
+    "status": "PASS",
+    "escrow_obligation": 0,
+    "liabilities": {
+      "Bob": 0,
+      "Dave": 0,
+      "Eve": 0
+    }
+  },
+  "repeat_settlement": {
+    "status": "PASS",
+    "duplicate_claim_rejected": true,
+    "repeat_refund_zero_effect": true
+  },
+  "diagnostic_replay": {
+    "status": "PASS",
+    "reason": "complete same-runtime replay matches; diagnostic only",
+    "paid_eligible": false
+  },
+  "forged_49_as_50": {
+    "status": "INCONCLUSIVE",
+    "reason": "candidate differs from complete replay",
+    "paid_eligible": false
+  },
+  "finalized_transactions": [
+    {
+      "case": "service-gpt2-qualified--result.json",
+      "extrinsic_hash": "0xdaa62e66151ca439e203857ac7dea809b9842e6ff0c3d495376fb84146734cf8",
+      "block_hash": "0xe3f4a508de97b604f083888c419b720c08300c6927de728b1191db7c401ceb3c",
+      "success": true,
+      "error": null,
+      "finalized_header": {
+        "parentHash": "0xa2baa0d19253d47b346e2ba827de70775d23dbdd9c6d4ff961005deedbb4e72a",
+        "number": "0x4c3",
+        "stateRoot": "0x82e2559d62a4c02457f2adf59c358edea24276d518a188c9cc852327085f9b99",
+        "extrinsicsRoot": "0xce6fba001bc6425f023408d97e08653c25528fbd239d17fb5075862bef6290f8",
+        "digest": {
+          "logs": [
+            "0x0661757261205084a72300000000",
+            "0x056175726101016a01186391be9b7fb6fcd4f0604c12463442e0d387f21b8de44aee610c4222754a7598e18f323d19d25c295c9b6a55791ea498ed9f420d6df0d2376262554d83"
+          ]
+        }
+      }
+    },
+    {
+      "case": "service-gpt2-qualified--result.json",
+      "extrinsic_hash": "0x320377a3c418f81d64bc7a9a429b5ebd4f85004bff91ee2328618b77c83e287a",
+      "block_hash": "0x8d9ebaf464c69f3cf2fcf8c85073fddf78d0bc776ea2e5181bfc80a6bfdc9cab",
+      "success": true,
+      "error": null,
+      "finalized_header": {
+        "parentHash": "0x55d6e986b212fc4d73da278c99f70d87719c2e3dc6192874ac43ec10e0726b1b",
+        "number": "0x4c6",
+        "stateRoot": "0xc7bd6f7117585c170820e6b612de6983fa2b1f16b0f83d290da7d0e3f90fd7e7",
+        "extrinsicsRoot": "0x3d4089630469074f2fdcf42b803dccbdb4d16bf53350ddf4bac795e814239594",
+        "digest": {
+          "logs": [
+            "0x0661757261205384a72300000000",
+            "0x05617572610101cab60d1f578fee0dc6b72e4e0b080deb41c4d313a71409a12db1cd1a53f0a9775f72e0fdb7eefc823bf99151f605fcd030ab54af6ce68073bc03ba2c5139188f"
+          ]
+        }
+      }
+    },
+    {
+      "case": "service-gpt2-qualified--result.json",
+      "extrinsic_hash": "0x72db7c9765ceef0e84b7437f04ff1c0b2ba7bb7e35b9a25150f9b9421ed8308c",
+      "block_hash": "0xb45d3a72009462c397eaeafd5c2e22b4fa3b2863008eb922caf4a33a7c8a6a27",
+      "success": true,
+      "error": null,
+      "finalized_header": {
+        "parentHash": "0x8cc974d41717faf2ecae957b75bcbf1f3177f04efef485893dec0818ba230376",
+        "number": "0x4c9",
+        "stateRoot": "0x6c97ac7686b92226911073236784aba562f534c86a5d23f6a93f14109dcbd1a6",
+        "extrinsicsRoot": "0x282a0823dca09c7891011dbc78441ea7fa0aee59c06d5e12b18f05428cb99f6b",
+        "digest": {
+          "logs": [
+            "0x0661757261205684a72300000000",
+            "0x05617572610101a87f314ed36ce82fd690b13c8250d500ea3ea0bdc4c5df55df06b9874665423e6f8f42b6b67cfaff3e9db32221562b5186bfaf35075ad4c39e7a5fc0ae4ef58e"
+          ]
+        }
+      }
+    },
+    {
+      "case": "service-gpt2-qualified--result.json",
+      "extrinsic_hash": "0x3d5ec0956d5f6a63df00a68669947ed60080fadae562edeb000f36cb40d9c40c",
+      "block_hash": "0xe640c3989a1df6ffc97bc83e0e9b4136f515c130498276ecb5dcd0c7d083c6c0",
+      "success": true,
+      "error": null,
+      "finalized_header": {
+        "parentHash": "0x332053ad82f17296486b65ccc3cad576d209244e7259319738bf837b41d9939b",
+        "number": "0x4cc",
+        "stateRoot": "0x0ae3f34e467fa6ef5f5e49bdbb52b29885f3bef35cb216960bbbf8588fabc976",
+        "extrinsicsRoot": "0x29fb8f413fab4a0ce3eeda63ec993a6121055561228e47234dbf1c57a3368a9c",
+        "digest": {
+          "logs": [
+            "0x0661757261205984a72300000000",
+            "0x056175726101018c642ee99060e1a00fc3abf67a51a458990cf3f1109ff36d0c260001f813e60a062af42bc3655f5d1bca4a46cfa5fbe613fd4d4e1ff3a802a710ce067dd80c88"
+          ]
+        }
+      }
+    },
+    {
+      "case": "service-gpt2-qualified--result.json",
+      "extrinsic_hash": "0x04977810e92d08dcd36e8f252bf357e2f85bcacf0d2506ecfe9888d6e0857977",
+      "block_hash": "0x3136ee62e714c4bd5e4b04a7adf4470ce08c233823b81975627e91f78f3c2277",
+      "success": true,
+      "error": null,
+      "finalized_header": {
+        "parentHash": "0xfdfb3cde7abf79baf4e13563364c8d1526e231c69ffed6a882aaac46de52ceb1",
+        "number": "0x4cf",
+        "stateRoot": "0x6b69ec0d68889911aeaac2bd33e1df39db5b8870379b0010607b6a335ecf92ab",
+        "extrinsicsRoot": "0xd4523ff9d40dc1677d9e2fda54cd067728c4356cc4497ec4daf700b4f306052c",
+        "digest": {
+          "logs": [
+            "0x0661757261205c84a72300000000",
+            "0x056175726101010c0f01fd45ebc50be8f9b36395fc493ff6a0d7f65edc5cfcb6bc5c78eb5e3c6e4905b5350f1f0e8c6b16f308f0e61a3a9858b3994abdd0bed06e5f165fd22c8b"
+          ]
+        }
+      }
+    },
+    {
+      "case": "service-gpt2-qualified--result.json",
+      "extrinsic_hash": "0x75932c42a60b84ed42331b9acb9c5b9fe8e683d92d4bc6ef79dd5b54f7430ce9",
+      "block_hash": "0xa08c3144e67b7933f8a9900fe3e641d39134d43594d487913db0d8ca307c98bc",
+      "success": true,
+      "error": null,
+      "finalized_header": {
+        "parentHash": "0x07c6bff0622675ff967753e4aea0f44b3e5befdc268aeb40ee51fb517cfc4006",
+        "number": "0x4e4",
+        "stateRoot": "0x6d83a4eb4eff072dc111e0176b086d443fea3bcad90801202e0d3d5639bee896",
+        "extrinsicsRoot": "0xac03063846722fe0e1588ba71c982394151eba619046bb172543494fd765c34a",
+        "digest": {
+          "logs": [
+            "0x0661757261207184a72300000000",
+            "0x05617572610101e8e2f9fc31c38bb4d51b3e89a1b76c514034b29d10796297879bdcef3dace858169d0650c98d0c2dfe370252dc7d7864480a9db570c0049ecb64244cbea0448a"
+          ]
+        }
+      }
+    },
+    {
+      "case": "service-gpt2-qualified--result.json",
+      "extrinsic_hash": "0x55f3f0a3f0ede9991af9deb5f6cb4fc0b5248ecb9e1119bed39e03d9b6e1c250",
+      "block_hash": "0x336945129dd81be20e555499fb984c34d380e6b809ecec6193da541f30a500f2",
+      "success": true,
+      "error": null,
+      "finalized_header": {
+        "parentHash": "0x23e6f28d97d8674937cb1bb72e9cfd5a3e16241e0729b36a515b0feba44439ae",
+        "number": "0x4e7",
+        "stateRoot": "0x716f69f15dbb102a5e04a69271d26a0f3431dbeef4647ce45293b55da1059097",
+        "extrinsicsRoot": "0xc699365d16a220bdd273c684fbaa26cf5f3e13162695531aa193db3ddcb971bf",
+        "digest": {
+          "logs": [
+            "0x0661757261207484a72300000000",
+            "0x05617572610101ea0d78fef72647e030dd69c4826dbe336cb74d156e687625875cdf381a8f5f1afb714a287c1d69e898d15d5cef81344ed4efe582d004a93d577fa1ee29c8e085"
+          ]
+        }
+      }
+    },
+    {
+      "case": "service-gpt2-qualified--result.json",
+      "extrinsic_hash": "0x45310926d35f7d880f9aab6a085c51a32a401c1cfc06364117c0f9cbe2b3334a",
+      "block_hash": "0xcb14ee62aed59cd92f65b82f4384723f4805d2931b787271c66315b9aa6bc95b",
+      "success": true,
+      "error": null,
+      "finalized_header": {
+        "parentHash": "0x416e435989bdb3ff8f7d4d1c0f78cf3e01c6ccd04b5fe34113ddf0da3bf14fb1",
+        "number": "0x4ed",
+        "stateRoot": "0x2582d6f989c3297a596924727ac7b357355a27f88ad525f7cc22ff10648a3c41",
+        "extrinsicsRoot": "0x80e9cf5649a8bd76e65f7219bbe341dba3dc95e0b1de6411b86fea03fc1554d0",
+        "digest": {
+          "logs": [
+            "0x0661757261207a84a72300000000",
+            "0x05617572610101b40a5f347f1bdabde224bdc8f5ed069a892bd27890150b1d14e8c2c351d9b847cdd74e8eff09beca07e2fc2a7b1a77ba42718bbf9f7d60293520a1dd23399684"
+          ]
+        }
+      }
+    },
+    {
+      "case": "service-gpt2-qualified--result.json",
+      "extrinsic_hash": "0xe9dd57ae959acfe6dbea2166b2684e969618a5c983178e461fd92969b7e8e91d",
+      "block_hash": "0x1f2a8a24618b153ffcbbec2f6d5a5e2da775580eab6ddce25efafb6ef797cde3",
+      "success": true,
+      "error": null,
+      "finalized_header": {
+        "parentHash": "0x783499ade0c847c1c776c2c4a0de593295120daddd8c2b93d80deef9caf9d42f",
+        "number": "0x4f0",
+        "stateRoot": "0x07b4e1a636cd93e3beee733405c2784d78a3e565c2b010af762c8deabb9263f6",
+        "extrinsicsRoot": "0x5fe4e3d4144a54eb0b4e0e8413df6b0646f1e26523a0c509263e53aa9135bd08",
+        "digest": {
+          "logs": [
+            "0x0661757261207d84a72300000000",
+            "0x05617572610101c8f0d58df353d263a7674b1db7d035eb97edd69544827fa7314d3dfcbf8d18422d883b3150aa5898e3e39540cf82b4b82a7cf568cb6e70859c60981521739481"
+          ]
+        }
+      }
+    },
+    {
+      "case": "service-gpt2-qualified--result.json",
+      "extrinsic_hash": "0x7441e9eca4100e5ff3a04938d133f2033d1b5464b2c5639d7984d7e94728be24",
+      "block_hash": "0xb5f4c2a25509d54ed3f5388d979527523dd2c545dff9f2e4f1f157792b2758d9",
+      "success": false,
+      "error": "{'type': 'Module', 'name': 'InvalidState', 'docs': []}",
+      "finalized_header": {
+        "parentHash": "0x5d3ab6d56f79aeeaa1e0beb3f091bf81870b37f8eac97995f7d869e0bbe5d1c8",
+        "number": "0x4f3",
+        "stateRoot": "0x45ade815901c1eaab351aa6e7ad325416b5493fb8b7e9d970835583d35560033",
+        "extrinsicsRoot": "0xee23f1f9adc43bdc6e6ca13c90357f26ca7fd3785f1b80fe8446634aec823d83",
+        "digest": {
+          "logs": [
+            "0x0661757261208084a72300000000",
+            "0x05617572610101200c0018293bd60649f0338ae56ec280da807b742fe730b34e30d3245a24ce01a6765fae2976a858eb91007e5378cfcf0baa25c3b27d29d63037e61193d61986"
+          ]
+        }
+      }
+    },
+    {
+      "case": "service-gpt2-qualified--result.json",
+      "extrinsic_hash": "0x669d15e15e7fe2da5a69fc85f221c1c69acc2320bcec7d60d475a9576c0f0f09",
+      "block_hash": "0x48f8d6fadab38386cfa29e7cff0f0278f365bff63ea0f7eb1acb7abb9607a5bc",
+      "success": true,
+      "error": null,
+      "finalized_header": {
+        "parentHash": "0x2bbf0270b1be97e8cdccbde373ca15f80d04c6e2ad5d352a0a4d8edd44bedaa9",
+        "number": "0x4f6",
+        "stateRoot": "0x6a387a4de2e02f733c438b7d2851e6e633704799f28f693023191f44461fb9a4",
+        "extrinsicsRoot": "0x9dba7762e547c160ddfc55b913ec3d9fc8280653212c793e9b258315676a8f6c",
+        "digest": {
+          "logs": [
+            "0x0661757261208384a72300000000",
+            "0x05617572610101fa322cf0c21f9652f2a6704f69c588ab2dbd4cd12056a90b9e5d29e7bf6781357d97d3344c2eae6e70b6f805bd89544ab49fb7eff4e3cef3e23b21987be0098d"
+          ]
+        }
+      }
+    },
+    {
+      "case": "service-gpt2-recovery.json",
+      "extrinsic_hash": "0x1818ccbb6e43aa0d916999d5231d717470e0e9a64c677715234383b2d7820e83",
+      "block_hash": "0x8c4b3cc02581e3914f511694d875a3765341df3417db1d21914585ebabafb6ad",
+      "success": true,
+      "error": null,
+      "finalized_header": {
+        "parentHash": "0x05979727fa9e7cf9875c165bc7fd9e2dd10e6581c6a5bab6f39e18ff0f802f17",
+        "number": "0x1bc",
+        "stateRoot": "0xd0696766119470b53d453e468e9439bdf78400c8af7ce24656dfee2668394f30",
+        "extrinsicsRoot": "0x6679e06c45dbcc704c5a12dc784d238055bae65c76332e6dea840a6552fdfaa2",
+        "digest": {
+          "logs": [
+            "0x0661757261204981a72300000000",
+            "0x0561757261010180efc860df1f40812c0450f28f3781eae0852c07fe9e3b1bda1113fcb5a16c5ae706229561dab99e9840f56f6c75cecd6f572784259a56a9f81ae1a19fe95887"
+          ]
+        }
+      }
+    },
+    {
+      "case": "service-gpt2-recovery.json",
+      "extrinsic_hash": "0x64141efdf47c4d75ff2b07e8d03333e37883dc283760ee47454bf1985e6c3725",
+      "block_hash": "0x4ead7964d0993923d69af70f0c196863d14850514ea747edf4ba41651da6fb0d",
+      "success": true,
+      "error": null,
+      "finalized_header": {
+        "parentHash": "0x3e9af44f9b3145721789b46f81a3475ffd1d6834b756cdbd69155de5db60dc74",
+        "number": "0x1bf",
+        "stateRoot": "0x1ccdb4abb8ffbb2d62399ac30a81e3a8899f08eea950002ffdf9f6d006d1f020",
+        "extrinsicsRoot": "0x55a0b548d42a8f6af59ee72ba8687d0f4945baa7f538287f9820291a33045f7f",
+        "digest": {
+          "logs": [
+            "0x0661757261204c81a72300000000",
+            "0x05617572610101dc0bcfe31c4b09b70f4a36530574a2211f72e6942919e1fa857ed51fd92d312457d34dbe7f011e80250f6a542305075790382ad0db32954265a3891b11b18c8d"
+          ]
+        }
+      }
+    },
+    {
+      "case": "service-gpt2-recovery.json",
+      "extrinsic_hash": "0x52ca11229ed9058bdc97bf9c353810f1b69e4b80a526bb71dd4b27acedc54086",
+      "block_hash": "0xe4aa27e777e7d8ca3b02ed4b4298a4420d646ea83e99986a51a0883f073c2c1b",
+      "success": true,
+      "error": null,
+      "finalized_header": {
+        "parentHash": "0x1d9080863685d6431934123dfa12b540258aaf034c62d4a7435a46ae5b9475fb",
+        "number": "0x21f",
+        "stateRoot": "0xb5d69c9936d8dfb5a19293d8075990ac6a8b81676e31e3ac6ff3cce6cc055b55",
+        "extrinsicsRoot": "0xe6e0bd299af7bd08fbd89c290b1965d53bb9ceeef5522d05a9527e1d89a10c01",
+        "digest": {
+          "logs": [
+            "0x066175726120ac81a72300000000",
+            "0x056175726101017446dd92831b7898f6a36dbb2a66fb478728d75a422715e61a66d17ffd3990731f61033a83d4d0259eaf681d57da99b1653619fa26e50f0fcf2f996d90d7208f"
+          ]
+        }
+      }
+    },
+    {
+      "case": "service-gpt2-recovery.json",
+      "extrinsic_hash": "0x5f314eb14d07b0af7bf675b38bd0c5a86f456dca12f07b446015e5a673f5654a",
+      "block_hash": "0x3551e76ee32d7ca3b4459def3706f65514c5e2e3b324a49e227ecd7820849fb2",
+      "success": true,
+      "error": null,
+      "finalized_header": {
+        "parentHash": "0x997fb3dc0d6d5fd6f8e9ed2eaf045f3ee702b46a068fa7081b7d23e6d230d339",
+        "number": "0x222",
+        "stateRoot": "0x40fd415c1461064dbc61aed9f2380edc97e435ca5dbf4a11c105de74692f1f8f",
+        "extrinsicsRoot": "0x4bcf6d4f86b48669b61733ed3c198861bfed8e061beb8dd17c90265a5eeabe53",
+        "digest": {
+          "logs": [
+            "0x066175726120af81a72300000000",
+            "0x05617572610101fcfb716aaaacf3e6ebc2122901b6168072cc204df7fd62756e8b9d2b1ade4a7a1e2ab28227f0620599aa7306328b9a9f27535e57f24175a5e3359347ce10d688"
+          ]
+        }
+      }
+    },
+    {
+      "case": "service-gpt2-fixed-recovery.json",
+      "extrinsic_hash": "0xdc5d1cf57d298b3868db29d7fcb4a377c4ae3d33a7503c8110bd7596b8cdbe7f",
+      "block_hash": "0x173a57f26056fe6a8ffcde4ad8ecb435216e6a660fbedec2ca64c1bbb1a48c43",
+      "success": true,
+      "error": null,
+      "finalized_header": {
+        "parentHash": "0x715939c883588e3ac468b984846dc4fc72f5e9fc5ad8eeb87178d82edbab2ac1",
+        "number": "0x1f8",
+        "stateRoot": "0x44543898b4e6f190acb9ec5caff8be69ed99bf41c12f9834d6ee55d49f5e22fe",
+        "extrinsicsRoot": "0xc119df299b484270e1186f72fae9e5180c1cecb18f57a9344c5cd97aeab73ccf",
+        "digest": {
+          "logs": [
+            "0x0661757261208581a72300000000",
+            "0x05617572610101400d1c6c495ccd8eea85cf9d23c1ba65fdbadba6d9faa385fbca998530d16a1041f9492af4d915f1d63857105fb73aea0863c37d4fb5f4e8dba9aacd8c42df80"
+          ]
+        }
+      }
+    },
+    {
+      "case": "service-gpt2-fixed-recovery.json",
+      "extrinsic_hash": "0xdc565fd9945e426fd5feca7e4e523cb03b2b29e1e764a3f1409f834466f91bb0",
+      "block_hash": "0x5d7c258aca3e8d8c12b33856e0323d34f07a88da0b4f41eddbc1da49bbdf86c0",
+      "success": true,
+      "error": null,
+      "finalized_header": {
+        "parentHash": "0x51f8f2e18713f5201c04d5f15ed70faf034644ecb58e9fb2ecc80dfd5ec167d7",
+        "number": "0x1fb",
+        "stateRoot": "0xca24f872af2b0a0fa0f12613cc95bb8c488ecc1aa8fb20cea40bf82f9e44d670",
+        "extrinsicsRoot": "0xc1f8572d74b54e5b63fd29cf7d52f75a397cd0a1c21ff6a74a119170ee497b96",
+        "digest": {
+          "logs": [
+            "0x0661757261208881a72300000000",
+            "0x056175726101010c53476c5ba03739e7c674e93e65d16c97ea04b67019b015307da50bd4b84946853963a15dd46214ffcea527b60ecee504d3237b996af876968d4dc024130f8b"
+          ]
+        }
+      }
+    },
+    {
+      "case": "service-gpt2-fixed-recovery.json",
+      "extrinsic_hash": "0x773f4011276326202e31d3b8fd1de00c85145ef58594ab8c28e0acd920ba0323",
+      "block_hash": "0x1adad2b3734df5ff1e5c40a34c09b43daad3f2e7e7e3f07ad8552654ab4a7c8a",
+      "success": true,
+      "error": null,
+      "finalized_header": {
+        "parentHash": "0x01b4afd13976415787a674134a4941fd1b93eebe20a88e6de29bcbca09f3c865",
+        "number": "0x2f3",
+        "stateRoot": "0xe96682a597bf3311a7ce2bddf1e57ce0a8565e97972798a858ce033501f2113f",
+        "extrinsicsRoot": "0x02842f71df492969c384fe6b263b3af646a8f21997a68e441e9fe39a4cd9ad43",
+        "digest": {
+          "logs": [
+            "0x0661757261208082a72300000000",
+            "0x05617572610101fefcb2a9af5d222be2595d3bd5f12251b18d017ed658a119a1e9f9c3fce0f67a12cb3b47316cff542b96d373bd6be5c2afb3cc8ee379fcce1607bfee49556d8e"
+          ]
+        }
+      }
+    },
+    {
+      "case": "service-gpt2-fixed-recovery.json",
+      "extrinsic_hash": "0x77c7c70e69323673326b66379229750dc2f96af91ce028a82bed02888e68033d",
+      "block_hash": "0x087e4501ebdf38571fda635e440b566ed5158a24dc8290a7a03e7af0875a0966",
+      "success": true,
+      "error": null,
+      "finalized_header": {
+        "parentHash": "0x290fa6ce6c5ef8dac2b8293877b2b3eef3710c56cd84eadd78b0dd7d2f29a26d",
+        "number": "0x2f6",
+        "stateRoot": "0xe6a0e125f3abfcc4591d8b0a72bebd5817eae3affaab61f5b4be25810a41810e",
+        "extrinsicsRoot": "0xa86ea4c9f54ffa02fe948e630f4d7017967c73ec1b3e2059a07cda1d20981ba5",
+        "digest": {
+          "logs": [
+            "0x0661757261208382a72300000000",
+            "0x05617572610101b07c77bb7fcafed0d27cc0791879ec76a12ad758d12fb810d93653a33247d569ffbed428492dd4a9bf531285aa6de2b5a041b180417eb3b2b7e704fadccfbc89"
+          ]
+        }
+      }
+    },
+    {
+      "case": "service-gpt2-paid-recovery.json",
+      "extrinsic_hash": "0xe1dfb2aea64c89f6c56f24e6c17534d99fabe50552a4b5af60b35befe1dfe35d",
+      "block_hash": "0xceb5878f7848d6ff4beee1082f41c1f25382df5a4b0275150cc934f56dee4d7b",
+      "success": true,
+      "error": null,
+      "finalized_header": {
+        "parentHash": "0x41b13e05e51569c68210e018e2d58a105f56144ce92f51f276815164b53978e9",
+        "number": "0x343",
+        "stateRoot": "0x328de55b429e6b9cb205ac3e7ec1d7801e19c2308fd4b78554138f3c06491224",
+        "extrinsicsRoot": "0xaba21d1a288f9aa0ae4be964e94196069010cf9f0c52a0293bf055d1e6db8008",
+        "digest": {
+          "logs": [
+            "0x066175726120d082a72300000000",
+            "0x05617572610101408eb65e585c1b6866924ccd2db7db7cbea855e6e9e72aa6b5de4e8aa18e7b55b5e1be39d4f63f0ec908a16ea7c9e00225a8bf92023eab53790090c84d943783"
+          ]
+        }
+      }
+    },
+    {
+      "case": "service-gpt2-paid-recovery.json",
+      "extrinsic_hash": "0xf3c3e598bad66c345af09f344a14abc08fd242cd634354998842a712a9e4a2cb",
+      "block_hash": "0x9e31a50c3706734d617473d9b409f411b2578932a0cf93ce825915f6a5c90334",
+      "success": true,
+      "error": null,
+      "finalized_header": {
+        "parentHash": "0xf5e6563725a1251d000554aaed68dbbb2f80b9e1b29061e4ab746a2a9300834e",
+        "number": "0x346",
+        "stateRoot": "0x6ef3eba9d28fcdde9b6b7fafecb7808d3f77dcd17e3bd90c999f7d55196227d2",
+        "extrinsicsRoot": "0x098622cd3469ffcc0ecfabbebba969867db483c366f04ac26cfbe0617aea4f31",
+        "digest": {
+          "logs": [
+            "0x066175726120d382a72300000000",
+            "0x05617572610101fa6adff8663fe150be2056159950212fcbc16ba04db6e2162d90465111589b57df8938ccac8b145ecdeb6f81c0258a438f351134c2016dd44931a8a35f63ef8d"
+          ]
+        }
+      }
+    },
+    {
+      "case": "service-gpt2-paid-recovery.json",
+      "extrinsic_hash": "0x829a1b5aabacb63deedad0117ea2209c2f45e8fce5c9ed3e0106988185a8376d",
+      "block_hash": "0x5f2f23c8530e13ac7b5e90098a74e4ed05f7ea34e2bcb22607890db1fa45a411",
+      "success": true,
+      "error": null,
+      "finalized_header": {
+        "parentHash": "0x7b11f65af64f3f00c94080785a15cc3f745e24923978c10945707fbfb150882c",
+        "number": "0x349",
+        "stateRoot": "0x8dcfde1463573a6087d9a607c8087df0b77236a90a504d8208db8ee8420ee7d1",
+        "extrinsicsRoot": "0x4229b6f889a688281da7f0ab43c825c52e56f701a570d10cc637260fa16f3d46",
+        "digest": {
+          "logs": [
+            "0x066175726120d682a72300000000",
+            "0x056175726101011631f49e3a1519922e1165d6f9e490144c791ec24ca2c6de82d251841d65351a74346a3f47cd0c4d8ce8892be26f421f485babcca1e439c261726f3839df928d"
+          ]
+        }
+      }
+    },
+    {
+      "case": "service-gpt2-paid-recovery.json",
+      "extrinsic_hash": "0x9a585e505a3e304b10b5d7e57cb8e384ca25b54babc9073831aae00a5e8b7297",
+      "block_hash": "0x56fe856410da5249b513b7b5af16d80bb253359e44cff79bde14eda2fc48e1bf",
+      "success": true,
+      "error": null,
+      "finalized_header": {
+        "parentHash": "0xa772622bb7e414fac65e43336b8ae6f1e6fff7a7cbc4a93bf459f45b21c8a320",
+        "number": "0x34c",
+        "stateRoot": "0x8c773b7f0f4376cc42579e08b40a383554523e734a99d94ce32141d30a9dc72c",
+        "extrinsicsRoot": "0x410010e60e2fe1c40f03c385b5ac20e4f49785b79a8f6f81820c3e22417ba89c",
+        "digest": {
+          "logs": [
+            "0x066175726120d982a72300000000",
+            "0x05617572610101546c3aed9495da85dbde909050690a0dabe84cd51c8470ae74c0b78fec7385492a372f604532d475ab26de057d8430e470e638d135ab300b720dcfdcf4accd84"
+          ]
+        }
+      }
+    },
+    {
+      "case": "service-gpt2-acceptance-recovery.json",
+      "extrinsic_hash": "0x75cd8dcad9b7a615a1de3296e2ca6c4487df50e1a695f1bf4e71d601652db2e7",
+      "block_hash": "0xd2906fc65d6cd6ff2f3067b6b31d5d2544548f7a920ee05a7978f35b6acfbf31",
+      "success": true,
+      "error": null,
+      "finalized_header": {
+        "parentHash": "0xa5b70b2b2d0f76eae36faeccf6098c83768cf9b7e6a6c81cd344cedc34d4bff8",
+        "number": "0x375",
+        "stateRoot": "0x7058f7634334d461868f12b9e30e03a716834a85164395d4ca673b0f0c47aca1",
+        "extrinsicsRoot": "0xb8426f780e641366970285c1e75b2bea715f2793cda100c191772b9a8e2c464c",
+        "digest": {
+          "logs": [
+            "0x0661757261200283a72300000000",
+            "0x056175726101015880fffe6e677a5ffa214371b26576dfec49efa30359310f9ff51ec20f01ae2649401e20b2b13f5fc9f79e82494b6f628851e74d08ded8a25337e92f98740880"
+          ]
+        }
+      }
+    },
+    {
+      "case": "service-gpt2-acceptance-recovery.json",
+      "extrinsic_hash": "0x9048f06352b2e0442b462aa0a3b0161a0a8ca0639680f57f3cae353d4291cc08",
+      "block_hash": "0xd4e9281f1e6ac14498fea6f7d410ffb67024a9d651275878002b7ed37db93db0",
+      "success": true,
+      "error": null,
+      "finalized_header": {
+        "parentHash": "0x672b15d463a8e3c2a6952cdd7b409fee63369e9588b5f99de18faf9cc47305c7",
+        "number": "0x378",
+        "stateRoot": "0x9d8ebdb3dc890ab865e2b74e34657723ff1562bfc234006f5a7d7e13044572a7",
+        "extrinsicsRoot": "0x7381d114f67289b9858aefa3b3b1739a258b0919f2896cbe0ab64b5c5427652d",
+        "digest": {
+          "logs": [
+            "0x0661757261200583a72300000000",
+            "0x056175726101010a764e4da21d82ce7b03a5878169c76fcfb6e5b6b5d108b2fe3ce138a615490b38b736ce88289ebd9a4b3e8896b105b6a0a76a3c66cc2ccf6695525059a5f48c"
+          ]
+        }
+      }
+    },
+    {
+      "case": "service-gpt2-acceptance-recovery.json",
+      "extrinsic_hash": "0x32198da225f59e7130a2fec1f505eab8726f1a82e9666e3cdb5f52a4d102720e",
+      "block_hash": "0x23fea7219d17fe30e9927a92b7e03199d32177b3a6a9b2f696d7b1604b7fbef5",
+      "success": true,
+      "error": null,
+      "finalized_header": {
+        "parentHash": "0xcc7f5d084d96b3a660294b137aa7966dc9650dfcb9e82fc621a50cdf1df642d8",
+        "number": "0x47e",
+        "stateRoot": "0x28a45742602f52d77704b8fb69bdc6ac05e662bfc83e5bdf642faefbd00efbab",
+        "extrinsicsRoot": "0x3f1284925ffc044d3b390a17cbcbd67a566dd4e776c82eb2a36a46a40fe438bd",
+        "digest": {
+          "logs": [
+            "0x0661757261200b84a72300000000",
+            "0x056175726101017665e369b74c187051496a34ecaa19eee24a88a0d74bc6c2ea07a94903d883547e4a88126f0b243e544e6eaaceb7840235c1ef9ad85e66cf40ce20547d839583"
+          ]
+        }
+      }
+    },
+    {
+      "case": "service-gpt2-acceptance-recovery.json",
+      "extrinsic_hash": "0x144bc82681729d91401942e6ed58535d24951aced122ace5b756e9f2d7096b19",
+      "block_hash": "0x5e5339d084a6571f14cf9291e5825fc05df43304d1638abfef6678588c4e5f29",
+      "success": true,
+      "error": null,
+      "finalized_header": {
+        "parentHash": "0xa978ce98c2da21d86cb2092cfe7a7a37b5482cfc12536e093ba8593dec1e3d23",
+        "number": "0x481",
+        "stateRoot": "0xd1a7a601a7cffcb3c13dbe59bbda15fc3d587598035044e5d2cfffabf5218d0f",
+        "extrinsicsRoot": "0xdd43de533748c9a77c5856723298f31e9b4a209c6ebb5632cd748bc973e7dacc",
+        "digest": {
+          "logs": [
+            "0x0661757261200e84a72300000000",
+            "0x05617572610101a4b8a3f9850d210e6029805ebb08474f055624973bb88829ef75d1cd07c36a2380a04ea75e53afb7426c2bbb9892650a6ec35e100fe134802ed1638b158e848a"
+          ]
+        }
+      }
+    },
+    {
+      "case": "service-gpt2-internal-recovery.json",
+      "extrinsic_hash": "0xf96e7f6d6a51e2faace3a0001e891394ea38a346ed4479fd6288f98537aeae79",
+      "block_hash": "0x91fbb79059235e97e6e03330ab4951986048640f7ab50974d24b11592834c536",
+      "success": true,
+      "error": null,
+      "finalized_header": {
+        "parentHash": "0x961b67f1d433fde0a8839aeccbc1acaa5244205f8e6df03b9ed3474ac3a1128f",
+        "number": "0x4a0",
+        "stateRoot": "0x84c2c2d977f1a3f74256070e20a25a1f019cfcba60f4b00005e770f886439903",
+        "extrinsicsRoot": "0x7044fa645fc5cd1c39e8ad9e93b9138de41654861640781056ea345e5a8d2d2f",
+        "digest": {
+          "logs": [
+            "0x0661757261202d84a72300000000",
+            "0x056175726101018087a12f4a6a79773bae8d9530ffd242b11ee54bf59ece96aca45550f46eee6e51f037dbdb97c0ded8699b49412a858ccbd61ea104752cff0b30eb01198c2f87"
+          ]
+        }
+      }
+    },
+    {
+      "case": "service-gpt2-internal-recovery.json",
+      "extrinsic_hash": "0x1e17b18dbb558639620ca054b2147d0144dc0420e89a09648777ec0daeca58dc",
+      "block_hash": "0x662116cb7e985b0fe0ff1ab393a8a27033f682a2b4f3aa3bd8ef0caa3c7dfbe8",
+      "success": true,
+      "error": null,
+      "finalized_header": {
+        "parentHash": "0x9f9c5b592502027d76c0887dbb2361635eefc798d9c7d09cd8aec05ca4a98df8",
+        "number": "0x4a3",
+        "stateRoot": "0x34da302933f860c15d846764a5e45a2aca6ef05afc62a48b82be7da54279314d",
+        "extrinsicsRoot": "0x0f415c0c47880a113ef8349b34f00215c55997210f4e6262ead38af085d8e72e",
+        "digest": {
+          "logs": [
+            "0x0661757261203084a72300000000",
+            "0x05617572610101f84467879474571e75511e33b60ad31d04e2efaacc45ef14983c81e62c3f2d49254998bf3a8304ea3cad9ab9376cd07dcb81f3a04257194bda9b85482f989e81"
+          ]
+        }
+      }
+    },
+    {
+      "case": "service-gpt2-internal-recovery.json",
+      "extrinsic_hash": "0x00379ce49e68499d4a0530693e4ef3211c791d6d2f1ed3b7a98da03563a02843",
+      "block_hash": "0x0473c9778d99b30c13332426d1a37c646be980623ae1e2820052198e0ef05002",
+      "success": true,
+      "error": null,
+      "finalized_header": {
+        "parentHash": "0xeaf1f57f7fc8993267f6ca6242d0466a5a00a2a30fb7e60c9f9fc1551d1120a0",
+        "number": "0x4bd",
+        "stateRoot": "0x4c37ba8ce79bfc091d4b19dd47902ba6ff30ae855c9ea8565a80b1e419879fc4",
+        "extrinsicsRoot": "0x5e78b820ed10da8bcb567ee30cc452b44d0fae5396555580d21400fc62e3edc0",
+        "digest": {
+          "logs": [
+            "0x0661757261204a84a72300000000",
+            "0x05617572610101ca98f8b534a16a303cc0d6093a20e6e36bd68ad94b0e48fde633239aad859a624add1be47627cfc2cc89d7b50fbea741c44a17ae7e0afba84aa6a960b4422b8e"
+          ]
+        }
+      }
+    },
+    {
+      "case": "service-gpt2-internal-recovery.json",
+      "extrinsic_hash": "0xc3dec2f34f3107134864d181384d59ff3384dd4d6e57b18eb6fa75d74bee7715",
+      "block_hash": "0x9e32b6a82c92e67e1a2fce92d228247d784ce06abca780330d0bcc15a922f2cf",
+      "success": true,
+      "error": null,
+      "finalized_header": {
+        "parentHash": "0x1252f020d549036d9a8ca4c398b8cae189b3f770e91029ac8098dc02359fdad8",
+        "number": "0x4c0",
+        "stateRoot": "0x1f1f855a69f1dd7010da8562e0c6c19bd37f8544adfb3efabd5fc9f29380c47e",
+        "extrinsicsRoot": "0x5a7a3acb41e4a1941f9aca315277b33cc7fde70031b8c4b895c2db64c27bad93",
+        "digest": {
+          "logs": [
+            "0x0661757261204d84a72300000000",
+            "0x0561757261010104d96138f544c854721bd8e16933d90d2106b29aa639eb4964059c7b6e3b1c0b381a33ce61b295a7c2fbfa28be6e51867a5b3596cf44c1bb2d3d6e63d8770080"
+          ]
+        }
+      }
+    },
+    {
+      "case": "service-gpt2-qualified-repeat-settlement.json",
+      "extrinsic_hash": "0x26132abf1da44adeb8ba949c68637ce04c7fba3bc887a6f3368c86ab59255928",
+      "block_hash": "0x41eef89d74360ef848f3af07f520621591347ccd0a6952fb37b7461eb2234336",
+      "success": true,
+      "error": null,
+      "finalized_header": {
+        "parentHash": "0xcbf0ba94a222cf7200344ca5c1dce5ec9409b0c55c232ac4401f9d415e8d3eed",
+        "number": "0x504",
+        "stateRoot": "0x81571637c6e96f43ec24f4c3f1ae435396aa61a1d64706dce8a423d730938505",
+        "extrinsicsRoot": "0xaf9acb2b5b7d9fd0d0d879f43a36e5498f06419337c16658ef6266b7b9599925",
+        "digest": {
+          "logs": [
+            "0x0661757261209184a72300000000",
+            "0x056175726101010af40434ad3cbeaebfe5c5d6536cee9685a5745af0a38453b16d50b443334a361b8a17e0ec09464bc4258c3c584f14ab6dcc8148f0d1ade3d2dca8affd04a481"
+          ]
+        }
+      }
+    },
+    {
+      "case": "service-gpt2-qualified-repeat-settlement.json",
+      "extrinsic_hash": "0xc856542178d79e72557f4bd3f2a09669bc54d0c82f29019326f4411264e86013",
+      "block_hash": "0x849d4d8fc5fa428b35d20ac1d0d1a1099a15e7fdbe98c2eeb39c34558baa35f0",
+      "success": false,
+      "error": "{'type': 'Module', 'name': 'InvalidState', 'docs': []}",
+      "finalized_header": {
+        "parentHash": "0xec0d0348d572b9fac1a07596d4a0ba0fb73fc76c0294eaeedc1e28d3635db9bc",
+        "number": "0x507",
+        "stateRoot": "0x0dd0f6a88c9dcba26e5be41c170ce7ad405c0fcc6f89d1c1f6b590607de8e848",
+        "extrinsicsRoot": "0x70f6989bb4c87ea7f62e0214bb8080c2857c6d7bba8e9c24bd689c9a2b328bfc",
+        "digest": {
+          "logs": [
+            "0x0661757261209484a72300000000",
+            "0x05617572610101f6c708655cdf59b4442af4a2baf55f6e60c2a349f16255644f065cf8200ee90b7c5e0f70c4049bf31d696bed59f01b06c17ba83205bbea13e062a5458d15668f"
+          ]
+        }
+      }
+    }
+  ],
+  "release": {
+    "instances": [],
+    "absence_verified_at": 1794543215.920207,
+    "absolute_deadline": 1794543759.556468,
+    "current_invoice_usd": 1.129
+  },
+  "limits": [
+    "Tiny GPT-2 exact profile; not large-model capacity or arbitrary-model certification",
+    "Same pinned implementation and same hosts sequentially; independent execution, not hardware attestation",
+    "Checkpoint restoration between runner calls; injected mid-training process crash recovery NOT_RUN",
+    "Development chain only; controlled/public deployment remains gated"
+  ],
+  "runtime_note": "Pinned executor image; operator source overlays contain the orchestration fixes and temporary private stack-trace diagnostics. Numerical training and comparison modules unchanged."
+}

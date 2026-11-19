@@ -80,7 +80,7 @@ def _valid_audit_policy() -> dict:
     return {
         "epsilonQuantized": 8_000_000,
         "epsilonScale": 6,
-        "minReexecutedSteps": 3,
+        "minReexecutedSteps": 5,
         "modelRuntimeFingerprint": [3] * 32,
         "calibrationManifestHash": [4] * 32,
     }
@@ -185,19 +185,19 @@ def _valid_provenance(
     policy = {
         "epsilonQuantized": 123,
         "epsilonScale": 6,
-        "minReexecutedSteps": 3,
+        "minReexecutedSteps": 5,
         "modelRuntimeFingerprint": list(bytes.fromhex(runtime_fingerprint)),
         "calibrationManifestHash": [0] * 32,
     }
     manifest = {
         "artifact": "flchain-pott-calibration-manifest",
-        "schema_version": 1,
+        "schema_version": 2,
         "campaign_id": "campaign-1",
         "model": "demo",
         "model_runtime_fingerprint": runtime_fingerprint,
         "runtime_profile": runtime_profile,
         "training_steps_per_round": 50,
-        "audited_steps_per_round": 3,
+        "audited_steps_per_round": 5,
         "validation_plan": validation_plan,
         "epsilon": "0.000123",
         "epsilon_quantized": policy["epsilonQuantized"],
@@ -824,7 +824,7 @@ def test_raw_spec_requires_exact_policy_zero_key_and_default_id():
     [
         ("epsilonQuantized", 0),
         ("epsilonScale", 19),
-        ("minReexecutedSteps", 4),
+        ("minReexecutedSteps", 6),
         ("modelRuntimeFingerprint", [0] * 32),
         ("calibrationManifestHash", [0] * 32),
     ],
@@ -960,7 +960,7 @@ def test_strict_provenance_requires_production_profile_scope_attestation():
     [
         ("production_eligible", False, "production_eligible=true"),
         ("blockers", ["insufficient trials"], "blockers must be an empty list"),
-        ("schema_version", 2, "schema_version must be 1"),
+        ("schema_version", 1, "schema_version must be 2"),
     ],
 )
 def test_strict_provenance_rejects_ineligible_or_wrong_schema(
@@ -1089,7 +1089,7 @@ def test_strict_provenance_recomputes_one_trial_spoof_and_policy_floor():
 
 def test_structural_checker_rejects_policy_above_runtime_audited_steps():
     policy = _valid_audit_policy()
-    policy["minReexecutedSteps"] = 4
+    policy["minReexecutedSteps"] = 6
     violations, _warnings = check_spec(
         _patch_spec(
             {
@@ -1142,7 +1142,7 @@ def test_strict_provenance_rejects_nonproduction_scale_log2(scale_log2):
 
 @pytest.mark.parametrize(
     ("batch_size", "expected_violation"),
-    [(85, False), (86, True), (100, True)],
+    [(51, False), (52, True), (100, True)],
 )
 def test_strict_provenance_bounds_disclosed_records_per_round(
     batch_size, expected_violation
@@ -1366,3 +1366,188 @@ def test_cli_strict_provenance_success_mismatch_and_required_files(tmp_path):
     )
     assert missing.returncode == 2
     assert "requires --calibration-manifest" in missing.stderr
+
+
+# --- well-known dev account identities --------------------------------------
+
+# //Alice's sr25519 pubkey — the same bytes ``account_id_from_seed("//Alice")``
+# derives on the Rust side. The checker must catch it under every JSON
+# encoding an AccountId32 takes: hex, a byte array, or SS58 under any prefix.
+_ALICE_PUBKEY = (
+    "d43593c715fdd31c61141abd04a99fd6822c8558854ccde39a5684e7a56da27d"
+)
+_ALICE_SS58_42 = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
+_ALICE_SS58_POLKADOT = "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5"
+_BOB_SS58_42 = "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
+# A valid SS58 address whose 0xab.. account is not a known dev identity.
+_NON_DEV_SS58 = "5Fwo3QRR77JrxbjWi12sbWdZvJgM9ETUBM8imfFk1wAKouXw"
+_NON_DEV_PUBKEY = "ab" * 32
+
+
+def _identity_patch_spec(patch_extra: dict) -> dict:
+    spec = _patch_spec(
+        {
+            "dpBudgetLimitMilli": 100_000,
+            "requireTranscript": True,
+            "defaultAuditPolicy": _valid_audit_policy(),
+        },
+        {"allowUnattestedFinalize": False},
+    )
+    spec["genesis"]["runtimeGenesis"]["patch"].update(patch_extra)
+    return spec
+
+
+@pytest.mark.parametrize(
+    "encoded",
+    [
+        "0x" + _ALICE_PUBKEY,
+        _ALICE_SS58_42,
+        _ALICE_SS58_POLKADOT,
+        list(bytes.fromhex(_ALICE_PUBKEY)),
+    ],
+    ids=["hex", "ss58-42", "ss58-0-polkadot", "byte-array"],
+)
+def test_patch_spec_rejects_dev_sudo_key(encoded):
+    spec = _identity_patch_spec({"sudo": {"key": encoded}})
+
+    violations, _ = check_spec(spec)
+
+    assert any("sudo.key" in item and "//Alice" in item for item in violations)
+
+
+@pytest.mark.parametrize("position", [0, 1], ids=["stash", "controller"])
+def test_patch_spec_rejects_dev_session_keys(position):
+    entry = [_NON_DEV_SS58, _NON_DEV_SS58, {"aura": "0x" + "00" * 32}]
+    entry[position] = _ALICE_SS58_42
+    spec = _identity_patch_spec({"session": {"keys": [entry]}})
+
+    violations, _ = check_spec(spec)
+
+    assert any(
+        "session.keys[0]" in item and "//Alice" in item for item in violations
+    )
+
+
+def test_patch_spec_rejects_dev_endowed_balance():
+    spec = _identity_patch_spec(
+        {
+            "balances": {
+                "balances": [
+                    [_NON_DEV_PUBKEY, 1_000_000],
+                    ["0x" + _ALICE_PUBKEY, 1_000_000],
+                ]
+            }
+        }
+    )
+
+    violations, _ = check_spec(spec)
+
+    assert any(
+        "balances.balances[1]" in item and "//Alice" in item
+        for item in violations
+    )
+
+
+def test_patch_spec_operator_identities_pass():
+    spec = _identity_patch_spec(
+        {
+            "sudo": {"key": _NON_DEV_SS58},
+            "session": {
+                "keys": [
+                    [
+                        _NON_DEV_PUBKEY,
+                        _NON_DEV_PUBKEY,
+                        {"aura": "0x" + "00" * 32},
+                    ]
+                ]
+            },
+            "balances": {"balances": [[_NON_DEV_PUBKEY, 1_000_000]]},
+        }
+    )
+
+    violations, warnings = check_spec(spec)
+
+    assert violations == []
+    assert warnings == []
+
+
+def test_raw_spec_rejects_dev_sudo_key():
+    spec = _raw_spec(None, "0x00", budget="0xa086010000000000")
+    spec["genesis"]["raw"]["top"]["0x" + storage_key("Sudo", "Key")] = (
+        "0x" + _ALICE_PUBKEY
+    )
+
+    violations, _ = check_spec(spec)
+
+    assert any(
+        "Sudo.Key" in item and "//Alice" in item for item in violations
+    )
+
+
+@pytest.mark.parametrize(
+    ("pallet", "item"),
+    [
+        ("System", "Account"),
+        ("Session", "NextKeys"),
+        ("Session", "KeyOwner"),
+    ],
+)
+def test_raw_spec_rejects_dev_keyed_storage(pallet, item):
+    # Map storage keys are <twox128(pallet)><twox128(item)><hasher output
+    # ending in the account bytes>, so a key whose trailing 32 bytes are a
+    # dev pubkey is the dev account's map entry.
+    spec = _raw_spec(None, "0x00", budget="0xa086010000000000")
+    map_key = "0x" + storage_key(pallet, item) + "11" * 16 + _ALICE_PUBKEY
+    spec["genesis"]["raw"]["top"][map_key] = "0x01"
+
+    violations, _ = check_spec(spec)
+
+    assert any("//Alice" in item for item in violations)
+
+
+def test_raw_spec_operator_sudo_key_passes():
+    spec = _raw_spec(None, "0x00", budget="0xa086010000000000")
+    spec["genesis"]["raw"]["top"]["0x" + storage_key("Sudo", "Key")] = (
+        "0x" + _NON_DEV_PUBKEY
+    )
+    map_key = (
+        "0x" + storage_key("System", "Account") + "11" * 16 + _NON_DEV_PUBKEY
+    )
+    spec["genesis"]["raw"]["top"][map_key] = "0x01"
+
+    violations, warnings = check_spec(spec)
+
+    assert violations == []
+    assert warnings == []
+
+
+def test_compute_production_admission_remains_disabled():
+    source = json.loads((ROOT / "chain/specs/production-genesis-patch.json").read_text())
+    source["computeSettlement"] = {"enabled": True}
+    errors, _ = check_spec(source, allow_seed_audit_policy=True)
+    assert any("computeSettlement.enabled" in e for e in errors)
+    raw = {"genesis": {"raw": {"top": {
+        "0x" + storage_key("ComputeSettlement", "Enabled"): "0x01"
+    }}}}
+    errors, _ = check_spec(raw, allow_seed_audit_policy=True)
+    assert any("ComputeSettlement.Enabled" in e for e in errors)
+
+
+def test_compute_governance_and_supply_are_not_implicitly_adopted_in_production():
+    source = json.loads((ROOT / 'chain/specs/production-genesis-patch.json').read_text())
+    for key in ('councilMembers', 'safetyMembers', 'trackPolicies'):
+        candidate = json.loads(json.dumps(source))
+        candidate['computeGovernance'][key] = ['unapproved']
+        errors, _ = check_spec(candidate, allow_seed_audit_policy=True)
+        assert any('computeGovernance' in error for error in errors)
+    cases = [
+        (storage_key('ComputeGovernance', 'GovernanceAuthorityActive'), '0x01', 'ComputeGovernance'),
+        (storage_key('ComputeGovernance', 'CouncilMembers'), '0x04' + 'ab' * 32, 'CouncilMembers'),
+        (storage_key('ComputeGovernance', 'AdoptedTrackPolicies') + 'ab' * 17, '0x01', 'track policies'),
+        (storage_key('ComputeSupply', 'FixedSupplyAdoptionV1'), '0x00', 'ComputeSupply'),
+        (storage_key('ComputeSupply', 'FreshGovernedGenesisV1'), '0x00', 'genesis provenance'),
+    ]
+    for key, value, expected in cases:
+        raw = {'genesis': {'raw': {'top': {'0x' + key: value}}}}
+        errors, _ = check_spec(raw, allow_seed_audit_policy=True)
+        assert any(expected in error for error in errors)

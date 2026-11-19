@@ -108,6 +108,7 @@ FINDING_MODEL_ROOT_MISMATCH = "model_root_mismatch"
 FINDING_RECORD_PATH_INVALID = "record_path_invalid"
 FINDING_BATCH_MISMATCH = "batch_indices_mismatch"
 FINDING_STEP_MISMATCH = "reexecution_mismatch"
+FINDING_ROLLOUT_MISMATCH = "continuous_rollout_mismatch"
 FINDING_MISSING_STEP = "missing_audited_step"
 FINDING_NOT_REEXECUTABLE = "not_reexecutable"
 FINDING_REVEAL_TOO_LARGE = "reveal_exceeds_privacy_budget"
@@ -956,6 +957,34 @@ class TranscriptAuditor:
                     )
                 )
 
+        # Protocol 13: the chain-selected five-step set contains a contiguous
+        # window. Re-execute it without resetting to claimed intermediate states.
+        # The same calibrated epsilon covers the whole window, not 3*epsilon.
+        if len(expected_steps) >= 5 and not findings and reexecuted == len(expected_steps):
+            windows = audit_rollout_windows(expected_steps)
+            if not windows:
+                findings.append(AuditFinding(
+                    FINDING_NOT_REEXECUTABLE, detail="chain selection lacks a rollout window",
+                ))
+            for window in windows:
+                entries = [dict(revealed[index], batch=[
+                    opened["record"] for opened in revealed[index]["batch"]
+                ]) for index in window]
+                try:
+                    drift = continuous_rollout_deviation(self._reexecutor, entries, hyper_params)
+                except Exception as exc:  # backend/branch budget is never worker guilt
+                    findings.append(AuditFinding(
+                        FINDING_NOT_REEXECUTABLE, step=window[0],
+                        detail=f"continuous rollout unavailable: {str(exc)[:100]}",
+                    ))
+                    continue
+                max_deviation = max(max_deviation, drift)
+                if drift > epsilon:
+                    findings.append(AuditFinding(
+                        FINDING_ROLLOUT_MISMATCH, step=window[0],
+                        detail=f"window_linf={drift:.3e}>eps={epsilon:.3e}",
+                    ))
+
         expected_checked = len(expected_steps)
         hard_findings = [
             finding for finding in findings if finding.kind not in _SOFT_FINDINGS
@@ -1113,7 +1142,9 @@ class TranscriptAuditor:
                 proof = [bytes.fromhex(node) for node in entry["proof"]]
             except (KeyError, TypeError, ValueError) as exc:
                 return [AuditFinding(FINDING_MALFORMED, detail=f"update_binding: {exc}")]
-            if not verify_coordinate_opening(update_root, index, value, salt, proof):
+            if not verify_coordinate_opening(
+                update_root, index, value, salt, proof, vector_len=vector_len
+            ):
                 return mismatch(f"coordinate {index} does not open update_root", index)
             target = map_update_coordinate(
                 layouts,
@@ -1786,3 +1817,60 @@ def _execution_profile_mismatch(
         if not matches:
             return f"{name}={actual.get(name)!r}, expected {expected_value!r}"
     return None
+
+
+def audit_rollout_windows(steps: Sequence[int]) -> list[tuple[int, int, int]]:
+    """One canonical three-step window in the authenticated selection."""
+    selected = set(steps)
+    for start in sorted(selected):
+        if start + 1 in selected and start + 2 in selected:
+            return [(start, start + 1, start + 2)]
+    return []
+
+
+def continuous_rollout_deviation(
+    reexecutor: Any, entries: Sequence[dict[str, Any]], hyper_params: dict[str, Any],
+    *, max_paths: int = 64,
+) -> float:
+    """Minimum whole-path deviation over bounded genuine executions.
+
+    Carry both parameters and optimizer state across the window. Never load a
+    worker's intermediate state as the next replay input. Branch overflow,
+    unsupported optimizer, and backend errors are inconclusive at the caller.
+    Calibration uses exactly this metric, including every intermediate prefix.
+    """
+    if len(entries) != 3 or max_paths < 1:
+        raise ValueError("rollout requires exactly three steps and a positive path budget")
+    if str(hyper_params.get("optimizer")) not in _OPTIMIZER_CONTINUITY_SUPPORTED:
+        raise ValueError("optimizer is not supported for continuous replay")
+    indices = [int(entry["index"]) for entry in entries]
+    if indices != list(range(indices[0], indices[0] + 3)):
+        raise ValueError("rollout steps are not contiguous")
+    paths = [(list(entries[0]["state_before"]), list(entries[0]["optimizer_before"]), 0.0)]
+    for entry in entries:
+        successor = entry.get("optimizer_after")
+        weight, unsupported = _optimizer_weight(hyper_params, successor or [], 0.0)
+        if unsupported:
+            raise ValueError(unsupported)
+        next_paths = []
+        for theta, optimizer, previous_deviation in paths:
+            candidates = recompute_candidates_with_optimizer(
+                reexecutor, state_before=theta, optimizer_before=optimizer,
+                batch=entry["batch"], hyper_params=hyper_params,
+                claimed=entry["state_after"],
+            )
+            for after, opt_after, markers in candidates:
+                if successor is not None and not _same_layout(opt_after, markers, successor):
+                    raise ValueError("rollout optimizer layout cannot be reconciled")
+                deviation = _combined_deviation(
+                    after, entry["state_after"], opt_after, successor, weight,
+                )
+                if not math.isfinite(deviation):
+                    raise ValueError("non-finite or incompatible rollout state")
+                next_paths.append((after, opt_after, max(previous_deviation, deviation)))
+                if len(next_paths) > max_paths:
+                    raise ValueError("continuous rollout branch budget exceeded")
+        if not next_paths:
+            raise ValueError("reexecutor returned no rollout candidates")
+        paths = next_paths
+    return min(deviation for _theta, _optimizer, deviation in paths)

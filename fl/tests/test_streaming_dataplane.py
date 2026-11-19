@@ -60,8 +60,7 @@ def _v4_batch(
     )
     if prepare:
         _, public_key = client._ensure_dh_keypair(epoch)
-        prepared = client._stub.PrepareVectorUpload(
-            worker_pb2.VectorPrepareRequest(
+        request = worker_pb2.VectorPrepareRequest(
                 worker_id=worker_id,
                 task_id=task_id,
                 epoch=epoch,
@@ -71,7 +70,7 @@ def _v4_batch(
                 total_chunks=len(exact_chunks),
                 protocol_version=PAYLOAD_PROTOCOL_VERSION,
             )
-        )
+        prepared = client._stub.PrepareVectorUpload(request, **client._vector_prepare_kwargs(request))
         assert prepared.ready is True, prepared.message
     return {
         "worker_id": worker_id,
@@ -320,12 +319,16 @@ def test_client_stream_helper_resumes(monkeypatch):
 def test_stream_ack_carries_receipts_for_all_stored_chunks():
     from flchain_fl.receipts import receipt_digest_v3
 
+    substrate = pytest.importorskip("substrateinterface")
+    account = substrate.Keypair.create_from_uri("//WorkerRC")
     signer = _FakeReceiptSigner()
-    chain_pubkey = b"\x21" * 32
+    chain_pubkey = bytes(account.public_key)
     server, channel, stub, client = _start(receipt_signer=signer)
     server.service.set_receipt_context(21, 7, 1, task_epoch=4)
     try:
-        client.register_worker("worker-rc", 4, chain_pubkey=chain_pubkey)
+        client.register_worker(
+            "worker-rc", 4, chain_pubkey=chain_pubkey, registration_signer=account.sign
+        )
         batch = _v4_batch(
             client,
             "worker-rc",
@@ -422,8 +425,10 @@ def test_stream_receipts_empty_without_signer_or_pubkey():
 def test_client_stream_helper_persists_receipts(tmp_path, monkeypatch):
     from flchain_fl.receipts import ReceiptStore
 
+    substrate = pytest.importorskip("substrateinterface")
+    account = substrate.Keypair.create_from_uri("//WorkerPR")
     signer = _FakeReceiptSigner()
-    chain_pubkey = b"\x37" * 32
+    chain_pubkey = bytes(account.public_key)
     server = AggregatorGrpcServer(
         port=0, min_steps=1, secure_agg_protocol="dh", receipt_signer=signer
     )
@@ -435,7 +440,9 @@ def test_client_stream_helper_persists_receipts(tmp_path, monkeypatch):
     )
     try:
         client.wait_until_ready(timeout=5)
-        client.register_worker("worker-pr", 8, chain_pubkey=chain_pubkey)
+        client.register_worker(
+            "worker-pr", 8, chain_pubkey=chain_pubkey, registration_signer=account.sign
+        )
         chunks = [f"payload-{i}".encode() for i in range(3)]
         batch = _v4_batch(client, "worker-pr", 23, 8, chunks, vector_length=3)
         total = client._stream_v2_chunks(

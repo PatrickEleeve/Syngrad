@@ -1,0 +1,20 @@
+{
+  "utc": 1794395634.0140288,
+  "rule": [
+    "OUTPUT",
+    "-d",
+    "10.240.10.3",
+    "-p",
+    "tcp",
+    "--dport",
+    "31445",
+    "-m",
+    "comment",
+    "--comment",
+    "flchain-fault-network",
+    "-j",
+    "DROP"
+  ],
+  "packet_counters_before_removal": "Chain OUTPUT (policy ACCEPT 1109876 packets, 287222683 bytes)\nnum      pkts      bytes target     prot opt in     out     source               destination         \n1          27     1620 DROP       6    --  *      *       0.0.0.0/0            10.240.10.3          tcp dpt:31445 /* flchain-fault-network */\n",
+  "removed": true
+}

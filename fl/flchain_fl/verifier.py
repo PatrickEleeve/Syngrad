@@ -51,6 +51,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .config import normalize_deployment_mode
 from .ops_report import OpsReportWriter
 from .sketch import aggregate_sketch_hash, wrap_i128
 
@@ -98,13 +99,37 @@ class DAFetcher:
         return cls(base_url=base_url, base_dir=base_dir, backend_name=backend_name)
 
     def fetch(self, key: str) -> bytes:
-        """Fetch one object by its DA storage key; raises on failure."""
-        if self._base_dir is not None:
-            return (self._base_dir / key).read_bytes()
-        import urllib.request
+        """Fetch one object by its DA storage key; raises on failure.
 
-        with urllib.request.urlopen(f"{self._base_url}/{key}", timeout=10) as response:
-            return response.read()
+        The object is audit reveal material — bounded by
+        ``pott.MAX_AUDIT_RECORDS_PER_ROUND`` step records — so an honest
+        backend never approaches DA_FETCH_MAX_BYTES. A malicious or
+        misconfigured endpoint (or a symlink to something huge under
+        ``_base_dir``) must not be able to OOM the verifier: read at most
+        the cap plus one byte and fail closed past it.
+        """
+        limit = DA_FETCH_MAX_BYTES + 1
+        if self._base_dir is not None:
+            with open(self._base_dir / key, "rb") as handle:
+                data = handle.read(limit)
+        else:
+            import urllib.request
+
+            with urllib.request.urlopen(
+                f"{self._base_url}/{key}", timeout=10
+            ) as response:
+                data = response.read(limit)
+        if len(data) > DA_FETCH_MAX_BYTES:
+            raise ValueError(
+                f"DA object {key!r} exceeds {DA_FETCH_MAX_BYTES} bytes"
+            )
+        return data
+
+#: Upper bound on one DA fetch. Audit reveal material is bounded by
+#: ``pott.MAX_AUDIT_RECORDS_PER_ROUND`` transcript records; 64 MiB is far
+#: above any honest payload and far below anything that can exhaust the
+#: verifier process.
+DA_FETCH_MAX_BYTES = 64 * 1024 * 1024
 
 #: Domain prefix of the canonical chain-side participant root (sha256 over
 #: the frozen participant ACCOUNTS). Deliberately the same prefix the
@@ -178,6 +203,9 @@ class RoundVerifier:
             from .chain_client import ShardScopedChain
 
             chain = ShardScopedChain(chain, int(shard_index))
+        self._require_da = normalize_deployment_mode(
+            os.getenv("FLCHAIN_DEPLOYMENT_MODE", "production")
+        ) != "local"
         self._shard_index = int(shard_index)
         self._chain = chain
         # Lazily-read task shard count (spec-23 window check).
@@ -265,8 +293,13 @@ class RoundVerifier:
         # A manifest that lists NOTHING is not a published round: an empty
         # entries list satisfied every per-entry check vacuously and scored
         # the da dimension "ok" with no data available at all.
-        if manifest.entry("transcript") is None:
+        if manifest.entry("transcript") is None or manifest.entry("checkpoint") is None:
             self._record_da_availability(True)
+            return "mismatch", transcript_status
+        checkpoint_cid = proposal.get("checkpoint_cid", "")
+        if isinstance(checkpoint_cid, bytes):
+            checkpoint_cid = checkpoint_cid.decode("utf-8", errors="replace")
+        if str(manifest.entry("checkpoint").cid) != str(checkpoint_cid):
             return "mismatch", transcript_status
         for entry in manifest.entries:
             if entry.kind != "transcript":
@@ -463,12 +496,11 @@ class RoundVerifier:
             approve: bool | None = None  # abstain
         else:
             approve = all(value == "ok" for value in verified)
-        # Unverifiable DA with a configured independent store: the verifier
+        # Production (the default) and any configured independent store:
         # must not attest to what it cannot fetch — abstain and log.
         if (
-            self._da_fetcher is not None
+            (self._da_fetcher is not None or self._require_da)
             and dimensions["da"] == "unverified"
-            and _as_bytes32(proposal.get("da_manifest_hash")) != b"\x00" * 32
             and approve is True
         ):
             approve = None
@@ -814,6 +846,7 @@ def fetch_manifest_checkpoint(
     (kind ``"chunks"``, cids in lexicographic reassembly order) are
     verified part-by-part before the whole is checked against the
     ``"checkpoint"`` entry."""
+    from .da_checkpoint import MAX_CHECKPOINT_BYTES
     from .da_manifest import entry_key
 
     entry = manifest.entry("checkpoint")
@@ -823,6 +856,13 @@ def fetch_manifest_checkpoint(
         (e for e in manifest.entries if e.kind == "chunks"),
         key=lambda e: e.cid,
     )
+    # Leader-declared sizes are checked against the local resource bound
+    # BEFORE fetching; an over-cap checkpoint is not evaluable here, so the
+    # verifier abstains ("unavailable") rather than scoring a DA fault.
+    if int(entry.size) > MAX_CHECKPOINT_BYTES or (
+        sum(int(chunk.size) for chunk in chunk_entries) > MAX_CHECKPOINT_BYTES
+    ):
+        return None, "unavailable"
     if chunk_entries:
         parts: list[bytes] = []
         for chunk in chunk_entries:

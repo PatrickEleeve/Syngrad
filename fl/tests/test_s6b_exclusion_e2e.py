@@ -1,16 +1,7 @@
-"""S6b end-to-end: a chain-excluded worker really leaves the aggregate.
+"""Evidence gate regressions: statistical labels never authorize mask recovery.
 
-The unit tests in ``test_s6b_exclusion.py`` pin the account join and the
-barrier. This one runs the actual masked data plane and checks the number
-that matters — the finalized aggregate must equal the sum of the KEPT
-workers' plaintext vectors, with the excluded worker's pairwise masks
-correctly subtracted out.
-
-That last clause is the whole reason S6b is not a one-line filter: if
-exclusion were implemented as "drop a term from the sum", the excluded
-worker's masks against the survivors would remain in the total and every
-coordinate would come out garbage. Excluding == dropping, and dropping has
-a reveal protocol.
+The retained S6b cache and all-shards barrier now hold/abort suspicious rounds;
+only a cleared evidence verdict permits the unchanged cohort to aggregate.
 """
 
 from __future__ import annotations
@@ -34,7 +25,10 @@ EPOCH = 4
 QUANT_BITS = 16
 SKETCH_DIM = 4
 
-PUBKEYS = [bytes([i + 1]) * 32 for i in range(4)]
+substrate = pytest.importorskip("substrateinterface")
+
+ACCOUNTS = [substrate.Keypair.create_from_uri(f"//S6bWorker{i}") for i in range(4)]
+PUBKEYS = [bytes(account.public_key) for account in ACCOUNTS]
 
 
 def _start_stack(
@@ -69,6 +63,7 @@ def _start_stack(
             EPOCH,
             chain_pubkey=PUBKEYS[index],
             chain_shard_index=shard_indexes[index],
+            registration_signer=ACCOUNTS[index].sign,
         ).accepted
         clients.append(client)
     return server, clients
@@ -113,116 +108,31 @@ def _open(client, index, values, salts, root, seed, *, shard_index: int = 0):
     )
 
 
-def test_an_excluded_worker_is_masked_out_of_the_finalized_aggregate(monkeypatch):
-    """worker-2 uploads a complete, well-formed vector and is flagged by the
-    chain. The aggregate must be worker-0 + worker-1 exactly — not the
-    three-way sum, and not a corrupted two-way sum with worker-2's masks
-    still in it."""
-    vectors = [
-        [11, -22, 33, -4],
-        [7, 8, -9, 10],
-        [999, -999, 999, -999],  # the outlier the statistic flagged
-    ]
-    server, clients = _start_stack(3, len(vectors[0]), monkeypatch)
+def test_statistical_anomaly_never_creates_a_dropout_plan(monkeypatch):
+    vectors = [[1, 2, 3, 4], [5, 6, 7, 8], [999] * 4]
+    server, clients = _start_stack(3, 4, monkeypatch)
     try:
-        # The verdict must already be cached when the LAST chunk lands: that
-        # upload is what fixes the seed. This is the ordering the S6b-1
-        # leader reorder creates — the chain reaches OpeningsVerified (where
-        # close_openings runs the statistic) while chunks are still flowing,
-        # and the background refresher has the answer before the fold.
-        server.service.set_round_exclusion(
-            TASK_ID, [PUBKEYS[2]], shard_index=0, known=True
-        )
-        committed = [_submit(clients[i], i, vectors[i]) for i in range(3)]
-
-        for index in (0, 1):
-            seed, dropped = clients[index].wait_for_round_sketch(
-                worker_id=f"worker-{index}", task_id=TASK_ID, epoch=EPOCH, timeout=5
-            )
-            assert dropped == ["worker-2"], "the excluded worker must read as dropped"
-            clients[index].reveal_vector_unmask(
-                worker_id=f"worker-{index}",
-                task_id=TASK_ID,
-                epoch=EPOCH,
-                dropped_worker_ids=dropped,
-                vector_length=len(vectors[0]),
-            )
-            salts, root = committed[index]
-            _open(clients[index], index, vectors[index], salts, root, seed)
-
-        result = server.service.v2_round_result(TASK_ID, EPOCH)
-        assert result is not None
-        assert result["survivors"] == ["worker-0", "worker-1"]
-        assert result["dropped"] == ["worker-2"]
-        # The load-bearing assertion: masks cancelled correctly over the
-        # REDUCED survivor set.
-        assert result["aggregate_quantized"] == [
-            a + b for a, b in zip(vectors[0], vectors[1])
-        ]
+        server.service.set_round_exclusion(TASK_ID, [PUBKEYS[2]], shard_index=0, known=True)
+        for index in range(3):
+            _submit(clients[index], index, vectors[index])
+        for index in range(3):
+            reply = clients[index].get_round_sketch_seed(worker_id=f"worker-{index}", task_id=TASK_ID, epoch=EPOCH)
+            assert not reply.ready
+            assert not reply.dropped_worker_ids
+        assert server.service.v2_round_result(TASK_ID, EPOCH) is None
     finally:
         server.stop()
 
 
-def test_exclusion_and_verdict_barrier_are_isolated_by_prepared_shard(monkeypatch):
-    """A shard-1 participant never joined shard 0's frozen mask cohort.
-
-    It enters through its own Prepare cohort and is excluded there. That
-    exclusion cannot become a shard-0 dropout/reveal obligation or quorum
-    input, even with shard-range folding off.
-    """
-
-    vectors = {
-        0: [1, 2, 3, 4],
-        1: [5, 6, 7, 8],
-        2: [9, 10, 11, 12],
-        3: [999, 999, 999, 999],
-    }
-    server, clients = _start_stack(
-        4,
-        4,
-        monkeypatch,
-        shard_indexes=[0, 0, 0, 1],
-    )
+def test_anomalous_sibling_shard_cannot_be_silently_removed(monkeypatch):
+    server, clients = _start_stack(4, 4, monkeypatch, shard_indexes=[0, 0, 0, 1])
     try:
         server.service.set_round_exclusion(TASK_ID, [], shard_index=0, known=True)
-        server.service.set_round_exclusion(
-            TASK_ID, [PUBKEYS[3]], shard_index=1, known=True
-        )
-        committed = {
-            index: _submit(
-                clients[index],
-                index,
-                vectors[index],
-                shard_index=1 if index == 3 else 0,
-            )
-            # Make both cohorts active before shard 0's last vector lands.
-            for index in (0, 1, 3, 2)
-        }
-
-        seed, dropped = clients[0].wait_for_round_sketch(
-            worker_id="worker-0", task_id=TASK_ID, epoch=EPOCH, timeout=5
-        )
-        assert dropped == []
-        assert (
-            clients[3]
-            .get_round_sketch_seed(
-                worker_id="worker-3", task_id=TASK_ID, epoch=EPOCH
-            )
-            .ready
-            is False
-        )
-
-        for index in range(3):
-            salts, root = committed[index]
-            _open(clients[index], index, vectors[index], salts, root, seed)
-
-        result = server.service.v2_round_result(TASK_ID, EPOCH)
-        assert result is not None
-        assert result["survivors"] == ["worker-0", "worker-1", "worker-2"]
-        assert result["dropped"] == ["worker-3"]
-        assert result["aggregate_quantized"] == [
-            sum(values) for values in zip(vectors[0], vectors[1], vectors[2])
-        ]
+        server.service.set_round_exclusion(TASK_ID, [PUBKEYS[3]], shard_index=1, known=True)
+        for index in (0, 1, 3, 2):
+            _submit(clients[index], index, [index + 1] * 4, shard_index=1 if index == 3 else 0)
+        assert not clients[0].get_round_sketch_seed(worker_id="worker-0", task_id=TASK_ID, epoch=EPOCH).ready
+        assert server.service.v2_round_result(TASK_ID, EPOCH) is None
     finally:
         server.stop()
 
@@ -270,29 +180,22 @@ def test_the_round_waits_for_a_pending_verdict_then_applies_it(monkeypatch):
         )
 
         server.service.set_round_exclusion(
-            TASK_ID, [PUBKEYS[2]], shard_index=0, known=True
+            TASK_ID, [], shard_index=0, known=True
         )
 
         seed, dropped = clients[0].wait_for_round_sketch(
             worker_id="worker-0", task_id=TASK_ID, epoch=EPOCH, timeout=5
         )
-        assert dropped == ["worker-2"]
+        assert dropped == []
         assert seed  # the verdict arrived and the round resumed
 
-        for index in (0, 1):
-            clients[index].reveal_vector_unmask(
-                worker_id=f"worker-{index}",
-                task_id=TASK_ID,
-                epoch=EPOCH,
-                dropped_worker_ids=["worker-2"],
-                vector_length=4,
-            )
+        for index in (0, 1, 2):
             salts, root = committed[index]
             _open(clients[index], index, vectors[index], salts, root, seed)
 
         result = server.service.v2_round_result(TASK_ID, EPOCH)
         assert result["aggregate_quantized"] == [
-            a + b for a, b in zip(vectors[0], vectors[1])
+            sum(values) for values in zip(*vectors)
         ]
     finally:
         server.stop()

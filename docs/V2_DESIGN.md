@@ -146,7 +146,11 @@ All hashes SHA-256 except the RoundContext hash (Substrate `blake2_256`).
    itself; entry `k` opens derived coordinate `k` as
    `{value, salt, siblings}`. Checks: Merkle path against the commitment's
    `update_root` (the leaf embeds the derived index, so an opening of any
-   other coordinate fails), `|value| <= sketch_config.max_l2_norm_quantized`
+   other coordinate fails; the path must be canonical for the tree over
+   exactly `vector_len` leaves — `index < vector_len`, exactly
+   `ceil(log2(vector_len))` siblings, and a self-paired odd node's sibling
+   equal to itself — so a worker-built tree cannot hide alternative leaves
+   for one index at different depths), `|value| <= sketch_config.max_l2_norm_quantized`
    (quantization range), one opening set per account per attempt,
    vector-length uniformity across the attempt.
 2. `close_openings(task, dropped)` (leader): every epoch commitment must
@@ -204,23 +208,11 @@ It does not make malicious worker input checks unnecessary.
 
 ## Cryptographic Setup
 
-Near term, V2 keeps RSA groups of unknown order because the current privacy
-crate already implements integer commitments and Sigma-protocol proofs over
-that abstraction.
-
-Production requirements:
-
-- RSA modulus is at least 2048 bits.
-- `AllowInsecureDemoParams = false`.
-- A distributed-RSA setup transcript validates with
-  `scripts/verify_rsa_ceremony.py`, and its `params_id` is stored before tasks
-  accept V2 commitments.
-- `randomness_bound_l` must be large enough to provide lifting randomness; if it
-  collapses to `1`, production parameter admission fails.
-
-Long term, the group abstraction should migrate to class groups of imaginary
-quadratic fields. The public API should keep a `params_id` indirection so V2
-tasks do not depend on RSA-specific identifiers forever.
+Superseded. This section originally kept RSA groups of unknown order for the
+VSS integer commitment and planned a later move to class groups. Spec 44 / FL
+protocol 9 removed that commitment, its Sigma-protocol proofs, the RSA public
+parameters and the setup ceremony (ADR 0055), so V2 needs no group setup.
+`params_id` remains an opaque non-zero task tag.
 
 ## Phase 4 Operations
 

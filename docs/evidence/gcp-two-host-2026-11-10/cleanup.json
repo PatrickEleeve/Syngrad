@@ -1,0 +1,55 @@
+{
+  "verified_absent": {
+    "instances": [],
+    "disks": [],
+    "firewall-rules": [],
+    "networks": [],
+    "networks subnets": []
+  },
+  "actions": [
+    {
+      "command": [
+        "compute",
+        "instances",
+        "delete",
+        "flchain-accept-a",
+        "flchain-accept-b",
+        "--zone=us-central1-a",
+        "--delete-disks=all"
+      ],
+      "result": "[]\n"
+    },
+    {
+      "command": [
+        "compute",
+        "firewall-rules",
+        "delete",
+        "flchain-accept-20261110-internal",
+        "flchain-accept-20261110-ssh"
+      ],
+      "result": "[]\n"
+    },
+    {
+      "command": [
+        "compute",
+        "networks",
+        "subnets",
+        "delete",
+        "flchain-accept-20261110",
+        "--region=us-central1"
+      ],
+      "result": "[]\n"
+    },
+    {
+      "command": [
+        "compute",
+        "networks",
+        "delete",
+        "flchain-accept-20261110"
+      ],
+      "result": "[]\n"
+    }
+  ],
+  "completed_at": "2026-11-11T05:17:33.585648+00:00",
+  "only_this_experiment_resources": true
+}

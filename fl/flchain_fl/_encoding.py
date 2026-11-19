@@ -58,3 +58,47 @@ def model_hash_bytes(value: str) -> bytes:
     if len(raw) != 32:
         raw = hashlib.sha256(raw).digest()
     return raw
+
+
+WORKER_REGISTRATION_DOMAIN = b"FLCHAIN-AGGREGATOR-WORKER-REGISTRATION-V1\x00"
+
+
+def worker_registration_digest(request: Any) -> bytes:
+    """Digest a worker signs with its chain key to register with an aggregator.
+
+    Binds the claimed ``chain_pubkey`` to ``worker_id``, the epoch and the
+    declared shard so a holder of the shared aggregator token cannot claim a
+    worker_id under someone else's chain identity.
+    """
+    out = bytearray(WORKER_REGISTRATION_DOMAIN)
+    out.extend(int(request.epoch).to_bytes(4, "big"))
+    for part in (str(request.worker_id).encode("utf-8"), bytes(request.chain_pubkey)):
+        out.extend(len(part).to_bytes(8, "big"))
+        out.extend(part)
+    if request.HasField("chain_shard_index"):
+        out.append(1)
+        out.extend(int(request.chain_shard_index).to_bytes(4, "big"))
+    else:
+        out.append(0)
+    return hashlib.sha256(bytes(out)).digest()
+
+
+VECTOR_PREPARE_DOMAIN = b"FLCHAIN-VECTOR-PREPARE-V1\x00"
+
+
+def vector_prepare_digest(request: Any, genesis_hash: bytes) -> bytes:
+    """Bind all cohort-freezing parameters to the worker and chain namespace."""
+    if len(genesis_hash) != 32:
+        raise ValueError("genesis_hash must be 32 bytes")
+    out = bytearray(VECTOR_PREPARE_DOMAIN + genesis_hash)
+    out.extend((11).to_bytes(4, "big"))
+    worker_id = str(request.worker_id).encode("utf-8")
+    out.extend(len(worker_id).to_bytes(8, "big"))
+    out.extend(worker_id)
+    for name in ("task_id", "epoch", "shard_index", "vector_length", "total_chunks", "protocol_version"):
+        out.extend(int(getattr(request, name)).to_bytes(8, "big"))
+    key = bytes(request.dh_public_key)
+    if len(key) != 32:
+        raise ValueError("dh_public_key must be 32 bytes")
+    out.extend(key)
+    return hashlib.sha256(out).digest()

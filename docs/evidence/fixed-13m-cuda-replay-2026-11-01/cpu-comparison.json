@@ -1,0 +1,218 @@
+{
+  "scope": "diagnostic replay comparison, not an acceptance verdict",
+  "observed_at_utc": "2026-11-01T22:10:00.091529+00:00",
+  "candidate_revision": "e62946d770ab260b81c5cf9329fda34f49e67a45",
+  "python": "3.12.3",
+  "torch": "2.10.0+cpu",
+  "reference_device": "cpu",
+  "reference_elapsed_seconds": 7.280441773997154,
+  "historical_config_device": "cuda",
+  "historical_config_digest": "b84a660385b3baffd7e75ee9fe3b812878d9c605beff1706e32d6c20e2bc03e9",
+  "policy_constants_unchanged": {
+    "rtol": 1e-05,
+    "atol": 1e-06
+  },
+  "historical_checkpoint_sha256_before": "aaf1f9622f98c94af2c0c76afc130dff0f5b014189e27ed88a2b43bbbe001953",
+  "historical_checkpoint_sha256_after": "aaf1f9622f98c94af2c0c76afc130dff0f5b014189e27ed88a2b43bbbe001953",
+  "reference_checkpoint_sha256": "2abf77cf9b9048e8137c796bbad89ab11ed995124534a586037b8a05037f7d69",
+  "structural_mismatches": [],
+  "model": {
+    "tensor_count": 53,
+    "elements": 12938240,
+    "failing_tensors": 0,
+    "outside_policy_elements": 0,
+    "bitwise_equal_tensors": 0,
+    "max_abs_error": 4.954636096954346e-07,
+    "max_error_over_allowance": 0.47226810611762854
+  },
+  "optimizer": {
+    "tensor_count": 53,
+    "elements": 12938240,
+    "failing_tensors": 6,
+    "outside_policy_elements": 1441,
+    "bitwise_equal_tensors": 0,
+    "max_abs_error": 3.403332084417343e-05,
+    "max_error_over_allowance": 33.67948299148506
+  },
+  "loss": {
+    "historical": 4.046609401702881,
+    "reference": 4.046598434448242,
+    "absolute_error": 1.0967254638671875e-05,
+    "policy_isclose": true
+  },
+  "worst_tensors": [
+    {
+      "path": "optimizer.state.30.momentum_buffer",
+      "shape": [
+        2048,
+        512
+      ],
+      "elements": 1048576,
+      "finite": true,
+      "bitwise_equal": false,
+      "policy_allclose": false,
+      "outside_policy_elements": 950,
+      "max_abs_error": 3.403332084417343e-05,
+      "mean_abs_error": 1.9290525666737122e-08,
+      "max_error_over_allowance": 33.67948299148506
+    },
+    {
+      "path": "optimizer.state.42.momentum_buffer",
+      "shape": [
+        2048,
+        512
+      ],
+      "elements": 1048576,
+      "finite": true,
+      "bitwise_equal": false,
+      "policy_allclose": false,
+      "outside_policy_elements": 479,
+      "max_abs_error": 2.0975596271455288e-05,
+      "mean_abs_error": 8.646550526351243e-09,
+      "max_error_over_allowance": 20.68763180514656
+    },
+    {
+      "path": "optimizer.state.31.momentum_buffer",
+      "shape": [
+        2048
+      ],
+      "elements": 2048,
+      "finite": true,
+      "bitwise_equal": false,
+      "policy_allclose": false,
+      "outside_policy_elements": 2,
+      "max_abs_error": 1.07175437733531e-05,
+      "mean_abs_error": 2.4411446974959006e-08,
+      "max_error_over_allowance": 10.527628793833177
+    },
+    {
+      "path": "optimizer.state.43.momentum_buffer",
+      "shape": [
+        2048
+      ],
+      "elements": 2048,
+      "finite": true,
+      "bitwise_equal": false,
+      "policy_allclose": false,
+      "outside_policy_elements": 1,
+      "max_abs_error": 6.2859326135367155e-06,
+      "mean_abs_error": 1.1385093978688587e-08,
+      "max_error_over_allowance": 6.256944618487864
+    },
+    {
+      "path": "optimizer.state.52.momentum_buffer",
+      "shape": [
+        256,
+        512
+      ],
+      "elements": 131072,
+      "finite": true,
+      "bitwise_equal": false,
+      "policy_allclose": false,
+      "outside_policy_elements": 7,
+      "max_abs_error": 3.248453140258789e-06,
+      "mean_abs_error": 5.999595905237937e-08,
+      "max_error_over_allowance": 1.608156306070567
+    },
+    {
+      "path": "optimizer.state.36.momentum_buffer",
+      "shape": [
+        512
+      ],
+      "elements": 512,
+      "finite": true,
+      "bitwise_equal": false,
+      "policy_allclose": false,
+      "outside_policy_elements": 2,
+      "max_abs_error": 1.0697985999286175e-06,
+      "mean_abs_error": 2.058224444212442e-07,
+      "max_error_over_allowance": 1.061460899474063
+    },
+    {
+      "path": "optimizer.state.20.momentum_buffer",
+      "shape": [
+        512,
+        2048
+      ],
+      "elements": 1048576,
+      "finite": true,
+      "bitwise_equal": false,
+      "policy_allclose": true,
+      "outside_policy_elements": 0,
+      "max_abs_error": 7.490161806344986e-07,
+      "mean_abs_error": 6.144777916296295e-08,
+      "max_error_over_allowance": 0.7305007854511573
+    },
+    {
+      "path": "optimizer.state.8.momentum_buffer",
+      "shape": [
+        512,
+        2048
+      ],
+      "elements": 1048576,
+      "finite": true,
+      "bitwise_equal": false,
+      "policy_allclose": true,
+      "outside_policy_elements": 0,
+      "max_abs_error": 7.044291123747826e-07,
+      "mean_abs_error": 6.357450226564113e-08,
+      "max_error_over_allowance": 0.6972404646159169
+    },
+    {
+      "path": "optimizer.state.5.momentum_buffer",
+      "shape": [
+        512
+      ],
+      "elements": 512,
+      "finite": true,
+      "bitwise_equal": false,
+      "policy_allclose": true,
+      "outside_policy_elements": 0,
+      "max_abs_error": 7.245689630508423e-07,
+      "mean_abs_error": 2.1723404586282413e-07,
+      "max_error_over_allowance": 0.6823032302118707
+    },
+    {
+      "path": "optimizer.state.9.momentum_buffer",
+      "shape": [
+        512
+      ],
+      "elements": 512,
+      "finite": true,
+      "bitwise_equal": false,
+      "policy_allclose": true,
+      "outside_policy_elements": 0,
+      "max_abs_error": 6.761401891708374e-07,
+      "mean_abs_error": 2.139809112122748e-07,
+      "max_error_over_allowance": 0.625739017387748
+    },
+    {
+      "path": "optimizer.state.17.momentum_buffer",
+      "shape": [
+        512
+      ],
+      "elements": 512,
+      "finite": true,
+      "bitwise_equal": false,
+      "policy_allclose": true,
+      "outside_policy_elements": 0,
+      "max_abs_error": 6.277114152908325e-07,
+      "mean_abs_error": 2.0206618245310892e-07,
+      "max_error_over_allowance": 0.5759317688857382
+    },
+    {
+      "path": "optimizer.state.48.momentum_buffer",
+      "shape": [
+        512
+      ],
+      "elements": 512,
+      "finite": true,
+      "bitwise_equal": false,
+      "policy_allclose": true,
+      "outside_policy_elements": 0,
+      "max_abs_error": 5.871988832950592e-07,
+      "mean_abs_error": 1.1216623574394902e-07,
+      "max_error_over_allowance": 0.5753501959079736
+    }
+  ]
+}

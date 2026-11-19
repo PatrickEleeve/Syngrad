@@ -1,0 +1,64 @@
+{
+  "peer": "10.254.247.30",
+  "utc_epoch": 1794378988.555682,
+  "transfers": [
+    {
+      "direction": "U",
+      "bytes": 16777216,
+      "seconds": 0.16311872799997218,
+      "mbps": 822.8223064614806,
+      "sha256": "2a2c3d0a309d20c4b25f7412781d4b9e802741b11bf334ba40f29b7d67d039c6"
+    },
+    {
+      "direction": "D",
+      "bytes": 16777216,
+      "seconds": 0.11803020400003561,
+      "mbps": 1137.1473017191388,
+      "sha256": "2a2c3d0a309d20c4b25f7412781d4b9e802741b11bf334ba40f29b7d67d039c6"
+    }
+  ],
+  "roundtrip_ms": [
+    10.37122799999679,
+    1.1544100000264734,
+    1.1803499999700762,
+    1.5259099999980208,
+    1.020149999988007,
+    1.2871889999814812,
+    1.1470599999938713,
+    1.1538699999960045,
+    1.1556200000200079,
+    1.1678800000254341,
+    1.0670490000279642,
+    1.2540799999669616,
+    0.9792800000241186,
+    0.9538500000303429,
+    1.1106799999538453,
+    1.2359500000229673,
+    1.3468300000454292,
+    0.9631789999957618,
+    1.387158999989424,
+    1.182989000028556
+  ],
+  "negative_connections": [
+    {
+      "address": "1.1.1.1",
+      "connected": false,
+      "errno": 101,
+      "error": "[Errno 101] Network is unreachable"
+    },
+    {
+      "address": "192.168.31.1",
+      "connected": false,
+      "errno": 101,
+      "error": "[Errno 101] Network is unreachable"
+    },
+    {
+      "address": "172.17.0.2",
+      "connected": false,
+      "errno": 101,
+      "error": "[Errno 101] Network is unreachable"
+    }
+  ],
+  "routes": "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT                                                       \neth0\t00F7FE0A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0                                                                               \n",
+  "mtu": "1280"
+}

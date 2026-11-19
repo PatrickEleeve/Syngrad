@@ -75,6 +75,8 @@ impl flchain_task_registry::Config for Test {
     type EpochProvider = ConstU32<0>;
     type TaskEpochObserver = ();
     type TaskCompletionGuard = ();
+    type WorkerUnbondGuard = ();
+    type VerifierUnbondGuard = TestVerifierUnbondGuard;
     type TaskRuntimeFingerprint = FlPow;
     type TaskCompletionObserver = ();
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
@@ -85,6 +87,7 @@ impl flchain_task_registry::Config for Test {
     type EconomicSafetyMarginX100 = ConstU32<300>;
     type AuditProbabilityBps = ConstU16<2_500>;
     type AuditFailureSlashBps = ConstU16<1_000>;
+    type MaxRewardPerCommitment = frame_support::traits::ConstU128<1>;
     type AllowUnpricedTasks = frame_support::traits::ConstBool<true>;
     type MinAggregatorBond = frame_support::traits::ConstU128<5_000>;
     type DefaultUnbondingDelayBlocks = frame_support::traits::ConstU64<0>;
@@ -130,6 +133,10 @@ impl crate::Config for Test {
     type FailedChallengeSlashBps = ConstU32<1_000>;
     type WrongVerdictSlashBps = ConstU32<2_000>;
     type MissedRevealSlashBps = ConstU32<500>;
+    // spec 47: same 500bps the production runtime wires — half the audit
+    // FAIL rate, so silence stays strictly cheaper than a proven fraud
+    // verdict but is no longer free.
+    type MissedAuditRevealSlashBps = ConstU32<1_000>;
     type MaxVerifiedCommitmentsPerTask = ConstU32<64>;
     type MinTrainSteps = ConstU32<50>;
     type MaxTrainSteps = ConstU32<500>;
@@ -142,16 +149,23 @@ impl crate::Config for Test {
     type MinDpSigmaQuantized = ConstU64<0>;
     type MaxDpSigmaQuantized = ConstU64<5_000_000>;
     type MaxSamplesPerRound = ConstU32<1_000_000>;
+    // spec 48: same 256-record per-step ceiling the production runtime wires
+    // (the audit reveal budget `MAX_AUDIT_RECORDS_PER_ROUND`, ADR 0059).
+    type MaxBatchSizePerStep = ConstU32<256>;
     type MaxVectorLen = ConstU32<2_000_000_000>;
     type WeightInfo = ();
     type AuditEntropyDelayBlocks = ConstU32<1>;
     type CommitmentObserver = ();
+    type EmptyEpochCleanup = ();
     type AuditCommittee = TestCommittee;
     type MaxAuditVotes = ConstU32<32>;
     type PruneRetentionEpochs = ConstU32<2>;
     // Mock default disables the on-chain DP budget; the dedicated budget
     // tests enable it via the DpBudgetLimit storage override.
     type MaxDpBudgetMilli = ConstU64<0>;
+    // spec 46: a short grace window keeps the skip tests cheap while still
+    // exercising the not-yet-elapsed refusal.
+    type EmptyEpochGraceBlocks = ConstU32<10>;
 }
 
 fn new_test_ext() -> sp_io::TestExternalities {
@@ -462,6 +476,8 @@ fn delayed_selection_counter_is_released_exactly_at_resolution() {
         assert_eq!(FlPow::pending_selections_by_task(0), 2);
         assert!(crate::PendingSelectionsByTask::<Test>::contains_key(0));
         assert!(FlPow::has_unresolved_audit_work(9, &77));
+        assert!(FlPow::has_open_audit_work(&77));
+        assert!(FlPow::has_open_audit_work(&78));
         assert!(FlPow::has_unresolved_task_work(0));
         assert!(!FlPow::has_unresolved_task_work(1));
 
@@ -902,11 +918,13 @@ fn pallet_verifies_and_stores_commitments() {
         // Once the verdict lifecycle is pruned, the next retention pass frees
         // the old commitment slot.
         crate::SettledAuditVotes::<Test>::remove(audit);
+        crate::InconclusiveAuditKeys::<Test>::insert(audit, ());
         assert_ok!(FlPow::prune_verified_commitments(
             RuntimeOrigin::root(),
             0,
             2
         ));
+        assert!(!crate::InconclusiveAuditKeys::<Test>::contains_key(audit));
         assert_eq!(FlPow::verified_commitments(0).len(), 0);
     });
 }
@@ -1954,6 +1972,57 @@ fn production_samples_are_bounded_by_the_epoch_dataset_commitment() {
 }
 
 #[test]
+fn production_samples_are_bounded_by_the_committed_step_budget() {
+    // The n_records cap alone left a Medium inflation channel: with a large
+    // dataset commitment a worker could declare num_samples = n_records
+    // while training tiny batches, and the audit replays selected steps
+    // rather than recounting samples. Once the PoTT binding is present the
+    // declared count is additionally capped by num_leaves *
+    // MaxBatchSizePerStep — the same per-step batch ceiling the audit's
+    // reveal budget already implies.
+    new_test_ext().execute_with(|| {
+        let vrf_pair = test_vrf_keypair();
+        setup_worker1_v1_task(&vrf_pair);
+        crate::RequireTranscript::<Test>::put(true);
+
+        // A large committed dataset: the n_records bound does NOT fire, so
+        // the step budget is the only thing standing between the claim and
+        // the contribution score.
+        flchain_task_registry::WorkerDatasetCommitments::<Test>::insert(
+            0,
+            1u64,
+            flchain_task_registry::DatasetCommitmentData {
+                data_root: [9u8; 32],
+                n_records: 1_000_000,
+                effective_from_epoch: 1,
+                committed_at: 1,
+                previous: None,
+            },
+        );
+
+        let mut commitment = worker1_shard0_commitment(&vrf_pair);
+        commitment.transcript_meta = Some(valid_transcript_meta(commitment.num_steps));
+        let budget = commitment.num_steps * 256;
+        commitment.num_samples = budget + 1;
+        assert_noop!(
+            FlPow::submit_commitment(RuntimeOrigin::signed(1), commitment.clone()),
+            crate::Error::<Test>::NumSamplesExceedsStepBudget,
+        );
+        // Rejected submissions record nothing.
+        assert!(!crate::SubmittedCommitments::<Test>::get((
+            1u64, 0u64, 1u32, 0u16
+        )));
+        assert!(FlPow::verified_commitments(0).is_empty());
+
+        commitment.num_samples = budget;
+        assert_ok!(FlPow::submit_commitment(
+            RuntimeOrigin::signed(1),
+            commitment
+        ));
+    });
+}
+
+#[test]
 fn enabled_dp_budget_requires_policy_bound_attestation() {
     new_test_ext().execute_with(|| {
         let vrf_pair = test_vrf_keypair();
@@ -2167,7 +2236,287 @@ fn advance_task_epoch_rejects_v2_sketch_tasks() {
     });
 }
 
+// === spec 46: permissionless empty-epoch skip ============================
+
+/// Reproduction of the RequireTranscript first-epoch deadlock and its
+/// designed rescue (spec 46). `commit_task_dataset` coverage starts at
+/// `task.epoch + 1` by design — an audit-selected worker must not publish a
+/// fabricated dataset retroactively covering the audited epoch — so a fresh
+/// task's FIRST epoch can never satisfy the RequireTranscript
+/// dataset-coverage gate: every submission is refused as unauditable, the
+/// epoch can never produce a verified commitment, and `task.epoch` sat at
+/// `params.epoch` forever before `skip_empty_task_epoch` existed.
+#[test]
+fn require_transcript_first_epoch_deadlock_and_skip_rescue() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        let vrf_pair = test_vrf_keypair();
+        setup_worker1_v1_task(&vrf_pair);
+        crate::RequireTranscript::<Test>::put(true);
+
+        // The worker pre-commits its dataset; coverage starts at
+        // `task.epoch + 1` = 2, never the current epoch 1.
+        assert_ok!(TaskRegistry::commit_task_dataset(
+            RuntimeOrigin::signed(1),
+            0,
+            [7u8; 32],
+            500,
+        ));
+        assert_eq!(
+            TaskRegistry::worker_dataset_commitment(0, 1u64)
+                .expect("dataset commitment")
+                .effective_from_epoch,
+            2
+        );
+
+        // The deadlock shape: epoch 1 needs a verified commitment to
+        // advance, but no commitment can ever be admitted against it.
+        let mut commitment = worker1_shard0_commitment(&vrf_pair);
+        commitment.transcript_meta = Some(valid_transcript_meta(commitment.num_steps));
+        assert_noop!(
+            FlPow::submit_commitment(RuntimeOrigin::signed(1), commitment),
+            crate::Error::<Test>::DatasetCommitmentMissing,
+        );
+        assert_noop!(
+            FlPow::advance_task_epoch(RuntimeOrigin::signed(1), 0),
+            crate::Error::<Test>::EpochNotComplete,
+        );
+
+        // The rescue is gated on the epoch's grace window (mock: 10 blocks
+        // from the block-1 assignment stamp), so a crank cannot churn
+        // through epochs faster than workers can submit.
+        assert_noop!(
+            FlPow::skip_empty_task_epoch(RuntimeOrigin::signed(1), 0),
+            crate::Error::<Test>::EpochGraceNotElapsed,
+        );
+        System::set_block_number(11);
+        assert_ok!(FlPow::skip_empty_task_epoch(RuntimeOrigin::signed(42), 0));
+        assert_eq!(TaskRegistry::tasks(0).expect("task").epoch, 2);
+        assert!(System::events().iter().any(|record| matches!(
+            record.event,
+            RuntimeEvent::FlPow(crate::Event::EmptyTaskEpochSkipped {
+                task_id: 0,
+                skipped_epoch: 1,
+                epoch: 2,
+            })
+        )));
+
+        // Epoch 2 IS covered by the dataset commitment: the worker lands a
+        // normal verified commitment — the task is unbricked.
+        System::set_block_number(12);
+        let mut commitment = worker1_shard0_commitment(&vrf_pair);
+        commitment.transcript_meta = Some(valid_transcript_meta(commitment.num_steps));
+        commitment.num_samples = 500;
+        assert_ok!(FlPow::submit_commitment(
+            RuntimeOrigin::signed(1),
+            commitment
+        ));
+        assert_eq!(FlPow::verified_commitments(0).len(), 1);
+
+        // An epoch that produced work is not skippable again — the skip is
+        // strictly for epochs that carried ZERO verified commitments.
+        System::set_block_number(30);
+        assert_noop!(
+            FlPow::skip_empty_task_epoch(RuntimeOrigin::signed(42), 0),
+            crate::Error::<Test>::EpochNotEmpty,
+        );
+        // And the normal advance path takes over once work exists.
+        assert_ok!(FlPow::advance_task_epoch(RuntimeOrigin::signed(1), 0));
+        assert_eq!(TaskRegistry::tasks(0).expect("task").epoch, 3);
+    });
+}
+
+/// The empty-epoch check covers V2 tasks through the same authoritative
+/// commitment vector: a V2 task whose epoch carries no verified commitments
+/// skips normally; once a V2 commitment lands, `v2_commitment_shards` (the
+/// exact set `open_round` reads) is non-empty and the skip refuses.
+#[test]
+fn skip_empty_task_epoch_covers_v2_tasks() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        let vrf_pair = test_vrf_keypair();
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            80,
+            5_000,
+            9_900,
+            4,
+        ));
+        declare_worker_fingerprint(1);
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::signed(1),
+            CreateTaskParams {
+                task_profile: Default::default(),
+                epoch: 1,
+                model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
+                parameter_count: 7_000_000_000,
+                num_shards: 4,
+                model_hash: [3u8; 32],
+                min_train_steps: 50,
+                crt_primes: BoundedVec::try_from(vec![59u64, 61, 67, 71]).expect("crt primes"),
+                verification_profile: VerificationProfile::V2Sketch,
+                sketch_config: Some(v2_sketch_config()),
+                expected_round_cost: 0,
+                privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
+            },
+            10_000,
+        ));
+        assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
+        assert_ok!(FlPow::update_worker_record(
+            RuntimeOrigin::root(),
+            1u64,
+            12_300,
+            100,
+        ));
+        assert_ok!(FlPow::register_vrf_key(
+            RuntimeOrigin::signed(1),
+            vrf_pair.public().0,
+        ));
+
+        // Empty epoch + grace elapsed → permissionless skip.
+        System::set_block_number(11);
+        assert!(FlPow::v2_commitment_shards(0, 1).is_empty());
+        assert_ok!(FlPow::skip_empty_task_epoch(RuntimeOrigin::signed(42), 0));
+        assert_eq!(TaskRegistry::tasks(0).expect("task").epoch, 2);
+
+        // The V2 legacy-profile commitment below lands at epoch 2; the V2
+        // shard index then reports shard 0 and the epoch is not skippable.
+        System::set_block_number(12);
+        let task = TaskRegistry::tasks(0).expect("task");
+        let submission_context_hash = current_submission_context_hash();
+        let vrf_data = make_vrf_output(&vrf_pair, task.id, 2, 0, &submission_context_hash);
+        let mut commitment = encode_bounded_commitment(&task, 1u64, 0, 60, vrf_data, 12);
+        commitment.update_root = [5u8; 32];
+        commitment.masked_payload_hash = [6u8; 32];
+        assert_ok!(FlPow::submit_commitment(
+            RuntimeOrigin::signed(1),
+            commitment
+        ));
+        assert_eq!(FlPow::v2_commitment_shards(0, 2), vec![0u16]);
+        System::set_block_number(30);
+        assert_noop!(
+            FlPow::skip_empty_task_epoch(RuntimeOrigin::signed(42), 0),
+            crate::Error::<Test>::EpochNotEmpty,
+        );
+    });
+}
+
+#[test]
+fn skip_empty_task_epoch_gate_checks() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        let vrf_pair = test_vrf_keypair();
+        setup_worker1_v1_task(&vrf_pair);
+
+        // Unknown task fails cleanly.
+        assert_noop!(
+            FlPow::skip_empty_task_epoch(RuntimeOrigin::signed(1), 99),
+            crate::Error::<Test>::TaskNotFound,
+        );
+
+        // A second, never-assigned task cannot skip: only `Assigned`
+        // (live-epoch) tasks have an epoch to rescue.
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::signed(1),
+            CreateTaskParams {
+                task_profile: Default::default(),
+                epoch: 1,
+                model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
+                parameter_count: 7_000_000_000,
+                num_shards: 4,
+                model_hash: [3u8; 32],
+                min_train_steps: 50,
+                crt_primes: BoundedVec::try_from(vec![59u64, 61, 67, 71]).expect("crt primes"),
+                verification_profile: VerificationProfile::V1Norm,
+                sketch_config: None,
+                expected_round_cost: 0,
+                privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
+            },
+            10_000,
+        ));
+        assert_noop!(
+            FlPow::skip_empty_task_epoch(RuntimeOrigin::signed(1), 1),
+            crate::Error::<Test>::TaskNotAssigned,
+        );
+
+        // A missing epoch-start stamp is never proof of staleness — the
+        // skip fails closed for tasks that predate the map.
+        flchain_task_registry::TaskEpochStartedAt::<Test>::remove(0);
+        assert_noop!(
+            FlPow::skip_empty_task_epoch(RuntimeOrigin::signed(1), 0),
+            crate::Error::<Test>::EpochStartUnknown,
+        );
+        flchain_task_registry::TaskEpochStartedAt::<Test>::insert(0, 1u64);
+
+        // Inside the grace window even a provably-empty epoch cannot be
+        // skipped — workers may still be landing commitments.
+        assert_noop!(
+            FlPow::skip_empty_task_epoch(RuntimeOrigin::signed(1), 0),
+            crate::Error::<Test>::EpochGraceNotElapsed,
+        );
+
+        // A task under a completion request must drain its frozen frontier
+        // — skipping past `drain_epoch` would strand the drain.
+        System::set_block_number(11);
+        assert_ok!(TaskRegistry::request_task_completion(
+            RuntimeOrigin::signed(1),
+            0
+        ));
+        assert_noop!(
+            FlPow::skip_empty_task_epoch(RuntimeOrigin::signed(1), 0),
+            crate::Error::<Test>::TaskCompletionPending,
+        );
+    });
+}
+
+/// `advance_task_epoch_unchecked` re-stamps the epoch start, so the grace
+/// window restarts on every advance — including the normal work-driven
+/// paths (V1 crank and the aggregation epoch barrier).
+#[test]
+fn skip_empty_task_epoch_grace_restarts_on_advance() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        let vrf_pair = test_vrf_keypair();
+        setup_worker1_v1_task(&vrf_pair);
+
+        // Land one commitment so the NORMAL advance path applies, then
+        // advance inside the original grace window.
+        assert_ok!(FlPow::submit_commitment(
+            RuntimeOrigin::signed(1),
+            worker1_shard0_commitment(&vrf_pair),
+        ));
+        assert_ok!(FlPow::advance_task_epoch(RuntimeOrigin::signed(1), 0));
+        assert_eq!(TaskRegistry::tasks(0).expect("task").epoch, 2);
+        assert_eq!(
+            flchain_task_registry::TaskEpochStartedAt::<Test>::get(0),
+            Some(1u64)
+        );
+
+        // The fresh epoch 2 restarts the grace window at the advance
+        // block: even though the epoch is empty, block 10 is still inside
+        // the restarted 10-block window (1 + 10 = 11 is the first
+        // skippable height).
+        System::set_block_number(10);
+        assert_noop!(
+            FlPow::skip_empty_task_epoch(RuntimeOrigin::signed(42), 0),
+            crate::Error::<Test>::EpochGraceNotElapsed,
+        );
+        // Once the new window elapses the rescue applies again.
+        System::set_block_number(11);
+        assert_ok!(FlPow::skip_empty_task_epoch(RuntimeOrigin::signed(42), 0));
+        assert_eq!(TaskRegistry::tasks(0).expect("task").epoch, 3);
+    });
+}
+
 // === P1b: sampled committees + commit-reveal voting ======================
+
+/// The worker's `WORKER_RESERVE_ID` named reserve — the bond the spec-47
+/// attributable audit-reveal miss slashes.
+fn named_worker_reserve(who: u64) -> u128 {
+    <pallet_balances::Pallet<Test> as frame_support::traits::NamedReservableCurrency<
+        u64,
+    >>::reserved_balance_named(&flchain_task_registry::WORKER_RESERVE_ID, &who)
+}
 
 fn bond_verifiers(count: u64) -> Vec<u64> {
     (0..count)
@@ -2807,6 +3156,7 @@ fn a_short_quorum_closes_inconclusive_and_slashes_non_revealers() {
         assert!(FlPow::audit_reveal_digest(key).is_none());
         assert_eq!(FlPow::unresolved_audits_by_epoch_worker(1, 8), 0);
         assert!(!FlPow::has_unresolved_audit_work(1, &8));
+        assert!(!FlPow::has_open_audit_work(&8));
         assert!(FlPow::audit_results(0).is_empty());
         assert!(!System::events().iter().any(|record| matches!(
             record.event,
@@ -2917,6 +3267,15 @@ fn a_base_quorum_is_provisional_until_call_15_finalizes_it() {
             RuntimeEvent::FlPow(crate::Event::AuditResolved { .. })
         )));
 
+        let exiting = committee[0];
+        assert!(FlPow::has_open_verifier_liability(&exiting));
+        assert_ok!(TaskRegistry::unbond_verifier(RuntimeOrigin::signed(
+            exiting
+        )));
+        assert_noop!(
+            TaskRegistry::claim_unbonded_verifier(RuntimeOrigin::signed(exiting)),
+            flchain_task_registry::Error::<Test>::VerifierLiabilityOutstanding
+        );
         System::set_block_number(70);
         assert_noop!(
             FlPow::prune_settled_audit_votes(RuntimeOrigin::signed(999), 0, WORKER, 1, 0),
@@ -2930,12 +3289,321 @@ fn a_base_quorum_is_provisional_until_call_15_finalizes_it() {
             1,
             0
         ));
+        assert!(!FlPow::has_open_verifier_liability(&exiting));
+        assert_ok!(TaskRegistry::claim_unbonded_verifier(
+            RuntimeOrigin::signed(exiting)
+        ));
         assert!(FlPow::pending_audits(0).is_empty());
         assert_eq!(FlPow::unresolved_audits_by_epoch_worker(1, WORKER), 0);
         assert_eq!(FlPow::audit_results(0).len(), 1);
         assert!(FlPow::audit_results(0)[0].passed);
         assert_eq!(FlPow::audit_results(0)[0].audit_score_bps, 8_500);
         assert!(FlPow::audit_reveal_digest(key).is_none());
+    });
+}
+
+#[test]
+fn a_quorum_without_reveal_digest_closes_inconclusive_not_pass() {
+    // spec 45 regression: before the evidence gate, a unanimous PASS vote
+    // over an audit whose worker never committed a reveal digest produced
+    // a determinate provisional verdict — a colluding committee could then
+    // let it finalize while no honest challenger had material to dispute.
+    // A determinate verdict without evidence is fabricated: it must close
+    // inconclusive.
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        const WORKER: u64 = 47;
+        bond_verifiers(3);
+        let key = crate::audit_key(0, &WORKER, 1, 0);
+        assert!(FlPow::schedule_audit(0, &WORKER, 1, 0, 0, 1));
+        crate::AuditBeacons::<Test>::insert(key, ([0x55; 32], 50));
+        assert!(FlPow::draw_audit_committee(0, &WORKER, 1, 0));
+        let committee = FlPow::audit_committee_members(key).expect("base committee");
+        // No commit_audit_reveal: the committee "re-executed" nothing.
+        assert!(FlPow::audit_reveal_digest(key).is_none());
+
+        for (index, voter) in committee.iter().enumerate() {
+            let nonce = [(index as u8) + 1; 32];
+            let commitment =
+                crate::audit_vote_commitment(voter, &key, 0, true, 9_000, &None, &nonce);
+            assert_ok!(FlPow::commit_audit_vote(
+                RuntimeOrigin::signed(*voter),
+                0,
+                WORKER,
+                1,
+                0,
+                commitment
+            ));
+        }
+        System::set_block_number(11);
+        for (index, voter) in committee.iter().enumerate() {
+            let nonce = [(index as u8) + 1; 32];
+            assert_ok!(FlPow::reveal_audit_vote(
+                RuntimeOrigin::signed(*voter),
+                0,
+                WORKER,
+                1,
+                0,
+                true,
+                9_000,
+                None,
+                nonce
+            ));
+        }
+
+        System::set_block_number(21);
+        assert_ok!(FlPow::close_audit_vote(
+            RuntimeOrigin::signed(999),
+            0,
+            WORKER,
+            1,
+            0
+        ));
+
+        // Inconclusive — not a provisional PASS: nothing is retained for a
+        // later window to finalize, and no verdict ever lands.
+        assert_eq!(FlPow::inconclusive_audits(), 1);
+        assert!(FlPow::audit_results(0).is_empty());
+        assert!(FlPow::pending_audits(0).is_empty());
+        assert_eq!(FlPow::unresolved_audits_by_epoch_worker(1, WORKER), 0);
+        assert!(FlPow::settled_audit_score(key).is_none());
+        assert!(FlPow::settled_audit_committee(key).is_none());
+        assert!(!System::events().iter().any(|record| matches!(
+            record.event,
+            RuntimeEvent::FlPow(crate::Event::AuditVerdictSettled { .. })
+        )));
+        assert!(System::events().iter().any(|record| matches!(
+            record.event,
+            RuntimeEvent::FlPow(crate::Event::AuditInconclusive { .. })
+        )));
+    });
+}
+
+#[test]
+fn a_missing_reveal_digest_is_an_attributable_worker_miss_not_free_silence() {
+    // spec 47 regression: before the miss was priced, an audit-selected
+    // worker that simply never submitted `commit_audit_reveal` always
+    // closed INCONCLUSIVE at zero bond/reliability cost — a cheat could
+    // withhold its reveal forever, absorb the withheld reward, and repeat.
+    // The digest is the worker's own extrinsic inside a window this call
+    // has already proved closed, so its absence is attributable: it costs
+    // a bond slash, a reliability decrement, and accumulates in
+    // `MissedAuditReveals`. It still must NOT become a FAIL — no
+    // re-execution ever ran, so no evidence for either verdict exists.
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        const WORKER: u64 = 47;
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(WORKER),
+            16,
+            1_000,
+            9_900,
+            1,
+        ));
+        let bond_before = named_worker_reserve(WORKER);
+        assert!(bond_before > 0);
+        let reliability_before = TaskRegistry::worker_capabilities(WORKER)
+            .expect("registered")
+            .reliability_bps;
+
+        bond_verifiers(3);
+        let key = crate::audit_key(0, &WORKER, 1, 0);
+        assert!(FlPow::schedule_audit(0, &WORKER, 1, 0, 0, 1));
+        crate::AuditBeacons::<Test>::insert(key, ([0x55; 32], 50));
+        assert!(FlPow::draw_audit_committee(0, &WORKER, 1, 0));
+        // No commit_audit_reveal: the committee has nothing to re-execute,
+        // and the whole commit window has closed by the close below.
+        assert!(FlPow::audit_reveal_digest(key).is_none());
+
+        System::set_block_number(21);
+        assert_ok!(FlPow::close_audit_vote(
+            RuntimeOrigin::signed(999),
+            0,
+            WORKER,
+            1,
+            0
+        ));
+
+        // Terminal outcome is still INCONCLUSIVE — priced as a miss, never
+        // invented as a worker FAIL.
+        assert_eq!(FlPow::inconclusive_audits(), 1);
+        assert!(FlPow::audit_results(0).is_empty());
+        assert!(FlPow::pending_audits(0).is_empty());
+        assert_eq!(FlPow::unresolved_audits_by_epoch_worker(1, WORKER), 0);
+
+        // The attributable half of the close: counter, reliability, bond.
+        assert_eq!(FlPow::missed_audit_reveals(WORKER), 1);
+        assert_eq!(
+            named_worker_reserve(WORKER),
+            bond_before - bond_before / 10,
+            "MissedAuditRevealSlashBps (1000bps) of the reserved bond burned"
+        );
+        assert!(
+            TaskRegistry::worker_capabilities(WORKER)
+                .expect("registered")
+                .reliability_bps
+                < reliability_before,
+            "a miss feeds the same reliability EMA as a failed audit"
+        );
+        assert!(System::events().iter().any(|record| matches!(
+            record.event,
+            RuntimeEvent::FlPow(crate::Event::AuditRevealMissed {
+                worker: WORKER,
+                misses: 1,
+                ..
+            })
+        )));
+        assert!(System::events().iter().any(|record| matches!(
+            record.event,
+            RuntimeEvent::FlPow(crate::Event::AuditInconclusive { .. })
+        )));
+    });
+}
+
+#[test]
+fn a_present_digest_with_no_quorum_stays_a_pure_inconclusive() {
+    // The OTHER inconclusive subpath is not attributable and must stay
+    // penalty-free: the digest was committed on chain, but the committee
+    // could not fetch/re-execute the envelope — off-chain transport state,
+    // never worker evidence. Only the missing-digest case may charge the
+    // worker.
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        const WORKER: u64 = 47;
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(WORKER),
+            16,
+            1_000,
+            9_900,
+            1,
+        ));
+        let bond_before = named_worker_reserve(WORKER);
+        let reliability_before = TaskRegistry::worker_capabilities(WORKER)
+            .expect("registered")
+            .reliability_bps;
+
+        bond_verifiers(3);
+        let key = crate::audit_key(0, &WORKER, 1, 0);
+        assert!(FlPow::schedule_audit(0, &WORKER, 1, 0, 0, 1));
+        crate::AuditBeacons::<Test>::insert(key, ([0x55; 32], 50));
+        assert!(FlPow::draw_audit_committee(0, &WORKER, 1, 0));
+        assert_ok!(FlPow::commit_audit_reveal(
+            RuntimeOrigin::signed(WORKER),
+            0,
+            WORKER,
+            1,
+            0,
+            [0x47; 32],
+        ));
+        // Nobody votes: the reveal could not be re-executed, but the digest
+        // commitment itself landed — infrastructure inconclusive.
+        System::set_block_number(21);
+        assert_ok!(FlPow::close_audit_vote(
+            RuntimeOrigin::signed(999),
+            0,
+            WORKER,
+            1,
+            0
+        ));
+
+        // Retain a real transcript-bound commitment so the old requeue path
+        // would be reachable (rather than failing for missing metadata).
+        setup_worker1_v1_task(&test_vrf_keypair());
+        let mut retained = worker1_shard0_commitment(&test_vrf_keypair());
+        retained.worker = WORKER;
+        retained.transcript_meta = Some(valid_transcript_meta(retained.num_steps));
+        crate::VerifiedCommitments::<Test>::mutate(0, |entries| {
+            entries.try_push(retained).unwrap()
+        });
+        // A later MAD alarm must not start another audit under this key.
+        assert_ok!(FlPow::request_anomaly_audit(0, &WORKER, 1, 0));
+        assert!(FlPow::pending_audits(0).is_empty());
+        assert_eq!(FlPow::pending_selections_by_task(0), 0);
+        assert!(crate::InconclusiveAuditKeys::<Test>::contains_key(key));
+        assert_eq!(FlPow::inconclusive_audits(), 1);
+        assert_eq!(
+            FlPow::missed_audit_reveals(WORKER),
+            0,
+            "a committed digest is never a worker miss"
+        );
+        assert_eq!(named_worker_reserve(WORKER), bond_before);
+        assert_eq!(
+            TaskRegistry::worker_capabilities(WORKER)
+                .expect("registered")
+                .reliability_bps,
+            reliability_before
+        );
+        assert!(!System::events().iter().any(|record| matches!(
+            record.event,
+            RuntimeEvent::FlPow(crate::Event::AuditRevealMissed { .. })
+        )));
+        assert!(System::events().iter().any(|record| matches!(
+            record.event,
+            RuntimeEvent::FlPow(crate::Event::AuditInconclusive { .. })
+        )));
+    });
+}
+
+#[test]
+fn repeated_reveal_misses_accumulate_across_audits() {
+    // The counter is what turns "one unlucky window" into a priced pattern:
+    // each audited epoch that the worker leaves silent burns another
+    // `MissedAuditRevealSlashBps` of the remaining bond and keeps dragging
+    // the reliability EMA down.
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        const WORKER: u64 = 47;
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(WORKER),
+            16,
+            1_000,
+            9_900,
+            1,
+        ));
+        let bond_at_start = named_worker_reserve(WORKER);
+        bond_verifiers(3);
+
+        for (index, epoch) in [1u32, 2].into_iter().enumerate() {
+            // Each draw opens a fresh 20-block window; close it from just
+            // past its own reveal deadline.
+            System::set_block_number(1 + 20 * index as u64);
+            let key = crate::audit_key(0, &WORKER, epoch, 0);
+            assert!(FlPow::schedule_audit(0, &WORKER, epoch, 0, 0, 1));
+            crate::AuditBeacons::<Test>::insert(key, ([0x55; 32], 50));
+            assert!(FlPow::draw_audit_committee(0, &WORKER, epoch, 0));
+            System::set_block_number(21 + 20 * index as u64);
+            assert_ok!(FlPow::close_audit_vote(
+                RuntimeOrigin::signed(999),
+                0,
+                WORKER,
+                epoch,
+                0
+            ));
+        }
+
+        assert_eq!(FlPow::missed_audit_reveals(WORKER), 2);
+        assert_eq!(FlPow::inconclusive_audits(), 2);
+        let bond_after_two = named_worker_reserve(WORKER);
+        // The standalone observer fallback takes 10% each time: 1000 -> 900 -> 810.
+        // Production rewards additionally shares the offence escalation.
+        assert!(bond_after_two < bond_at_start - bond_at_start / 10);
+        assert_eq!(
+            TaskRegistry::worker_capabilities(WORKER)
+                .expect("registered")
+                .reliability_bps,
+            // 5000 -> 4375 -> 3828 under the 1/8 EMA toward zero.
+            ((5_000u32 * 7 / 8) * 7 / 8) as u16
+        );
+        assert_eq!(
+            System::events()
+                .iter()
+                .filter(|record| matches!(
+                    record.event,
+                    RuntimeEvent::FlPow(crate::Event::AuditRevealMissed { .. })
+                ))
+                .count(),
+            2
+        );
     });
 }
 
@@ -3051,6 +3719,53 @@ fn degenerate_transcript_meta_is_rejected() {
             crate::VerificationError::TranscriptMetaInvalid
         );
     }
+}
+
+#[test]
+fn num_samples_cannot_exceed_the_committed_step_batch_budget() {
+    // MED: `num_samples` is the reward-side contribution weight, and the only
+    // previous bounds were `MaxSamplesPerRound` and the dataset commitment's
+    // `n_records` — both unlinkable from how much the worker actually
+    // trained. Once the PoTT binding is present, `num_leaves` provably equals
+    // `num_steps`, and the audit's reveal budget already implies a per-step
+    // batch ceiling (`MAX_AUDIT_RECORDS_PER_ROUND` records; a round whose
+    // per-step batch exceeds it can never build a reveal), so the claimed
+    // sample count may not exceed `num_leaves * MaxBatchSizePerStep`.
+    let (mut commitment, task, context) = pott_commitment(60, Some(valid_transcript_meta(60)));
+    let context = VerificationContext {
+        max_batch_size_per_step: 256,
+        ..context
+    };
+    let budget = 60u32 * 256;
+
+    commitment.num_samples = budget + 1;
+    assert_eq!(
+        verify_commitment(&commitment, &task, &context).unwrap_err(),
+        crate::VerificationError::NumSamplesExceedsStepBudget
+    );
+
+    // At the bound it still passes.
+    commitment.num_samples = budget;
+    assert!(verify_commitment(&commitment, &task, &context).is_ok());
+
+    // Without the PoTT binding the check does not apply: the commitment is
+    // bounded only by `max_samples_per_round` (and, on a RequireTranscript
+    // chain, rejected earlier as TranscriptMetaMissing).
+    let (mut legacy, task, context) = pott_commitment(60, None);
+    let context = VerificationContext {
+        max_batch_size_per_step: 256,
+        ..context
+    };
+    legacy.num_samples = budget + 1;
+    assert!(verify_commitment(&legacy, &task, &context).is_ok());
+    let strict = VerificationContext {
+        require_transcript: true,
+        ..context
+    };
+    assert_eq!(
+        verify_commitment(&legacy, &task, &strict).unwrap_err(),
+        crate::VerificationError::TranscriptMetaMissing
+    );
 }
 
 // --- P2b: audited step selection ----------------------------------------
@@ -3206,6 +3921,9 @@ fn settle_verdict_with_committee(
     );
     crate::AuditPolicySnapshots::<Test>::insert(key, 0);
     crate::AuditBeacons::<Test>::insert(key, ([0x55; 32], 50));
+    // spec 45: a settled verdict implies the worker's reveal digest was
+    // committed — the evidence gate refuses determinate verdicts without it.
+    crate::AuditRevealDigests::<Test>::insert(key, [0x47; 32]);
     assert!(FlPow::schedule_audit(
         0,
         &worker,
@@ -3768,6 +4486,11 @@ fn inconclusive_challenges_rotate_once_then_finalize_the_base_verdict() {
         assert!(FlPow::audit_results(0).is_empty());
         assert!(FlPow::open_audit_challenges(0).is_empty());
 
+        assert!(FlPow::has_open_verifier_liability(&first_challenger));
+        for member in &first_committee {
+            assert_eq!(crate::OpenVerifierLiabilities::<Test>::get(member), 1);
+        }
+
         // The retry keeps the base beacon fixed but mixes the retained
         // attempt counter into the draw, so it does not simply summon the
         // same unavailable committee again.
@@ -3804,6 +4527,12 @@ fn inconclusive_challenges_rotate_once_then_finalize_the_base_verdict() {
             TaskRegistry::verifier_bonds(original).expect("bonded"),
             original_before
         );
+
+        assert!(!FlPow::has_open_verifier_liability(&first_challenger));
+        assert!(!FlPow::has_open_verifier_liability(&second_challenger));
+        for member in first_committee.iter().chain(second_committee.iter()) {
+            assert!(!FlPow::has_open_verifier_liability(member));
+        }
 
         // The bounded retry budget guarantees termination by applying the
         // retained base provisional result exactly once.
@@ -4134,5 +4863,348 @@ fn adr0050_assignment_pins_the_policy_and_filters_workers() {
                 .all(|assignment| assignment.worker_id == 2)
         );
         assert_eq!(TaskRegistry::task_assignments(1).len(), 2);
+    });
+}
+
+pub struct TestVerifierUnbondGuard;
+impl flchain_task_registry::VerifierUnbondGuard<u64> for TestVerifierUnbondGuard {
+    fn has_outstanding_liability(who: &u64) -> bool {
+        FlPow::has_open_verifier_liability(who)
+    }
+}
+
+#[test]
+fn security_underbonded_worker_cannot_submit_new_work() {
+    new_test_ext().execute_with(|| {
+        let pair = test_vrf_keypair();
+        setup_worker1_v1_task(&pair);
+        TaskRegistry::slash_worker_bond(&1, 5_000);
+        let commitment = worker1_shard0_commitment(&pair);
+        assert_noop!(
+            FlPow::submit_commitment(RuntimeOrigin::signed(1), commitment),
+            crate::Error::<Test>::WorkerBondInsufficient,
+        );
+    });
+}
+
+#[test]
+fn security_verifier_exit_waits_for_all_audits_after_delay() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        let verifiers = bond_verifiers(3);
+        for worker in [8u64, 9u64] {
+            assert!(FlPow::schedule_audit(0, &worker, 1, 0, 0, 1));
+            let key = crate::audit_key(0, &worker, 1, 0);
+            crate::AuditBeacons::<Test>::insert(key, ([0x32; 32], 50));
+            assert!(FlPow::draw_audit_committee(0, &worker, 1, 0));
+            assert_ok!(FlPow::commit_audit_reveal(
+                RuntimeOrigin::signed(worker),
+                0,
+                worker,
+                1,
+                0,
+                [0x81; 32],
+            ));
+        }
+        let verifier = verifiers[0];
+        assert_eq!(crate::OpenVerifierLiabilities::<Test>::get(verifier), 2);
+        assert_ok!(TaskRegistry::unbond_verifier(RuntimeOrigin::signed(
+            verifier
+        )));
+        System::set_block_number(500);
+        assert_noop!(
+            TaskRegistry::claim_unbonded_verifier(RuntimeOrigin::signed(verifier)),
+            flchain_task_registry::Error::<Test>::VerifierLiabilityOutstanding
+        );
+        assert_ok!(FlPow::close_audit_vote(
+            RuntimeOrigin::signed(1),
+            0,
+            8,
+            1,
+            0
+        ));
+        assert_eq!(crate::OpenVerifierLiabilities::<Test>::get(verifier), 1);
+        assert_noop!(
+            TaskRegistry::claim_unbonded_verifier(RuntimeOrigin::signed(verifier)),
+            flchain_task_registry::Error::<Test>::VerifierLiabilityOutstanding
+        );
+        assert_ok!(FlPow::close_audit_vote(
+            RuntimeOrigin::signed(1),
+            0,
+            9,
+            1,
+            0
+        ));
+        assert!(!FlPow::has_open_verifier_liability(&verifier));
+        assert_ok!(TaskRegistry::claim_unbonded_verifier(
+            RuntimeOrigin::signed(verifier)
+        ));
+    });
+}
+
+#[test]
+fn rollout_selection_keeps_three_uniform_anchors_and_adds_a_window() {
+    for byte in 0..=255u8 {
+        let beacon = [byte; 32];
+        let anchors = crate::audit_step_indices(&beacon, 50, 3);
+        let selected = crate::audit_step_indices(&beacon, 50, 5);
+        assert_eq!(selected.len(), 5);
+        assert!(anchors.iter().all(|i| selected.contains(i)));
+        assert!(
+            selected
+                .iter()
+                .any(|i| selected.contains(&(i + 1)) && selected.contains(&(i + 2)))
+        );
+    }
+    assert_eq!(
+        crate::audit_step_indices(&[1; 32], 50, 5),
+        vec![20, 23, 34, 35, 36]
+    );
+    assert_eq!(
+        crate::audit_step_indices(&[0xab; 32], 500, 5),
+        vec![192, 193, 194, 358, 479]
+    );
+}
+
+#[test]
+fn forced_anomaly_audit_is_delayed_idempotent_and_scope_bound() {
+    new_test_ext().execute_with(|| {
+        let vrf_pair = test_vrf_keypair();
+        setup_worker1_v1_task(&vrf_pair);
+        let mut commitment = worker1_shard0_commitment(&vrf_pair);
+        commitment.transcript_meta = Some(valid_transcript_meta(commitment.num_steps));
+        // The internal entry point only accepts existing verified commitments.
+        assert!(FlPow::request_anomaly_audit(0, &1, 1, 0).is_err());
+        crate::VerifiedCommitments::<Test>::mutate(0, |entries| {
+            entries.try_push(commitment).unwrap()
+        });
+        System::set_block_number(10);
+        assert_ok!(FlPow::request_anomaly_audit(0, &1, 1, 0));
+        assert!(FlPow::has_unresolved_audit_work(1, &1));
+        assert!(FlPow::audit_steps_for(0, &1, 1, 0).is_none());
+        assert_ok!(FlPow::request_anomaly_audit(0, &1, 1, 0));
+        assert_eq!(FlPow::pending_audits(0).len(), 1);
+        assert_eq!(FlPow::pending_selections_by_task(0), 1);
+        System::set_block_number(11);
+        let _ = <FlPow as Hooks<u64>>::on_initialize(11);
+        assert!(FlPow::audit_steps_for(0, &1, 1, 0).is_some());
+        assert_eq!(FlPow::pending_selections_by_task(0), 0);
+        // A pinned beacon and a pending vote are not final passing evidence.
+        assert_eq!(FlPow::final_audit_verdict(0, &1, 1, 0), None);
+        assert_eq!(FlPow::final_audit_verdict(0, &1, 2, 0), None);
+    });
+}
+
+fn collateral_reserved(who: u64) -> u128 {
+    <pallet_balances::Pallet<Test> as frame_support::traits::NamedReservableCurrency<
+        u64,
+    >>::reserved_balance_named(&flchain_task_registry::COMMITMENT_COLLATERAL_ID, &who)
+}
+
+#[test]
+fn each_commitment_earmarks_collateral_until_its_audit_fate_is_known() {
+    new_test_ext().execute_with(|| {
+        let vrf_pair = test_vrf_keypair();
+        setup_worker1_v1_task(&vrf_pair);
+        System::set_block_number(1);
+        let collateral = TaskRegistry::commitment_collateral(0).expect("known task");
+        // P * K >= lambda * max(C, (1 - P) * R) with the mock's C = 0, R = 1.
+        assert_eq!(collateral, 9);
+
+        let free_before = Balances::free_balance(1);
+        assert_ok!(FlPow::submit_commitment(
+            RuntimeOrigin::signed(1),
+            worker1_shard0_commitment(&vrf_pair),
+        ));
+        assert_eq!(collateral_reserved(1), collateral);
+        assert_eq!(Balances::free_balance(1), free_before - collateral);
+
+        System::set_block_number(2);
+        let _ = <FlPow as Hooks<u64>>::on_initialize(2);
+        if FlPow::pending_audits(0).is_empty() {
+            assert_eq!(
+                collateral_reserved(1),
+                0,
+                "an unselected commitment is released"
+            );
+            assert_eq!(Balances::free_balance(1), free_before);
+        } else {
+            assert_eq!(
+                collateral_reserved(1),
+                collateral,
+                "a selected commitment stays locked"
+            );
+        }
+    });
+}
+
+#[test]
+fn a_commitment_the_worker_cannot_collateralize_is_rejected() {
+    new_test_ext().execute_with(|| {
+        let vrf_pair = test_vrf_keypair();
+        setup_worker1_v1_task(&vrf_pair);
+        System::set_block_number(1);
+        let collateral = TaskRegistry::commitment_collateral(0).expect("known task");
+        let _ = Balances::force_set_balance(RuntimeOrigin::root(), 1, collateral - 1);
+        assert_noop!(
+            FlPow::submit_commitment(
+                RuntimeOrigin::signed(1),
+                worker1_shard0_commitment(&vrf_pair)
+            ),
+            crate::Error::<Test>::InsufficientCommitmentCollateral,
+        );
+    });
+}
+
+#[test]
+fn one_commitments_penalty_never_touches_anothers_collateral() {
+    new_test_ext().execute_with(|| {
+        let vrf_pair = test_vrf_keypair();
+        setup_worker1_v1_task(&vrf_pair);
+        let collateral = TaskRegistry::commitment_collateral(0).expect("known task");
+        assert_ok!(FlPow::lock_commitment_collateral(0, &1, 1, 0));
+        assert_ok!(FlPow::lock_commitment_collateral(0, &1, 1, 1));
+        let issuance = Balances::total_issuance();
+        let free = Balances::free_balance(1);
+
+        FlPow::settle_commitment_collateral(crate::audit_key(0, &1u64, 1, 0), true);
+        assert_eq!(
+            collateral_reserved(1),
+            collateral,
+            "the other commitment stays fully backed"
+        );
+        assert_eq!(
+            Balances::total_issuance(),
+            issuance - collateral,
+            "forfeit burns"
+        );
+
+        FlPow::settle_commitment_collateral(crate::audit_key(0, &1u64, 1, 0), true);
+        assert_eq!(
+            collateral_reserved(1),
+            collateral,
+            "settling twice is a no-op"
+        );
+
+        FlPow::settle_commitment_collateral(crate::audit_key(0, &1u64, 1, 1), false);
+        assert_eq!(collateral_reserved(1), 0);
+        assert_eq!(Balances::free_balance(1), free + collateral);
+        assert!(
+            crate::CommitmentCollaterals::<Test>::iter()
+                .next()
+                .is_none()
+        );
+    });
+}
+
+#[test]
+fn audit_outcomes_release_or_forfeit_collateral() {
+    new_test_ext().execute_with(|| {
+        let vrf_pair = test_vrf_keypair();
+        setup_worker1_v1_task(&vrf_pair);
+        bond_verifiers(3);
+        System::set_block_number(1);
+        let collateral = TaskRegistry::commitment_collateral(0).expect("known task");
+        for shard in 0..4u16 {
+            assert_ok!(FlPow::lock_commitment_collateral(0, &1, 1, shard));
+            assert!(FlPow::schedule_audit(0, &1, 1, shard, 0, 1));
+            crate::AuditBeacons::<Test>::insert(
+                crate::audit_key(0, &1u64, 1, shard),
+                ([0x55; 32], 50),
+            );
+            assert!(FlPow::draw_audit_committee(0, &1, 1, shard));
+        }
+        // Shard 0: digest present, no quorum (not attributable) -> released.
+        assert_ok!(FlPow::commit_audit_reveal(
+            RuntimeOrigin::signed(1),
+            0,
+            1,
+            1,
+            0,
+            [0x47; 32]
+        ));
+        // Shard 1: no digest (attributable silence) -> forfeited.
+        System::set_block_number(21);
+        assert_ok!(FlPow::close_audit_vote(
+            RuntimeOrigin::signed(999),
+            0,
+            1,
+            1,
+            0
+        ));
+        assert_eq!(collateral_reserved(1), 3 * collateral);
+        let issuance = Balances::total_issuance();
+        assert_ok!(FlPow::close_audit_vote(
+            RuntimeOrigin::signed(999),
+            0,
+            1,
+            1,
+            1
+        ));
+        assert_eq!(collateral_reserved(1), 2 * collateral);
+        assert!(
+            Balances::total_issuance() <= issuance - collateral,
+            "silence forfeits"
+        );
+        let issuance = Balances::total_issuance();
+        // Shard 2: final FAIL -> forfeited. Shard 3: final PASS -> released.
+        assert_ok!(FlPow::finalize_audit(0, 1, 1, 2, false, 0));
+        assert_eq!(Balances::total_issuance(), issuance - collateral);
+        assert_ok!(FlPow::finalize_audit(0, 1, 1, 3, true, 10_000));
+        assert_eq!(collateral_reserved(1), 0);
+        assert!(
+            crate::CommitmentCollaterals::<Test>::iter()
+                .next()
+                .is_none()
+        );
+    });
+}
+
+#[test]
+fn unavailable_committee_timeout_releases_collateral_without_worker_fault() {
+    new_test_ext().execute_with(|| {
+        setup_worker1_v1_task(&test_vrf_keypair());
+        System::set_block_number(1);
+        crate::DelegateFallbackClosed::<Test>::put(true);
+        let free = Balances::free_balance(1);
+        let bond = Balances::reserved_balance(1);
+        assert_ok!(FlPow::lock_commitment_collateral(0, &1, 1, 0));
+        assert!(collateral_reserved(1) > 0);
+        assert!(FlPow::schedule_audit(0, &1, 1, 0, 0, 1));
+        let key = crate::audit_key(0, &1u64, 1, 0);
+        crate::AuditBeacons::<Test>::insert(key, ([0x33; 32], 50));
+        // Mock horizon: request 1 + entropy 1 + vote 20 + challenge 50.
+        System::set_block_number(71);
+        assert_ok!(FlPow::retry_audit_committee(
+            RuntimeOrigin::signed(99),
+            0,
+            1,
+            1,
+            0
+        ));
+        assert_eq!(FlPow::pending_audits(0).len(), 1);
+        assert!(collateral_reserved(1) > 0);
+        System::set_block_number(72);
+        assert_ok!(FlPow::retry_audit_committee(
+            RuntimeOrigin::signed(99),
+            0,
+            1,
+            1,
+            0
+        ));
+        assert!(FlPow::pending_audits(0).is_empty());
+        assert_eq!(FlPow::unresolved_audits_by_epoch_worker(1, 1), 0);
+        assert_eq!(collateral_reserved(1), 0);
+        assert_eq!(Balances::free_balance(1), free);
+        assert_eq!(Balances::reserved_balance(1), bond);
+        assert_eq!(FlPow::missed_audit_reveals(1), 0);
+        assert!(crate::InconclusiveAuditKeys::<Test>::contains_key(key));
+        assert!(FlPow::audit_results(0).is_empty());
+        assert_ok!(FlPow::request_anomaly_audit(0, &1, 1, 0));
+        assert!(FlPow::pending_audits(0).is_empty());
+        assert_noop!(
+            FlPow::retry_audit_committee(RuntimeOrigin::signed(99), 0, 1, 1, 0),
+            crate::Error::<Test>::AuditNotFound
+        );
     });
 }

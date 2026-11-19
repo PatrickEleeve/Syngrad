@@ -1,0 +1,14 @@
+{
+  "packet_sha256": "4a3773533307d8fe834baad62b0867a0ecfdaf779cabf5ed4924926a590e7074",
+  "wire_bytes": 27897201,
+  "full_wire_bytes": 47714261,
+  "reason": "shared_base_savings",
+  "mode": "xor",
+  "target_root": "46cf32f83fe613e0cf8e35a408e7311f33469616849bd045f5b462698cd95e31",
+  "status": "PASS",
+  "encode_seconds": 0.9718581070046639,
+  "decode_seconds": 0.41327261900005396,
+  "original_sha256": "aaf1f9622f98c94af2c0c76afc130dff0f5b014189e27ed88a2b43bbbe001953",
+  "original_unchanged": true,
+  "scope": "CPU packet encode/decode of real CUDA checkpoint tensors; no new training or training-verification claim"
+}

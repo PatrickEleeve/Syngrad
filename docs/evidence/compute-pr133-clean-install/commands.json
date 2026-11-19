@@ -1,0 +1,23 @@
+[
+  [
+    "/workspace/pr133-clean-ci-venv/bin/python",
+    "-m",
+    "pip",
+    "install",
+    "--no-user",
+    "--index-url",
+    "https://pypi.org/simple",
+    "-e",
+    ".[dev,substrate]"
+  ],
+  [
+    "/workspace/pr133-clean-ci-venv/bin/python",
+    "-m",
+    "pip",
+    "install",
+    "--no-user",
+    "--index-url",
+    "https://download.pytorch.org/whl/cpu",
+    "torch==2.10.0"
+  ]
+]

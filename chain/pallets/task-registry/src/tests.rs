@@ -37,6 +37,18 @@ fn set_runtime_requirement(requirement: crate::TaskRuntimeRequirement) {
     RUNTIME_REQUIREMENT.with(|value| *value.borrow_mut() = requirement);
 }
 
+thread_local! {
+    pub static WORKER_LIABILITY: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+pub struct MockUnbondGuard;
+
+impl crate::WorkerUnbondGuard<u64> for MockUnbondGuard {
+    fn has_outstanding_liability(_worker: &u64) -> bool {
+        WORKER_LIABILITY.with(|value| value.get())
+    }
+}
+
 pub struct MockCompletionGuard;
 
 impl crate::TaskCompletionGuard for MockCompletionGuard {
@@ -104,6 +116,8 @@ impl crate::Config for Test {
     type EpochProvider = ConstU32<0>;
     type TaskEpochObserver = ();
     type TaskCompletionGuard = MockCompletionGuard;
+    type WorkerUnbondGuard = MockUnbondGuard;
+    type VerifierUnbondGuard = ();
     type TaskRuntimeFingerprint = MockRuntimeFingerprint;
     type TaskCompletionObserver = MockCompletionObserver;
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
@@ -114,6 +128,7 @@ impl crate::Config for Test {
     type EconomicSafetyMarginX100 = ConstU32<300>;
     type AuditProbabilityBps = ConstU16<2_500>;
     type AuditFailureSlashBps = ConstU16<1_000>;
+    type MaxRewardPerCommitment = TestMaxReward;
     type AllowUnpricedTasks = frame_support::traits::ConstBool<true>;
     type MinAggregatorBond = ConstU128<5_000>;
     type DefaultUnbondingDelayBlocks = frame_support::traits::ConstU64<0>;
@@ -727,6 +742,51 @@ fn complete_task_releases_per_task_storage_and_frees_a_slot() {
 }
 
 #[test]
+fn task_epoch_started_at_tracks_assignment_advance_and_completion() {
+    // spec 46: `TaskEpochStartedAt` is the timestamp the permissionless
+    // empty-epoch skip's grace window measures from. It must exist exactly
+    // while a task has a live current epoch: stamped when the task flips to
+    // `Assigned`, re-stamped on every `advance_task_epoch_unchecked`
+    // (manual crank, empty-epoch skip and the aggregation epoch barrier
+    // share this one path), and reclaimed with the rest of the per-task
+    // index storage on completion.
+    new_test_ext().execute_with(|| {
+        System::set_block_number(7);
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            16,
+            1_000,
+            9_900,
+            1,
+        ));
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::signed(CREATOR),
+            default_task_params(1),
+            BUDGET,
+        ));
+
+        // Pending task: no current epoch, no stamp.
+        assert!(TaskRegistry::task_epoch_started_at(0).is_none());
+
+        System::set_block_number(8);
+        assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
+        assert_eq!(TaskRegistry::task_epoch_started_at(0), Some(8u64));
+
+        // The same stamp path covers every epoch advance (fl-pow crank,
+        // empty-epoch skip, aggregation barrier): block 9 becomes the new
+        // epoch's start.
+        System::set_block_number(9);
+        assert_ok!(TaskRegistry::advance_task_epoch_unchecked(0));
+        assert_eq!(TaskRegistry::tasks(0).expect("task exists").epoch, 2);
+        assert_eq!(TaskRegistry::task_epoch_started_at(0), Some(9u64));
+
+        // Completion reclaims the stamp with the other per-task indexes.
+        request_and_complete_task(RuntimeOrigin::root(), 0);
+        assert!(TaskRegistry::task_epoch_started_at(0).is_none());
+    });
+}
+
+#[test]
 fn complete_task_refunds_only_the_undrawn_reward_escrow() {
     new_test_ext().execute_with(|| {
         System::set_block_number(1);
@@ -1009,6 +1069,20 @@ fn create_task_rejects_zero_min_train_steps() {
         assert_noop!(
             TaskRegistry::create_task(RuntimeOrigin::signed(CREATOR), params, BUDGET),
             crate::Error::<Test>::InvalidMinTrainSteps
+        );
+    });
+}
+
+#[test]
+fn create_task_rejects_epoch_zero() {
+    // spec 45: rewards settlement never revisits epoch 0, so an epoch-0
+    // task's escrow and reward pool would lock forever.
+    new_test_ext().execute_with(|| {
+        let mut params = default_task_params(1);
+        params.epoch = 0;
+        assert_noop!(
+            TaskRegistry::create_task(RuntimeOrigin::signed(CREATOR), params, BUDGET),
+            crate::Error::<Test>::InvalidEpoch
         );
     });
 }
@@ -2109,6 +2183,80 @@ fn delayed_deregistration_keeps_bond_reserved_until_claim() {
 }
 
 #[test]
+fn slash_worker_bond_burns_a_fraction_of_the_named_reserve() {
+    // spec 47: fl-pow's attributable audit-reveal miss calls this helper.
+    // Each hit takes `bps` of the REMAINING reserve, so repeated misses
+    // converge on the bond without overshooting; unbonded accounts yield
+    // zero rather than an error the caller would have to special-case.
+    new_test_ext().execute_with(|| {
+        frame_system::Pallet::<Test>::set_block_number(1);
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            80,
+            5_000,
+            9_000,
+            2
+        ));
+        let bond = named_worker_reserve(1);
+        assert!(bond > 0);
+
+        let first = TaskRegistry::slash_worker_bond(&1, 500);
+        assert_eq!(first, bond / 20);
+        assert_eq!(named_worker_reserve(1), bond - first);
+
+        let second = TaskRegistry::slash_worker_bond(&1, 500);
+        // 5% of the remainder, floored: (bond - first) * 500 / 10_000.
+        assert_eq!(second, (bond - first) / 20);
+        assert_eq!(named_worker_reserve(1), bond - first - second);
+        assert!(
+            frame_system::Pallet::<Test>::events()
+                .iter()
+                .any(|record| matches!(
+                    record.event,
+                    RuntimeEvent::TaskRegistry(crate::Event::WorkerBondSlashed { account: 1, .. })
+                ))
+        );
+
+        // Never bonded: a miss still returns cleanly with nothing to burn.
+        assert_eq!(TaskRegistry::slash_worker_bond(&2, 500), 0);
+        // A zero-bps call is a no-op, not a rounding error.
+        assert_eq!(TaskRegistry::slash_worker_bond(&1, 0), 0);
+        assert_eq!(named_worker_reserve(1), bond - first - second);
+    });
+}
+
+#[test]
+fn slash_worker_bond_still_reaches_a_worker_waiting_out_its_unbond() {
+    // Same posture as `slash_verifier_bond`: the reserve survives
+    // deregistration until the matured claim, so a worker cannot dodge an
+    // attributable-miss slash by unbonding inside the audit window.
+    new_test_ext().execute_with(|| {
+        frame_system::Pallet::<Test>::set_block_number(10);
+        crate::UnbondingDelay::<Test>::put(100u64);
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            80,
+            5_000,
+            9_000,
+            2
+        ));
+        let bond = named_worker_reserve(1);
+        assert_ok!(TaskRegistry::deregister_worker(RuntimeOrigin::signed(1)));
+        assert_eq!(named_worker_reserve(1), bond);
+
+        let slashed = TaskRegistry::slash_worker_bond(&1, 500);
+        assert_eq!(slashed, bond / 20);
+        assert_eq!(named_worker_reserve(1), bond - slashed);
+
+        frame_system::Pallet::<Test>::set_block_number(110);
+        assert_ok!(TaskRegistry::claim_unbonded_worker(RuntimeOrigin::signed(
+            1
+        )));
+        assert_eq!(named_worker_reserve(1), 0);
+    });
+}
+
+#[test]
 fn slash_during_unbonding_window_reduces_the_claim() {
     new_test_ext().execute_with(|| {
         crate::UnbondingDelay::<Test>::put(50u64);
@@ -2295,10 +2443,8 @@ fn verifier_registry_is_independent_of_block_producers() {
     new_test_ext().execute_with(|| {
         const VERIFIER: u64 = 43;
         assert_ok!(TaskRegistry::bond_verifier(RuntimeOrigin::signed(VERIFIER)));
-        assert_noop!(
-            TaskRegistry::bond_verifier(RuntimeOrigin::signed(VERIFIER)),
-            crate::Error::<Test>::VerifierAlreadyBonded
-        );
+        // Replenishment is idempotent when the reserve is already full.
+        assert_ok!(TaskRegistry::bond_verifier(RuntimeOrigin::signed(VERIFIER)));
         assert_ok!(TaskRegistry::unbond_verifier(RuntimeOrigin::signed(
             VERIFIER
         )));
@@ -2883,6 +3029,149 @@ fn adr0050_verifier_fingerprints_require_pool_membership_and_clear_on_unbond() {
                 fingerprints(&[FINGERPRINT_A]),
             ),
             crate::Error::<Test>::NotBondedVerifier
+        );
+    });
+}
+
+#[test]
+fn worker_unbond_claim_waits_for_outstanding_liability() {
+    new_test_ext().execute_with(|| {
+        frame_system::Pallet::<Test>::set_block_number(10);
+        crate::UnbondingDelay::<Test>::put(100u64);
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            80,
+            5_000,
+            9_000,
+            2
+        ));
+        let bond = named_worker_reserve(1);
+        assert_ok!(TaskRegistry::deregister_worker(RuntimeOrigin::signed(1)));
+        frame_system::Pallet::<Test>::set_block_number(110);
+        WORKER_LIABILITY.with(|value| value.set(true));
+        assert_noop!(
+            TaskRegistry::claim_unbonded_worker(RuntimeOrigin::signed(1)),
+            crate::Error::<Test>::WorkerLiabilityOutstanding
+        );
+        assert_eq!(named_worker_reserve(1), bond);
+        WORKER_LIABILITY.with(|value| value.set(false));
+        assert_ok!(TaskRegistry::claim_unbonded_worker(RuntimeOrigin::signed(
+            1
+        )));
+        assert_eq!(named_worker_reserve(1), 0);
+    });
+}
+
+#[test]
+fn zero_delay_deregister_parks_bond_while_liability_outstanding() {
+    new_test_ext().execute_with(|| {
+        frame_system::Pallet::<Test>::set_block_number(10);
+        crate::UnbondingDelay::<Test>::put(0u64);
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            80,
+            5_000,
+            9_000,
+            2
+        ));
+        let bond = named_worker_reserve(1);
+        WORKER_LIABILITY.with(|value| value.set(true));
+        assert_ok!(TaskRegistry::deregister_worker(RuntimeOrigin::signed(1)));
+        assert_eq!(named_worker_reserve(1), bond);
+        assert_eq!(crate::PendingWorkerUnbonds::<Test>::get(1), Some(10));
+        assert_noop!(
+            TaskRegistry::claim_unbonded_worker(RuntimeOrigin::signed(1)),
+            crate::Error::<Test>::WorkerLiabilityOutstanding
+        );
+        WORKER_LIABILITY.with(|value| value.set(false));
+        assert_ok!(TaskRegistry::claim_unbonded_worker(RuntimeOrigin::signed(
+            1
+        )));
+        assert_eq!(named_worker_reserve(1), 0);
+    });
+}
+
+#[test]
+fn security_reregister_preserves_reliability_and_restores_slashed_bond() {
+    new_test_ext().execute_with(|| {
+        register_single_shard_worker(1);
+        TaskRegistry::note_worker_audit(&1, false);
+        let penalized = crate::WorkerReliability::<Test>::get(1).unwrap();
+        TaskRegistry::slash_worker_bond(&1, 5_000);
+        assert!(!TaskRegistry::worker_bond_is_sufficient(&1));
+        register_single_shard_worker(1);
+        assert!(TaskRegistry::worker_bond_is_sufficient(&1));
+        assert_eq!(
+            crate::WorkerCapabilities::<Test>::get(1)
+                .unwrap()
+                .reliability_bps,
+            penalized
+        );
+        assert_ok!(TaskRegistry::deregister_worker(RuntimeOrigin::signed(1)));
+        // A late audit is retained even while capabilities are absent.
+        TaskRegistry::note_worker_audit(&1, false);
+        let after_exit = crate::WorkerReliability::<Test>::get(1).unwrap();
+        assert!(after_exit < penalized);
+        register_single_shard_worker(1);
+        assert_eq!(
+            crate::WorkerCapabilities::<Test>::get(1)
+                .unwrap()
+                .reliability_bps,
+            after_exit
+        );
+    });
+}
+
+#[test]
+fn security_underbonded_verifier_is_ineligible_until_replenished() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(TaskRegistry::bond_verifier(RuntimeOrigin::signed(1)));
+        assert_ok!(TaskRegistry::set_verifier_runtime_fingerprints(
+            RuntimeOrigin::signed(1),
+            fingerprints(&[FINGERPRINT_A]),
+        ));
+        TaskRegistry::slash_verifier_bond(&1, 5_000);
+        assert!(!TaskRegistry::verifier_declares_fingerprint(
+            &1,
+            &FINGERPRINT_A
+        ));
+        assert_ok!(TaskRegistry::bond_verifier(RuntimeOrigin::signed(1)));
+        assert!(TaskRegistry::verifier_declares_fingerprint(
+            &1,
+            &FINGERPRINT_A
+        ));
+    });
+}
+
+frame_support::parameter_types! { pub static TestMaxReward: u128 = 1; }
+
+#[test]
+fn reward_only_cheating_is_rejected_and_overflow_fails_closed() {
+    new_test_ext().execute_with(|| {
+        TestMaxReward::set(12); // 3 * 0.75 * 12 = 27 exceeds expected penalty 25.
+        assert_noop!(
+            TaskRegistry::create_task(RuntimeOrigin::signed(CREATOR), priced_params(1), BUDGET),
+            crate::Error::<Test>::InsufficientBondForRoundCost
+        );
+        TestMaxReward::set(11);
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::signed(CREATOR),
+            priced_params(1),
+            BUDGET
+        ));
+        TestMaxReward::set(u128::MAX);
+        assert_noop!(
+            TaskRegistry::create_task(RuntimeOrigin::signed(CREATOR), priced_params(1), BUDGET),
+            crate::Error::<Test>::InsufficientBondForRoundCost
+        );
+        TestMaxReward::set(1);
+        assert_noop!(
+            TaskRegistry::create_task(
+                RuntimeOrigin::signed(CREATOR),
+                priced_params(u128::MAX),
+                BUDGET
+            ),
+            crate::Error::<Test>::InsufficientBondForRoundCost
         );
     });
 }

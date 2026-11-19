@@ -2,6 +2,13 @@
 
 import json
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def explicit_local_verifier_mode(monkeypatch):
+    monkeypatch.setenv("FLCHAIN_DEPLOYMENT_MODE", "local")
+
 from flchain_fl.chain_client import InMemoryChainClient
 from flchain_fl.ops_report import OpsReportWriter
 from flchain_fl.sketch import aggregate_sketch_hash, wrap_i128
@@ -16,6 +23,9 @@ def _drive_to_openings_verified(client: InMemoryChainClient, task_id: int = 0):
     client.create_task(task_id, "aa" * 32)
     client.bond_aggregator()
     client.crank_round(task_id)
+    client.submit_commitment(
+        task_id, {"epoch": client.get_task_epoch(task_id), "worker_id": "w1"}
+    )
     client.close_commits(task_id)
     client.finalize_seed(task_id)
     client.submit_openings(task_id, [{"value": 3}, {"value": -2}], worker_id="w1")
@@ -99,6 +109,7 @@ def test_verifier_abstains_when_nothing_is_checkable():
     client.create_task(0, "aa" * 32)
     client.bond_aggregator()
     client.crank_round(0)
+    client.submit_commitment(0, {"epoch": client.get_task_epoch(0), "worker_id": "w1"})
     client.close_commits(0)
     client.finalize_seed(0)
     _propose(client, 0, b"\x03" * 32)
@@ -359,7 +370,9 @@ def test_verifier_da_payload_corruption_rejects(tmp_path):
     round_id, attempt = int(state["round_id"]), int(state["attempt"])
     manifest = _publish_da(tmp_path, 0, round_id, attempt)
     # Corrupt the stored transcript AFTER the manifest was built.
-    transcript_path = tmp_path / entry_key(0, round_id, attempt, "transcript", "transcript.json")
+    transcript_path = tmp_path / entry_key(
+        0, round_id, attempt, "transcript", "transcript.json"
+    )
     transcript_path.write_bytes(b'{"transcript":"tampered"}')
     client.propose_aggregate(
         0,
@@ -587,7 +600,10 @@ def test_verifier_reports_loss_from_v2_da_checkpoint(tmp_path):
     )
     evaluator = _RecordingEvaluator()
     verifier = RoundVerifier(
-        client, 0, da_fetcher=DAFetcher(base_dir=str(tmp_path)), loss_evaluator=evaluator
+        client,
+        0,
+        da_fetcher=DAFetcher(base_dir=str(tmp_path)),
+        loss_evaluator=evaluator,
     )
     verdict = verifier.run_once()
     assert verdict.approve is True
@@ -817,7 +833,10 @@ def test_verifier_eval_skips_v1_metadata_checkpoint(tmp_path):
     )
     evaluator = _RecordingEvaluator()
     verifier = RoundVerifier(
-        client, 0, da_fetcher=DAFetcher(base_dir=str(tmp_path)), loss_evaluator=evaluator
+        client,
+        0,
+        da_fetcher=DAFetcher(base_dir=str(tmp_path)),
+        loss_evaluator=evaluator,
     )
     verdict = verifier.run_once()
     assert verdict.approve is True  # the vote is unaffected
@@ -905,3 +924,78 @@ def test_verifier_eval_failure_never_blocks_the_vote(tmp_path):
     assert verdict.approve is True
     assert client.get_round(0)["phase"] == "Finalized"
     assert client.round_loss_reports == {}
+
+
+def test_security_production_without_da_abstains(monkeypatch):
+    monkeypatch.setenv("FLCHAIN_DEPLOYMENT_MODE", "production")
+    client = InMemoryChainClient()
+    sketch = _drive_to_openings_verified(client)
+    _propose(client, 0, sketch)
+    verifier = RoundVerifier(client, 0)
+    verifier._da_fetcher = None
+    assert verifier.run_once().approve is None
+    assert client.get_round(0)["phase"] == "Attesting"
+
+
+def test_security_zero_da_hash_with_configured_store_abstains(tmp_path):
+    from flchain_fl.verifier import DAFetcher
+    client = InMemoryChainClient()
+    sketch = _drive_to_openings_verified(client)
+    client.propose_aggregate(
+        0, participant_root=participant_root_from_accounts(["w1"]),
+        transcript_root=bytes(32), aggregate_sketch_hash=sketch,
+        checkpoint_cid=b"unpublished", da_manifest_hash=bytes(32),
+    )
+    verifier = RoundVerifier(client, 0, da_fetcher=DAFetcher(base_dir=str(tmp_path)))
+    assert verifier.run_once().approve is None
+    assert client.get_round(0)["phase"] == "Attesting"
+
+
+def test_security_da_checkpoint_must_match_proposal_cid(tmp_path):
+    from flchain_fl.verifier import DAFetcher
+    client = InMemoryChainClient()
+    sketch = _drive_to_openings_verified(client)
+    state = client.get_round(0)
+    manifest = _publish_da(tmp_path, 0, state["round_id"], state["attempt"])
+    client.propose_aggregate(
+        0, participant_root=participant_root_from_accounts(["w1"]),
+        transcript_root=bytes(32), aggregate_sketch_hash=sketch,
+        checkpoint_cid=b"different-cid", da_manifest_hash=manifest.manifest_hash(),
+    )
+    verdict = RoundVerifier(client, 0, da_fetcher=DAFetcher(base_dir=str(tmp_path))).check_round()
+    assert verdict.dimensions["da"] == "mismatch"
+    assert verdict.approve is False
+
+
+def test_security_verifier_defaults_to_required_da(monkeypatch):
+    monkeypatch.delenv("FLCHAIN_DEPLOYMENT_MODE", raising=False)
+    client = InMemoryChainClient()
+    sketch = _drive_to_openings_verified(client)
+    _propose(client, 0, sketch)
+    verifier = RoundVerifier(client, 0)
+    verifier._da_fetcher = None
+    assert verifier.run_once().approve is None
+
+
+def test_security_manifest_without_checkpoint_is_not_available(tmp_path):
+    from flchain_fl.da_manifest import build_round_manifest
+    from flchain_fl.verifier import DAFetcher
+    client = InMemoryChainClient()
+    sketch = _drive_to_openings_verified(client)
+    state = client.get_round(0)
+    manifest, objects = build_round_manifest(
+        task_id=0, round_id=state["round_id"], attempt=state["attempt"], epoch=1,
+        transcript_bytes=b"{}", checkpoint_bytes=None, checkpoint_cid=None, replicas=[],
+    )
+    for key, payload in objects.items():
+        path = tmp_path / key
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(payload)
+    client.propose_aggregate(
+        0, participant_root=participant_root_from_accounts(["w1"]),
+        transcript_root=bytes(32), aggregate_sketch_hash=sketch,
+        checkpoint_cid=b"missing", da_manifest_hash=manifest.manifest_hash(),
+    )
+    verdict = RoundVerifier(client, 0, da_fetcher=DAFetcher(base_dir=str(tmp_path))).check_round()
+    assert verdict.dimensions["da"] == "mismatch"
+    assert verdict.approve is False

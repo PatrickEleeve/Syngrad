@@ -1,0 +1,54 @@
+{
+  "status": "PASS",
+  "scope": "same-task native CPU checkpoint WAN recovery, independent fresh replay, sr25519 signature and finalized Development-chain settlement",
+  "training_host": "Windows/WSL",
+  "relay_host": "Mac",
+  "transport": "pinned mTLS over actual Tailscale direct TCP; opaque relay; no SSH forwarding",
+  "finalized_transactions": 27,
+  "paid_raw": 1000000000000,
+  "refunded_raw": 5000000000000,
+  "cases": [
+    {
+      "job": "0x2f196c687a18a3c6b8a1a6400a08eb185cd541e6a7710f65e4ac062a8e085a90",
+      "unit": "0x5499b12589c44c6e999948b943870d5cbc9268ee4f9eddff11fdf055437de515",
+      "name": "gpt2-wan-recover",
+      "status": "PASS",
+      "paid_raw": 1000000000000,
+      "refunded_raw": 2000000000000,
+      "receipt_id": "0x0361346a2f874115bc75acf1644742974f840229cd7f10fdb03583d6ee7231ae",
+      "journal_intents": 1,
+      "checkpoint_retries": 1
+    },
+    {
+      "job": "0xeae4dbb0f4290a5bfc22670eb9206eda266207cada327748569379885b597ad7",
+      "unit": "0xbb925bbca6093e3b649f0fe42c853992d43a5fcb719fc1ba23a236a9102f8cef",
+      "name": "gpt2-wan-outage",
+      "status": "PASS",
+      "paid_raw": 0,
+      "refunded_raw": 3000000000000,
+      "receipt_id": null,
+      "journal_intents": 0,
+      "checkpoint_retries": 3
+    }
+  ],
+  "escrow_obligation": 0,
+  "role_liabilities": {
+    "126TwBzBM4jUEK2gTphmW4oLoBWWnYvPp8hygmduTr4uds57": 0,
+    "14E5nqKAp3oAJcmzgZhUD2RcptBeUBScxKHgJKU4HPNcKVf3": 0,
+    "16D2eVuK5SWfwvtFD3gVdBC2nc2BafK31BY6PrbZHBAGew7L": 0
+  },
+  "tests": {
+    "checkpoint_and_admission": 34,
+    "overlapping_rpc_and_bridge": 13
+  },
+  "unchanged_baseline": "edea698dd4688821d336c2eec02ace350e3cb7df",
+  "production_source_changes": false,
+  "mac_rust_compilation": false,
+  "rentals": 0,
+  "limits": [
+    "Native CPU ranks and fresh replay on WSL, not physical verifier isolation",
+    "Checkpoint traffic traverses Mac; DDP collectives do not traverse WAN",
+    "Development keys and development adapter, not OCI production service or mainnet",
+    "Does not classify ISP, CGNAT, relay fallback or qualify production FL"
+  ]
+}

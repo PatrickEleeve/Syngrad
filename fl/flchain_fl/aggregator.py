@@ -30,6 +30,10 @@ from ._encoding import (
 from ._encoding import (
     signed_i64_from_bytes as _signed_i64_from_bytes,
 )
+from ._encoding import (
+    worker_registration_digest as _worker_registration_digest,
+    vector_prepare_digest as _vector_prepare_digest,
+)
 from .ipfs_client import IPFSClient, LocalFileStorage
 from .model_sharding import ModelShard, shard_for_index
 from .ops_report import OpsReportWriter
@@ -241,16 +245,30 @@ def _account_key(account: "str | bytes") -> bytes:
         return bytes(account)
     text = str(account)
     if text.startswith("0x") and len(text) == 66:
-        try:
-            return bytes.fromhex(text[2:])
-        except ValueError:
-            pass
+        # A 0x-prefixed 64-hex string is unambiguously meant to be a raw
+        # public key — never reinterpret a malformed one as a name.
+        return bytes.fromhex(text[2:])
     try:
         from substrateinterface.utils.ss58 import ss58_decode
 
         return bytes.fromhex(ss58_decode(text))
-    except Exception:  # noqa: BLE001 - not ss58 (in-memory worker names)
+    except ImportError:
         return text.encode()
+    except Exception:  # noqa: BLE001 - decode failed
+        if _looks_like_ss58(text):
+            raise ValueError(f"malformed SS58 address: {text!r}")
+        return text.encode()
+
+
+_SS58_ALPHABET = frozenset("123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz")
+
+
+def _looks_like_ss58(text: str) -> bool:
+    """Could this string have been intended as an SS58 address? If so a
+    decode failure must not silently reinterpret it as a name — that mints
+    a different identity and makes exclusions look enforced while they are
+    not."""
+    return 44 <= len(text) <= 56 and all(c in _SS58_ALPHABET for c in text)
 
 
 def _cohort_commitment(
@@ -674,6 +692,11 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         chain_reader: Any | None = None,
         require_payload_commitment: bool | None = None,
     ) -> None:
+        from .training_admission import require_aggregation_mode
+
+        # This server implements chain-bound secure rounds, not stale-model mixing.
+        mode = os.getenv("FLCHAIN_AGGREGATION_MODE", "federated-sync")
+        require_aggregation_mode(mode, production=True)
         #: Shard count of the served task. Until spec 44 this came from the
         #: CRT primes in the VSS parameter file (ADR 0055).
         self.num_shards = _validate_uint_range(num_shards, "num_shards", 1, MAX_NUM_SHARDS)
@@ -762,6 +785,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         )
         # Tasks seen in registrations — the refresher's poll set.
         self._receipt_context_tasks: set[int] = set()
+        self._receipt_bootstrap_seen: dict[int, float] = {}
         self._max_chunks_per_worker = max(1, int(max_chunks_per_worker))
         self._max_chunk_bytes = max(1, int(max_chunk_bytes))
         self._chain_reader = chain_reader
@@ -1640,7 +1664,8 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         *,
         shard_index: int = 0,
         task_epoch: int | None = None,
-    ) -> None:
+        require_tracked: bool = False,
+    ) -> bool:
         """Bind future receipts for ``(task_id, shard_index)`` to the
         on-chain aggregation round attempt (called by the operator/
         experiment loop when the chain round opens; per-shard rounds bind
@@ -1659,6 +1684,10 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         ):
             raise ValueError("task_epoch must be a canonical u32")
         with self._lock:
+            if require_tracked:
+                self._prune_receipt_bootstrap_locked()
+                if int(task_id) not in self._receipt_context_tasks:
+                    return False
             key = (task_id, shard_index)
             new_ctx = (round_id, attempt, task_epoch)
             previous = self._receipt_context.get(key)
@@ -1674,11 +1703,31 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             if previous != new_ctx:
                 self._round_exclusion[key] = (False, set())
                 self._round_exclusion_unscored.discard(key)
+            return True
+
+    def _prune_receipt_bootstrap_locked(self) -> None:
+        now = time.monotonic()
+        protected = {int(key[0]) for key in self._prepared_vector_cohorts}
+        protected.update(int(key[0]) for key in self._threshold_setup_by_round)
+        protected.update(int(key[0]) for key in self._threshold_context_by_round)
+        protected.update(int(key[0]) for key in self._threshold_context_by_contribution)
+        for task_id, seen in list(self._receipt_bootstrap_seen.items()):
+            if task_id in protected:
+                self._receipt_bootstrap_seen.pop(task_id, None)
+            elif now - seen >= 300:
+                self._receipt_context_tasks.discard(task_id)
+                self._receipt_bootstrap_seen.pop(task_id, None)
+                # A task no longer polled cannot retain finalized authority.
+                for key in [key for key in self._receipt_context if key[0] == task_id]:
+                    self._receipt_context.pop(key, None)
+                    self._round_exclusion.pop(key, None)
+                    self._round_exclusion_unscored.discard(key)
 
     def receipt_context_tasks(self) -> set[int]:
         """Task ids this server has seen registrations for — the set the
         chain-backed receipt-context refresher polls."""
         with self._lock:
+            self._prune_receipt_bootstrap_locked()
             return {int(task_id) for task_id in self._receipt_context_tasks}
 
     def invalidate_receipt_context(
@@ -2132,6 +2181,16 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         if cap.max_concurrent_shards < 1 or cap.max_concurrent_shards > 256:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "max_concurrent_shards out of range [1, 256]")
 
+        # spec 45: in production every registration must carry the worker's
+        # chain identity up front. An empty-pubkey row is pure worker_id
+        # squat surface — it can never submit (proof_worker is checked
+        # against it downstream) yet it pins the id away from its owner.
+        if _is_production() and not bytes(request.chain_pubkey):
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "production registrations must declare chain_pubkey",
+            )
+
         declared_shard: int | None = None
         if request.HasField("chain_shard_index"):
             declared_shard = int(request.chain_shard_index)
@@ -2141,22 +2200,53 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                     "chain_shard_index is out of range for the task shard count",
                 )
 
+        claimed_pubkey = bytes(request.chain_pubkey)
+        derived_identity = _expected_proof_worker_bytes(request.worker_id)
+        if len(claimed_pubkey) == 32:
+            # A chain account key must be proven: the shared bearer token
+            # does not tie the caller to any worker identity.
+            if not _verify_sr25519_binding(
+                claimed_pubkey,
+                _worker_registration_digest(request),
+                bytes(request.registration_signature),
+            ):
+                context.abort(
+                    grpc.StatusCode.PERMISSION_DENIED,
+                    "registration_signature does not prove ownership of chain_pubkey",
+                )
+        elif claimed_pubkey and claimed_pubkey != derived_identity:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "chain_pubkey must be empty, the worker_id bytes, or a 32-byte account key",
+            )
+        elif self._require_payload_commitment:
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "registration requires a signed 32-byte chain_pubkey when payload "
+                "commitments are required",
+            )
+        effective_identity = claimed_pubkey or derived_identity
+
         with self._lock:
             self._prepare_epoch_locked(request.epoch, context)
+            # A worker_id stays bound to the chain identity it registered with
+            # in every retained epoch, so it cannot be re-claimed per epoch.
+            for bound_epoch, bound_workers in self._workers_by_epoch.items():
+                bound = bound_workers.get(request.worker_id)
+                if bound is None:
+                    continue
+                bound_identity = bytes(bound.chain_pubkey) or derived_identity
+                if bound_identity != effective_identity:
+                    context.abort(
+                        grpc.StatusCode.PERMISSION_DENIED,
+                        "worker_id is already registered to a different chain identity"
+                        if bound_epoch != request.epoch
+                        else "chain_pubkey changed for an already-registered worker_id",
+                    )
             workers = self._workers_by_epoch.setdefault(request.epoch, {})
             existing = workers.get(request.worker_id)
             if existing is not None:
                 assignment_index = existing.assignment_index
-                # A worker may re-register within an epoch (e.g. after restart);
-                # keep the chain identity consistent and reject a changed pubkey.
-                new_pubkey = bytes(request.chain_pubkey)
-                if new_pubkey and existing.chain_pubkey and new_pubkey != existing.chain_pubkey:
-                    context.abort(
-                        grpc.StatusCode.INVALID_ARGUMENT,
-                        "chain_pubkey changed for an already-registered worker_id",
-                    )
-                if new_pubkey and not existing.chain_pubkey:
-                    existing.chain_pubkey = new_pubkey
                 if declared_shard is not None and declared_shard != existing.declared_shard:
                     # Mirror the rekey rule: earlier submissions were validated
                     # against the old expectation, so a changed declaration is
@@ -3475,13 +3565,9 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                     return
             if time.monotonic() - started < deadline:
                 return
-        # S6b — enforced exclusion. Removing a worker from a MASKED aggregate
-        # is not "skip a term in the sum": pairwise masks cancel only over the
-        # exact survivor set, so an excluded worker must become a DROPPED one,
-        # against which every survivor reveals its mask stream. That is the
-        # existing dropout path, and this is the last moment it can be applied
-        # — after the seed is fixed the survivor set is frozen and the reveal
-        # obligations have already been advertised.
+        # Evidence gate: the finalized chain phase authorizes aggregation of
+        # the unchanged cohort. Legacy statistical labels are a hold/abort
+        # signal only; they must never become individual dropout permissions.
         task_id, _ = key
         excluded: set[str] = set()
         if self._enforce_exclusion:
@@ -3513,7 +3599,14 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                     return
                 self._ops_report.increment("exclusion_verdict_missing")
                 excluded = set()
-        complete = complete - excluded
+        if excluded:
+            # Compatibility/stale-reader guard: statistical labels never
+            # authorize individual mask recovery. Wait for evidence or abort.
+            if (started is not None and self._v2_round_abort_seconds > 0
+                    and time.monotonic() - started >= self._v2_round_abort_seconds):
+                self._abandon_round_locked(key, epoch, workers)
+                self._ops_report.increment("rounds_abandoned_statistical_anomaly")
+            return
         candidate_survivors = self._demote_unrecoverable_survivors_locked(
             key, complete, round_worker_ids - complete, workers=workers
         )
@@ -5273,6 +5366,33 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 "dh_public_key must be exactly 32 bytes",
             )
 
+        with self._lock:
+            self._ensure_round_not_settled_locked(request.task_id, request.epoch, context)
+            record = self._workers_by_epoch.get(int(request.epoch), {}).get(request.worker_id)
+            if record is None:
+                context.abort(grpc.StatusCode.PERMISSION_DENIED, "worker is not registered")
+            account = bytes(record.chain_pubkey or b"")
+        if len(account) == 32:
+            metadata = dict(context.invocation_metadata())
+            genesis = bytes(metadata.get("flchain-vector-prepare-genesis-bin", b""))
+            signature = bytes(metadata.get("flchain-vector-prepare-signature-bin", b""))
+            if len(genesis) != 32 or len(signature) != 64:
+                context.abort(grpc.StatusCode.PERMISSION_DENIED, "signed vector preparation is required")
+            reader = getattr(self._chain_reader, "get_genesis_hash", None)
+            if callable(reader):
+                try:
+                    expected_genesis = bytes(reader())
+                except Exception:
+                    context.abort(grpc.StatusCode.UNAVAILABLE, "genesis lookup failed")
+                if not hmac.compare_digest(genesis, expected_genesis):
+                    context.abort(grpc.StatusCode.PERMISSION_DENIED, "vector preparation chain mismatch")
+            elif self._require_payload_commitment:
+                context.abort(grpc.StatusCode.UNAVAILABLE, "genesis resolver unavailable")
+            if not _verify_sr25519_binding(account, _vector_prepare_digest(request, genesis), signature):
+                context.abort(grpc.StatusCode.PERMISSION_DENIED, "vector preparation signature invalid")
+        elif account or self._require_payload_commitment:
+            context.abort(grpc.StatusCode.PERMISSION_DENIED, "registered chain identity required")
+
         # Scheduler storage is immutable after assignment. Query outside the
         # service lock so a slow/unavailable node cannot stall all data-plane
         # RPCs. ``None`` is allowed only for explicit local/in-memory tests.
@@ -5307,6 +5427,12 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 "authoritative chain assignment resolver is unavailable",
             )
 
+        if self._require_payload_commitment and expected_accounts is None:
+            context.abort(
+                grpc.StatusCode.UNAVAILABLE,
+                "authoritative shard assignment is unknown",
+            )
+
         with self._lock:
             self._ensure_round_not_settled_locked(
                 request.task_id, request.epoch, context
@@ -5319,6 +5445,8 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                     grpc.StatusCode.FAILED_PRECONDITION,
                     "worker is not registered for epoch",
                 )
+            if bytes(worker_record.chain_pubkey or b"") != account:
+                context.abort(grpc.StatusCode.PERMISSION_DENIED, "worker identity changed during preparation")
             expected_shard = self._expected_shard_for(worker_record)
             if int(request.shard_index) != int(expected_shard):
                 context.abort(
@@ -5864,16 +5992,6 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                     grpc.StatusCode.INVALID_ARGUMENT,
                     f"{name} must be exactly 32 bytes",
                 )
-        # Registration is task-agnostic, so threshold setup is the first RPC
-        # that can bootstrap the finalized receipt-context poll set. Add it
-        # before checking the cache; the first request may return UNAVAILABLE
-        # while the refresher catches up, but cannot deadlock forever.
-        with self._lock:
-            self._ensure_round_not_settled_locked(
-                request.task_id, request.epoch, context
-            )
-            self._receipt_context_tasks.add(int(request.task_id))
-
         # Query the assignment and genesis namespace outside the service lock.
         expected_accounts: set[bytes] | None = None
         expected_genesis: bytes | None = None
@@ -5933,7 +6051,6 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             self._ensure_round_not_settled_locked(
                 request.task_id, request.epoch, context
             )
-            self._prepare_epoch_locked(request.epoch, context)
             workers = self._workers_by_epoch.get(int(request.epoch), {})
             record = workers.get(request.worker_id)
             if record is None:
@@ -5947,6 +6064,25 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                     grpc.StatusCode.INVALID_ARGUMENT,
                     f"threshold setup shard_index mismatch: expected {expected_shard}",
                 )
+            chain_pubkey = bytes(record.chain_pubkey or b"")
+            if expected_accounts is not None and (
+                not chain_pubkey or _account_key(chain_pubkey) not in expected_accounts
+            ):
+                context.abort(grpc.StatusCode.PERMISSION_DENIED, "worker is not assigned to task shard")
+            if len(chain_pubkey) == 32:
+                if not _verify_sr25519_binding(
+                    chain_pubkey, _threshold_key_binding_digest(request), bytes(request.key_binding_signature)
+                ):
+                    context.abort(grpc.StatusCode.PERMISSION_DENIED, "threshold key bundle signature is invalid")
+            elif chain_pubkey or self._require_payload_commitment:
+                context.abort(grpc.StatusCode.PERMISSION_DENIED, "registered chain identity required")
+            self._prepare_epoch_locked(request.epoch, context)
+            # Only authenticated assignees may bootstrap finalized-context polling.
+            self._prune_receipt_bootstrap_locked()
+            if int(request.task_id) not in self._receipt_context_tasks and len(self._receipt_context_tasks) >= 1024:
+                context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, "receipt context task limit reached")
+            self._receipt_bootstrap_seen[int(request.task_id)] = time.monotonic()
+            self._receipt_context_tasks.add(int(request.task_id))
             receipt_context = self._require_current_receipt_context_locked(
                 request.task_id,
                 request.shard_index,
@@ -7358,6 +7494,14 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         raw: bytes,
         context,
     ) -> int:
+        # DEV/TEST ONLY: the 8-byte raw share path has NO adversarial
+        # security — it trusts the revealer's plaintext contribution with no
+        # DH commitment binding, so a malicious revealer can blind-inject
+        # arbitrary coordinate values into the unmask. It exists only for
+        # legacy local fixtures; production enforces the threshold/committed
+        # path below and `evaluate_production_preflight` plus
+        # scripts/validate_deployment_env.py refuse
+        # FLCHAIN_ALLOW_INSECURE_UNMASK=1 outright.
         if _allow_insecure_unmask() and len(raw) == 8:
             return _signed_i64_from_bytes(raw)
 
@@ -7895,6 +8039,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 quantized_value,
                 bytes(coordinate_opening.chunk_salt),
                 [bytes(item) for item in coordinate_opening.merkle_proof],
+                vector_len=vector_length,
                 int_bytes=self._v2_int_bytes,
             ):
                 context.abort(
@@ -8491,6 +8636,7 @@ _PRODUCTION_FORBIDDEN_OPT_INS = (
     "FLCHAIN_ALLOW_SIMPLE_AGG",
     "FLCHAIN_ALLOW_UNAUTHENTICATED_GRPC",
     "FLCHAIN_ALLOW_EXTERNAL_PROOF_WORKER",
+    "FLCHAIN_TRUST_WORKER_SHARD",
 )
 
 
@@ -9066,13 +9212,15 @@ class ReceiptContextRefresher:
                         flush=True,
                     )
                     continue
-                self._server.set_receipt_context(
+                if not self._server.set_receipt_context(
                     int(task_id),
                     round_id,
                     attempt,
                     shard_index=int(shard),
                     task_epoch=task_epoch,
-                )
+                    require_tracked=True,
+                ):
+                    continue
                 self._refresh_exclusion(int(task_id), int(shard), state)
                 updated += 1
         try:

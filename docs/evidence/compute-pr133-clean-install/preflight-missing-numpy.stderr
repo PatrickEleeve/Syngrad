@@ -1,0 +1,17 @@
+Traceback (most recent call last):
+  File "<frozen runpy>", line 198, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "/workspace/FLChain/fl/flchain_fl/compute_distributed.py", line 1763, in <module>
+    main()
+  File "/workspace/FLChain/fl/flchain_fl/compute_distributed.py", line 1748, in main
+    preflight_native_rank(native_rank_environment()),
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/FLChain/fl/flchain_fl/compute_distributed.py", line 249, in preflight_native_rank
+    raise NativeRankDependencyError(
+NativeRankDependencyError: native rank dependency preflight failed (exit=1, interpreter=/workspace/pr133-clean-ci-venv/bin/python): /workspace/pr133-clean-ci-venv/lib/python3.12/site-packages/torch/_subclasses/functional_tensor.py:283: UserWarning: Failed to initialize NumPy: No module named 'numpy' (Triggered internally at /pytorch/torch/csrc/utils/tensor_numpy.cpp:84.)
+  cpu = _conversion_method_template(device=torch.device("cpu"))
+Traceback (most recent call last):
+  File "<string>", line 25, in <module>
+ModuleNotFoundError: No module named 'numpy'
+
+interpreter_diagnostics={"child": {"base_exec_prefix": "/opt/codex/runtimes/codex-primary-runtime/dependencies/python", "base_prefix": "/opt/codex/runtimes/codex-primary-runtime/dependencies/python", "executable": "/workspace/pr133-clean-ci-venv/bin/python", "loaded_libpython": [], "numpy_spec_origin": null, "prefix": "/workspace/pr133-clean-ci-venv", "sys_path": ["", "/workspace/FLChain/fl", "/opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python312.zip", "/opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12", "/opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12/lib-dynload", "/workspace/pr133-clean-ci-venv/lib/python3.12/site-packages"], "torch_spec_origin": "/workspace/pr133-clean-ci-venv/lib/python3.12/site-packages/torch/__init__.py"}, "parent": {"base_exec_prefix": "/opt/codex/runtimes/codex-primary-runtime/dependencies/python", "base_prefix": "/opt/codex/runtimes/codex-primary-runtime/dependencies/python", "executable": "/workspace/pr133-clean-ci-venv/bin/python", "loaded_libpython": [], "numpy_spec_origin": null, "prefix": "/workspace/pr133-clean-ci-venv", "sys_path": ["/workspace/FLChain", "/opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python312.zip", "/opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12", "/opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12/lib-dynload", "/workspace/pr133-clean-ci-venv/lib/python3.12/site-packages", "/workspace/FLChain/fl"], "torch_spec_origin": "/workspace/pr133-clean-ci-venv/lib/python3.12/site-packages/torch/__init__.py"}}

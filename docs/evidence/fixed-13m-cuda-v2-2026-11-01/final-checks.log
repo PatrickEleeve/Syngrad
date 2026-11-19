@@ -1,0 +1,5 @@
+All checks passed!
+/home/patrick/FLChain-experiments/cuda-checkpoint-review-20261101/source-v2-final/protocol/current-capabilities.json: OK
+docs current-implementation blocks: up to date
+WARNING: audit policy uses public-testnet seed provenance placeholder(s): modelRuntimeFingerprint=[1;32], calibrationManifestHash=[2;32]; no verifier declares the seed fingerprint, so no audit committee can be drawn and every audited round's reward is withheld. Write the B4-calibrated policy into the spec and check it with --require-calibration-provenance (allowed by --allow-seed-audit-policy)
+../chain/specs/production-genesis-patch.json: production security structure OK (calibration provenance is not verified by this check)

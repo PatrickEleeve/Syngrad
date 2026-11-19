@@ -1,0 +1,20 @@
+{
+  "receipt": {
+    "charge_raw": 1000000000000,
+    "evidence_hash": "0xf2def8964e9583989084af83be9b50c723ae786e4ac0e6ab3f4e82b3f2917c1d",
+    "generation": 1,
+    "genesis_hash": "0x13ef516639f60b8a6d546738ffcf918f7dc988fbdc37186fc9c8760070d24b20",
+    "image_digest": "0x4be5bc2a376032c0eafbdbaf221f12036a67a3abf8afcf36669a1d3084ad1b21",
+    "input_manifest_hash": "0xb53726cfbe9866216d317a04f4d95e5d5d881a511dd4e16e232b355236a308c6",
+    "job_id": "0xa88c40523ef184feda2e4ed277b8abc8cfea8bc9f81fe1064b2f1c1a914ca685",
+    "nonce": 0,
+    "output_manifest_hash": "0x27bf094255d0489bc5ac90c7abaa6d155986a0ce4063b989903bcbd56e26b046",
+    "provider_key": "0xe80827f6ece52dd98aef5ce6d7c0b5a66021a15daaf061c437de9197e56cc153",
+    "quote_hash": "0x83b69edcc277c4cf8f46508a0a97502c63c7f4e126ed57ec1bfb101d84fba8fa",
+    "reservation_id": "0xf922a894a9f819a5a5f9929025362fa28b95e1ff0b131121edfad0b2ee2e36f3",
+    "unit_id": "0xb334a699a38e92abf26fe4a8b0b5ffed9e452b76c58d02dd20c6e66da42f8cd6",
+    "usage_counter": 0
+  },
+  "receipt_id": "0xdf690d4bf845c00d3950933baa5b6ba1c4f7200ad6c704587bd7770cb1820274",
+  "signature": "0x740f02add5cb0dbb2bd04f021062507192e4bf99e4f09738af34f1bce879cc7065da103d6a33ae387b4c4f8bce412230b22fdcf57f7deac85a5d3adef2a6e980"
+}

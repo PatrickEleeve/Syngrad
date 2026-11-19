@@ -11,22 +11,15 @@
 //!
 //! ```text
 //! loo_c   = agg[c] − open_i[c]                        # leave-one-out
-//! raw_i   = Σ_c clamp(open_i[c], ±cap) · sign(loo_c)   # signed, keeps magnitude
-//! align_i = clamp(raw_i · 10_000 / max(median_j|raw_j|, 1), ±10_000)
+//! raw_i   = Σ_c clamp(open_i[c], ±cap) · sign(loo_c)
+//! norm_i  = Σ_{c: loo_c != 0} abs(clamp(open_i[c], ±cap))
+//! align_i = raw_i · 10_000 / max(norm_i, median_j(norm_j), 1)
 //! ```
 //!
-//! Two properties are load-bearing, and the first draft of this design got
-//! both wrong (see docs/FLPOW_SECURITY.md S5):
-//!
-//! * **It must keep magnitude.** Normalising by the worker's own norm makes
-//!   the score scale-invariant, so a free-rider submitting a correctly-
-//!   *directed* but tiny update scores identically to a worker doing
-//!   full-magnitude honest work — precisely the free-riding this exists to
-//!   price. Normalisation is therefore by the COHORT (`median_j|raw_j|`).
-//! * **It must be leave-one-out.** Scoring against an aggregate that
-//!   includes the worker means everyone is partly aligned with a total they
-//!   contributed to; in a small cohort a single worker is a large fraction
-//!   of the sum and effectively grades its own work.
+//! Self normalization bounds directional agreement; the cohort norm floor
+//! discounts near-zero work. This is a contribution heuristic, not a proof
+//! of training or Byzantine robustness. The leave-one-out reference cannot
+//! include the worker's own coordinate when deciding its sign.
 //!
 //! Integer-only: this runs in the runtime.
 
@@ -68,8 +61,10 @@ pub fn alignment_bps(sketches: &[&[i128]], cap_multiple_x100: u32) -> Vec<i32> {
     let cap = coordinate_cap(sketches, cap_multiple_x100);
 
     let mut raw: Vec<i128> = Vec::with_capacity(sketches.len());
+    let mut norms: Vec<i128> = Vec::with_capacity(sketches.len());
     for sketch in sketches {
         let mut total: i128 = 0;
+        let mut norm: i128 = 0;
         for (coord, value) in sketch.iter().enumerate() {
             // LEAVE-ONE-OUT: remove this worker's own contribution before
             // reading the consensus direction, so it cannot grade itself.
@@ -78,22 +73,27 @@ pub fn alignment_bps(sketches: &[&[i128]], cap_multiple_x100: u32) -> Vec<i32> {
                 0 => continue, // peers cancel out here; no direction to agree with
                 s => s,
             };
-            total = total.saturating_add((*value).clamp(-cap, cap).saturating_mul(direction));
+            let clipped = (*value).clamp(-cap, cap);
+            total = total.saturating_add(clipped.saturating_mul(direction));
+            norm = norm.saturating_add(clipped.saturating_abs());
         }
         raw.push(total);
+        norms.push(norm);
     }
 
-    // Cohort normalisation — NOT self-normalisation. This is what keeps a
-    // tiny-but-correctly-directed update scoring below a full-magnitude one.
-    let mut magnitudes: Vec<i128> = raw.iter().map(|value| value.saturating_abs()).collect();
+    // Directional agreement is normalized by the worker's own magnitude;
+    // a cohort magnitude floor still discounts tiny correctly-directed work.
+    // Amplifying a typical mixed-direction update cannot buy full marks.
+    let mut magnitudes = norms.clone();
     magnitudes.sort_unstable();
     let scale = magnitudes[magnitudes.len() / 2].max(1);
 
     raw.iter()
-        .map(|value| {
+        .zip(norms.iter())
+        .map(|(value, norm)| {
             let scaled = value
                 .saturating_mul(ALIGNMENT_SCALE as i128)
-                .saturating_div(scale);
+                .saturating_div(scale.max(*norm));
             scaled.clamp(-(ALIGNMENT_SCALE as i128), ALIGNMENT_SCALE as i128) as i32
         })
         .collect()
@@ -247,5 +247,24 @@ mod tests {
             scores.iter().all(|score| *score >= 0),
             "saturation must never score agreeing workers as adversarial, got {scores:?}",
         );
+    }
+}
+
+#[cfg(test)]
+mod amplitude_regression {
+    use super::*;
+    #[test]
+    fn scaling_mixed_direction_work_cannot_buy_perfect_alignment() {
+        let honest = [100i128, 100, 100, 100];
+        let original = [100i128, 100, 100, -100];
+        let amplified = [300i128, 300, 300, -300];
+        let score = |candidate: &[i128]| {
+            alignment_bps(
+                &[&honest, &honest, &honest, &honest, &honest, candidate],
+                400,
+            )[5]
+        };
+        assert_eq!(score(&original), 5_000);
+        assert_eq!(score(&amplified), 5_000);
     }
 }

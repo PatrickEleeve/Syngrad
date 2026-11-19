@@ -989,8 +989,23 @@ def _expect_failure(action: Any, label: str) -> None:
     _fail(f"self-test expected failure: {label}")
 
 
+def _checked_in_flchain_version(lock_path: Path) -> str:
+    """flchain-fl version recorded in the checked-in uv.lock."""
+    match = re.search(
+        r'name = "flchain-fl"\s*\nversion = "([0-9]+\.[0-9]+\.[0-9]+)"',
+        lock_path.read_text(encoding="utf-8"),
+    )
+    if match is None:
+        _fail("checked-in uv.lock does not pin a flchain-fl version")
+    return match.group(1)
+
+
 def self_test() -> None:
-    release = "v0.4.0"
+    checked_in_lock = Path(__file__).resolve().parents[1] / "fl/uv.lock"
+    # The fixture release must track the checked-in package version: the lock
+    # is copied verbatim into the synthetic release below, and the manifest
+    # contract requires lock version == release tag.
+    release = f"v{_checked_in_flchain_version(checked_in_lock)}"
     git_sha = "1" * 40
     with tempfile.TemporaryDirectory(prefix="flchain-distribution-test-") as temp:
         root = Path(temp)
@@ -1005,7 +1020,7 @@ def self_test() -> None:
                 content += (
                     "x-node: &node\n"
                     "  image: ghcr.io/patrickeleeve/flchain-node:"
-                    "${FLCHAIN_VERSION:-v0.4.0}\n"
+                    f"${{FLCHAIN_VERSION:-{release}}}\n"
                 )
             content += "services:\n"
             for service, expected_image in expected_images.items():
@@ -1014,7 +1029,7 @@ def self_test() -> None:
                     content += "    <<: *node\n"
                 else:
                     image = (
-                        f"{expected_image}:${{FLCHAIN_VERSION:-v0.4.0}}"
+                        f"{expected_image}:${{FLCHAIN_VERSION:-{release}}}"
                         if expected_image.startswith("ghcr.io/")
                         else expected_image
                     )
@@ -1047,23 +1062,23 @@ def self_test() -> None:
         release_lib = root / "scripts/lib/release-assets.sh"
         release_lib.parent.mkdir(parents=True)
         release_lib.write_text(
-            'FLCHAIN_DEFAULT_VERSION="v0.4.0"\n'
+            f'FLCHAIN_DEFAULT_VERSION="{release}"\n'
             'FLCHAIN_LINUX_X86_64_MIN_GLIBC="2.35"\n'
             'FLCHAIN_LINUX_AARCH64_MIN_GLIBC="2.39"\n',
             encoding="utf-8",
         )
         (root / "scripts/setup.ps1").write_text(
-            '$Version = if ($env:FLCHAIN_VERSION) { $env:FLCHAIN_VERSION } else { "v0.4.0" }\n',
+            f'$Version = if ($env:FLCHAIN_VERSION) {{ $env:FLCHAIN_VERSION }} else {{ "{release}" }}\n',
             encoding="utf-8",
         )
         (docker / "compose.env.example").write_text(
-            "FLCHAIN_VERSION=v0.4.0\n", encoding="utf-8"
+            f"FLCHAIN_VERSION={release}\n", encoding="utf-8"
         )
         check_compose_contract(root, release)
         default_path = root / DEFAULT_COMPOSES[0]
         valid_default = default_path.read_text(encoding="utf-8")
         default_path.write_text(
-            valid_default.replace(":-v0.4.0}", ":-latest}"), encoding="utf-8"
+            valid_default.replace(f":-{release}}}", ":-latest}"), encoding="utf-8"
         )
         _expect_failure(lambda: check_compose_contract(root), "latest Compose image")
         default_path.write_text(valid_default, encoding="utf-8")
@@ -1099,7 +1114,6 @@ def self_test() -> None:
                 "Tag: py3-none-any\n",
             )
         python_lock = assets_dir / _expected_python_lock_name(release)
-        checked_in_lock = Path(__file__).resolve().parents[1] / "fl/uv.lock"
         python_lock.write_bytes(checked_in_lock.read_bytes())
         wheel_platforms = (
             "manylinux_2_34_x86_64",

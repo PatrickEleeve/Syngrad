@@ -1,0 +1,34 @@
+{
+  "utc": 1794388385.7450874,
+  "units": [
+    {
+      "unit_id": "unit",
+      "attempt": 0,
+      "epoch": 0,
+      "lease_until": 0,
+      "execution": "queued",
+      "artifact": "missing",
+      "verification": "pending",
+      "settlement": "unfunded",
+      "output": null
+    }
+  ],
+  "coordinator": [
+    {
+      "id": 1,
+      "owner": "fault-cancel-before",
+      "epoch": 1,
+      "expires": 1794388940
+    }
+  ],
+  "leases": [],
+  "workflow": [
+    {
+      "phase": "cancelled",
+      "receipt_id": null,
+      "errors": 0,
+      "last_error": null
+    }
+  ],
+  "live_case_containers": []
+}

@@ -789,6 +789,150 @@ def test_reregister_may_change_declared_shard_only_before_payloads():
     assert response.accepted
 
 
+# === spec-46: authenticated chain_pubkey registration ====================
+
+
+def _signed_register_request(
+    worker_id,
+    epoch,
+    keypair,
+    *,
+    shard=None,
+    signature=None,
+):
+    from flchain_fl._encoding import worker_registration_digest
+    from flchain_fl.proto import flchain_pb2, worker_pb2
+
+    request = worker_pb2.WorkerRegisterRequest(
+        worker_id=worker_id,
+        epoch=epoch,
+        chain_pubkey=bytes(keypair.public_key),
+        capability=flchain_pb2.WorkerCapability(
+            worker_id=worker_id, max_concurrent_shards=1, active=True
+        ),
+    )
+    if shard is not None:
+        request.chain_shard_index = shard
+    if signature is None:
+        signature = keypair.sign(worker_registration_digest(request))
+    request.registration_signature = bytes(signature)
+    return request
+
+
+def test_register_rejects_unsigned_chain_pubkey():
+    """A declared chain_pubkey with no proof-of-possession is rejected."""
+    pytest.importorskip("grpc")
+    import grpc
+
+    substrate = pytest.importorskip("substrateinterface")
+    service = AggregatorWorkerService()
+    keypair = substrate.Keypair.create_from_uri("//Alice")
+    request = _signed_register_request("worker-a", 1, keypair)
+    request.registration_signature = b""
+
+    with pytest.raises(_ShareKeyAbort) as excinfo:
+        service.Register(request, _FakeContext())
+    assert excinfo.value.code == grpc.StatusCode.PERMISSION_DENIED
+    assert "worker-a" not in service._workers_by_epoch.get(1, {})
+
+
+def test_register_rejects_signature_from_another_key():
+    """A signature made by a different key must not authenticate the key."""
+    pytest.importorskip("grpc")
+    import grpc
+
+    substrate = pytest.importorskip("substrateinterface")
+    service = AggregatorWorkerService()
+    victim = substrate.Keypair.create_from_uri("//Alice")
+    attacker = substrate.Keypair.create_from_uri("//Eve")
+    # The attacker signs the victim's declared binding with THEIR OWN key.
+    request = _signed_register_request(
+        "worker-a", 1, victim, signature=attacker.sign(b"\x00" * 32)
+    )
+
+    with pytest.raises(_ShareKeyAbort) as excinfo:
+        service.Register(request, _FakeContext())
+    assert excinfo.value.code == grpc.StatusCode.PERMISSION_DENIED
+    assert "worker-a" not in service._workers_by_epoch.get(1, {})
+
+
+def test_register_signature_binds_declared_shard():
+    """A signature for shard 0 cannot be replayed as a shard-1 declaration."""
+    pytest.importorskip("grpc")
+    import grpc
+
+    substrate = pytest.importorskip("substrateinterface")
+    service = AggregatorWorkerService()
+    keypair = substrate.Keypair.create_from_uri("//Alice")
+    request = _signed_register_request("worker-a", 1, keypair, shard=0)
+    request.chain_shard_index = 1
+
+    with pytest.raises(_ShareKeyAbort) as excinfo:
+        service.Register(request, _FakeContext())
+    assert excinfo.value.code == grpc.StatusCode.PERMISSION_DENIED
+
+
+def test_register_accepts_valid_proof_of_possession():
+    pytest.importorskip("grpc")
+
+    substrate = pytest.importorskip("substrateinterface")
+    service = AggregatorWorkerService()
+    keypair = substrate.Keypair.create_from_uri("//Alice")
+    response = service.Register(
+        _signed_register_request("worker-a", 1, keypair, shard=0),
+        _FakeContext(),
+    )
+    assert response.accepted
+    record = service._workers_by_epoch[1]["worker-a"]
+    assert record.chain_pubkey == bytes(keypair.public_key)
+    # Re-registration with the same proven key stays idempotent.
+    again = service.Register(
+        _signed_register_request("worker-a", 1, keypair, shard=0),
+        _FakeContext(),
+    )
+    assert again.accepted
+
+
+def test_malicious_registration_cannot_squat_worker_binding():
+    """A forged binding squat never lands, so the real worker registers."""
+    pytest.importorskip("grpc")
+
+    substrate = pytest.importorskip("substrateinterface")
+    service = AggregatorWorkerService()
+    victim = substrate.Keypair.create_from_uri("//Alice")
+    attacker = substrate.Keypair.create_from_uri("//Eve")
+
+    # Attack: squat worker-a's id by pinning the VICTIM's pubkey — the
+    # attacker cannot produce the victim's signature, so the record must
+    # never be created.
+    forged = _signed_register_request(
+        "worker-a", 1, victim, signature=attacker.sign(b"forged")
+    )
+    with pytest.raises(_ShareKeyAbort):
+        service.Register(forged, _FakeContext())
+
+    # The legitimate worker then registers with its own proof.
+    response = service.Register(
+        _signed_register_request("worker-a", 1, victim),
+        _FakeContext(),
+    )
+    assert response.accepted
+    assert (
+        service._workers_by_epoch[1]["worker-a"].chain_pubkey
+        == bytes(victim.public_key)
+    )
+
+
+def test_register_empty_chain_pubkey_keeps_in_memory_fallback():
+    """In-memory/local workers declare no key and need no signature."""
+    pytest.importorskip("grpc")
+
+    service = AggregatorWorkerService()
+    response = _register(service, "worker-a", 1)
+    assert response.accepted
+    assert service._workers_by_epoch[1]["worker-a"].chain_pubkey == b""
+
+
 # === Shard-range fold resolution (per-shard rounds phase 1) ===============
 
 
@@ -1020,7 +1164,7 @@ def test_exclusion_poll_failure_marks_verdict_unknown():
     assert service._round_exclusion[(5, 0)] == (False, set())
 
 
-def test_threshold_setup_bootstraps_nonzero_task_receipt_polling(monkeypatch):
+def test_unauthenticated_threshold_setup_cannot_bootstrap_receipt_polling(monkeypatch):
     from flchain_fl.proto import worker_pb2
 
     class _Signer:
@@ -1054,7 +1198,7 @@ def test_threshold_setup_bootstraps_nonzero_task_receipt_polling(monkeypatch):
     with pytest.raises(_ShareKeyAbort) as exc_info:
         service.PrepareThresholdUnmask(request, _FakeContext())
     assert exc_info.value.code == grpc.StatusCode.UNAVAILABLE
-    assert service.receipt_context_tasks() == {77}
+    assert service.receipt_context_tasks() == set()
 
 
 def test_masking_peers_scoped_to_shard_group(monkeypatch):

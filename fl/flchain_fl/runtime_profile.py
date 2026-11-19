@@ -326,6 +326,8 @@ RUNTIME_SOURCE_FILES = (
     "fl/flchain_fl/model_vector.py",
     "fl/flchain_fl/runtime_profile.py",
     "fl/flchain_fl/model_zoo.py",
+    "fl/flchain_fl/model_registry.py",
+    "fl/flchain_fl/pretraining.py",
     "fl/flchain_fl/ops_report.py",
     "fl/flchain_fl/payload_manifest.py",
     "fl/flchain_fl/prepared_payload.py",
