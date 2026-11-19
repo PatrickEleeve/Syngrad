@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "fl"))
 
 from scripts import testnet_validator_acceptance as acceptance  # noqa: E402
+from scripts.check_prod_spec import _audit_policy_map_storage_key, _encode_scale_audit_policy  # noqa: E402
 
 
 def peer(n):
@@ -26,7 +27,7 @@ def key(n):
 
 
 @pytest.fixture
-def manifest():
+def manifest(tmp_path):
     m = acceptance.template()
     m["network"].update(expected_genesis_hash=key(99), raw_spec_sha256="ab" * 32)
     m["authorization"].update(approved_by="Network council", approval_reference="https://approval.org/123",
@@ -36,7 +37,27 @@ def manifest():
                             peer_id=peer(i)) for i in range(1, 4)]
     m["bootnodes"] = [f"/dns4/boot.public.org/tcp/30333/p2p/{peer(1)}"]
     m["observer"] = {"operator": "External observer", "peer_id": peer(4)}
+    top = {"0x" + acceptance.storage_key(pallet, item): value for pallet, item, value in (
+        ("Aggregation", "AllowUnattested", "0x00"), ("FlPow", "DpBudgetLimit", "0xa086010000000000"),
+        ("TaskRegistry", "UnbondingDelay", "0x8013030000000000"),
+        ("TaskRegistry", "AllowUnpriced", "0x00"), ("FlPow", "RequireTranscript", "0x01"),
+        ("FlPow", "RequirePayloadRoot", "0x01"), ("FlPow", "AuditPolicyCount", "0x01000000"),
+        ("FlPow", "DefaultAuditPolicy", "0x00000000"), ("ComputeSettlement", "Enabled", "0x00"),
+    )}
+    top["0x" + _audit_policy_map_storage_key(0)] = "0x" + _encode_scale_audit_policy({
+        "epsilonQuantized": 8_000_000, "epsilonScale": 6, "minReexecutedSteps": 5,
+        "modelRuntimeFingerprint": [3] * 32, "calibrationManifestHash": [4] * 32,
+    }).hex()
+    raw = tmp_path / "raw.json"
+    raw.write_text(json.dumps({"id": "flchain-testnet", "chainType": "Live", "bootNodes": m["bootnodes"],
+                               "genesis": {"raw": {"top": top}}}))
+    m["network"]["raw_spec_sha256"] = acceptance.hashlib.sha256(raw.read_bytes()).hexdigest()
     return m
+
+
+@pytest.fixture
+def raw_spec(manifest, tmp_path):
+    return tmp_path / "raw.json"
 
 
 @pytest.fixture
@@ -89,17 +110,18 @@ def snapshots(manifest, rpc_server):
     return [a, b]
 
 
-def test_happy_path(manifest, rpc_server):
+def test_happy_path(manifest, rpc_server, raw_spec):
     assert acceptance.check_inputs(manifest) == ([], [])
     obs = snapshots(manifest, rpc_server)
-    result = acceptance.verdict(manifest, obs, ["before", "after"])
+    result = acceptance.verdict(manifest, obs, raw_spec, ["before", "after"])
     assert result["verdict"] == "PASS", result
     assert result["restart"]["status"] == "declared"
+    assert result["raw_spec_sha256"] == manifest["network"]["raw_spec_sha256"]
 
 
-def test_rehearsal_not_acceptance(manifest, rpc_server):
+def test_rehearsal_not_acceptance(manifest, rpc_server, raw_spec):
     manifest["authorization"]["purpose"] = "rehearsal"
-    assert acceptance.verdict(manifest, snapshots(manifest, rpc_server), ["before", "after"])["verdict"] == "NOT_ACCEPTANCE"
+    assert acceptance.verdict(manifest, snapshots(manifest, rpc_server), raw_spec, ["before", "after"])["verdict"] == "NOT_ACCEPTANCE"
 
 
 @pytest.mark.parametrize("public_key", list(acceptance.DEV_ACCOUNT_NAMES) + sorted(acceptance.DEV_GRANDPA_KEYS))
@@ -143,7 +165,7 @@ def test_duplicate_operator(manifest):
 @pytest.mark.parametrize("mutation,expected", [("genesis", "FAIL"), ("height", "FAIL"),
                                              ("missing", "INCONCLUSIVE"), ("authority", "FAIL"),
                                              ("validators", "FAIL"), ("syncing", "FAIL")])
-def test_bad_evidence(manifest, rpc_server, mutation, expected):
+def test_bad_evidence(manifest, rpc_server, raw_spec, mutation, expected):
     obs = snapshots(manifest, rpc_server)
     if mutation == "genesis":
         obs[0]["genesis"] = key(98)
@@ -157,27 +179,27 @@ def test_bad_evidence(manifest, rpc_server, mutation, expected):
         obs[0]["validators"] = []
     elif mutation == "syncing":
         obs[0]["health"]["isSyncing"] = True
-    assert acceptance.verdict(manifest, obs, ["before", "after"])["verdict"] == expected
+    assert acceptance.verdict(manifest, obs, raw_spec, ["before", "after"])["verdict"] == expected
 
 
-def test_rpc_error_inconclusive(manifest, rpc_server):
+def test_rpc_error_inconclusive(manifest, rpc_server, raw_spec):
     rpc_server[1]["error"] = "system_health"
     obs = snapshots(manifest, rpc_server)
-    assert acceptance.verdict(manifest, obs, ["before", "after"])["verdict"] == "INCONCLUSIVE"
+    assert acceptance.verdict(manifest, obs, raw_spec, ["before", "after"])["verdict"] == "INCONCLUSIVE"
 
 
-def test_optional_peers_unavailable(manifest, rpc_server):
+def test_optional_peers_unavailable(manifest, rpc_server, raw_spec):
     rpc_server[1]["error"] = "system_peers"
     obs = snapshots(manifest, rpc_server)
     assert obs[0]["peers"] == "unavailable"
-    assert acceptance.verdict(manifest, obs, ["before", "after"])["verdict"] == "PASS"
+    assert acceptance.verdict(manifest, obs, raw_spec, ["before", "after"])["verdict"] == "PASS"
 
 
-def test_empty_and_restart(manifest, rpc_server):
-    assert acceptance.verdict(manifest, [], ["before", "after"])["verdict"] == "INCONCLUSIVE"
+def test_empty_and_restart(manifest, rpc_server, raw_spec):
+    assert acceptance.verdict(manifest, [], raw_spec, ["before", "after"])["verdict"] == "INCONCLUSIVE"
     obs = snapshots(manifest, rpc_server)
-    assert acceptance.verdict(manifest, obs)["verdict"] == "PASS"
-    assert acceptance.verdict(manifest, obs, ["after", "before"])["verdict"] == "INCONCLUSIVE"
+    assert acceptance.verdict(manifest, obs, raw_spec)["verdict"] == "PASS"
+    assert acceptance.verdict(manifest, obs, raw_spec, ["after", "before"])["verdict"] == "INCONCLUSIVE"
 
 
 def test_twox128_vector():
@@ -221,17 +243,17 @@ def test_placeholder_template():
     assert acceptance.check_inputs(acceptance.template())[0]
 
 
-def test_manifest_hash_binding(manifest, rpc_server):
+def test_manifest_hash_binding(manifest, rpc_server, raw_spec):
     obs = snapshots(manifest, rpc_server)
     altered = deepcopy(manifest)
     altered["authorization"]["approved_by"] = "Other council"
-    assert acceptance.verdict(altered, obs, ["before", "after"])["verdict"] == "FAIL"
+    assert acceptance.verdict(altered, obs, raw_spec, ["before", "after"])["verdict"] == "FAIL"
 
 
-def test_out_of_order(manifest, rpc_server):
+def test_out_of_order(manifest, rpc_server, raw_spec):
     obs = snapshots(manifest, rpc_server)
     obs[1]["time"] = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
-    assert acceptance.verdict(manifest, obs, ["before", "after"])["verdict"] == "FAIL"
+    assert acceptance.verdict(manifest, obs, raw_spec, ["before", "after"])["verdict"] == "FAIL"
 
 
 @pytest.mark.parametrize("field", ["host", "account_id", "aura_public_key", "grandpa_public_key", "peer_id"])
@@ -242,13 +264,13 @@ def test_duplicate_identity(manifest, field):
 
 @pytest.mark.parametrize("field", ["genesis", "chain_type", "roles", "peer_id", "health", "validators",
                                  "compute_settlement_enabled", "time", "errors"])
-def test_unknown_never_passes(manifest, rpc_server, field):
+def test_unknown_never_passes(manifest, rpc_server, raw_spec, field):
     obs = snapshots(manifest, rpc_server)
     obs[1][field] = None
-    assert acceptance.verdict(manifest, obs, ["before", "after"])["verdict"] == "INCONCLUSIVE"
+    assert acceptance.verdict(manifest, obs, raw_spec, ["before", "after"])["verdict"] == "INCONCLUSIVE"
 
 
-def test_cli_roundtrip(manifest, rpc_server, tmp_path, monkeypatch):
+def test_cli_roundtrip(manifest, rpc_server, raw_spec, tmp_path, monkeypatch):
     m = tmp_path / "manifest.json"
     m.write_text(json.dumps(manifest))
     for label, height in (("before", 10), ("after", 20)):
@@ -259,8 +281,41 @@ def test_cli_roundtrip(manifest, rpc_server, tmp_path, monkeypatch):
         assert acceptance.main() == 0
     output = tmp_path / "verdict.json"
     monkeypatch.setattr(sys, "argv", ["acceptance", "verdict", "--manifest", str(m),
+                                     "--raw-spec", str(raw_spec),
                                      "--observation", str(tmp_path / "before.json"),
                                      "--observation", str(tmp_path / "after.json"),
                                      "--restart-between", "before,after", "--out", str(output)])
     assert acceptance.main() == 0
     assert json.loads(output.read_text())["verdict"] == "PASS"
+
+
+@pytest.mark.parametrize("change,expected", [("hash", "FAIL"), ("policy", "FAIL"),
+                                           ("missing", "INCONCLUSIVE"), ("unknown", "INCONCLUSIVE")])
+def test_verdict_requires_valid_archived_spec(manifest, rpc_server, raw_spec, change, expected):
+    obs = snapshots(manifest, rpc_server)
+    if change == "hash":
+        raw_spec.write_text(raw_spec.read_text() + "\n")
+    elif change == "missing":
+        raw_spec.unlink()
+    else:
+        spec = json.loads(raw_spec.read_text())
+        top = spec["genesis"]["raw"]["top"]
+        if change == "policy":
+            top["0x" + acceptance.storage_key("Aggregation", "AllowUnattested")] = "0x01"
+        else:
+            del top["0x" + acceptance.storage_key("ComputeSettlement", "Enabled")]
+        raw_spec.write_text(json.dumps(spec))
+        manifest["network"]["raw_spec_sha256"] = acceptance.hashlib.sha256(raw_spec.read_bytes()).hexdigest()
+    result = acceptance.verdict(manifest, obs, raw_spec, ["before", "after"])
+    assert result["verdict"] == expected, result
+    assert result["raw_spec_sha256"] == (None if change == "missing" else
+                                         acceptance.hashlib.sha256(raw_spec.read_bytes()).hexdigest())
+
+
+def test_cli_requires_raw_spec(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["acceptance", "verdict", "--manifest", "m.json",
+                                     "--observation", "before.json", "--out", "out.json"])
+    with pytest.raises(SystemExit) as error:
+        acceptance.main()
+    assert error.value.code == 2
+    assert "--raw-spec" in capsys.readouterr().err

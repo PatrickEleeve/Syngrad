@@ -239,15 +239,23 @@ def observe(m, rpc_url, label):
     return result
 
 
-def verdict(m, observations, restart_between=None):
-    errors, unknown = check_inputs(m)
+def verdict(m, observations, raw_spec, restart_between=None):
+    errors, unknown = check_inputs(m, raw_spec)
+    try:
+        raw_spec_sha256 = hashlib.sha256(Path(raw_spec).read_bytes()).hexdigest()
+    except OSError:
+        raw_spec_sha256 = None
+        unknown.append("raw spec sha256: unavailable")
+    if raw_spec_sha256 is not None and raw_spec_sha256 != m.get("network", {}).get("raw_spec_sha256", "").lower():
+        errors.append("raw spec sha256 mismatch")
     out = {"manifest_sha256": digest(m), "observations": observations,
+           "raw_spec_sha256": raw_spec_sha256,
            "violations": errors, "unknown": unknown, "restart": "not declared"}
     if m.get("authorization", {}).get("purpose") != "real-acceptance":
         out["verdict"] = "NOT_ACCEPTANCE"
         return out
     if errors:
-        out["verdict"] = "FAIL"
+        out["verdict"] = "INCONCLUSIVE" if unknown else "FAIL"
         return out
     t, previous = m["thresholds"], None
     if len(observations) < 2:
@@ -332,6 +340,7 @@ def main():
             s.add_argument("--rpc", required=True)
             s.add_argument("--label", required=True)
         if command == "verdict":
+            s.add_argument("--raw-spec", required=True)
             s.add_argument("--observation", action="append", required=True)
             s.add_argument("--restart-between", help="Consecutive observation labels A,B; operator-declared")
     args = p.parse_args()
@@ -350,6 +359,7 @@ def main():
                 result = observe(m, args.rpc, args.label)
             else:
                 result = verdict(m, [load(f) for f in args.observation],
+                                 args.raw_spec,
                                  args.restart_between.split(",") if args.restart_between else None)
         if secret_like(result):
             raise ValueError("secret-looking evidence rejected")

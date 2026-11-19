@@ -48,16 +48,19 @@ python scripts/testnet_validator_acceptance.py observe \
   --manifest acceptance-manifest.json --rpc http://127.0.0.1:9944 \
   --label after --out after.json
 python scripts/testnet_validator_acceptance.py verdict \
-  --manifest acceptance-manifest.json \
+  --manifest acceptance-manifest.json --raw-spec chain-raw.json \
   --observation before.json --observation after.json \
   --restart-between before,after --out acceptance-evidence.json
 ```
 
 `check-inputs` without `--raw-spec` checks declarations only. For operational
 acceptance, archive its **raw-spec** check output alongside the raw file,
-manifest, observations and verdict. The verdict does not independently rehash
-a raw file; it binds observations to the canonical JSON manifest SHA-256 and
-checks the actual observed genesis hash. Do not substitute a file hash for a
+manifest, observations and verdict. `verdict` requires the archived raw spec,
+reruns its input/security checks, and records its SHA-256, which must match the
+manifest. It binds observations to the canonical JSON manifest SHA-256 and
+checks the actual observed genesis hash against the same manifest's expected
+genesis hash. It does not derive a genesis block hash from raw storage.
+Do not substitute a file hash for a
 genesis block hash. Missing/undecodable raw settlement storage is recorded as
 unknown, never a successful raw-spec check. Only the seed audit policy exception
 is allowed by the production-spec checker; this is not reward-enabled launch
