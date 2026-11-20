@@ -178,7 +178,10 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // 51: isolated native compute settlement and funded economic budgets.
     // 52: shared audit-miss sanctions, economic/quality/alignment corrections (ADR 0084).
     // 53: hard training/funding bounds, collateral retries, clipped alignment and reliability (ADR 0087).
-    spec_version: 53,
+    // 54: FL_PROTOCOL_VERSION 13 (unchanged). On-chain reward kill switch (ADR 0088):
+    // ComputeGovernance.RewardsHalted, HaltRewards/ResumeRewards actions;
+    // upgrading from <54 halts rewards until governance explicitly resumes them.
+    spec_version: 54,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 2,
@@ -566,6 +569,7 @@ impl pallet_task_registry::TaskCompletionObserver for RuntimeTaskCompletionObser
 
 impl pallet_task_registry::Config for Runtime {
     type MaxTrainSteps = <Runtime as pallet_fl_pow::Config>::MaxTrainSteps;
+    type RewardsActive = compute_governance::RewardsActiveGate;
     type MaxModelNameLen = ConstU32<64>;
     type MaxCrtPrimes = ConstU32<16>;
     type MaxAssignmentsPerTask = ConstU32<64>;
@@ -1032,6 +1036,7 @@ parameter_types! {
 }
 
 impl pallet_rewards::Config for Runtime {
+    type RewardsActive = compute_governance::RewardsActiveGate;
     type MaxRewardRecipients = ConstU32<32>;
     type MaxSlashHistory = ConstU32<16>;
     type Currency = Balances;
@@ -2021,6 +2026,7 @@ parameter_types! {
     pub ComputeEta: sp_runtime::Permill = compute_governance::delivery_eta();
 }
 impl pallet_compute_settlement::Config for Runtime {
+    type RewardsActive = compute_governance::RewardsActiveGate;
     type Currency = Balances;
     type Enable = compute_governance::ComputeAdmissionGate;
     type EscrowId = ComputeEscrowId;
@@ -2036,6 +2042,7 @@ impl pallet_compute_settlement::Config for Runtime {
     type MaxPause = ConstU64<43_200>;
 }
 impl pallet_compute_economics::Config for Runtime {
+    type RewardsActive = compute_governance::RewardsActiveGate;
     type Currency = Balances;
     type Policy = compute_governance::ComputeBudgetPolicy;
     type GovernanceOrigin = frame_system::EnsureRoot<AccountId>;

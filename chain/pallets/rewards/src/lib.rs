@@ -285,6 +285,7 @@ pub mod pallet {
     {
         #[pallet::constant]
         type MaxRewardRecipients: Get<u32>;
+        type RewardsActive: Get<bool>;
 
         #[pallet::constant]
         type MaxSlashHistory: Get<u32>;
@@ -1035,6 +1036,7 @@ pub mod pallet {
         /// The epoch's aggregation round already reached a terminal outcome;
         /// legacy sketch statuses are frozen.
         SketchRoundTerminal,
+        RewardsHalted,
     }
 
     #[pallet::call]
@@ -1164,6 +1166,10 @@ pub mod pallet {
             epoch: u32,
             max_recipients: u32,
         ) -> DispatchResult {
+            ensure!(
+                <T as Config>::RewardsActive::get(),
+                Error::<T>::RewardsHalted
+            );
             if ensure_root(origin.clone()).is_err() {
                 ensure_signed(origin)?;
             }
@@ -1190,6 +1196,10 @@ pub mod pallet {
                 ))
         })]
         pub fn mature_rewards(origin: OriginFor<T>, max_items: u32) -> DispatchResult {
+            ensure!(
+                <T as Config>::RewardsActive::get(),
+                Error::<T>::RewardsHalted
+            );
             if ensure_root(origin.clone()).is_err() {
                 ensure_signed(origin)?;
             }
@@ -1259,6 +1269,10 @@ pub mod pallet {
         )]
         #[frame_support::transactional]
         pub fn claim_rewards(origin: OriginFor<T>, amount: u128) -> DispatchResult {
+            ensure!(
+                <T as Config>::RewardsActive::get(),
+                Error::<T>::RewardsHalted
+            );
             let who = ensure_signed(origin)?;
             ensure!(amount > 0, Error::<T>::ZeroClaimAmount);
             Self::ensure_reward_pot_solvent()?;
@@ -1938,6 +1952,10 @@ pub mod pallet {
             prev_epoch: u32,
             max_recipients: u32,
         ) -> Result<u32, DispatchError> {
+            ensure!(
+                <T as Config>::RewardsActive::get(),
+                Error::<T>::RewardsHalted
+            );
             Self::ensure_epoch_reward_pool_backed(prev_epoch)?;
             Self::ensure_reward_pot_solvent()?;
             if prev_epoch == 0 || SettledEpochs::<T>::get(prev_epoch) {
@@ -2408,6 +2426,9 @@ impl<T: pallet::Config> flchain_fl_pow::FlPowObserver<T::AccountId> for pallet::
         num_steps: u32,
         requires_sketch: bool,
     ) {
+        if !<T as pallet::Config>::RewardsActive::get() {
+            return;
+        }
         // LOW-6 / spec 23: a commitment for an epoch that already finished
         // settling can never be paid (the pool for it is gone), so neither
         // record it nor draw task escrow for it — drawing would burn escrow

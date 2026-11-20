@@ -475,6 +475,7 @@ def _write_matching_chain_spec(path: Path, env: dict[str, str]) -> None:
                     "defaultAuditPolicy": policy,
                 },
                 "aggregation": {"allowUnattestedFinalize": False},
+                "computeGovernance": {"rewardsHalted": True},
                 "taskRegistry": {
                     "unbondingDelayBlocks": 201_600,
                     "allowUnpricedTasks": False,

@@ -29,13 +29,15 @@ Version tags use the `vX.Y.Z` format.
 ### Testnet candidate scope
 
 - This is an **uncalibrated, no-reward testnet candidate** for synthetic
-  workloads and operational rehearsals. Do not admit reward-bearing tasks or
-  enable production compute incentives. The seed audit policy does not form
+  workloads and operational rehearsals. The chain enforces no-reward mode via
+  `ComputeGovernance.RewardsHalted`, set at candidate genesis and by the upgrade
+  migration; do not enable production compute incentives. The seed audit policy
+  does not form
   audit committees; it is not a switch that disables rewards. Reward-bearing
   operation requires a spec verified against an eligible B4 fleet calibration
   manifest and matching bonded verifiers.
-- The candidate requires runtime spec **52** and FL protocol **13**. The
-  Python client accepts spec 52 only. Move the node and all daemons together;
+- The candidate requires runtime spec **53** and FL protocol **13**. The
+  Python client accepts spec 53 only. Move the node and all daemons together;
   for an existing testnet, drain outstanding audits, contributions and rounds
   before upgrading, or explicitly reset the chain. Regenerate fingerprints
   and use schema-2 calibration evidence for this protocol (see `docs/COMPAT.md`).
@@ -43,7 +45,18 @@ Version tags use the `vX.Y.Z` format.
   to enable production admission or payments. These notes do not signal that
   the release has been published or a public network has been deployed.
 
-### Mathematical review (runtime 52 / FL 13)
+### On-chain reward kill switch
+
+- Add governance Emergency-track halt and Recovery-track resume, preserving
+  pre-halt rights while refusing reward settlement, maturation, claims and
+  new reward liabilities. Halted verified commitments draw no task escrow;
+  zero-budget tasks bypass the normal reward minimum only while halted.
+- Require halted production specs; upgrades from <53 halt via storage-version
+  migration. Pending liabilities still block unbonding. The production patch
+  needs governed genesis/upgrade provisioning before it can resume; Python
+  accepts spec 53 only and fails closed. See ADR 0085.
+
+### Mathematical review (included in runtime 53 / FL 13; introduced in 52)
 
 - Share attributable reveal-miss and failed-audit offence escalation without
   manufacturing a fraud verdict; include unearned rewards in economic admission.

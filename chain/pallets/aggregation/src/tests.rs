@@ -53,6 +53,7 @@ impl pallet_task_registry::TaskCompletionObserver for MockTaskCompletionObserver
 
 impl pallet_task_registry::Config for Test {
     type MaxTrainSteps = ConstU32<500>;
+    type RewardsActive = frame_support::traits::ConstBool<true>;
     type MinVerifierBond = ConstU128<1_000>;
     type MaxVerifiers = ConstU32<64>;
     type MaxModelNameLen = ConstU32<32>;

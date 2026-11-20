@@ -124,6 +124,7 @@ fn ext() -> sp_io::TestExternalities {
         .build_storage()
         .unwrap();
     GenesisConfig::<Test> {
+        rewards_halted: false,
         track_policies: [
             Track::Ordinary,
             Track::Treasury,
@@ -144,6 +145,80 @@ fn ext() -> sp_io::TestExternalities {
 }
 fn simple() -> Action<u64> {
     Action::NewOrderParameter { key: 1, value: 7 }
+}
+#[test]
+fn reward_halt_tracks_validation_and_state_transitions() {
+    ext().execute_with(|| {
+        assert!(!Governance::rewards_halted());
+        assert_eq!(
+            Action::<u64>::HaltRewards { incident: [1; 32] }.track(),
+            Track::Emergency
+        );
+        assert_eq!(
+            Action::<u64>::ResumeRewards { evidence: [1; 32] }.track(),
+            Track::Recovery
+        );
+        for action in [
+            Action::HaltRewards { incident: [0; 32] },
+            Action::ResumeRewards { evidence: [0; 32] },
+        ] {
+            assert_noop!(
+                Governance::propose(
+                    RuntimeOrigin::signed(11),
+                    [90; 32],
+                    action,
+                    [9; 32],
+                    BoundedVec::default()
+                ),
+                Error::<Test>::InvalidEvidence
+            );
+        }
+        emergency(1, Action::HaltRewards { incident: [1; 32] });
+        assert_ok!(Governance::execute(RuntimeOrigin::signed(99), [1; 32]));
+        assert!(Governance::rewards_halted());
+        emergency(2, Action::HaltRewards { incident: [2; 32] });
+        assert_noop!(
+            Governance::execute(RuntimeOrigin::signed(99), [2; 32]),
+            Error::<Test>::InvalidRewardState
+        );
+        major(3, Action::ResumeRewards { evidence: [3; 32] });
+        System::set_block_number(10);
+        assert_ok!(Governance::execute(RuntimeOrigin::signed(99), [3; 32]));
+        assert!(!Governance::rewards_halted());
+        major(4, Action::ResumeRewards { evidence: [4; 32] });
+        System::set_block_number(20);
+        assert_noop!(
+            Governance::execute(RuntimeOrigin::signed(99), [4; 32]),
+            Error::<Test>::InvalidRewardState
+        );
+    });
+}
+
+#[test]
+fn reward_halt_genesis_and_upgrade_are_fail_closed_and_idempotent() {
+    use frame_support::traits::{Hooks, StorageVersion};
+    let storage = RuntimeGenesisConfig::default().build_storage().unwrap();
+    sp_io::TestExternalities::new(storage).execute_with(|| {
+        assert_eq!(StorageVersion::get::<Governance>(), StorageVersion::new(1));
+        assert!(!Governance::rewards_halted());
+        StorageVersion::new(0).put::<Governance>();
+        Governance::on_runtime_upgrade();
+        assert!(Governance::rewards_halted());
+        assert_eq!(StorageVersion::get::<Governance>(), StorageVersion::new(1));
+        RewardsHalted::<Test>::put(false);
+        Governance::on_runtime_upgrade();
+        assert!(!Governance::rewards_halted());
+    });
+    let storage = RuntimeGenesisConfig {
+        governance: GenesisConfig::<Test> {
+            rewards_halted: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+    .build_storage()
+    .unwrap();
+    sp_io::TestExternalities::new(storage).execute_with(|| assert!(Governance::rewards_halted()));
 }
 fn propose(id: u8, who: u64, action: Action<u64>) {
     assert_ok!(Governance::propose(
@@ -577,11 +652,13 @@ fn adopted_genesis_policy_is_explicit_and_activation_latch_never_falls_back() {
 fn invalid_genesis_membership_and_policies_are_not_silently_adopted() {
     let invalid = [
         GenesisConfig::<Test> {
+            rewards_halted: false,
             council_members: vec![1, 2, 3, 4],
             safety_members: vec![],
             track_policies: vec![],
         },
         GenesisConfig::<Test> {
+            rewards_halted: false,
             council_members: vec![],
             safety_members: vec![],
             track_policies: vec![(
@@ -594,6 +671,7 @@ fn invalid_genesis_membership_and_policies_are_not_silently_adopted() {
             )],
         },
         GenesisConfig::<Test> {
+            rewards_halted: false,
             council_members: vec![1, 2, 3],
             safety_members: vec![],
             track_policies: vec![(
@@ -606,6 +684,7 @@ fn invalid_genesis_membership_and_policies_are_not_silently_adopted() {
             )],
         },
         GenesisConfig::<Test> {
+            rewards_halted: false,
             council_members: vec![1, 2, 3, 4],
             safety_members: vec![],
             track_policies: vec![(
@@ -618,6 +697,7 @@ fn invalid_genesis_membership_and_policies_are_not_silently_adopted() {
             )],
         },
         GenesisConfig::<Test> {
+            rewards_halted: false,
             council_members: vec![1, 2, 3, 4],
             safety_members: vec![],
             track_policies: vec![

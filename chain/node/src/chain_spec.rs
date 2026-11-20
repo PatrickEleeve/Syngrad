@@ -222,6 +222,7 @@ pub fn development_config() -> Result<ChainSpec, String> {
         .with_protocol_id("flchain")
         .with_properties(chain_properties())
         .with_genesis_config_patch(serde_json::json!({
+            "computeGovernance": {"rewardsHalted": false},
             "sudo": {
                 "key": account_id_from_seed("Alice"),
             },
@@ -279,6 +280,7 @@ pub fn local_testnet_config() -> Result<ChainSpec, String> {
         .with_protocol_id("flchain")
         .with_properties(chain_properties())
         .with_genesis_config_patch(serde_json::json!({
+            "computeGovernance": {"rewardsHalted": false},
             "sudo": {
                 "key": account_id_from_seed("Alice"),
             },
@@ -874,6 +876,9 @@ fn public_testnet_genesis_patch_from_public(
         "session": {
             "keys": session_keys,
         },
+        "computeGovernance": {
+            "rewardsHalted": true,
+        },
         // Production security posture (must match production-genesis-patch.json):
         // an explicit nonzero on-chain DP budget ceiling.
         "flPow": {
@@ -1160,6 +1165,7 @@ mod tests {
         assert_eq!(policy.epsilon_scale, 6);
         assert_eq!(policy.min_reexecuted_steps, 3);
         assert!(genesis.fl_pow.require_payload_root);
+        assert!(genesis.compute_governance.rewards_halted);
 
         genesis
             .build_storage()

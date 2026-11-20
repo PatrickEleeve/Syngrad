@@ -17,6 +17,7 @@ use pallet_fl_pow::FlPowObserver;
 use pallet_task_registry::{CreateTaskParams, VerificationProfile};
 
 type Block = frame_system::mocking::MockBlock<Test>;
+frame_support::parameter_types! { pub static RewardsActive: bool = true; }
 
 construct_runtime!(
     pub enum Test {
@@ -46,6 +47,7 @@ impl pallet_balances::Config for Test {
 
 impl pallet_task_registry::Config for Test {
     type MaxTrainSteps = ConstU32<500>;
+    type RewardsActive = RewardsActive;
     type MinVerifierBond = ConstU128<1_000>;
     type MaxVerifiers = ConstU32<64>;
     type MaxModelNameLen = ConstU32<64>;
@@ -264,6 +266,7 @@ fn set_legacy_sketch_reporter(task_id: u64, epoch: u32, worker: u64, reporter: u
 }
 
 impl crate::Config for Test {
+    type RewardsActive = RewardsActive;
     type MaxRewardRecipients = ConstU32<8>;
     type MaxSlashHistory = ConstU32<4>;
     type Currency = Balances;
@@ -284,6 +287,7 @@ impl crate::Config for Test {
 }
 
 fn new_test_ext() -> sp_io::TestExternalities {
+    RewardsActive::set(true);
     FINALIZED_ROUNDS.with(|set| set.borrow_mut().clear());
     TERMINAL_FAILED_ROUNDS.with(|set| set.borrow_mut().clear());
     ROUND_LOSS.with(|map| map.borrow_mut().clear());
@@ -330,6 +334,84 @@ fn fund_backed_reward(account: u64, amount: u128) {
     if Rewards::reputation_scores(account) == 0 {
         crate::ReputationScores::<Test>::insert(account, DEFAULT_REPUTATION);
     }
+}
+
+#[test]
+fn halted_rewards_preserve_claims_and_resume() {
+    new_test_ext().execute_with(|| {
+        fund_backed_reward(1, 100);
+        RewardsActive::set(false);
+        assert_noop!(
+            Rewards::claim_rewards(RuntimeOrigin::signed(1), 100),
+            crate::Error::<Test>::RewardsHalted
+        );
+        assert_noop!(
+            Rewards::mature_rewards(RuntimeOrigin::signed(1), 1),
+            crate::Error::<Test>::RewardsHalted
+        );
+        assert_noop!(
+            Rewards::settle_epoch_rewards_batch(RuntimeOrigin::signed(1), 1, 1),
+            crate::Error::<Test>::RewardsHalted
+        );
+        assert_noop!(
+            Rewards::claim_rewards(RuntimeOrigin::signed(2), 0),
+            crate::Error::<Test>::RewardsHalted
+        );
+        assert_eq!(crate::ClaimableRewards::<Test>::get(1), 100);
+        assert_eq!(crate::TotalRewardLiability::<Test>::get(), 100);
+        let root = sp_io::storage::root(sp_runtime::StateVersion::V1);
+        <Rewards as FlPowObserver<u64>>::on_verified_commitment(0, 1, &1, 0, 10, 10, false);
+        assert_eq!(sp_io::storage::root(sp_runtime::StateVersion::V1), root);
+        RewardsActive::set(true);
+        assert_ok!(Rewards::mature_rewards(RuntimeOrigin::signed(1), 1));
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::signed(1),
+            1,
+            1
+        ));
+        assert_ok!(Rewards::claim_rewards(RuntimeOrigin::signed(1), 100));
+        assert_eq!(crate::ClaimableRewards::<Test>::get(1), 0);
+    });
+}
+
+#[test]
+fn halt_preserves_funded_contributions_and_pending_maturity() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(10);
+        let task = create_funded_task(1_000);
+        note_commitment(task, 1, 7, 0, 256, 90, false);
+        RewardsActive::set(false);
+        let root = sp_io::storage::root(sp_runtime::StateVersion::V1);
+        note_commitment(task, 1, 8, 0, 256, 90, false);
+        assert_eq!(sp_io::storage::root(sp_runtime::StateVersion::V1), root);
+        assert_noop!(
+            Rewards::settle_epoch_rewards_batch(RuntimeOrigin::signed(99), 1, 8),
+            crate::Error::<Test>::RewardsHalted
+        );
+        assert_eq!(Rewards::epoch_reward_pool(1), 100);
+        assert_eq!(TaskRegistry::task_reward_escrow(task), 900);
+        RewardsActive::set(true);
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::signed(99),
+            1,
+            8
+        ));
+        let pending = Rewards::pending_reward_balances(7);
+        assert!(pending > 0);
+        System::set_block_number(12);
+        RewardsActive::set(false);
+        assert_noop!(
+            Rewards::mature_rewards(RuntimeOrigin::signed(99), 8),
+            crate::Error::<Test>::RewardsHalted
+        );
+        assert_eq!(Rewards::pending_reward_balances(7), pending);
+        RewardsActive::set(true);
+        assert_ok!(Rewards::mature_rewards(RuntimeOrigin::signed(99), 8));
+        assert_eq!(Rewards::claimable_rewards(7), pending);
+        note_commitment(task, 2, 8, 0, 256, 90, false);
+        assert_eq!(Rewards::epoch_reward_pool(2), 100);
+        assert_eq!(TaskRegistry::task_reward_escrow(task), 800);
+    });
 }
 
 /// Create a funded V1 task and return its id.

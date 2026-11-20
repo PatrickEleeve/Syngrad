@@ -150,6 +150,12 @@ pub enum Action<AccountId> {
     ReconcileEconomicsCommitments {
         evidence: [u8; 32],
     },
+    HaltRewards {
+        incident: [u8; 32],
+    },
+    ResumeRewards {
+        evidence: [u8; 32],
+    },
 }
 impl<AccountId> Action<AccountId> {
     pub fn track(&self) -> Track {
@@ -163,7 +169,8 @@ impl<AccountId> Action<AccountId> {
             | Self::SealDeliveryPeriod { .. }
             | Self::ReconcileEconomicsCommitments { .. } => Track::Treasury,
             Self::EmergencyPause { .. } | Self::Resume { .. } => Track::Emergency,
-            Self::ExtendEmergency { .. } => Track::Recovery,
+            Self::HaltRewards { .. } => Track::Emergency,
+            Self::ExtendEmergency { .. } | Self::ResumeRewards { .. } => Track::Recovery,
             Self::UpgradeReview { .. } => Track::Upgrade,
             Self::SupplyReview { .. } | Self::AdoptSupplyFreeze { .. } => Track::Supply,
         }
@@ -243,6 +250,7 @@ pub struct Proposal<AccountId, MaxMembers: Get<u32>> {
 #[frame_support::pallet]
 pub mod pallet {
     use super::*;
+    const STORAGE_VERSION: StorageVersion = StorageVersion::new(1);
     #[pallet::config]
     pub trait Config: frame_system::Config<RuntimeEvent: From<Event<Self>>> {
         type Policy: GovernancePolicy;
@@ -258,7 +266,24 @@ pub mod pallet {
         type MaxUpgradeBytes: Get<u32>;
     }
     #[pallet::pallet]
+    #[pallet::storage_version(STORAGE_VERSION)]
     pub struct Pallet<T>(_);
+    #[pallet::storage]
+    #[pallet::getter(fn rewards_halted)]
+    pub type RewardsHalted<T> = StorageValue<_, bool, ValueQuery>;
+
+    #[pallet::hooks]
+    impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
+        fn on_runtime_upgrade() -> Weight {
+            if StorageVersion::get::<Pallet<T>>() < StorageVersion::new(1) {
+                RewardsHalted::<T>::put(true);
+                StorageVersion::new(1).put::<Pallet<T>>();
+                log::info!(target: "runtime::compute-governance", "Rewards halted on storage upgrade to version 1");
+                return T::DbWeight::get().reads_writes(1, 2);
+            }
+            T::DbWeight::get().reads(1)
+        }
+    }
     /// Genesis-only membership. Runtime replacement can change policy, but no
     /// signed member call can replace either council or existing proposal snapshots.
     #[pallet::storage]
@@ -295,6 +320,8 @@ pub mod pallet {
     pub type SupplyFreezeApprovals<T> = StorageMap<_, Blake2_128Concat, [u8; 32], [u8; 32]>;
     #[pallet::genesis_config]
     pub struct GenesisConfig<T: Config> {
+        #[serde(default)]
+        pub rewards_halted: bool,
         pub track_policies: Vec<(Track, TrackPolicy)>,
         pub council_members: Vec<T::AccountId>,
         pub safety_members: Vec<T::AccountId>,
@@ -302,6 +329,7 @@ pub mod pallet {
     impl<T: Config> Default for GenesisConfig<T> {
         fn default() -> Self {
             Self {
+                rewards_halted: false,
                 track_policies: Vec::new(),
                 council_members: Vec::new(),
                 safety_members: Vec::new(),
@@ -311,6 +339,7 @@ pub mod pallet {
     #[pallet::genesis_build]
     impl<T: Config> BuildGenesisConfig for GenesisConfig<T> {
         fn build(&self) {
+            RewardsHalted::<T>::put(self.rewards_halted);
             let has_members = !self.council_members.is_empty() || !self.safety_members.is_empty();
             assert!(
                 has_members != self.track_policies.is_empty(),
@@ -449,6 +478,12 @@ pub mod pallet {
             policy_hash: [u8; 32],
             proposal: [u8; 32],
         },
+        RewardsHalted {
+            incident: [u8; 32],
+        },
+        RewardsResumed {
+            evidence: [u8; 32],
+        },
     }
     #[pallet::error]
     pub enum Error<T> {
@@ -471,6 +506,7 @@ pub mod pallet {
         MissingPreimage,
         WrongPreimage,
         ActionTooHeavy,
+        InvalidRewardState,
     }
     #[pallet::call]
     impl<T: Config> Pallet<T> {
@@ -734,6 +770,14 @@ pub mod pallet {
                 })
         }
         pub fn action_execution_weight(action: &Action<T::AccountId>) -> Weight {
+            if matches!(
+                action,
+                Action::HaltRewards { .. } | Action::ResumeRewards { .. }
+            ) {
+                return Weight::from_parts(2_500_000_000, 600_000)
+                    .saturating_add(T::DbWeight::get().reads_writes(2, 1))
+                    .saturating_add(T::ActionExecutor::review_weight(action).saturating_mul(2));
+            }
             let review = T::ActionExecutor::review_weight(action);
             // Execution rechecks parties, then the typed adapter validates the
             // same evidence before writing. Do not undercharge a nested scan.
@@ -843,7 +887,7 @@ pub mod pallet {
                     *incident != [0; 32] && *duration > 0 && *duration <= T::MaxPauseBlocks::get(),
                     Error::<T>::InvalidPause
                 ),
-                Action::Resume { incident } => {
+                Action::Resume { incident } | Action::HaltRewards { incident } => {
                     ensure!(*incident != [0; 32], Error::<T>::InvalidEvidence)
                 }
                 Action::Grant {
@@ -872,7 +916,8 @@ pub mod pallet {
                         );
                     }
                 }
-                Action::ReconcileEconomicsCommitments { evidence } => {
+                Action::ReconcileEconomicsCommitments { evidence }
+                | Action::ResumeRewards { evidence } => {
                     ensure!(*evidence != [0; 32], Error::<T>::InvalidEvidence)
                 }
                 Action::AttestCommercial {
@@ -969,6 +1014,20 @@ pub mod pallet {
         ) -> DispatchResult {
             let now = Self::now();
             match action {
+                Action::HaltRewards { incident } => {
+                    ensure!(!RewardsHalted::<T>::get(), Error::<T>::InvalidRewardState);
+                    RewardsHalted::<T>::put(true);
+                    Self::deposit_event(Event::RewardsHalted {
+                        incident: *incident,
+                    });
+                }
+                Action::ResumeRewards { evidence } => {
+                    ensure!(RewardsHalted::<T>::get(), Error::<T>::InvalidRewardState);
+                    RewardsHalted::<T>::put(false);
+                    Self::deposit_event(Event::RewardsResumed {
+                        evidence: *evidence,
+                    });
+                }
                 Action::EmergencyPause { incident, duration } => {
                     let first = EmergencyWindowStart::<T>::get().unwrap_or(now);
                     let ceiling = match EmergencyWindowCeiling::<T>::get() {

@@ -15,6 +15,12 @@ use sp_core::H256;
 use sp_runtime::{DispatchError, DispatchResult};
 
 pub struct ComputeAdmissionGate;
+pub struct RewardsActiveGate;
+impl Get<bool> for RewardsActiveGate {
+    fn get() -> bool {
+        !ComputeGovernance::rewards_halted()
+    }
+}
 impl Get<bool> for ComputeAdmissionGate {
     fn get() -> bool {
         !ComputeGovernance::new_work_paused()
@@ -305,6 +311,8 @@ impl GovernanceActions<AccountId> for ComputeGovernanceExecutor {
                 ComputeEconomics::reconcile_commitments(root, *evidence)
             }
             Action::EmergencyPause { .. }
+            | Action::HaltRewards { .. }
+            | Action::ResumeRewards { .. }
             | Action::ExtendEmergency { .. }
             | Action::Resume { .. }
             | Action::SupplyReview { .. } => Ok(()),
@@ -369,6 +377,141 @@ mod tests {
     fn account(n: u8) -> AccountId {
         AccountId::new([n; 32])
     }
+    #[test]
+    fn governance_reward_halt_reaches_runtime_consumers_and_resumes() {
+        use frame_support::traits::{Currency, ExistenceRequirement};
+        ext(true).execute_with(|| {
+            System::set_block_number(1);
+            let _ = <Balances as Currency<AccountId>>::make_free_balance_be(&account(1), 100_000);
+            pallet_compute_governance::SafetyMembers::<Runtime>::put(
+                frame_support::BoundedVec::<
+                    AccountId,
+                    <Runtime as pallet_compute_governance::Config>::MaxMembers,
+                >::try_from((11..=15).map(account).collect::<Vec<_>>())
+                .unwrap(),
+            );
+            for track in [Track::Emergency, Track::Recovery] {
+                pallet_compute_governance::AdoptedTrackPolicies::<Runtime>::insert(
+                    track,
+                    TrackPolicy {
+                        threshold: if track == Track::Emergency { 2 } else { 3 },
+                        delay: if track == Track::Emergency { 0 } else { 4 },
+                        lifetime: 20,
+                    },
+                );
+            }
+            <Balances as Currency<AccountId>>::transfer(
+                &account(1),
+                &crate::Rewards::reward_pot_account(),
+                100,
+                ExistenceRequirement::KeepAlive,
+            )
+            .unwrap();
+            crate::pallet_rewards::ClaimableRewards::<Runtime>::insert(account(1), 100);
+            crate::pallet_rewards::TotalRewardLiability::<Runtime>::put(100);
+            let params = crate::pallet_task_registry::CreateTaskParams {
+                task_profile: Default::default(),
+                epoch: 1,
+                model_name: b"no-reward".to_vec().try_into().unwrap(),
+                parameter_count: 1000,
+                num_shards: 1,
+                model_hash: [1; 32],
+                min_train_steps: 50,
+                crt_primes: vec![59].try_into().unwrap(),
+                verification_profile: crate::pallet_task_registry::VerificationProfile::V2Sketch,
+                sketch_config: Some(crate::pallet_task_registry::SketchConfig {
+                    quantization_bits: 24,
+                    max_l2_norm_quantized: 10 * (1u128 << 24),
+                    sketch_dim: 128,
+                    opened_coords_per_round: 128,
+                    params_id: [7; 32],
+                    min_worker_stake: 1000,
+                }),
+                expected_round_cost: 1,
+                privacy_tier: crate::pallet_task_registry::PrivacyTier::SpotCheck,
+            };
+            assert_ok!(ComputeGovernance::propose(
+                RuntimeOrigin::signed(account(11)),
+                [81; 32],
+                Action::HaltRewards { incident: [1; 32] },
+                [2; 32],
+                Default::default()
+            ));
+            for n in [12, 13] {
+                assert_ok!(ComputeGovernance::approve(
+                    RuntimeOrigin::signed(account(n)),
+                    [81; 32]
+                ));
+            }
+            assert_ok!(ComputeGovernance::execute(
+                RuntimeOrigin::signed(account(99)),
+                [81; 32]
+            ));
+            assert!(ComputeGovernance::rewards_halted());
+            assert_noop!(
+                crate::Rewards::claim_rewards(RuntimeOrigin::signed(account(1)), 100),
+                crate::pallet_rewards::Error::<Runtime>::RewardsHalted
+            );
+            assert_noop!(
+                crate::Rewards::settle_epoch_rewards_batch(RuntimeOrigin::signed(account(1)), 1, 1),
+                crate::pallet_rewards::Error::<Runtime>::RewardsHalted
+            );
+            assert_noop!(
+                crate::TaskRegistry::create_task(
+                    RuntimeOrigin::signed(account(1)),
+                    params.clone(),
+                    10_000
+                ),
+                crate::pallet_task_registry::Error::<Runtime>::RewardBearingTasksHalted
+            );
+            assert_ok!(crate::TaskRegistry::create_task(
+                RuntimeOrigin::signed(account(1)),
+                params.clone(),
+                0
+            ));
+            assert_ok!(ComputeGovernance::propose(
+                RuntimeOrigin::signed(account(1)),
+                [82; 32],
+                Action::ResumeRewards { evidence: [3; 32] },
+                [4; 32],
+                Default::default()
+            ));
+            for n in [2, 3, 4] {
+                assert_ok!(ComputeGovernance::approve(
+                    RuntimeOrigin::signed(account(n)),
+                    [82; 32]
+                ));
+            }
+            System::set_block_number(5);
+            assert_ok!(ComputeGovernance::execute(
+                RuntimeOrigin::signed(account(99)),
+                [82; 32]
+            ));
+            assert!(!ComputeGovernance::rewards_halted());
+            assert_ok!(crate::Rewards::claim_rewards(
+                RuntimeOrigin::signed(account(1)),
+                100
+            ));
+            assert_ok!(crate::Rewards::settle_epoch_rewards_batch(
+                RuntimeOrigin::signed(account(1)),
+                1,
+                1
+            ));
+            assert_noop!(
+                crate::TaskRegistry::create_task(
+                    RuntimeOrigin::signed(account(1)),
+                    params.clone(),
+                    0
+                ),
+                crate::pallet_task_registry::Error::<Runtime>::InsufficientRewardBudget
+            );
+            assert_ok!(crate::TaskRegistry::create_task(
+                RuntimeOrigin::signed(account(1)),
+                params,
+                10_000
+            ));
+        });
+    }
     fn ext(active: bool) -> sp_io::TestExternalities {
         TestComputeBudgetCap::set(0);
         TestComputeEta::set(sp_runtime::Permill::zero());
@@ -386,6 +529,7 @@ mod tests {
             .unwrap();
         if active {
             pallet_compute_governance::GenesisConfig::<Runtime> {
+                rewards_halted: false,
                 council_members: (1..=5).map(account).collect(),
                 safety_members: vec![],
                 track_policies: vec![
