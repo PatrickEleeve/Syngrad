@@ -30,6 +30,22 @@ evidence of training.
 
 ## A. Production-blocking security gaps (code, do first)
 
+### Audit launch gate — Open-with-launch-assumption (spec 53)
+
+The present-digest INCONCLUSIVE exit lets a selected worker withhold an audit
+envelope while recovering K without penalty. **Open worker admission is unsafe
+until an availability receipt with fault attribution exists; first launch
+requires permissioned worker admission.** Spec 53 does not enforce permissioning.
+
+Committee collusion/blocking and second-vote challenges remain
+**Open-with-launch-assumption**. Require permissioned, independently controlled
+verifiers with monitored participation and sufficient eligible disjoint challenge
+capacity. Three silent members of seven can block quorum for free if they never
+commit. A challenge is a second vote, not a fraud proof; pools below 21 have
+unchallengeable verdicts, and 21 can still be insufficient after excluding the
+challenger and incompatible fingerprints. These operational assumptions are not
+evidence of adversarial open-admission safety. See ADR 0087.
+
 These are exploitable or trust-breaking on a value-bearing network.
 
 ### A1. GRANDPA voter set must follow the DPoS election

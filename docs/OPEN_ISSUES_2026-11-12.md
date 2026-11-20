@@ -1,9 +1,34 @@
 # Open issues after the 2026-11-12 math review
 
-Context: runtime 52 / FL 13 candidate on `fix/math-audit-findings`, uncommitted
-and undeployed. Decisions are in [ADR 0084](adr/0084-math-review-economic-and-statistical-boundaries.md);
+Current status: runtime 53 / FL 13; no deployment is claimed. Spec-53 decisions
+are in [ADR 0087](adr/0087-audit-risk-fixes.md). The findings below retain their
+historical spec-52 evidence; the status table supersedes their old next steps.
+Original decisions are in [ADR 0084](adr/0084-math-review-economic-and-statistical-boundaries.md);
 the claim-by-claim check is in [MATH_REVIEW_2026-11-12](MATH_REVIEW_2026-11-12.md).
 Each item says what is known, how it was established, and the proposed next step.
+
+## Spec 53 disposition
+
+| Finding | Status / remaining boundary |
+|---|---|
+| 7.2 MaxTrainSteps bypass | **Fixed (spec 53)**: absolute admission cap and task-minimum validation. |
+| 7.2 no-policy selected audit locks K | **Fixed (spec 53)**: fixed-horizon timeout precedes policy and beacon prerequisites. |
+| 7.2 anomaly re-audit lacks K | **Fixed (spec 53)**: atomic task-derived re-lock; insufficient collateral fails without clearing aggregation's evidence barrier; unresolved rounds abort. |
+| 7.2 fractional budget / partial credit | **Fixed (spec 53)**: whole-base-reward task budgets; legacy partial escrow cannot fund full contribution credit. |
+| 7.2 unclipped LOO sum | **Fixed (spec 53)**: sum clipped peer terms and subtract clipped own term. |
+| 7.3 reliability stops at 9993 | **Fixed (spec 53)**: PASS rounds upward to reach 10000; FAIL rounding unchanged. |
+| 7.3 upper-median comment | **Fixed (spec 53)**: comment matches `values[len/2]`; calculation unchanged. |
+| 7.3 stale CollateralLifecycle.tla | **Fixed (spec 53)**: committee timeout and bounded anomaly re-audit added; TLC checks the finite abstraction, not the Rust implementation. |
+| 7.1 digest-only withholding | **Open-with-launch-assumption**: open worker admission is unsafe until an availability receipt with fault attribution exists; first launch requires permissioned worker admission. |
+| 3 committee collusion | **Open-with-launch-assumption**: permissioned, independently controlled verifiers; honest-committee assumption is not removed. |
+| 7.2 free committee blocking | **Open-with-launch-assumption**: monitored permissioned verifiers; never-commit silence remains unslashed and can prevent quorum. |
+| 7.2 second-vote challenge | **Open-with-launch-assumption**: not a fraud proof; pools below 21 have unchallengeable verdicts, and exclusions can require more. Provision disjoint fingerprint-compatible challenge capacity. |
+| 6 MAD at three workers | **Open**: assigned cohort 3 remains below robust floor 5. |
+| 3 drift, declared C and lambda | **Open**: no whole-trajectory proof, measured-cost admission or attacker-derived lambda. |
+
+Permissioning is a first-launch operational requirement, not an on-chain
+admission restriction implemented by spec 53. These fixes do not establish
+safe adversarial open admission or certify a deployment.
 
 ## 1. Per-commitment collateral locks a lot of honest capital
 

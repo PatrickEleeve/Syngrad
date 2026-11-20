@@ -1,6 +1,23 @@
 # FLChain Interface & Compatibility Inventory
 
-## Mathematical review candidate: runtime 52 / FL protocol 13
+## Audit-risk fixes: runtime 53 / FL protocol 13
+
+See [ADR 0087](adr/0087-audit-risk-fixes.md). Python accepts spec53 only.
+Admission enforces an absolute training-step cap and whole-base-reward task
+budgets. Committee timeout works without policy/beacon; anomaly re-audits
+atomically reserve K and fail closed when unfunded. Alignment clips peer terms;
+PASS reliability can reach 10000. Task-registry adds the MaxTrainSteps Config
+constant, wired to fl-pow's cap. No storage/SCALE, call, error/event index,
+wire, receipt or signature/proof-domain change; FL protocol stays 13.
+Drain outstanding selections, audits, contributions and rounds before upgrade.
+Finish/refund legacy oversized-minimum or fractional-budget tasks, or explicitly
+reset a development chain. No storage migration is required. Upgrade all daemons
+and regenerate runtime fingerprints/calibration together. This is not a
+production deployment or hardware-fleet certification. Open worker admission
+remains unsafe until an availability receipt exists; first launch requires
+permissioned workers and independently operated permissioned verifiers.
+
+## Historical mathematical review candidate: runtime 52 / FL protocol 13
 
 See [ADR 0084](adr/0084-math-review-economic-and-statistical-boundaries.md).
 Python accepts spec52 only. MissingAuditReveal appends SlashReason index 7;

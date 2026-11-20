@@ -8,8 +8,10 @@ mod slashing;
 mod tests;
 
 use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
+use frame_support::traits::Get;
 use scale_info::TypeInfo;
 use sp_runtime::RuntimeDebug;
+use sp_runtime::traits::SaturatedConversion;
 
 pub use contribution::{
     ContributionScore, DEFAULT_MAX_LOSS_DELTA_MILLI, TaskContributionScore, contribution_weights,
@@ -2418,6 +2420,12 @@ impl<T: pallet::Config> flchain_fl_pow::FlPowObserver<T::AccountId> for pallet::
         // creating any contribution/reward liability. An exhausted task
         // budget therefore produces no unbacked contribution record.
         let pot = pallet::Pallet::<T>::reward_pot_account();
+        let base_reward = <T as pallet::Config>::BaseRewardPerCommitment::get();
+        let escrow: u128 =
+            flchain_task_registry::TaskRewardEscrow::<T>::get(task_id).saturated_into();
+        if base_reward == 0 || escrow < base_reward {
+            return;
+        }
         let drawn =
             flchain_task_registry::Pallet::<T>::draw_task_reward(
                 task_id,
@@ -2426,7 +2434,7 @@ impl<T: pallet::Config> flchain_fl_pow::FlPowObserver<T::AccountId> for pallet::
                     u128,
                 >>::get(),
             );
-        if drawn == 0 {
+        if drawn != base_reward {
             return;
         }
 

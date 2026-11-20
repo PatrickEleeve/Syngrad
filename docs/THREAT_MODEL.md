@@ -149,6 +149,24 @@ the two transports do not substitute for one another. The reveal path provides
 exact-byte integrity and deployable role separation, but not a cryptographic
 availability receipt or fault attribution for an absent object.
 
+### Open-with-launch-assumption: audit availability and committees (spec 53)
+
+The present-digest INCONCLUSIVE exit releases K without penalty when no quorum
+forms. A worker can post a nonzero digest and withhold its envelope; this defeats
+the selected-fabrication deterrence premise. **Open worker admission is unsafe
+until an availability receipt with fault attribution exists. The first launch
+requires permissioned worker admission.** This is an operational launch gate,
+not an on-chain permission check added by spec 53.
+
+Committee collusion and silent blocking are also **Open-with-launch-assumption**:
+permissioned, independently controlled verifiers and monitored participation are
+required. Three silent members of seven block a verdict without committing a
+slashable unrevealed vote. The challenge remains a second vote, not a fraud
+proof; **pools below 21 have unchallengeable verdicts**, and even 21 may be
+insufficient because the challenger and incompatible fingerprints are excluded.
+Provision eligible disjoint challenge capacity; do not treat permissioning as
+a cryptographic solution. See ADR 0087 and OPEN_ISSUES_2026-11-12, sections 7.1–7.2.
+
 ### Protocol-6 threshold-unmask boundary
 
 Protocol 6 closes the plaintext/value-reveal trust gap only within the

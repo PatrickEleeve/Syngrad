@@ -1906,11 +1906,12 @@ class SubstrateRPCClient:
     #: Spec 49 bootstraps finalized V2 preparation from an assigned cohort
     #: and atomically retires empty rounds on epoch rescue (ADR 0060).
     #: Runtime and clients must upgrade together; FL protocol remains 10.
-    MIN_SUPPORTED_SPEC_VERSION = 52
+    #: Spec 53 hardens admission, collateral retries and reward quality (ADR 0087).
+    MIN_SUPPORTED_SPEC_VERSION = 53
     #: Newer runtimes may change DP-policy bounds or commitment semantics.
     #: Refuse unknown versions until this client has been reviewed against
     #: their capability manifest.
-    MAX_SUPPORTED_SPEC_VERSION = 52
+    MAX_SUPPORTED_SPEC_VERSION = 53
 
     def _check_runtime_capability(self) -> None:
         mode = normalize_deployment_mode(os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local"))

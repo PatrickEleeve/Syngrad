@@ -52,6 +52,7 @@ impl pallet_task_registry::TaskCompletionObserver for MockTaskCompletionObserver
 }
 
 impl pallet_task_registry::Config for Test {
+    type MaxTrainSteps = ConstU32<500>;
     type MinVerifierBond = ConstU128<1_000>;
     type MaxVerifiers = ConstU32<64>;
     type MaxModelNameLen = ConstU32<32>;
@@ -92,12 +93,13 @@ frame_support::parameter_types! {
 std::thread_local! {
     static ANOMALY_REQUESTS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
     static ANOMALY_VERDICTS: std::cell::RefCell<Vec<(u64, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static ANOMALY_REQUEST_ACCEPTED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 pub struct MockAnomalyAudit;
 impl crate::AnomalyAuditProvider<u64> for MockAnomalyAudit {
     fn request(_: u64, _: u32, _: u16, worker: &u64) -> bool {
         ANOMALY_REQUESTS.with(|r| r.borrow_mut().push(*worker));
-        true
+        ANOMALY_REQUEST_ACCEPTED.with(|accepted| accepted.get())
     }
     fn verdict(_: u64, _: u32, _: u16, worker: &u64) -> Option<bool> {
         ANOMALY_VERDICTS.with(|r| {
@@ -346,6 +348,7 @@ fn task_params(
 
 fn new_test_ext() -> sp_io::TestExternalities {
     ANOMALY_REQUESTS.with(|r| r.borrow_mut().clear());
+    ANOMALY_REQUEST_ACCEPTED.with(|accepted| accepted.set(true));
     ANOMALY_VERDICTS.with(|r| r.borrow_mut().clear());
     FlProtocolVersionForTest::set(1);
     clear_mock_commitments();
@@ -6069,6 +6072,53 @@ fn anomaly_unverifiable_or_failed_closes_without_leader_penalty_or_retry() {
             assert!(Aggregation::aborted_audit_epoch(task, epoch));
         });
     }
+}
+
+#[test]
+fn rejected_anomaly_requests_keep_the_evidence_barrier_until_abort() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        let epoch = TaskRegistry::tasks(task).unwrap().epoch;
+        ANOMALY_REQUEST_ACCEPTED.with(|accepted| accepted.set(false));
+        let vectors: Vec<_> = (1..=6)
+            .map(|worker| {
+                worker_vector(vec![if worker == 6 { 9_000 } else { 10 }; 8], worker as u8)
+            })
+            .collect();
+        for (index, vector) in vectors.iter().enumerate() {
+            register_v2_commitment(task, epoch, info_for(index as u64 + 1, vector));
+        }
+        let leader = run_to_seed_finalized(task);
+        for (index, vector) in vectors.iter().enumerate() {
+            assert_ok!(Aggregation::submit_openings(
+                RuntimeOrigin::signed(index as u64 + 1),
+                task,
+                bounded_openings(openings_for(task, vector)),
+            ));
+        }
+        let bond = aggregator_bond(leader);
+        assert_ok!(Aggregation::close_openings(
+            RuntimeOrigin::signed(leader),
+            task,
+            vec![]
+        ));
+        assert!(Aggregation::round_audit_pending(task, 0));
+        ANOMALY_REQUESTS.with(|requests| assert_eq!(requests.borrow().len(), 6));
+        assert_ok!(Aggregation::crank_round(RuntimeOrigin::signed(99), task));
+        assert_eq!(
+            Aggregation::rounds(task, 0).unwrap().phase,
+            RoundPhase::SeedFinalized
+        );
+        assert!(Aggregation::canonical_checkpoint(task, 0).is_none());
+        System::set_block_number(Aggregation::rounds(task, 0).unwrap().phase_deadline + 1);
+        assert_ok!(Aggregation::crank_round(RuntimeOrigin::signed(99), task));
+        assert!(Aggregation::aborted_audit_epoch(task, epoch));
+        assert_eq!(
+            Aggregation::rounds(task, 0).unwrap().phase,
+            RoundPhase::Closed
+        );
+        assert_eq!(aggregator_bond(leader), bond);
+    });
 }
 
 #[test]
