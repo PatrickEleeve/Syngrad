@@ -13,6 +13,9 @@ provisioning (`author_rotateKeys`/`session.setKeys`), TLS on the aggregator, and
 non-dev worker accounts — all covered in **"Public Testnet Node Operators (M8)"**
 at the end of this document.
 
+For the reward-free public network's independent-validator and external-observer
+gate, use [Testnet validator acceptance](TESTNET_VALIDATOR_ACCEPTANCE.md).
+
 > **Release status (2026-10-25): `v0.5.0` is not published yet.** The compose
 > files and setup scripts default to `v0.5.0`, the release prepared for the
 > runtime spec 44 / FL protocol 9 freeze line. Until its tag, GitHub Release and
