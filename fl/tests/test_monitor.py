@@ -86,6 +86,8 @@ class _FakeSubstrate:
 
 class _AttemptSubstrate(_FakeSubstrate):
     def __init__(self, *, empty=False, interrupted=False):
+        pytest.importorskip("scalecodec")
+        pytest.importorskip("substrateinterface")
         super().__init__()
         self.empty = empty
         self.interrupted = interrupted
@@ -164,7 +166,7 @@ class _AttemptSubstrate(_FakeSubstrate):
 
 
 def test_real_query_map_truncation_does_not_affect_snapshot():
-    from substrateinterface import SubstrateInterface
+    SubstrateInterface = pytest.importorskip("substrateinterface").SubstrateInterface
     from scripts.monitor import _snapshot_rows, _scan_attempt_history
 
     substrate = _AttemptSubstrate()
