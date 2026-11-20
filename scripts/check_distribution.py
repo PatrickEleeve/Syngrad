@@ -304,7 +304,7 @@ def _unquote(value: str) -> str:
     return value
 
 
-def check_compose_contract(root: Path, expected_release: str | None = None) -> None:
+def check_compose_contract(root: Path, expected_release: str | None = None) -> str:
     root = root.resolve()
     first_party_versions: set[str] = set()
     for relative in DEFAULT_COMPOSES:
@@ -466,6 +466,7 @@ def check_compose_contract(root: Path, expected_release: str | None = None) -> N
                 f"default Compose release {actual_release} does not match "
                 f"requested release {expected_release}"
             )
+    return actual_release
 
 
 def _load_json(path: Path, label: str) -> Any:
@@ -745,6 +746,25 @@ def _validate_image_shape(image: Any, index: int, release_version: str, git_sha:
         _fail(f"oci_images[{index}] digest must be a sha256 OCI digest")
 
 
+def release_image_digests(images: Any, release_version: str, git_sha: str) -> dict[str, str]:
+    if not isinstance(images, list):
+        _fail("release manifest oci_images must be an array")
+    digests: dict[str, str] = {}
+    for index, image in enumerate(images):
+        _validate_image_shape(image, index, release_version, git_sha)
+        component = image["component"]
+        if component in digests:
+            _fail(f"duplicate OCI component {component}")
+        digests[component] = image["digest"]
+    if digests.keys() != OCI_REPOSITORIES.keys():
+        _fail(
+            "OCI component set mismatch; "
+            f"missing={sorted(OCI_REPOSITORIES.keys() - digests.keys())}, "
+            f"unexpected={sorted(digests.keys() - OCI_REPOSITORIES.keys())}"
+        )
+    return digests
+
+
 def validate_manifest(
     manifest: Any,
     capabilities_path: Path,
@@ -860,21 +880,7 @@ def validate_manifest(
             ):
                 _fail(f"release is missing a {os_name}/{arch} privacy wheel for {abi}")
 
-    images = manifest["oci_images"]
-    if not isinstance(images, list):
-        _fail("release manifest oci_images must be an array")
-    components: set[str] = set()
-    for index, image in enumerate(images):
-        _validate_image_shape(image, index, release_version, git_sha)
-        if image["component"] in components:
-            _fail(f"duplicate OCI component {image['component']}")
-        components.add(image["component"])
-    if components != set(OCI_REPOSITORIES):
-        _fail(
-            "OCI component set mismatch; "
-            f"missing={sorted(set(OCI_REPOSITORIES) - components)}, "
-            f"unexpected={sorted(components - set(OCI_REPOSITORIES))}"
-        )
+    release_image_digests(manifest["oci_images"], release_version, git_sha)
 
     if assets_dir is not None:
         assets_dir = assets_dir.resolve()
