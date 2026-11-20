@@ -15,6 +15,13 @@ only when no recorded reward contribution needs it, including epochs run
 entirely while halted; pre-halt alignment survives until resumed settlement.
 This cleanup adds no storage or storage migration.
 
+Reward audit tallies require a live per-task contribution, independently of
+the current halt state. `Rewards.EpochAuditFailureOverflowPresent` is a new
+bounded worker/epoch flag preserving deferred slashing for unindexed task
+overflow without recording reward audit tallies for those tasks. It defaults
+to false and is removed with worker settlement state. Existing overflow
+failure tallies remain recognized, so no storage rewrite is required.
+
 Python accepts spec 54 only; its switch query fails closed and task creation
 refuses nonzero budgets while halted. FL protocol stays 13: no wire, receipt
 or proof-domain change.

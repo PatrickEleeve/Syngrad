@@ -414,6 +414,81 @@ fn halt_preserves_funded_contributions_and_pending_maturity() {
     });
 }
 
+#[test]
+fn halted_commitment_audits_leave_no_reward_stats_but_keep_audit_effects() {
+    new_test_ext().execute_with(|| {
+        let task = create_funded_task(1_000);
+        fund_backed_reward(8, 1_000);
+        RewardsActive::set(false);
+        for (worker, passed) in [(7, true), (8, false)] {
+            note_commitment(task, 1, worker, 0, 256, 90, false);
+            assert!(Rewards::epoch_task_contributions((task, 1, worker)).is_none());
+            <Rewards as FlPowObserver<u64>>::on_audit_resolved(task, 1, &worker, passed);
+            assert!(!crate::EpochAuditStats::<Test>::contains_key(1, worker));
+        }
+        assert_eq!(
+            pallet_task_registry::WorkerReliability::<Test>::get(7),
+            Some(5_625)
+        );
+        assert_eq!(
+            pallet_task_registry::WorkerReliability::<Test>::get(8),
+            Some(4_375)
+        );
+        assert_eq!(Rewards::slash_count(8), 1);
+        assert_eq!(Rewards::reward_balances(8), 900);
+        RewardsActive::set(true);
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::signed(99),
+            1,
+            8
+        ));
+        assert!(!crate::EpochAuditStats::<Test>::contains_key(1, 7));
+        assert!(!crate::EpochAuditStats::<Test>::contains_key(1, 8));
+    });
+}
+
+#[test]
+fn pre_halt_contribution_audited_while_halted_settles_after_resume() {
+    new_test_ext().execute_with(|| {
+        let task = create_funded_task(1_000);
+        note_commitment(task, 1, 7, 0, 256, 90, false);
+        RewardsActive::set(false);
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(task, 1, &7, true);
+        assert_eq!(Rewards::epoch_audit_stats(1, 7), (1, 0));
+        assert_noop!(
+            Rewards::settle_epoch_rewards_batch(RuntimeOrigin::signed(99), 1, 8),
+            crate::Error::<Test>::RewardsHalted
+        );
+        assert_eq!(Rewards::epoch_audit_stats(1, 7), (1, 0));
+        RewardsActive::set(true);
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::signed(99),
+            1,
+            8
+        ));
+        assert!(Rewards::pending_reward_balances(7) > 0);
+        assert!(!crate::EpochAuditStats::<Test>::contains_key(1, 7));
+        assert_eq!(Rewards::slash_count(7), 0);
+    });
+}
+
+#[test]
+fn halted_task_audit_does_not_tally_against_a_live_sibling_contribution() {
+    new_test_ext().execute_with(|| {
+        let tasks: Vec<u64> = (0..18).map(|_| create_funded_task(1_000)).collect();
+        for task in &tasks[..17] {
+            note_commitment(*task, 1, 7, 0, 256, 90, false);
+        }
+        let halted_task = tasks[17];
+        note_commitment(halted_task, 1, 8, 0, 256, 90, false);
+        assert!(Rewards::epoch_worker_tasks_overflow(1, 7));
+        RewardsActive::set(false);
+        note_commitment(halted_task, 1, 7, 0, 256, 90, false);
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(halted_task, 1, &7, true);
+        assert!(!crate::EpochAuditStats::<Test>::contains_key(1, 7));
+    });
+}
+
 /// Create a funded V1 task and return its id.
 fn create_funded_task(reward_budget: u128) -> u64 {
     let task_id = TaskRegistry::next_task_id();
@@ -1337,7 +1412,8 @@ fn failed_untracked_overflow_task_slashes_once_without_orphan_live_state() {
         assert!(Rewards::epoch_task_contributions((omitted, 1, 7)).is_none());
 
         <Rewards as FlPowObserver<u64>>::on_audit_resolved(omitted, 1, &7, false);
-        assert_eq!(Rewards::epoch_audit_stats(1, 7), (0, 1));
+        assert!(!crate::EpochAuditStats::<Test>::contains_key(1, 7));
+        assert!(Rewards::epoch_audit_failure_overflow_present(1, 7));
         assert!(
             !Rewards::epoch_audit_failures((omitted, 1, 7)),
             "an unindexed task must not create a live per-task failure value"
@@ -1353,6 +1429,7 @@ fn failed_untracked_overflow_task_slashes_once_without_orphan_live_state() {
         assert_eq!(Rewards::reward_balances(7), 9_000);
         assert!(Rewards::epoch_contributions(1, 7).is_none());
         assert!(Rewards::epoch_audit_failure_overflow_slashed(1, 7));
+        assert!(!crate::EpochAuditFailureOverflowPresent::<Test>::contains_key(1, 7));
         for task in &tasks {
             assert!(Rewards::epoch_task_contributions((*task, 1, 7)).is_none());
             assert!(!Rewards::epoch_audit_failures((*task, 1, 7)));
@@ -1403,6 +1480,27 @@ fn worker_cleanup_does_not_scan_the_global_touched_task_prefix() {
             crate::EpochTouchedTasks::<Test>::iter_prefix(1).count(),
             513
         );
+    });
+}
+
+#[test]
+fn legacy_overflow_audit_tallies_still_trigger_deferred_slashing() {
+    new_test_ext().execute_with(|| {
+        fund_backed_reward(7, 10_000);
+        for _ in 0..17 {
+            let task = create_funded_task(1_000);
+            note_commitment(task, 1, 7, 0, 256, 90, false);
+        }
+        crate::EpochAuditStats::<Test>::insert(1, 7, (0, 1));
+        assert!(!Rewards::epoch_audit_failure_overflow_present(1, 7));
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::signed(99),
+            1,
+            8
+        ));
+        assert_eq!(Rewards::slash_count(7), 1);
+        assert_eq!(Rewards::reward_balances(7), 9_000);
+        assert!(!crate::EpochAuditStats::<Test>::contains_key(1, 7));
     });
 }
 

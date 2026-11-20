@@ -1419,6 +1419,10 @@ mod tests {
             <Rewards as FlPowObserver<AccountId>>::on_verified_commitment(
                 0, 2, &worker, 0, 256, 50, true,
             );
+            <Rewards as FlPowObserver<AccountId>>::on_audit_resolved(0, 2, &worker, true);
+            assert!(!pallet_rewards::EpochAuditStats::<Runtime>::contains_key(2, &worker));
+            <Rewards as FlPowObserver<AccountId>>::on_audit_resolved(0, 1, &worker, true);
+            assert_eq!(Rewards::epoch_audit_stats(1, &worker), (1, 0));
             assert!(!pallet_rewards::EpochTouchedTasks::<Runtime>::contains_key(2, 0));
             pallet_aggregation::Rounds::<Runtime>::insert(
                 0, 0,
@@ -1458,6 +1462,7 @@ mod tests {
                 RuntimeOrigin::signed(worker.clone()), 1, 32
             ));
             assert!(Rewards::pending_reward_balances(&worker) > 0);
+            assert!(!pallet_rewards::EpochAuditStats::<Runtime>::contains_key(1, &worker));
             assert!(!pallet_aggregation::RoundAlignment::<Runtime>::contains_key(0, 1));
             assert!(!pallet_rewards::EpochTouchedTasks::<Runtime>::contains_key(1, 0));
         });

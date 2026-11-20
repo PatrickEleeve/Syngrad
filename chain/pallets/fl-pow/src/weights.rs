@@ -178,14 +178,14 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
         // accounting, prefix cleanup and a bounded open-work retain scan.
         T::DbWeight::get()
             .reads_writes(
-                32u64.saturating_add(n.saturating_mul(10)),
-                34u64.saturating_add(n.saturating_mul(9)),
+                34u64.saturating_add(n.saturating_mul(10)),
+                35u64.saturating_add(n.saturating_mul(9)),
             )
             .saturating_add(Weight::from_parts(
                 200_000_000u64
                     .saturating_add(n.saturating_mul(10_000_000))
                     .saturating_add(q.saturating_mul(100_000)),
-                24u64
+                32u64
                     .saturating_mul(1024)
                     .saturating_add(n.saturating_mul(512))
                     .saturating_add(q.saturating_mul(64)),
@@ -205,8 +205,8 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
         // observer notification (including the Rewards failure/slash path)
         // before clearing all retained bindings and the attempt counter.
         T::DbWeight::get()
-            .reads_writes(32, 33)
-            .saturating_add(Weight::from_parts(250_000_000, 24 * 1024))
+            .reads_writes(34, 34)
+            .saturating_add(Weight::from_parts(250_000_000, 32 * 1024))
             // Spec 50: reserve eligibility and bounded verifier liability accounting.
             .saturating_add(
                 T::DbWeight::get()
