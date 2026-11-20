@@ -77,7 +77,7 @@ RETENTION_RULE = (
 )
 ROTATION_RULE = (
     '${can(regex("^[1-9][0-9]*s$", var.rotation_period)) && '
-    'try(tonumber(trimsuffix(var.rotation_period, "s")), 0) >= 1 && '
+    'try(tonumber(trimsuffix(var.rotation_period, "s")), 0) >= 86400 && '
     'try(tonumber(trimsuffix(var.rotation_period, "s")), 0) <= 7776000}'
 )
 
@@ -390,7 +390,7 @@ def _rotation_valid(value: Any) -> bool:
     return (
         isinstance(value, str)
         and re.fullmatch(r"[1-9][0-9]{0,6}s", value) is not None
-        and int(value[:-1]) <= 7776000
+        and 86400 <= int(value[:-1]) <= 7776000
     )
 
 
@@ -592,7 +592,7 @@ def audit_reveal_bucket_findings(
         if _at(key, "primary", "state") != "ENABLED":
             findings.append("KMS primary must be ENABLED")
         if not _rotation_valid(key.get("rotationPeriod")):
-            findings.append("KMS rotationPeriod must be set and at most 90 days")
+            findings.append("KMS rotationPeriod must be set between 24 hours and 90 days")
         service_agent = f"serviceAccount:service-{project_number}@gs-project-accounts.iam.gserviceaccount.com"
         kms_policy = _read(session, key_url + ":getIamPolicy")
         found_agent = False

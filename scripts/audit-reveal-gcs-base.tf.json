@@ -117,12 +117,12 @@
     },
     "rotation_period": {
       "type": "string",
-      "description": "Key rotation period in seconds, at most 90 days",
+      "description": "Key rotation period in seconds, from 24 hours to 90 days",
       "default": "7776000s",
       "validation": [
         {
-          "condition": "${can(regex(\"^[1-9][0-9]*s$\", var.rotation_period)) && try(tonumber(trimsuffix(var.rotation_period, \"s\")), 0) >= 1 && try(tonumber(trimsuffix(var.rotation_period, \"s\")), 0) <= 7776000}",
-          "error_message": "Invalid Key rotation period in seconds, at most 90 days."
+          "condition": "${can(regex(\"^[1-9][0-9]*s$\", var.rotation_period)) && try(tonumber(trimsuffix(var.rotation_period, \"s\")), 0) >= 86400 && try(tonumber(trimsuffix(var.rotation_period, \"s\")), 0) <= 7776000}",
+          "error_message": "Key rotation must be integral seconds from 86400s to 7776000s (24 hours to 90 days)."
         }
       ]
     }

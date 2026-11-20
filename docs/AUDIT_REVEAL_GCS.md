@@ -29,8 +29,8 @@ Supply the base variables:
   `genesis_hash` (without `0x`);
 - distinct `reader_service_account` and `janitor_service_account` emails;
 - `retention_days` (integer 1..3650), `key_ring_name`, `crypto_key_name`;
-- `rotation_period` (positive integral seconds ending in `s`, at most
-  `7776000s`, default 90 days).
+- `rotation_period` (integral seconds ending in `s`, from `86400s` to
+  `7776000s` inclusive: 24 hours to 90 days, default 90 days).
 
 **Applying locks retention irreversibly.** A locked bucket's retention cannot
 be reduced or removed. Objects and their versions cannot be deleted before

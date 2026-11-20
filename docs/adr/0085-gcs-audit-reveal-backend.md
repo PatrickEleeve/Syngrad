@@ -40,9 +40,10 @@ precondition; no unversioned deletion is available.
 The base Terraform JSON template locks bucket retention (the GCS COMPLIANCE
 analogue), enables versioning, UBLA and enforced public-access prevention,
 sets default CMEK, and protects bucket/key resources from Terraform destroy.
-Key rotation is bounded to 90 days. Only the project's GCS service agent gets
-direct KMS encrypter/decrypter; application principals never get direct KMS
-decrypt. Reader, janitor and every writer use separate service accounts.
+Key rotation is bounded to 24 hours through 90 days. Only the project's GCS
+service agent gets direct KMS encrypter/decrypter; application principals never
+get direct KMS decrypt. Reader, janitor and every writer use separate service
+accounts.
 
 | AWS control | GCP control |
 |---|---|

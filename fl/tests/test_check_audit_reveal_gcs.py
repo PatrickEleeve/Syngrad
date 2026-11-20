@@ -49,6 +49,14 @@ def test_checked_in_templates_pass(writer):
     assert terraform_template_findings(template, writer=writer) == []
 
 
+def test_offline_rotation_rule_rejects_sub_day_minimum():
+    template = json.loads(BASE_TEMPLATE.read_text())
+    validation = template["variable"]["rotation_period"]["validation"][0]
+    assert ">= 86400" in validation["condition"]
+    validation["condition"] = validation["condition"].replace(">= 86400", ">= 1")
+    assert any("rotation_period" in f for f in terraform_template_findings(template))
+
+
 @pytest.mark.parametrize(
     "writer,path,value,expected",
     [
@@ -342,6 +350,26 @@ def test_compliant_live_controls_pass_read_only():
     assert (
         len(session.calls) == 8
     )  # four controls plus four actual custom role definitions
+
+
+@pytest.mark.parametrize(
+    "period,accepted",
+    [
+        ("3600s", False),
+        ("86399s", False),
+        ("86400s", True),
+        ("7776000s", True),
+        ("7776001s", False),
+    ],
+)
+def test_live_rotation_period_boundaries(period, accepted):
+    session = FakeSession()
+    session.responses[KEY_URL]["rotationPeriod"] = period
+    result = findings(session)
+    if accepted:
+        assert result == []
+    else:
+        assert any("rotationPeriod" in f for f in result)
 
 
 @pytest.mark.parametrize(
