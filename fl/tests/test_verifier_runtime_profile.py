@@ -71,7 +71,8 @@ def test_production_audit_voter_requires_durable_nonce_state():
     )
 
 
-def test_verifier_reveal_store_is_reader_pinned_to_connected_genesis(monkeypatch):
+@pytest.mark.parametrize("backend", ["s3", "gcs"])
+def test_verifier_reveal_store_is_reader_pinned_to_connected_genesis(monkeypatch, backend):
     captured = {}
 
     class _Chain:
@@ -93,11 +94,12 @@ def test_verifier_reveal_store_is_reader_pinned_to_connected_genesis(monkeypatch
     repository = verifier_loop._build_verifier_audit_reveal_store(
         _Chain(),
         deployment_mode="production",
-        environ={"FLCHAIN_AUDIT_REVEAL_STORE": "s3"},
+        environ={"FLCHAIN_AUDIT_REVEAL_STORE": backend},
     )
 
     assert repository is not None
     assert captured["role"].value == "reader"
+    assert captured["env"]["FLCHAIN_AUDIT_REVEAL_STORE"] == backend
     assert captured["genesis_hash"] == b"v" * 32
     assert callable(captured["verifier"])
 

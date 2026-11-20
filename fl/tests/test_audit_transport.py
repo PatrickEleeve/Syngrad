@@ -533,7 +533,8 @@ def test_unverified_bypass_is_explicit_and_forbidden_in_production():
     )
 
 
-def test_operator_reveal_store_roles_are_pinned_to_connected_genesis(monkeypatch):
+@pytest.mark.parametrize("backend", ["s3", "gcs"])
+def test_operator_reveal_store_roles_are_pinned_to_connected_genesis(monkeypatch, backend):
     calls = []
 
     class _Chain:
@@ -548,7 +549,7 @@ def test_operator_reveal_store_roles_are_pinned_to_connected_genesis(monkeypatch
         "scripts.auditor_settle_loop.build_audit_reveal_store",
         fake_builder,
     )
-    base_env = {"FLCHAIN_AUDIT_REVEAL_STORE": "s3"}
+    base_env = {"FLCHAIN_AUDIT_REVEAL_STORE": backend}
     reader = _build_operator_audit_reveal_store(
         _Chain(),
         role=AuditRevealStoreRole.READER,
@@ -563,8 +564,18 @@ def test_operator_reveal_store_roles_are_pinned_to_connected_genesis(monkeypatch
     )
 
     assert reader is not None and janitor is not None
+    assert all(call[0]["FLCHAIN_AUDIT_REVEAL_STORE"] == backend for call in calls)
     assert [call[1]["role"].value for call in calls] == ["reader", "janitor"]
     assert all(call[1]["genesis_hash"] == b"o" * 32 for call in calls)
+
+
+@pytest.mark.parametrize("backend", ["s3", "gcs"])
+def test_production_remote_audit_cleanup_requires_durable_queue(backend):
+    config = dict(deployment_mode="production", reveal_directory=None,
+                  reveal_backend=backend, allow_unverified_audits=False)
+    with pytest.raises(RuntimeError, match="OPERATOR_AUDIT_CLEANUP_STATE"):
+        validate_audit_transport_config(**config)
+    validate_audit_transport_config(**config, cleanup_state_path="audit-cleanup.json")
 
 
 def test_production_operator_closes_without_consuming_verifier_reveal(tmp_path):

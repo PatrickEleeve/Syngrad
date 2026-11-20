@@ -14,6 +14,10 @@ from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "fl"))
 
+from flchain_fl.audit_object_store_gcs import (  # noqa: E402
+    _validate_gcs_bucket,
+    _validate_gcs_kms_key_name,
+)
 from flchain_fl.runtime_profile import (  # noqa: E402
     NUMERIC_ENV_KEYS,
     runtime_profile_fingerprint,
@@ -118,6 +122,13 @@ AUDIT_REVEAL_S3_REQUIRED = (
     "FLCHAIN_AUDIT_REVEAL_S3_KMS_KEY_ID",
     "FLCHAIN_AUDIT_REVEAL_S3_REGION",
     "FLCHAIN_AUDIT_REVEAL_S3_MIN_RETENTION_DAYS",
+)
+AUDIT_REVEAL_GCS_REQUIRED = (
+    "FLCHAIN_AUDIT_REVEAL_GCS_BUCKET",
+    "FLCHAIN_AUDIT_REVEAL_GCS_PROJECT_NUMBER",
+    "FLCHAIN_AUDIT_REVEAL_GCS_KMS_KEY_NAME",
+    "FLCHAIN_AUDIT_REVEAL_GCS_LOCATION",
+    "FLCHAIN_AUDIT_REVEAL_GCS_MIN_RETENTION_DAYS",
 )
 AWS_ACCOUNT_ID_RE = re.compile(r"^[0-9]{12}$")
 AWS_REGION_RE = re.compile(r"^[a-z]{2}(?:-gov)?-[a-z0-9-]+-[0-9]+$")
@@ -649,6 +660,72 @@ def production_chain_spec_findings(env: dict[str, str]) -> list[str]:
     return [f"production chain spec violation: {item}" for item in violations]
 
 
+def _gcs_audit_reveal_findings(env: dict[str, str]) -> list[str]:
+    findings: list[str] = []
+    for key in AUDIT_REVEAL_GCS_REQUIRED:
+        if not env.get(key, "").strip():
+            findings.append(f"production GCS audit reveals require {key}")
+
+    bucket = env.get("FLCHAIN_AUDIT_REVEAL_GCS_BUCKET", "").strip()
+    if bucket:
+        try:
+            _validate_gcs_bucket(bucket)
+        except ValueError as exc:
+            findings.append(f"FLCHAIN_AUDIT_REVEAL_GCS_BUCKET: {exc}")
+    project = env.get("FLCHAIN_AUDIT_REVEAL_GCS_PROJECT_NUMBER", "").strip()
+    if project and not re.fullmatch(r"[0-9]+", project):
+        findings.append("FLCHAIN_AUDIT_REVEAL_GCS_PROJECT_NUMBER must be numeric")
+    kms = env.get("FLCHAIN_AUDIT_REVEAL_GCS_KMS_KEY_NAME", "").strip()
+    location = env.get("FLCHAIN_AUDIT_REVEAL_GCS_LOCATION", "").strip()
+    if location and not re.fullmatch(r"[a-z][a-z0-9-]*", location):
+        findings.append("FLCHAIN_AUDIT_REVEAL_GCS_LOCATION must be an explicit GCS location")
+    if kms:
+        try:
+            match = _validate_gcs_kms_key_name(kms)
+        except ValueError as exc:
+            findings.append(f"FLCHAIN_AUDIT_REVEAL_GCS_KMS_KEY_NAME: {exc}")
+        else:
+            if location and match.group("location") != location:
+                findings.append(
+                    "audit reveal KMS key location must equal FLCHAIN_AUDIT_REVEAL_GCS_LOCATION"
+                )
+    retention = env.get("FLCHAIN_AUDIT_REVEAL_GCS_MIN_RETENTION_DAYS", "").strip()
+    if retention and (
+        not re.fullmatch(r"[1-9][0-9]{0,3}", retention) or int(retention) > 3650
+    ):
+        findings.append(
+            "FLCHAIN_AUDIT_REVEAL_GCS_MIN_RETENTION_DAYS must be a canonical integer in 1..3650"
+        )
+    prefix = env.get("FLCHAIN_AUDIT_REVEAL_GCS_PREFIX", "audit-reveals").strip().strip("/")
+    if (
+        not prefix
+        or not AUDIT_REVEAL_PREFIX_RE.fullmatch(prefix)
+        or "//" in prefix
+        or any(part in {"", ".", ".."} for part in prefix.split("/"))
+    ):
+        findings.append("FLCHAIN_AUDIT_REVEAL_GCS_PREFIX is unsafe")
+    for key, value in env.items():
+        if key.startswith("FLCHAIN_AUDIT_REVEAL_S3_") and value.strip():
+            findings.append(f"GCS audit reveals must not configure inactive S3 variable {key}")
+    return findings
+
+
+def _audit_reveal_auth_findings(env: dict[str, str], backend: str) -> list[str]:
+    findings: list[str] = []
+    require_auth = env.get("FLCHAIN_AUDIT_REVEAL_REQUIRE_AUTH", "").strip()
+    if require_auth and require_auth != "1":
+        findings.append(
+            f"production {backend.upper()} audit reveals require "
+            "FLCHAIN_AUDIT_REVEAL_REQUIRE_AUTH=1 when explicitly configured"
+        )
+    configured_genesis = (
+        env.get("FLCHAIN_AUDIT_REVEAL_GENESIS_HASH", "").strip().removeprefix("0x")
+    )
+    if configured_genesis and not re.fullmatch(r"[0-9a-fA-F]{64}", configured_genesis):
+        findings.append("FLCHAIN_AUDIT_REVEAL_GENESIS_HASH must be 32-byte hex when set")
+    return findings
+
+
 def audit_reveal_store_findings(
     env: dict[str, str],
     *,
@@ -658,9 +735,9 @@ def audit_reveal_store_findings(
     """Validate the remote audit-reveal trust boundary.
 
     A POSIX mailbox is only a single-host rehearsal. Production worker,
-    verifier and janitor roles must instead select the authenticated S3
-    adapter explicitly and pin its account, region and customer-managed KMS
-    key. Live bucket controls are checked separately by
+    verifier and janitor roles must instead select the authenticated s3 or gcs
+    adapter explicitly and pin its owner, location and customer-managed KMS
+    key. Live S3 bucket controls are checked separately by
     ``scripts/check_audit_reveal_s3.py``; this preflight rejects incomplete or
     internally inconsistent configuration before a process starts.
     """
@@ -670,8 +747,8 @@ def audit_reveal_store_findings(
     local_directory = env.get("FLCHAIN_DP_AUDIT_REVEAL_DIR", "").strip()
     local_selected = backend == "local" or (not backend and bool(local_directory))
 
-    if backend and backend not in {"local", "s3"}:
-        findings.append("FLCHAIN_AUDIT_REVEAL_STORE must be exactly local or s3")
+    if backend and backend not in {"local", "s3", "gcs"}:
+        findings.append("FLCHAIN_AUDIT_REVEAL_STORE must be exactly local, s3 or gcs")
 
     if local_selected:
         if env.get("FLCHAIN_SINGLE_HOST_REHEARSAL") != "1":
@@ -689,16 +766,23 @@ def audit_reveal_store_findings(
     if not production_reveal_roles:
         return findings
 
-    if backend != "s3":
+    if backend not in {"s3", "gcs"}:
         findings.append(
             "production worker/verifier/operator roles require "
-            "FLCHAIN_AUDIT_REVEAL_STORE=s3; a local mailbox is rehearsal-only "
+            "FLCHAIN_AUDIT_REVEAL_STORE=s3 or gcs; a local mailbox is rehearsal-only "
             "and cannot be claimed as production"
         )
         return findings
     if env.get("FLCHAIN_SINGLE_HOST_REHEARSAL") == "1":
         findings.append(
-            "production S3 audit reveals must not set FLCHAIN_SINGLE_HOST_REHEARSAL=1"
+            f"production {backend.upper()} audit reveals must not set FLCHAIN_SINGLE_HOST_REHEARSAL=1"
+        )
+
+    if backend == "gcs":
+        return (
+            findings
+            + _gcs_audit_reveal_findings(env)
+            + _audit_reveal_auth_findings(env, backend)
         )
 
     for key in AUDIT_REVEAL_S3_REQUIRED:
@@ -800,22 +884,7 @@ def audit_reveal_store_findings(
             "production equivalence evidence"
         )
 
-    require_auth = env.get("FLCHAIN_AUDIT_REVEAL_REQUIRE_AUTH", "").strip()
-    if require_auth and require_auth != "1":
-        findings.append(
-            "production S3 audit reveals require "
-            "FLCHAIN_AUDIT_REVEAL_REQUIRE_AUTH=1 when explicitly configured"
-        )
-
-    configured_genesis = (
-        env.get("FLCHAIN_AUDIT_REVEAL_GENESIS_HASH", "").strip().removeprefix("0x")
-    )
-    if configured_genesis and not re.fullmatch(r"[0-9a-fA-F]{64}", configured_genesis):
-        findings.append(
-            "FLCHAIN_AUDIT_REVEAL_GENESIS_HASH must be 32-byte hex when set"
-        )
-
-    return findings
+    return findings + _audit_reveal_auth_findings(env, backend)
 
 
 def main() -> int:
