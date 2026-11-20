@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 import sys
 import json
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -80,6 +81,75 @@ class _FakeSubstrate:
             ],
         }
         return data[(module, storage_function)]
+
+
+class _AttemptSubstrate(_FakeSubstrate):
+    def __init__(self, *, empty=False, interrupted=False):
+        super().__init__()
+        self.empty = empty
+        self.interrupted = interrupted
+        self.snapshot_calls = []
+
+    def query_map(self, *, module, storage_function, **kwargs):
+        if not kwargs:
+            return super().query_map(module=module, storage_function=storage_function)
+        assert module == "Aggregation"
+        assert kwargs == {
+            "block_hash": "0xabc", "page_size": 100, "ignore_decoding_errors": False,
+        }
+        self.snapshot_calls.append(storage_function)
+
+        def pages():
+            if self.empty:
+                return
+            if storage_function == "AttemptHistory":
+                yield _FakeValue((1, 0, 7)), _FakeValue([
+                    {"attempt": 1, "final_phase": "TimedOut"},
+                    {"attempt": 2, "final_phase": {"Challenged": None}},
+                ])
+                if self.interrupted:
+                    raise OSError("next page unavailable")
+                yield (2, 0, 8), [{"attempt": 1, "final_phase": "TimedOut"}]
+            elif storage_function == "Rounds":
+                yield (1, 0), {"round_id": 7, "attempt": 3}
+                yield (2, 0), {"round_id": 8, "attempt": 1}
+            else:
+                yield (1, 0, 7), {"round_id": 7, "attempt": 3}
+
+        return pages()
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_attempt_history_complete_snapshot_overrides_sidecar(tmp_path, empty):
+    substrate = _AttemptSubstrate(empty=empty)
+    status = query_chain_status(None, substrate=substrate)
+    assert status.chain_connected
+    assert substrate.snapshot_calls == ["AttemptHistory", "Rounds", "RoundOutcomes"]
+    report = tmp_path / "ops.json"
+    report.write_text(json.dumps({"round_timeouts": 99, "round_retries": 99}))
+    rendered = render_prometheus_metrics(status, ops_report_path=str(report))
+    for key, expected in zip(
+        ("round_timeouts", "round_retries", "round_challenges"),
+        (0, 0, 0) if empty else (2, 2, 1),
+    ):
+        assert f"flchain_{key}_total {expected}\n" in rendered
+        assert f'flchain_round_metric_source{{metric="{key}",source="chain"}} 1' in rendered
+
+
+def test_attempt_history_interrupted_scan_falls_back_without_false_zero(tmp_path):
+    status = query_chain_status(None, substrate=_AttemptSubstrate(interrupted=True))
+    assert status.chain_connected
+    assert (status.round_timeouts, status.round_retries, status.round_challenges) == (-1, -1, -1)
+    rendered = render_prometheus_metrics(status)
+    assert "flchain_round_timeouts_total" not in rendered
+    assert "flchain_round_retries_total" not in rendered
+    report = tmp_path / "ops.json"
+    report.write_text(json.dumps({"summary": {"round_timeouts": 9}}))
+    rendered = render_prometheus_metrics(status, ops_report_path=str(report))
+    assert "flchain_round_timeouts_total 9\n" in rendered
+    assert 'flchain_round_metric_source{metric="round_timeouts",source="sidecar"} 1' in rendered
+    assert "flchain_round_retries_total" not in rendered
+    assert "flchain_round_challenges_total" not in rendered
 
 
 def test_query_chain_status_reads_real_storage_snapshot(monkeypatch):

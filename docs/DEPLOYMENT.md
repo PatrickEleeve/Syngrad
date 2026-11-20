@@ -766,8 +766,18 @@ CAPTCHA for a public deployment.
 `scripts/monitor.py --serve-metrics` exposes Prometheus metrics on `:9108`
 (`docker/prometheus.yml` scrapes it; `docker/grafana-dashboard.json` includes an
 "M8 Release Surface" panel row). On-chain gauges (active rounds, DP budget cap)
-come straight from chain storage. The richer M8 operational metrics — round
-timeouts/retries/challenges, attestation participation, aggregator
+come straight from chain storage. `flchain_round_timeouts_total`,
+`flchain_round_retries_total`, and `flchain_round_challenges_total` use a complete,
+paginated scan of Aggregation `AttemptHistory`, `Rounds`, and `RoundOutcomes`
+at the displayed block hash. Timeouts/challenges count archived failure phases;
+retries count the highest observed attempt minus one per shard round (a failure
+does not necessarily open a retry). These are retained-storage totals, not
+lifetime event counts: pruning a round can reduce them. An unavailable or
+interrupted scan falls back to individual sidecar values if present, otherwise
+omits them; a complete empty scan confirms zero. The gauge
+`flchain_round_metric_source{metric="round_timeouts|round_retries|round_challenges",source="chain|sidecar"}`
+identifies the chosen source for each exported metric.
+The richer M8 operational metrics — attestation participation, aggregator
 failover/slash counts, sketch mismatches, chunk throughput, S3/IPFS
 availability, checkpoint recovery, reward/slash accounting, DP budget consumed —
 are read from an **ops-report JSON** written by the aggregator/verifier/object-
@@ -779,7 +789,7 @@ chunk throughput, upload/opening phase durations, deadline timeouts, sketch
 mismatches, checkpoint recovery, and the availability observed during
 checkpoint/DA writes. The verifier records rejected sketch proposals, exactly
 observed challenge transitions, and independent DA-read availability.
-Production challenge totals still come from the chain-event indexer because an
+Sidecar production challenge totals come from the chain-event indexer because an
 RPC submission returns only its extrinsic hash; post-state inference would
 double-count concurrent votes. The writers merge their partial snapshots under
 an advisory cross-process lock and publish with an atomic rename, so the
