@@ -1747,6 +1747,21 @@ def test_audit_reveal_s3_offline_preflight_disclaims_fleet_acceptance():
     assert "not AWS S3 equivalence evidence" in result.stdout
 
 
+def test_audit_reveal_gcs_offline_preflight_disclaims_fleet_acceptance():
+    result = subprocess.run(
+        [sys.executable, "scripts/check_audit_reveal_gcs.py", "--offline-template-only"],
+        cwd=str(ROOT), text=True, capture_output=True, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "base and per-worker policy templates" in result.stdout
+    assert "not multi-host" in result.stdout
+    assert "fleet-acceptance" in result.stdout
+    assert "Actual IAM bindings" in result.stdout
+    assert "403 is expected until expiry" in result.stdout
+    assert "cleanup must retry" in result.stdout
+    assert "does not enforce encryption-only uploads" in result.stdout
+
+
 
 @pytest.mark.parametrize(
     ("mutation", "expected"),

@@ -1,0 +1,304 @@
+{
+  "terraform": {
+    "required_version": ">= 1.5, < 2.0",
+    "required_providers": {
+      "google": {
+        "source": "hashicorp/google",
+        "version": "~> 6.0"
+      }
+    }
+  },
+  "provider": {
+    "google": {
+      "project": "${var.project_id}"
+    }
+  },
+  "variable": {
+    "project_id": {
+      "type": "string",
+      "description": "GCP project ID",
+      "validation": [
+        {
+          "condition": "${can(regex(\"^[a-z][a-z0-9-]{4,28}[a-z0-9]$\", var.project_id))}",
+          "error_message": "Invalid GCP project ID."
+        }
+      ]
+    },
+    "location": {
+      "type": "string",
+      "description": "GCS and Cloud KMS location",
+      "validation": [
+        {
+          "condition": "${can(regex(\"^[a-z][a-z0-9-]*$\", var.location))}",
+          "error_message": "Invalid GCS and Cloud KMS location."
+        }
+      ]
+    },
+    "bucket_name": {
+      "type": "string",
+      "description": "GCS bucket name",
+      "validation": [
+        {
+          "condition": "${can(regex(\"^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$\", var.bucket_name)) && alltrue([for p in split(\".\", var.bucket_name) : length(p) <= 63]) && !can(regex(\"^[0-9]+\\\\.[0-9]+\\\\.[0-9]+\\\\.[0-9]+$\", var.bucket_name)) && !strcontains(var.bucket_name, \"..\") && !strcontains(var.bucket_name, \".-\") && !strcontains(var.bucket_name, \"-.\") && !startswith(var.bucket_name, \"goog\") && !strcontains(var.bucket_name, \"google\") && !strcontains(var.bucket_name, \"g00gle\")}",
+          "error_message": "Invalid GCS bucket name."
+        }
+      ]
+    },
+    "audit_reveal_prefix": {
+      "type": "string",
+      "description": "Safe audit reveal object prefix",
+      "default": "audit-reveals",
+      "validation": [
+        {
+          "condition": "${can(regex(\"^[A-Za-z0-9][A-Za-z0-9._/-]*$\", var.audit_reveal_prefix)) && alltrue([for p in split(\"/\", var.audit_reveal_prefix) : !contains([\"\", \".\", \"..\"], p)])}",
+          "error_message": "Invalid Safe audit reveal object prefix."
+        }
+      ]
+    },
+    "genesis_hash": {
+      "type": "string",
+      "description": "Lowercase 64-hex chain genesis hash",
+      "validation": [
+        {
+          "condition": "${can(regex(\"^[0-9a-f]{64}$\", var.genesis_hash))}",
+          "error_message": "Invalid Lowercase 64-hex chain genesis hash."
+        }
+      ]
+    },
+    "reader_service_account": {
+      "type": "string",
+      "description": "Reader service account email",
+      "validation": [
+        {
+          "condition": "${can(regex(\"^[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z][a-z0-9-]{4,28}[a-z0-9]\\\\.iam\\\\.gserviceaccount\\\\.com$\", var.reader_service_account))}",
+          "error_message": "Invalid Reader service account email."
+        }
+      ]
+    },
+    "janitor_service_account": {
+      "type": "string",
+      "description": "Janitor service account email",
+      "validation": [
+        {
+          "condition": "${can(regex(\"^[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z][a-z0-9-]{4,28}[a-z0-9]\\\\.iam\\\\.gserviceaccount\\\\.com$\", var.janitor_service_account))}",
+          "error_message": "Invalid Janitor service account email."
+        }
+      ]
+    },
+    "retention_days": {
+      "type": "number",
+      "description": "Irreversible locked retention in days; janitor retries until expiry",
+      "validation": [
+        {
+          "condition": "${var.retention_days >= 1 && var.retention_days <= 3650 && floor(var.retention_days) == var.retention_days}",
+          "error_message": "Retention must be an integer in 1..3650."
+        }
+      ]
+    },
+    "key_ring_name": {
+      "type": "string",
+      "description": "Cloud KMS key ring name",
+      "validation": [
+        {
+          "condition": "${can(regex(\"^[A-Za-z0-9_-]{1,63}$\", var.key_ring_name))}",
+          "error_message": "Invalid Cloud KMS key ring name."
+        }
+      ]
+    },
+    "crypto_key_name": {
+      "type": "string",
+      "description": "Cloud KMS crypto key name",
+      "validation": [
+        {
+          "condition": "${can(regex(\"^[A-Za-z0-9_-]{1,63}$\", var.crypto_key_name))}",
+          "error_message": "Invalid Cloud KMS crypto key name."
+        }
+      ]
+    },
+    "rotation_period": {
+      "type": "string",
+      "description": "Key rotation period in seconds, at most 90 days",
+      "default": "7776000s",
+      "validation": [
+        {
+          "condition": "${can(regex(\"^[1-9][0-9]*s$\", var.rotation_period)) && try(tonumber(trimsuffix(var.rotation_period, \"s\")), 0) >= 1 && try(tonumber(trimsuffix(var.rotation_period, \"s\")), 0) <= 7776000}",
+          "error_message": "Invalid Key rotation period in seconds, at most 90 days."
+        }
+      ]
+    }
+  },
+  "data": {
+    "google_project": {
+      "current": {
+        "project_id": "${var.project_id}"
+      }
+    },
+    "google_storage_project_service_account": {
+      "gcs": {
+        "project": "${var.project_id}"
+      }
+    }
+  },
+  "resource": {
+    "google_kms_key_ring": {
+      "audit": {
+        "project": "${var.project_id}",
+        "name": "${var.key_ring_name}",
+        "location": "${var.location}",
+        "lifecycle": {
+          "prevent_destroy": true
+        }
+      }
+    },
+    "google_kms_crypto_key": {
+      "audit": {
+        "name": "${var.crypto_key_name}",
+        "key_ring": "${google_kms_key_ring.audit.id}",
+        "purpose": "ENCRYPT_DECRYPT",
+        "rotation_period": "${var.rotation_period}",
+        "lifecycle": {
+          "prevent_destroy": true
+        }
+      }
+    },
+    "google_kms_crypto_key_iam_binding": {
+      "gcs": {
+        "crypto_key_id": "${google_kms_crypto_key.audit.id}",
+        "role": "roles/cloudkms.cryptoKeyEncrypterDecrypter",
+        "members": [
+          "serviceAccount:${data.google_storage_project_service_account.gcs.email_address}"
+        ]
+      }
+    },
+    "google_storage_bucket": {
+      "audit_reveals": {
+        "project": "${var.project_id}",
+        "name": "${var.bucket_name}",
+        "location": "${var.location}",
+        "uniform_bucket_level_access": true,
+        "public_access_prevention": "enforced",
+        "versioning": {
+          "enabled": true
+        },
+        "encryption": {
+          "default_kms_key_name": "${google_kms_crypto_key.audit.id}"
+        },
+        "retention_policy": {
+          "retention_period": "${var.retention_days * 86400}",
+          "is_locked": true
+        },
+        "depends_on": [
+          "google_kms_crypto_key_iam_binding.gcs"
+        ],
+        "lifecycle": {
+          "prevent_destroy": true,
+          "precondition": [
+            {
+              "condition": "${var.reader_service_account != var.janitor_service_account}",
+              "error_message": "Reader and janitor service accounts must differ."
+            }
+          ]
+        }
+      }
+    },
+    "google_project_iam_custom_role": {
+      "reader": {
+        "project": "${var.project_id}",
+        "role_id": "flchainAudit_reader_${substr(var.genesis_hash, 0, 12)}_${replace(var.location, \"-\", \"_\")}",
+        "title": "FLChain audit reveal reader",
+        "description": "Least-privilege FLChain audit reveal access.",
+        "permissions": [
+          "storage.objects.get"
+        ]
+      },
+      "janitor": {
+        "project": "${var.project_id}",
+        "role_id": "flchainAudit_janitor_${substr(var.genesis_hash, 0, 12)}_${replace(var.location, \"-\", \"_\")}",
+        "title": "FLChain audit reveal janitor",
+        "description": "Least-privilege FLChain audit reveal access.",
+        "permissions": [
+          "storage.objects.get",
+          "storage.objects.delete"
+        ]
+      },
+      "writer": {
+        "project": "${var.project_id}",
+        "role_id": "flchainAudit_writer_${substr(var.genesis_hash, 0, 12)}_${replace(var.location, \"-\", \"_\")}",
+        "title": "FLChain audit reveal writer",
+        "description": "Create and read own immutable reveals; no delete: GCS overwrites require delete permission.",
+        "permissions": [
+          "storage.objects.create",
+          "storage.objects.get"
+        ]
+      },
+      "bucket_metadata": {
+        "project": "${var.project_id}",
+        "role_id": "flchainAudit_bucket_metadata_${substr(var.genesis_hash, 0, 12)}_${replace(var.location, \"-\", \"_\")}",
+        "title": "FLChain audit reveal bucket_metadata",
+        "description": "Least-privilege FLChain audit reveal access.",
+        "permissions": [
+          "storage.buckets.get"
+        ]
+      }
+    },
+    "google_storage_bucket_iam_member": {
+      "reader": {
+        "bucket": "${google_storage_bucket.audit_reveals.name}",
+        "role": "${google_project_iam_custom_role.reader.name}",
+        "member": "serviceAccount:${var.reader_service_account}",
+        "condition": {
+          "title": "flchain-audit-reader",
+          "expression": "resource.name.startsWith(\"projects/_/buckets/${var.bucket_name}/objects/${var.audit_reveal_prefix}/${var.genesis_hash}/workers/\")"
+        }
+      },
+      "reader_metadata": {
+        "bucket": "${google_storage_bucket.audit_reveals.name}",
+        "role": "${google_project_iam_custom_role.bucket_metadata.name}",
+        "member": "serviceAccount:${var.reader_service_account}"
+      },
+      "janitor": {
+        "bucket": "${google_storage_bucket.audit_reveals.name}",
+        "role": "${google_project_iam_custom_role.janitor.name}",
+        "member": "serviceAccount:${var.janitor_service_account}",
+        "condition": {
+          "title": "flchain-audit-janitor",
+          "expression": "resource.name.startsWith(\"projects/_/buckets/${var.bucket_name}/objects/${var.audit_reveal_prefix}/${var.genesis_hash}/workers/\")"
+        }
+      },
+      "janitor_metadata": {
+        "bucket": "${google_storage_bucket.audit_reveals.name}",
+        "role": "${google_project_iam_custom_role.bucket_metadata.name}",
+        "member": "serviceAccount:${var.janitor_service_account}"
+      }
+    }
+  },
+  "output": {
+    "bucket": {
+      "value": "${google_storage_bucket.audit_reveals.name}"
+    },
+    "project_number": {
+      "value": "${data.google_project.current.number}"
+    },
+    "kms_key_name": {
+      "value": "${google_kms_crypto_key.audit.id}"
+    },
+    "prefix": {
+      "value": "${var.audit_reveal_prefix}"
+    },
+    "genesis": {
+      "value": "${var.genesis_hash}"
+    },
+    "reader_role_id": {
+      "value": "${google_project_iam_custom_role.reader.name}"
+    },
+    "janitor_role_id": {
+      "value": "${google_project_iam_custom_role.janitor.name}"
+    },
+    "writer_role_id": {
+      "value": "${google_project_iam_custom_role.writer.name}"
+    },
+    "bucket_metadata_role_id": {
+      "value": "${google_project_iam_custom_role.bucket_metadata.name}"
+    }
+  }
+}
