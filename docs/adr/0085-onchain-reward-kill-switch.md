@@ -26,6 +26,8 @@ payouts. No-reward mode must be enforced on chain, independently of clients.
 - Preserve pre-halt contributions, pending/claimable balances and escrow
   rights for resumption after `ResumeRewards`. Pending epochs stay unsettled,
   so outstanding liabilities that block unbonding persist while halted.
+  Bounded round pruning removes alignment for task/epochs without recorded
+  reward contributions; the reward liability index protects pre-halt scores.
 - Leave slashing/burns, creator escrow refunds, bond returns, collateral
   release/forfeiture, audit/protocol progression, grants/team/budget/funding
   and customer-funded compute available. Existing compute contracts retain

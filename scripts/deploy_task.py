@@ -82,6 +82,8 @@ def main() -> int:
     parser.add_argument("--num-shards", type=int, default=4, help="Number of shards / workers")
     parser.add_argument("--min-steps", type=int, default=50, help="Minimum train steps")
     parser.add_argument("--epoch", type=int, default=1, help="Initial task epoch")
+    parser.add_argument("--reward-budget", type=int, default=10_000,
+                        help="Task reward escrow (use 0 while rewards are halted)")
     parser.add_argument("--threshold", type=int, default=2, help="Legacy shard threshold field")
     parser.add_argument("--signer", default=None, help="Worker signer URI, or CHAIN_SIGNER_URI")
     parser.add_argument("--sudo", default=None, help="Sudo signer URI, or CHAIN_SUDO_URI; defaults to signer")
@@ -92,6 +94,8 @@ def main() -> int:
         "from the task id and model hash",
     )
     args = parser.parse_args()
+    if args.reward_budget < 0:
+        parser.error("--reward-budget must be non-negative")
 
     # Since FL protocol 9 / spec 44 (ADR 0055) a task carries no RSA public
     # parameters: the CRT primes are a legacy field that only fixes the shard
@@ -126,6 +130,7 @@ def main() -> int:
         threshold=threshold,
         min_train_steps=args.min_steps,
         epoch=args.epoch,
+        reward_budget=args.reward_budget,
         params_id=expected_params_id,
     )
 

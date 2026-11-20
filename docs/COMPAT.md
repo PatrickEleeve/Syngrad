@@ -9,6 +9,12 @@ variants `HaltRewards` (Emergency) / `ResumeRewards` (Recovery), with
 Consumers add `RewardsActive: Get<bool>`;
 rewards, economics and settlement add `RewardsHalted`, and task-registry adds
 `RewardBearingTasksHalted`. Existing call and enum indices are preserved.
+Aggregation adds `RewardAlignmentRetention: Contains<(TaskId, u32)>`, wired
+to the rewards task/epoch liability index. Round pruning removes alignment
+only when no recorded reward contribution needs it, including epochs run
+entirely while halted; pre-halt alignment survives until resumed settlement.
+This cleanup adds no storage or storage migration.
+
 Python accepts spec 54 only; its switch query fails closed and task creation
 refuses nonzero budgets while halted. FL protocol stays 13: no wire, receipt
 or proof-domain change.
