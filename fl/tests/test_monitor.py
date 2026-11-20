@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 import json
 import pytest
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -89,34 +90,126 @@ class _AttemptSubstrate(_FakeSubstrate):
         self.empty = empty
         self.interrupted = interrupted
         self.snapshot_calls = []
+        from scalecodec.base import RuntimeConfigurationObject
+        from scalecodec.type_registry import load_type_registry_preset
 
-    def query_map(self, *, module, storage_function, **kwargs):
-        if not kwargs:
-            return super().query_map(module=module, storage_function=storage_function)
-        assert module == "Aggregation"
-        assert kwargs == {
-            "block_hash": "0xabc", "page_size": 100, "ignore_decoding_errors": False,
-        }
-        self.snapshot_calls.append(storage_function)
+        self.runtime_config = RuntimeConfigurationObject()
+        self.runtime_config.update_type_registry(load_type_registry_preset("core"))
+        self.runtime_config.update_type_registry({"types": {
+            "MonitorPhase": {"type": "enum", "value_list": ["TimedOut", "Challenged"]},
+            "MonitorRecord": {"type": "struct", "type_mapping": [
+                ["attempt", "u32"], ["final_phase", "MonitorPhase"],
+            ]},
+            "MonitorState": {"type": "struct", "type_mapping": [
+                ["round_id", "u32"], ["attempt", "u32"],
+            ]},
+        }})
+        def storage(name):
+            types = ["u64", "u16"] + ([] if name == "Rounds" else ["u32"])
+            return SimpleNamespace(
+                value={"name": name},
+                get_params_type_string=lambda: types,
+                get_param_hashers=lambda: ["Blake2_128Concat"] * len(types),
+                get_value_type_string=lambda: "Vec<MonitorRecord>" if name == "AttemptHistory" else "MonitorState",
+            )
+        self.metadata = SimpleNamespace(get_metadata_pallet=lambda name: SimpleNamespace(
+            value={"storage": {"prefix": name}}, get_storage_function=storage,
+        ))
 
-        def pages():
-            if self.empty:
-                return
-            if storage_function == "AttemptHistory":
-                yield _FakeValue((1, 0, 7)), _FakeValue([
-                    {"attempt": 1, "final_phase": "TimedOut"},
-                    {"attempt": 2, "final_phase": {"Challenged": None}},
-                ])
-                if self.interrupted:
+    def init_runtime(self, *, block_hash):
+        assert block_hash == "0xabc"
+
+    def decode_scale(self, *args, **kwargs):
+        from substrateinterface import SubstrateInterface
+
+        self.config = {"strict_scale_decode": True}
+        return SubstrateInterface.decode_scale(self, *args, **kwargs)
+
+    def rpc_request(self, method, params):
+        from substrateinterface.storage import StorageKey
+
+        assert params[-1] == "0xabc"
+        data = {}
+        for name in ("AttemptHistory", "Rounds", "RoundOutcomes"):
+            prefix = StorageKey.create_from_storage_function(
+                "Aggregation", name, [], self.runtime_config, self.metadata,
+            ).to_hex()
+            if params[0] == prefix and method == "state_getKeysPaged":
+                if params[2] == prefix:
+                    self.snapshot_calls.append(name)
+                elif self.interrupted and name == "AttemptHistory":
                     raise OSError("next page unavailable")
-                yield (2, 0, 8), [{"attempt": 1, "final_phase": "TimedOut"}]
-            elif storage_function == "Rounds":
-                yield (1, 0), {"round_id": 7, "attempt": 3}
-                yield (2, 0), {"round_id": 8, "attempt": 1}
-            else:
-                yield (1, 0, 7), {"round_id": 7, "attempt": 3}
+            if self.empty:
+                continue
+            rows = {
+                "AttemptHistory": [((1, 0, 7), [
+                    {"attempt": 1, "final_phase": "TimedOut"},
+                    {"attempt": 2, "final_phase": "Challenged"},
+                ]), ((2, 0, 8), [{"attempt": 1, "final_phase": "TimedOut"}])],
+                "Rounds": [((1, 0), {"round_id": 7, "attempt": 3}), ((2, 0), {"round_id": 8, "attempt": 1})],
+                "RoundOutcomes": [((1, 0, 7), {"round_id": 7, "attempt": 3})],
+            }[name]
+            for key, value in rows:
+                raw_key = StorageKey.create_from_storage_function(
+                    "Aggregation", name, list(key), self.runtime_config, self.metadata,
+                ).to_hex()
+                value_type = self.metadata.get_metadata_pallet("Aggregation").get_storage_function(name).get_value_type_string()
+                data[raw_key] = self.runtime_config.create_scale_object(value_type).encode(value).to_hex()
+        if method == "state_getKeysPaged":
+            prefix, size, cursor, _ = params
+            assert size == 100
+            return {"result": sorted(key for key in data if key.startswith(prefix) and key > cursor)[:1]}
+        assert method == "state_queryStorageAt"
+        return {"result": [{"changes": [(key, data[key]) for key in params[0]]}]}
 
-        return pages()
+
+def test_real_query_map_truncation_does_not_affect_snapshot():
+    from substrateinterface import SubstrateInterface
+    from scripts.monitor import _snapshot_rows, _scan_attempt_history
+
+    substrate = _AttemptSubstrate()
+    for storage, truncated_length in (("AttemptHistory", 2), ("Rounds", 2), ("RoundOutcomes", 2)):
+        result = SubstrateInterface.query_map(
+            substrate, "Aggregation", storage, block_hash="0xabc",
+            ignore_decoding_errors=False,
+        )
+        assert len(result.records[0][0]) == truncated_length
+    history = dict(_snapshot_rows(substrate, "AttemptHistory", "0xabc"))
+    assert history[(1, 0, 7)][0] == {"attempt": 1, "final_phase": "TimedOut"}
+    assert _scan_attempt_history(substrate, "0xabc") == (2, 2, 1)
+
+
+@pytest.mark.parametrize("fault", ["null_keys", "missing_value", "key_trailing_bytes", "value_trailing_bytes"])
+def test_raw_snapshot_rejects_incomplete_or_malformed_storage(monkeypatch, fault):
+    from scripts.monitor import _scan_attempt_history
+
+    substrate = _AttemptSubstrate()
+    rpc = substrate.rpc_request
+
+    def corrupted_rpc(method, params):
+        if method == "state_queryStorageAt" and fault == "key_trailing_bytes":
+            response = rpc(method, [[key[:-2] for key in params[0]], params[1]])
+            response["result"][0]["changes"] = [
+                (key + "00", value) for key, value in response["result"][0]["changes"]
+            ]
+        else:
+            response = rpc(method, params)
+        if method == "state_getKeysPaged":
+            if fault == "null_keys":
+                return {"result": None}
+            if fault == "key_trailing_bytes":
+                response["result"] = [key + "00" for key in response["result"]]
+        else:
+            if fault == "missing_value":
+                response["result"][0]["changes"] = []
+            elif fault == "value_trailing_bytes":
+                response["result"][0]["changes"] = [
+                    (key, value + "00") for key, value in response["result"][0]["changes"]
+                ]
+        return response
+
+    monkeypatch.setattr(substrate, "rpc_request", corrupted_rpc)
+    assert _scan_attempt_history(substrate, "0xabc") == (-1, -1, -1)
 
 
 @pytest.mark.parametrize("empty", [False, True])
