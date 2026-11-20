@@ -7,7 +7,7 @@ Simulates FedAvg with:
   - Byzantine workers injecting poisoned gradients
   - Differential privacy noise (Gaussian)
   - Gradient clipping
-  - VSS-based filtering (detected Byzantine gradients are excluded)
+  - Synthetic filtering at an assumed Byzantine detection rate
 
 Tracks model loss convergence over training rounds.
 
@@ -35,7 +35,7 @@ class ConvergenceConfig:
     learning_rate: float = 0.01
     dp_sigma: float = 0.5          # DP noise multiplier
     max_grad_norm: float = 1.0     # Gradient clipping bound
-    byzantine_detect_rate: float = 0.90  # VSS catches 90%
+    byzantine_detect_rate: float = 0.90  # Synthetic model parameter
     # Simulated loss landscape (quadratic)
     optimal_param: float = 5.0
     initial_param: float = 0.0
@@ -109,13 +109,12 @@ def simulate_round(
         gradients.append(grad)
         local_noises.append(noise)
 
-    # Byzantine workers (some detected by VSS, others slip through)
+    # Draw detection outcomes independently at the configured rate.
     for _ in range(config.num_byzantine):
         grad = byzantine_gradient(param, config)
         grad = clip_gradient(grad, config.max_grad_norm)  # Clipping limits damage
 
         if random.random() < config.byzantine_detect_rate:
-            # VSS / anomaly detection filters this gradient
             filtered += 1
         else:
             gradients.append(grad)
@@ -171,7 +170,7 @@ def print_summary(results: list[RoundResult], config: ConvergenceConfig) -> None
     print(f"  Workers:   {config.num_honest} honest + {config.num_byzantine} Byzantine")
     print(f"  Rounds:    {config.num_rounds}")
     print(f"  DP sigma:  {config.dp_sigma}")
-    print(f"  Detection: {config.byzantine_detect_rate:.0%}")
+    print(f"  Assumed detection rate: {config.byzantine_detect_rate:.0%} (synthetic model)")
     print()
     print("  Loss Trajectory:")
     print(f"    Initial:   {initial_loss:>10.4f}")
@@ -196,7 +195,7 @@ def print_summary(results: list[RoundResult], config: ConvergenceConfig) -> None
     total_byzantine = config.num_byzantine * config.num_rounds
     print("  Byzantine Defense:")
     print(f"    Total Byzantine attempts: {total_byzantine}")
-    print(f"    Filtered by VSS:          {total_filtered} ({total_filtered / total_byzantine:.0%})")
+    print(f"    Filtered in simulation:  {total_filtered} ({total_filtered / total_byzantine:.0%})")
     print(f"    Slipped through:          {total_byzantine - total_filtered}")
     print()
 
@@ -219,7 +218,7 @@ def main():
     parser.add_argument("--byzantine", type=int, default=5)
     parser.add_argument("--rounds", type=int, default=200)
     parser.add_argument("--dp-sigma", type=float, default=0.5)
-    parser.add_argument("--detect-rate", type=float, default=0.90)
+    parser.add_argument("--detect-rate", type=float, default=0.90, help="Assumed Byzantine detection rate")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--csv", default=None, help="Write per-round records to this CSV path")
     args = parser.parse_args()

@@ -74,6 +74,9 @@ class NetworkStatus:
     verifier_pool_size: int = -1
     audits_without_committee: int = -1
     inconclusive_audits: int = -1
+    round_timeouts: int = -1
+    round_retries: int = -1
+    round_challenges: int = -1
 
 
 DEFAULT_EPOCH_DURATION_BLOCKS = 200
@@ -238,6 +241,9 @@ def query_chain_status(
             substrate, "FlPow", "AuditsWithoutCommittee"
         )
         inconclusive_audits = _safe_query_int(substrate, "FlPow", "InconclusiveAudits")
+        round_timeouts, round_retries, round_challenges = _scan_attempt_history(
+            substrate, head
+        )
 
         return NetworkStatus(
             timestamp=now,
@@ -266,6 +272,9 @@ def query_chain_status(
             verifier_pool_size=verifier_pool_size,
             audits_without_committee=audits_without_committee,
             inconclusive_audits=inconclusive_audits,
+            round_timeouts=round_timeouts,
+            round_retries=round_retries,
+            round_challenges=round_challenges,
         )
     except Exception:
         return NetworkStatus(
@@ -518,6 +527,7 @@ def render_prometheus_metrics(
         _render_m8_ops_metrics(
             ops_report_path or os.getenv("FLCHAIN_OPS_REPORT_PATH"),
             seen,
+            status,
         )
     )
     rendered.append("")
@@ -614,10 +624,6 @@ def _report_num(value: Any) -> float | int:
 # all optional: a metric is only exposed when its key is present, so a partial
 # report (e.g. an aggregator that only tracks failover/slash) still renders.
 #
-# TODO(M8): several of these (round timeouts/retries/challenges) are also
-# derivable on-chain by scanning Aggregation/AttemptHistory; that scan is a
-# heavy double-map walk, so today they are sourced from the aggregator sidecar
-# report. Move to native chain-storage derivation once an indexer exists.
 _M8_COUNTER_FIELDS: tuple[tuple[str, str], ...] = (
     ("flchain_round_timeouts_total", "round_timeouts"),
     ("flchain_round_retries_total", "round_retries"),
@@ -666,22 +672,29 @@ _M8_GAUGE_FIELDS: tuple[tuple[str, str], ...] = (
 )
 
 
-def _render_m8_ops_metrics(ops_report_path: str | None, seen: set[str]) -> list[str]:
-    """Render the M8 release-surface metric set from an ops-report JSON.
-
-    Sourced from the operator sidecars' report (see ``_M8_*_FIELDS`` above);
-    returns an empty list when no report is configured/present.
-    """
+def _render_m8_ops_metrics(
+    ops_report_path: str | None, seen: set[str], status: NetworkStatus
+) -> list[str]:
+    """Render M8 metrics, preferring complete chain-derived round counts."""
     rendered: list[str] = []
-    report = _load_json_report(ops_report_path)
-    if not report:
-        return rendered
+    report = _load_json_report(ops_report_path) or {}
     summary = report.get("summary", report)
     if not isinstance(summary, dict):
-        return rendered
+        summary = {}
 
     for name, key in _M8_COUNTER_FIELDS:
-        if key in summary:
+        if key in {"round_timeouts", "round_retries", "round_challenges"}:
+            chain_value = getattr(status, key)
+            source = "chain" if chain_value >= 0 else "sidecar"
+            if chain_value < 0 and key not in summary:
+                continue
+            value = chain_value if chain_value >= 0 else _report_num(summary[key])
+            _append_metric(rendered, seen, name, "counter", value)
+            _append_metric(
+                rendered, seen, "flchain_round_metric_source", "gauge", 1,
+                {"metric": key, "source": source},
+            )
+        elif key in summary:
             _append_metric(rendered, seen, name, "counter", _report_num(summary[key]))
     for name, key in _M8_GAUGE_FIELDS:
         if key in summary and _ops_metric_is_fresh(report, key):
@@ -878,6 +891,53 @@ def _query_map(
             key, value = row
             rows.append((_value_of(key), _value_of(value)))
     return rows
+
+
+def _snapshot_rows(substrate: Any, storage_function: str, block_hash: str):
+    # QueryMapResult lazily fetches subsequent pages at the same block hash.
+    for key, value in substrate.query_map(
+        module="Aggregation", storage_function=storage_function,
+        block_hash=block_hash, page_size=100, ignore_decoding_errors=False,
+    ):
+        yield _value_of(key), _value_of(value)
+
+
+def _scan_attempt_history(substrate: Any, block_hash: str) -> tuple[int, int, int]:
+    """Count retained failures and actual retries, or discard the entire scan.
+
+    A failure need not open a retry. The highest observed attempt, including
+    the live/terminal state, counts retries without counting exhausted failures.
+    """
+    try:
+        timeouts = challenges = 0
+        attempts: dict[tuple[int, ...], int] = {}
+        for key, history in _snapshot_rows(substrate, "AttemptHistory", block_hash):
+            round_key = tuple(_coerce_int(part) for part in key)
+            if len(round_key) != 3 or not isinstance(history, (list, tuple)):
+                raise ValueError("Invalid attempt history")
+            for raw_record in history:
+                record = _value_of(raw_record)
+                phase = _value_of(record["final_phase"])
+                if isinstance(phase, dict):
+                    phase, = phase
+                if phase not in {"TimedOut", "Challenged", "Rejected", "Closed"}:
+                    raise ValueError("Invalid attempt phase")
+                timeouts += phase == "TimedOut"
+                challenges += phase == "Challenged"
+                attempts[round_key] = max(
+                    attempts.get(round_key, 1), _coerce_int(record["attempt"])
+                )
+        for storage in ("Rounds", "RoundOutcomes"):
+            for key, state in _snapshot_rows(substrate, storage, block_hash):
+                round_key = tuple(_coerce_int(part) for part in key[:2]) + (
+                    _coerce_int(state["round_id"]),
+                )
+                attempts[round_key] = max(
+                    attempts.get(round_key, 1), _coerce_int(state["attempt"])
+                )
+        return timeouts, sum(attempt - 1 for attempt in attempts.values()), challenges
+    except Exception:
+        return -1, -1, -1
 
 
 def _safe_count_map(substrate: Any, module: str, storage_function: str) -> int:

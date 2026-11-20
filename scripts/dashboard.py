@@ -109,6 +109,35 @@ def _query_map(substrate: Any, module: str, storage: str) -> list[tuple[Any, Any
         return []
 
 
+def _collect_audit_counts(substrate: Any, head: str) -> dict[str, Any]:
+    counts = {"pending": 0, "passed": 0, "failed": 0}
+    try:
+        if not head:
+            raise ValueError("Audit statistics require a chain head")
+        for storage in ("PendingAudits", "AuditResults"):
+            rows = substrate.query_map(
+                module="FlPow",
+                storage_function=storage,
+                block_hash=head,
+                ignore_decoding_errors=False,
+            )
+            for _, value in rows:
+                entries = _value_of(value)
+                if not isinstance(entries, list):
+                    raise ValueError(f"{storage} did not decode to a list")
+                if storage == "PendingAudits":
+                    counts["pending"] += len(entries)
+                    continue
+                for result in entries:
+                    passed = _value_of(_value_of(result)["passed"])
+                    if not isinstance(passed, bool):
+                        raise ValueError("AuditResults did not decode a boolean verdict")
+                    counts["passed" if passed else "failed"] += 1
+    except Exception:
+        return {"available": False, "pending": None, "passed": None, "failed": None}
+    return {"available": True, **counts}
+
+
 def _as_int(value: Any, default: int = 0) -> int:
     try:
         return int(_value_of(value))
@@ -284,16 +313,6 @@ def collect_status(substrate: Any, aggregator_target: str | None) -> dict[str, A
         )
     workers.sort(key=lambda item: item["account"])
 
-    audits = {"pending": 0, "passed": 0, "failed": 0}
-    for _, pending in _query_map(substrate, "FlPow", "PendingAudits"):
-        audits["pending"] += len(_value_of(pending) or [])
-    for _, results in _query_map(substrate, "FlPow", "AuditResults"):
-        for result in _value_of(results) or []:
-            entry = _value_of(result) or {}
-            passed = _value_of(entry.get("passed", entry))
-            if isinstance(passed, bool):
-                audits["passed" if passed else "failed"] += 1
-
     return {
         "timestamp": now,
         "chain_connected": True,
@@ -306,7 +325,7 @@ def collect_status(substrate: Any, aggregator_target: str | None) -> dict[str, A
         "tasks": tasks,
         "workers": workers,
         "commitments": commitments,
-        "audits": audits,
+        "audits": _collect_audit_counts(substrate, head),
         # Preserve the old JSON field as a claimable-only compatibility alias.
         "total_rewards": sum(claimable_rewards.values()),
         "total_claimable_rewards": sum(claimable_rewards.values()),

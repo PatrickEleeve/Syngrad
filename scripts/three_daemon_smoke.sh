@@ -51,7 +51,6 @@ DA_DIR="$RUN_DIR/da"
 mkdir -p "$PID_DIR" "$LOG_DIR" "$DA_DIR"
 export PYTHONPATH="$ROOT_DIR/fl${PYTHONPATH:+:$PYTHONPATH}"
 
-PYTHON_BIN="${FLCHAIN_PYTHON:-python3}"
 WS_URL="${NODE_RPC_WS_URL:-ws://127.0.0.1:9944}"
 AGGREGATOR_URL="${AGGREGATOR_URL:-127.0.0.1:8080}"
 TASK_ID="${TASK_ID:-0}"
@@ -124,6 +123,16 @@ if [[ "${1:-}" == "down" ]]; then
   stop_all
   exit 0
 fi
+
+# shellcheck source=scripts/lib/local-python.sh
+source "$ROOT_DIR/scripts/lib/local-python.sh"
+flchain_select_local_python "$ROOT_DIR"
+if [[ -z "${FLCHAIN_PYTHON:-}" ]]; then
+  echo "Smoke requires Python 3.11 or newer. Set FLCHAIN_PYTHON or install the project virtualenv." >&2
+  exit 1
+fi
+export FLCHAIN_PYTHON
+PYTHON_BIN="$FLCHAIN_PYTHON"
 
 # 1. The chain task and the aggregator must agree on the shard count. Since
 #    FL protocol 9 (ADR 0055) there are no VSS public params to share; the

@@ -672,7 +672,9 @@ does not satisfy B2 or prove independent operators/failure domains.
   restored before treating any affected commit as CI-verified. The per-push
   CI on `main` was green again on 2026-10-13 (run 38476928357).
 * Public testnet genesis + bootnode infrastructure, external security
-  review, key-management runbooks (`docs/RELEASE.md` checklist).
+  review, key-management runbooks (`docs/RELEASE.md` checklist), and
+  [independent-validator / external-observer acceptance](TESTNET_VALIDATOR_ACCEPTANCE.md)
+  for the reward-free public testnet (rehearsals do not count).
 * For the spec-34 testnet reset, issue completion requests, stop admission,
   resolve or explicitly abandon in-flight aggregation/audit/reward state, and
   start with empty `CreatorRewardEscrowTotal`, `TaskCompletionRequests`,
