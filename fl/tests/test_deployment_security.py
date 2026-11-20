@@ -271,7 +271,7 @@ def test_host_compose_persists_pott_and_supports_remote_reveal_mount():
     assert "[s3,ipfs,substrate]" in aggregator_image
     worker_image = (ROOT / "docker" / "Dockerfile.worker").read_text(encoding="utf-8")
     assert "/var/lib/flchain-audit" in worker_image
-    assert "[substrate,s3,ipfs]" in worker_image
+    assert "[substrate,s3,gcs,ipfs]" in worker_image
     spec_overlay = (ROOT / "docker" / "docker-compose.spec.yml").read_text(
         encoding="utf-8"
     )
