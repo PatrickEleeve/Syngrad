@@ -149,6 +149,16 @@ and supported profiles. For detailed design and residual risks, read
   `FLCHAIN_DEPLOYMENT_MODE=local flchain-aggregator` listens on
   `127.0.0.1:8080`.
 
+## Experiment evidence and handoff
+
+- When resuming work, verify the checkout, Git HEAD, and active runs. Treat
+  any local status file as an index into evidence tied to a specific commit.
+- In handoffs, record the tested commit, execution environment, commands,
+  results, and evidence location. Report hosted CI, formal checks, and live
+  hardware runs independently, and mark untested scenarios explicitly.
+- Preserve the reference CUDA workload and replay tolerances unless the task
+  explicitly changes them. Run Rust build verification on hosted Linux.
+
 ## pstack model configuration (FLChain only)
 
 This project-scoped configuration overrides pstack skill model defaults for

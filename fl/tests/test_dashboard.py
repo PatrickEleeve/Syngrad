@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import sys
+from unittest.mock import Mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -95,3 +96,54 @@ def test_dashboard_html_renders_reward_solvency_and_accounting_totals():
     assert "s.reward_solvency_margin" in html
     assert "s.total_rewards_claimed" in html
     assert "s.total_rewards_burned" in html
+
+
+def test_dashboard_pins_both_audit_maps_to_the_displayed_block():
+    substrate = _Substrate()
+    original_query_map = substrate.query_map
+
+    def query_map(*, module, storage_function, **options):
+        if storage_function == "PendingAudits":
+            return [(_Value(1), _Value([{}, {}]))]
+        if storage_function == "AuditResults":
+            return [(_Value(1), _Value([{"passed": True}, {"passed": _Value(False)}]))]
+        return original_query_map(module=module, storage_function=storage_function)
+
+    substrate.query_map = Mock(side_effect=query_map)
+    status = collect_status(substrate, None)
+
+    assert status["audits"] == {"available": True, "pending": 2, "passed": 1, "failed": 1}
+    for storage in ("PendingAudits", "AuditResults"):
+        substrate.query_map.assert_any_call(
+            module="FlPow",
+            storage_function=storage,
+            block_hash="0xhead",
+            ignore_decoding_errors=False,
+        )
+
+
+def test_dashboard_distinguishes_empty_audits_from_partial_rpc_failure():
+    substrate = _Substrate()
+    substrate.query_map = Mock(return_value=[])
+    assert collect_status(substrate, None)["audits"] == {
+        "available": True, "pending": 0, "passed": 0, "failed": 0,
+    }
+
+    def query_map(*, module, storage_function, **options):
+        if storage_function == "PendingAudits":
+            return [(_Value(1), _Value([{}]))]
+        if storage_function == "AuditResults":
+            def incomplete_results():
+                yield _Value(1), _Value([{"passed": True}])
+                raise OSError("the next RPC page failed")
+
+            return incomplete_results()
+        return []
+
+    substrate.query_map = Mock(side_effect=query_map)
+    status = collect_status(substrate, None)
+
+    assert status["chain_connected"] is True
+    assert status["audits"] == {
+        "available": False, "pending": None, "passed": None, "failed": None,
+    }

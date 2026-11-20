@@ -36,19 +36,9 @@ fi
 # Prefer the project virtualenv created by a Python role. A node-only command
 # intentionally remains usable without Python; Python is required lazily only
 # when an aggregator, worker, or dashboard command is selected.
-if [[ -z "${FLCHAIN_PYTHON:-}" ]]; then
-  if [[ -x "$ROOT_DIR/.venv/bin/python" ]]; then
-    FLCHAIN_PYTHON="$ROOT_DIR/.venv/bin/python"
-  else
-    for candidate in python3.12 python3.11 python3.13 python3 python; do
-      if command -v "$candidate" >/dev/null 2>&1 &&
-        "$candidate" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
-        FLCHAIN_PYTHON="$candidate"
-        break
-      fi
-    done
-  fi
-fi
+# shellcheck source=scripts/lib/local-python.sh
+source "$ROOT_DIR/scripts/lib/local-python.sh"
+flchain_select_local_python "$ROOT_DIR"
 PYTHON_BIN="${FLCHAIN_PYTHON:-}"
 
 NODE_RPC_HTTP_URL="${NODE_RPC_HTTP_URL:-http://127.0.0.1:9944}"
