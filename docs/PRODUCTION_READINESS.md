@@ -225,7 +225,7 @@ conditional-write enforcement using both `s3:if-none-match` and
 `s3:ObjectCreationOperation`, credential separation, versioning/retention,
 backup/restore, terminal cleanup and WAN/failure behavior on the intended
 provider. Fake-S3 unit tests and a local single-host run do not provide that
-evidence. Production worker/verifier/operator environments must select `s3`,
+evidence. For the AWS path, production worker/verifier/operator environments select `s3`,
 pin a 12-digit expected owner, region, customer-managed KMS key ARN and a
 1..3650-day minimum retention target; custom endpoints require HTTPS plus an
 explicit CA bundle. Even then, S3-compatible API shape or fake-S3/MinIO tests
@@ -248,6 +248,62 @@ reviewed KMS key policy and are not supported by these templates.
 `scripts/check_audit_reveal_s3.py` provides a read-only preflight, but offline
 template validation is not cloud, IAM, endpoint-semantic or multi-machine
 evidence. POSIX/NFS and same-named Docker volumes remain rehearsal-only.
+
+#### Native GCP path (implemented; operator evidence outstanding)
+
+The `gcs` backend is an alternative for audit reveals, not for the separate
+checkpoint/round object store. It pins project number and UBLA, checks exact
+versioned CMEK on reads, and uses generation-conditional writes/deletes.
+Writer IAM grants create/get but never delete; locked bucket retention is the
+COMPLIANCE analogue. Only the GCS service agent receives direct KMS decrypt.
+See [ADR 0085](adr/0085-gcs-audit-reveal-backend.md) and the
+[GCP operator guide](AUDIT_REVEAL_GCS.md).
+
+Deploy `scripts/audit-reveal-gcs-base.tf.json` in one Terraform root per
+chain/location and `scripts/audit-reveal-gcs-writer.tf.json` in a separate root
+per worker. Audit actual/default/inherited IAM and impersonation before use.
+Offline checks:
+
+```bash
+python scripts/check_audit_reveal_gcs.py --offline-template-only
+```
+
+Run the live preflight, then mutating acceptance with **dedicated** service
+accounts and reserved task coordinates. Substitute real pins, accounts and
+protected key paths; preflight uses ADC or optional `--credentials`:
+
+```bash
+python scripts/check_audit_reveal_gcs.py \
+  --bucket BUCKET --project-number NUMBER --kms-key-name KEY_NAME \
+  --location LOCATION --prefix audit-reveals --genesis-hash GENESIS_HEX \
+  --min-retention-days 30
+python scripts/accept_audit_reveal_gcs.py \
+  --bucket BUCKET --project-number NUMBER --kms-key-name KEY_NAME \
+  --location LOCATION --prefix audit-reveals --genesis-hash GENESIS_HEX \
+  --min-retention-days 30 --worker-a ACCOUNT_A --worker-b ACCOUNT_B \
+  --writer-credentials /protected/worker-a.json \
+  --other-writer-credentials /protected/worker-b.json \
+  --reader-credentials /protected/reader.json \
+  --janitor-credentials /protected/janitor.json \
+  --output docs/evidence/gcs-a5-UNIQUE_RUN.json
+```
+
+**An operator must run this with real credentials. No live result is checked
+in or claimed.** The default task ID is the reserved `u64::MAX` sentinel and
+each run chooses unique epoch coordinates; do not use real task IDs. Evidence
+belongs under `docs/evidence/` after review, never with credential files or
+raw production reveals. Full PASS requires both writer identities and every
+required probe. Preflight errors block mutations; 403 must specifically prove
+retention for janitor PASS. CSEK outcomes are recorded; accepted non-pinned
+objects must be rejected by the reader. Test objects persist until retention
+expiry, including CSEK probes; normal adapter cleanup rejects non-CMEK
+objects, so reserve a separately reviewed administrative cleanup procedure
+after expiry. Default CMEK does not enforce encryption-only uploads.
+
+This evidence is **single-operator**, not multi-host WAN/failure, restore or
+soak acceptance. Those A5 launch gates and independent inherited-IAM review
+remain. B4 must calibrate the exact final commit/image: adding GCS changes the
+runtime-source fingerprint and does not inherit earlier calibration.
 
 ### A6. Currency-backed reward claims
 

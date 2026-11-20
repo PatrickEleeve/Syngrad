@@ -119,7 +119,41 @@ Set `FLCHAIN_AUDIT_REVEAL_STORE=gcs` and the `GCS_BUCKET`,
 `FLCHAIN_AUDIT_REVEAL_` prefix in the service environment. The deployment
 validator requires location to match the KMS location. The store needs no
 location variable. Do not mix S3 settings or single-host rehearsal flags into
-this production configuration. Retention-related 403 errors are retryable:
-keep janitor cleanup queued until expiry. Re-run acceptance after IAM, key,
+this production configuration. Production also requires
+`FLCHAIN_AUDIT_REVEAL_REQUIRE_AUTH=1`; unsigned raw
+acceptance payloads are isolated probes, not production reveal authentication.
+Retention-related 403 errors are retryable: keep janitor cleanup queued until
+expiry. Re-run acceptance after IAM, key,
 bucket, runtime-source or principal changes, and regenerate fleet runtime
 fingerprints/calibration when the replay source closure changes.
+
+## Mutating A5 acceptance and evidence
+
+See [the A5 GCP runbook](PRODUCTION_READINESS.md#native-gcp-path-implemented-operator-evidence-outstanding)
+for the full `scripts/accept_audit_reveal_gcs.py` command and
+[ADR 0085](adr/0085-gcs-audit-reveal-backend.md) for the threat model and AWS
+control mapping. Unlike the preflight, acceptance **writes objects** and
+deliberately attempts forbidden operations. Use dedicated identities and a
+reserved task ID, never real worker data. The default `u64::MAX` task sentinel
+and random per-run epoch isolate probes. Worker account strings must match the
+prefixes provisioned for their respective service accounts.
+
+Provide `--writer-credentials`, `--reader-credentials`, `--janitor-credentials`
+as protected service-account key file paths, and `--other-writer-credentials`
+for a full PASS. The inspector uses ADC or `--credentials`; it needs the
+preflight read permissions described above. Keys stay outside the repository.
+The CLI refuses to replace existing evidence. Save reviewed JSON under
+`docs/evidence/`; it includes the source commit, UTC times, pins, generation
+observations, per-step results/error classes and explicit evidence caveats.
+
+Janitor 403 is PASS-retention-held only when GCS reports
+`retentionPolicyNotMet`, followed by successful identical-byte reader access.
+An ordinary permission-denied 403 is INCONCLUSIVE, not proof of retention.
+The CSEK probe uses an ephemeral random key, never records it and never
+downloads or publishes production reveal data. A denied CSEK upload records
+server prevention rather than claiming a reader probe happened; an accepted
+CSEK upload must trigger adapter integrity rejection. All test objects remain
+until retention expiry. The ordinary adapter rejects non-CMEK probes even for
+janitor cleanup, so arrange independently reviewed administrative cleanup of
+those objects after expiry. No live run, multi-host soak or B4 calibration is
+implied by fake-client tests or the presence of this harness.
