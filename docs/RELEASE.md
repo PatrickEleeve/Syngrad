@@ -70,6 +70,76 @@ Any existing Release for the tag, including a stale draft, aborts the run. A
 maintainer must inspect and explicitly delete a stale draft before retrying;
 the workflow never mutates an already published Release.
 
+## Private public-testnet rehearsal
+
+Run **Testnet release preflight** on the release-preparation PR. Once the
+workflow is on the default branch it can also be dispatched against a
+candidate ref. It builds the node, worker, aggregator and monitor Dockerfiles
+on native hosted Linux amd64 and arm64, loads each image, and checks its
+architecture and role imports. It has read-only repository permissions and
+does not push to a registry or use the tagged Release workflow.
+
+The amd64 job builds a Live raw spec twice from the same disposable public
+identities and compares the bytes. A non-authority bootnode and three
+validators start from that spec on an isolated Docker network. CI checks
+peer IDs, finality, private file permissions, and finality after recreating
+the bootnode with the same persisted identity. The artifact records the raw
+spec checksum and finalized hashes. Release keys must never be substituted
+for the disposable keys. The rehearsal JSON can be retained as evidence but
+its raw spec is unsuitable for deployment.
+
+### Isolated governance cutover
+
+The preflight starts two disposable networks with separate raw genesis hashes.
+The control network demonstrates a successful signed Sudo call. The replacement
+network removes the genesis Sudo key and initializes the existing typed
+`ComputeGovernance` pallet. The former Sudo signer is funded on both sides so
+its rejection on the replacement chain tests dispatch permissions.
+
+The rehearsal uses four distinct council accounts and four separate safety
+accounts. A routine proposal requires two approvals from accounts other than
+the proposer, then ten blocks of delay. A separate signer executes it. An
+emergency proposal also needs two independent approvals, drawn from the safety
+roster, with zero extra block delay. Anyone eligible to relay a fully approved
+action can execute it once the timing gate is satisfied. The permission to
+relay is distinct from the authority to propose or approve.
+
+The emergency track temporarily pauses new compute-market work and can resume
+it for the matching incident. The rehearsal verifies that refunding existing
+escrow remains available during the pause. The legacy global FL aggregation
+pause is a separate Root call and is rejected without Root. The production
+genesis checker continues to reject the isolated governed profile. This
+procedure uses a fresh genesis and confers no migration or deployment approval
+for an existing chain.
+
+### Operator handoff
+
+- Generate the sudo key offline under the release operators' documented custody.
+  Back up the recovery material offline and record who can authorize its use.
+  Export only its AccountId. Keep the sudo identity separate from validator,
+  session, libp2p and day-to-day operator identities.
+- Each validator operator provisions its own Aura sr25519 and GRANDPA ed25519
+  keys under a persistent, owner-only keystore. Exchange only the validator
+  AccountId and session public keys. Use the [key insertion procedure](DEPLOYMENT.md#1-production-chain-spec)
+  with the frozen raw spec. Restore-test one disposable keystore before
+  provisioning the real operators; never combine or copy validator keystores
+  between running authorities.
+- Give each bootnode a persistent libp2p identity. Generate it on its host with
+  `umask 077` and `flchain-node key generate-node-key --file /private/path/node.key`.
+  Mount the file read-only for the unprivileged node user. Verify its peer ID,
+  public DNS and TCP port from an independent host. Keep RPC and metrics on
+  private interfaces. A bootnode does not need Aura or GRANDPA keys.
+- Freeze one checksummed raw spec after gathering operator public inputs and
+  the approved bootnode multiaddrs. Check the genesis hash on each node. For
+  a network that will pay rewards, use the strict
+  [calibration provenance check](DEPLOYMENT.md#1-production-chain-spec) before
+  freezing the spec. The seed audit policy is allowed only in this rehearsal
+  and in explicitly uncalibrated testing.
+- After starting the bootnodes and validators, verify peers, matching genesis,
+  increasing GRANDPA finality and a restart with unchanged peer identity.
+  Check this again from an external, non-authority node. Record only public
+  identity, checksum and status evidence.
+
 ## Validation Baseline
 
 The release workflow repeats the build and test baseline on GitHub-hosted
