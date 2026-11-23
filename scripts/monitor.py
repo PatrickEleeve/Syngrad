@@ -894,12 +894,59 @@ def _query_map(
 
 
 def _snapshot_rows(substrate: Any, storage_function: str, block_hash: str):
-    # QueryMapResult lazily fetches subsequent pages at the same block hash.
-    for key, value in substrate.query_map(
-        module="Aggregation", storage_function=storage_function,
-        block_hash=block_hash, page_size=100, ignore_decoding_errors=False,
-    ):
-        yield _value_of(key), _value_of(value)
+    from substrateinterface.storage import StorageKey
+    from scalecodec.base import ScaleBytes
+
+    substrate.init_runtime(block_hash=block_hash)
+    pallet = substrate.metadata.get_metadata_pallet("Aggregation")
+    item = pallet.get_storage_function(storage_function)
+    param_types = item.get_params_type_string()
+    hashers = item.get_param_hashers()
+    hash_lengths = {"Blake2_128Concat": 16, "Twox64Concat": 8, "Identity": 0}
+    key_types = []
+    for param_type, hasher in zip(param_types, hashers, strict=True):
+        key_types.extend((f"[u8; {hash_lengths[hasher]}]", param_type))
+    prefix = StorageKey.create_from_storage_function(
+        "Aggregation", storage_function, [], runtime_config=substrate.runtime_config,
+        metadata=substrate.metadata,
+    ).to_hex()
+    cursor = prefix
+    while True:
+        response = substrate.rpc_request(
+            "state_getKeysPaged", [prefix, 100, cursor, block_hash]
+        )
+        keys = response["result"]
+        if not isinstance(keys, list):
+            raise ValueError("Invalid storage key response")
+        if not keys:
+            return
+        if keys != sorted(set(keys)) or keys[0] <= cursor:
+            raise ValueError("Invalid storage pagination")
+        response = substrate.rpc_request("state_queryStorageAt", [keys, block_hash])
+        values = {}
+        for group in response["result"]:
+            for key, value in group["changes"]:
+                if key in values or value is None:
+                    raise ValueError("Invalid storage response")
+                values[key] = value
+        if set(values) != set(keys):
+            raise ValueError("Incomplete storage response")
+        for key in keys:
+            if not key.startswith(prefix):
+                raise ValueError("Invalid storage prefix")
+            # 1.8.1 query_map truncates multi-key tuples; decode every pair.
+            decoded = substrate.runtime_config.create_scale_object(
+                f"({', '.join(key_types)})", data=ScaleBytes("0x" + key[len(prefix):]),
+                metadata=substrate.metadata,
+            )
+            decoded.decode(check_remaining=True)
+            value = substrate.runtime_config.create_scale_object(
+                item.get_value_type_string(), data=ScaleBytes(values[key]),
+                metadata=substrate.metadata,
+            )
+            value.decode(check_remaining=True)
+            yield tuple(_value_of(part) for part in decoded.value_object[1::2]), _value_of(value)
+        cursor = keys[-1]
 
 
 def _scan_attempt_history(substrate: Any, block_hash: str) -> tuple[int, int, int]:
@@ -929,6 +976,8 @@ def _scan_attempt_history(substrate: Any, block_hash: str) -> tuple[int, int, in
                 )
         for storage in ("Rounds", "RoundOutcomes"):
             for key, state in _snapshot_rows(substrate, storage, block_hash):
+                if len(key) != (2 if storage == "Rounds" else 3):
+                    raise ValueError("Invalid round key")
                 round_key = tuple(_coerce_int(part) for part in key[:2]) + (
                     _coerce_int(state["round_id"]),
                 )
