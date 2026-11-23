@@ -2,6 +2,14 @@
 
 ## Mathematical review candidate: runtime 52 / FL protocol 13
 
+[ADR 0085](adr/0085-best-first-continuous-rollout-replay.md) replaces the
+continuous window's 64-path cap with a 64-expansion best-first replay budget.
+Guided rollout misses and exhausted budgets remain INCONCLUSIVE; calibration
+records guided status and work counters. No runtime/SCALE/wire or FL protocol
+version changes. `transcript_audit.py` is fingerprinted, so upgrade daemon
+declarations together and rerun B4 against the final modelRuntimeFingerprint;
+previous fleet evidence does not cover these sources.
+
 See [ADR 0084](adr/0084-math-review-economic-and-statistical-boundaries.md).
 Python accepts spec52 only. MissingAuditReveal appends SlashReason index 7;
 existing enum indices and call indices stay intact. RoundAuditPending and
