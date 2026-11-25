@@ -1,8 +1,8 @@
 name: CI
 
 # Pushes and pull requests run on GitHub-hosted Ubuntu.
-# Manual dispatch can opt in to the self-hosted WSL runner, which has
-# preinstalled build dependencies and a persistent Cargo build tree.
+# Manual dispatch can opt in to the repository-owner-only ephemeral GCP runner
+# or the existing self-hosted WSL runner.
 on:
   push:
     branches: ["main"]
@@ -14,6 +14,13 @@ on:
         description: Opt in to the self-hosted WSL runner
         type: boolean
         default: false
+      self_hosted_gcp:
+        description: Opt in to GCP on owner dispatch; WSL takes precedence
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 # A newer commit on the same PR/branch cancels the older run so its jobs release
 # their runners. On main each run gets its own group (run_id): a shared group
@@ -31,7 +38,7 @@ jobs:
   # ─── Rust: check, lint, test ─────────────────────────────────────────────────
   rust:
     name: Rust tests
-    runs-on: ${{ fromJSON(inputs.self_hosted_wsl && '["self-hosted","patrick-wsl"]' || '"ubuntu-24.04"') }}
+    runs-on: ${{ fromJSON(inputs.self_hosted_wsl && '["self-hosted","patrick-wsl"]' || github.event_name == 'workflow_dispatch' && inputs.self_hosted_gcp && github.actor == github.repository_owner && '["self-hosted","gcp-ephemeral"]' || '"ubuntu-24.04"') }}
     # Cold builds after a toolchain bump invalidate the build cache and the
     # full workspace (node client + consensus pallets) exceeds 40 minutes;
     # observed cancelled at 45m on the spec 9-11 merge.
@@ -48,6 +55,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Prepare hosted Linux Rust build
         if: ${{ !inputs.self_hosted_wsl }}
@@ -107,7 +116,7 @@ jobs:
   # ─── Python: lint, unit tests, operations tests ──────────────────────────────
   python:
     name: Python tests
-    runs-on: ${{ fromJSON(inputs.self_hosted_wsl && '["self-hosted","patrick-wsl"]' || '"ubuntu-24.04"') }}
+    runs-on: ${{ fromJSON(inputs.self_hosted_wsl && '["self-hosted","patrick-wsl"]' || github.event_name == 'workflow_dispatch' && inputs.self_hosted_gcp && github.actor == github.repository_owner && '["self-hosted","gcp-ephemeral"]' || '"ubuntu-24.04"') }}
     timeout-minutes: ${{ !inputs.self_hosted_wsl && 30 || 10 }}
     defaults:
       run:
@@ -115,6 +124,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@v5
         with:
@@ -191,7 +202,7 @@ jobs:
   # mismatch cannot be hidden behind an optional import.
   flower-contract:
     name: Flower 1.27 contract
-    runs-on: ${{ fromJSON(inputs.self_hosted_wsl && '["self-hosted","patrick-wsl"]' || '"ubuntu-24.04"') }}
+    runs-on: ${{ fromJSON(inputs.self_hosted_wsl && '["self-hosted","patrick-wsl"]' || github.event_name == 'workflow_dispatch' && inputs.self_hosted_gcp && github.actor == github.repository_owner && '["self-hosted","gcp-ephemeral"]' || '"ubuntu-24.04"') }}
     timeout-minutes: 10
     defaults:
       run:
@@ -199,6 +210,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@v5
         with:
@@ -217,7 +230,7 @@ jobs:
   # the fleet audit campaign's real CPU re-execution path.
   calibration:
     name: Training + privacy calibration (CPU torch)
-    runs-on: ${{ fromJSON(inputs.self_hosted_wsl && '["self-hosted","patrick-wsl"]' || '"ubuntu-24.04"') }}
+    runs-on: ${{ fromJSON(inputs.self_hosted_wsl && '["self-hosted","patrick-wsl"]' || github.event_name == 'workflow_dispatch' && inputs.self_hosted_gcp && github.actor == github.repository_owner && '["self-hosted","gcp-ephemeral"]' || '"ubuntu-24.04"') }}
     # Run 41252150538 spent ~6m31 before checkout; local calibration takes
     # ~4m43. Reserve startup/lock wait, the bounded steps below, and setup time.
     # Cancellation cause is unconfirmed; the runner hook is managed off-repo.
@@ -225,6 +238,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@v5
         with:
@@ -296,7 +311,7 @@ jobs:
   # (The VSS bindings left in FL protocol 9, ADR 0055.)
   privacy-wheel:
     name: Privacy PyO3 wheel
-    runs-on: ${{ fromJSON(inputs.self_hosted_wsl && '["self-hosted","patrick-wsl"]' || '"ubuntu-24.04"') }}
+    runs-on: ${{ fromJSON(inputs.self_hosted_wsl && '["self-hosted","patrick-wsl"]' || github.event_name == 'workflow_dispatch' && inputs.self_hosted_gcp && github.actor == github.repository_owner && '["self-hosted","gcp-ephemeral"]' || '"ubuntu-24.04"') }}
     timeout-minutes: ${{ !inputs.self_hosted_wsl && 75 || 40 }}
     env:
       CARGO_TARGET_DIR: ${{ !inputs.self_hosted_wsl && '/tmp/flchain-target' || '/home/runner/cache/flchain-target' }}
@@ -304,6 +319,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@v5
         with:
@@ -362,7 +379,7 @@ jobs:
   # ─── Phase 4 operations: chaos + convergence ─────────────────────────────────
   phase4-ops:
     name: Phase 4 operations tests
-    runs-on: ${{ fromJSON(inputs.self_hosted_wsl && '["self-hosted","patrick-wsl"]' || '"ubuntu-24.04"') }}
+    runs-on: ${{ fromJSON(inputs.self_hosted_wsl && '["self-hosted","patrick-wsl"]' || github.event_name == 'workflow_dispatch' && inputs.self_hosted_gcp && github.actor == github.repository_owner && '["self-hosted","gcp-ephemeral"]' || '"ubuntu-24.04"') }}
     timeout-minutes: 10
     defaults:
       run:
@@ -370,6 +387,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@v5
         with:
@@ -396,13 +415,15 @@ jobs:
   # ─── Docker compose config validation ────────────────────────────────────────
   docker-config:
     name: Docker Compose config
-    runs-on: ${{ fromJSON(inputs.self_hosted_wsl && '["self-hosted","patrick-wsl"]' || '"ubuntu-24.04"') }}
+    runs-on: ${{ fromJSON(inputs.self_hosted_wsl && '["self-hosted","patrick-wsl"]' || github.event_name == 'workflow_dispatch' && inputs.self_hosted_gcp && github.actor == github.repository_owner && '["self-hosted","gcp-ephemeral"]' || '"ubuntu-24.04"') }}
     # 15, not 5: the job itself takes under a minute, but patrick-wsl can stall ~5 min
     # around job completion, which used to trip the 5-minute limit (e.g. run 40393233372).
     timeout-minutes: 15
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@v5
         with:
@@ -524,7 +545,7 @@ jobs:
   # ─── Security audit ───────────────────────────────────────────────────────────
   security:
     name: Security audit
-    runs-on: ${{ fromJSON(inputs.self_hosted_wsl && '["self-hosted","patrick-wsl"]' || '"ubuntu-24.04"') }}
+    runs-on: ${{ fromJSON(inputs.self_hosted_wsl && '["self-hosted","patrick-wsl"]' || github.event_name == 'workflow_dispatch' && inputs.self_hosted_gcp && github.actor == github.repository_owner && '["self-hosted","gcp-ephemeral"]' || '"ubuntu-24.04"') }}
     # 15, not 5: the job itself takes under a minute, but patrick-wsl can stall ~5 min
     # around job completion, which used to trip the 5-minute limit (e.g. run 40393233372).
     timeout-minutes: 15
@@ -534,6 +555,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@v5
         with:
