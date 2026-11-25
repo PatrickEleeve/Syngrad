@@ -14,6 +14,8 @@ on:
   pull_request:
     paths:
       - ".github/workflows/wheels.yml"
+      - "scripts/check_macos_wheel_arch.py"
+      - "fl/tests/test_macos_wheel_arch.py"
       - "scripts/setup.ps1"
       - "protocol/current-capabilities.json"
       - "privacy/**"
@@ -80,9 +82,10 @@ jobs:
         run: |
           set -euo pipefail
           request="${{ matrix.python }}"
-          if [[ "${{ matrix.platform }}" == macos-x86_64 ]]; then
-            request="cpython-${request}-macos-x86_64-none"
-          fi
+          case "${{ matrix.platform }}" in
+            macos-x86_64) request="cpython-${request}-macos-x86_64-none" ;;
+            macos-aarch64) request="cpython-${request}-macos-aarch64-none" ;;
+          esac
           uv venv --seed --python "$request" "$RUNNER_TEMP/py"
           bin="$RUNNER_TEMP/py/bin"
           if [[ "$RUNNER_OS" == Windows ]]; then
@@ -96,13 +99,52 @@ jobs:
           fi
           echo "$bin" >> "$GITHUB_PATH"
           "$bin/python" -c 'import platform, sys; print(sys.version, platform.machine())'
+          case "${{ matrix.platform }}" in
+            macos-x86_64)
+              expected_machine="x86_64"
+              ;;
+            macos-aarch64)
+              expected_machine="arm64"
+              ;;
+            *)
+              expected_machine=""
+              ;;
+          esac
+          if [[ -n "$expected_machine" ]]; then
+            actual_machine="$("$bin/python" -c 'import platform; print(platform.machine())')"
+            if [[ "$actual_machine" != "$expected_machine" ]]; then
+              echo "${{ matrix.platform }} requires Python $expected_machine, got $actual_machine" >&2
+              exit 1
+            fi
+          fi
 
       - name: Build wheel
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           command: build
-          target: ${{ matrix.platform == 'macos-x86_64' && 'x86_64-apple-darwin' || '' }}
+          target: >-
+            ${{ matrix.platform == 'macos-x86_64' && 'x86_64-apple-darwin'
+              || matrix.platform == 'macos-aarch64' && 'aarch64-apple-darwin' || '' }}
           args: --locked --release -m privacy/python/Cargo.toml -o dist -i ${{ env.WHEEL_PYTHON || 'python' }}
+
+      - name: Record macOS build architecture
+        if: startsWith(matrix.platform, 'macos-')
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf 'Runner uname: %s\n' "$(uname -m)"
+          "${WHEEL_PYTHON:-python}" -c 'import platform, sys; print(f"Python machine: {platform.machine()} ({sys.version})")'
+          rust_host="$(rustc -vV | sed -n 's/^host: //p')"
+          case "${{ matrix.platform }}" in
+            macos-x86_64) rust_target="x86_64-apple-darwin" ;;
+            macos-aarch64) rust_target="aarch64-apple-darwin" ;;
+          esac
+          printf 'Rust host: %s\nRequested Rust target: %s\n' "$rust_host" "$rust_target"
+
+      - name: Verify macOS wheel architecture
+        if: startsWith(matrix.platform, 'macos-')
+        shell: bash
+        run: "${WHEEL_PYTHON:-python}" scripts/check_macos_wheel_arch.py "${{ matrix.platform }}" dist
 
       - name: Smoke-test installed wheel
         shell: bash
