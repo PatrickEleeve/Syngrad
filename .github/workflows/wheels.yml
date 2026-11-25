@@ -118,6 +118,87 @@ jobs:
             fi
           fi
 
+      - name: Validate macOS developer tools
+        if: startsWith(matrix.platform, 'macos-')
+        shell: bash
+        run: |
+          set -euo pipefail
+          requested_developer_dir="${DEVELOPER_DIR:-}"
+          unset DEVELOPER_DIR
+          candidate_failures=""
+
+          if selected_developer_dir="$(xcode-select --print-path 2>&1)"; then
+            printf 'xcode-select active directory: %s\n' "$selected_developer_dir"
+          else
+            printf 'xcode-select active directory: unavailable (%s)\n' "$selected_developer_dir"
+            selected_developer_dir=""
+          fi
+          printf 'Requested DEVELOPER_DIR: %s\n' "${requested_developer_dir:-<unset>}"
+
+          record_failure() {
+            local candidate="$1"
+            local reason="$2"
+            candidate_failures="${candidate_failures}${candidate_failures:+; }${candidate}: ${reason}"
+          }
+
+          probe_developer_dir() {
+            local candidate="$1"
+            local sdk_path
+            local clang_path
+
+            if [[ ! -d "$candidate" ]]; then
+              record_failure "$candidate" "directory does not exist"
+              printf 'Skipping missing developer directory: %s\n' "$candidate" >&2
+              return 1
+            fi
+            if ! sdk_path="$(DEVELOPER_DIR="$candidate" xcrun --sdk macosx --show-sdk-path 2>&1)"; then
+              record_failure "$candidate" "macOS SDK probe failed"
+              printf 'SDK probe failed for %s: %s\n' "$candidate" "$sdk_path" >&2
+              return 1
+            fi
+            if [[ ! -d "$sdk_path" ]]; then
+              record_failure "$candidate" "SDK path is missing: $sdk_path"
+              printf 'SDK path from %s does not exist: %s\n' "$candidate" "$sdk_path" >&2
+              return 1
+            fi
+            if ! clang_path="$(DEVELOPER_DIR="$candidate" xcrun --find clang 2>&1)"; then
+              record_failure "$candidate" "clang probe failed"
+              printf 'clang probe failed for %s: %s\n' "$candidate" "$clang_path" >&2
+              return 1
+            fi
+            if [[ ! -x "$clang_path" ]]; then
+              record_failure "$candidate" "clang path is not executable: $clang_path"
+              printf 'clang path from %s is not executable: %s\n' "$candidate" "$clang_path" >&2
+              return 1
+            fi
+
+            printf 'Using macOS developer directory: %s\n' "$candidate"
+            printf 'macOS SDK path: %s\nclang path: %s\n' "$sdk_path" "$clang_path"
+            printf 'DEVELOPER_DIR=%s\n' "$candidate" >> "$GITHUB_ENV"
+            return 0
+          }
+
+          if [[ -n "$requested_developer_dir" ]] && probe_developer_dir "$requested_developer_dir"; then
+            exit 0
+          fi
+          if [[ -n "$selected_developer_dir" && "$selected_developer_dir" != "$requested_developer_dir" ]] \
+            && probe_developer_dir "$selected_developer_dir"; then
+            exit 0
+          fi
+
+          command_line_tools_dir=/Library/Developer/CommandLineTools
+          if [[ -d "$command_line_tools_dir" ]]; then
+            if probe_developer_dir "$command_line_tools_dir"; then
+              exit 0
+            fi
+          else
+            record_failure "$command_line_tools_dir" "directory does not exist"
+          fi
+
+          printf 'No usable macOS developer tools. Requested DEVELOPER_DIR=%s; xcode-select active directory=%s. Tried: %s. Correct the runner toolchain selection or install Xcode/Command Line Tools in the runner image; this workflow does not install tools or modify host selection.\n' \
+            "${requested_developer_dir:-<unset>}" "${selected_developer_dir:-<unavailable>}" "$candidate_failures" >&2
+          exit 1
+
       - name: Build wheel
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
