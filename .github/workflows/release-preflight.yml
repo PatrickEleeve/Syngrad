@@ -27,7 +27,7 @@ on:
   workflow_dispatch:
     inputs:
       self_hosted_gcp:
-        description: Use GCP for amd64 build checks (repository owner only)
+        description: Owner must initiate dispatch and reruns to select GCP for amd64
         type: boolean
         default: false
 
@@ -41,7 +41,7 @@ concurrency:
 jobs:
   images:
     name: ${{ matrix.component }} / ${{ matrix.platform }}
-    runs-on: ${{ fromJSON(matrix.platform == 'arm64' && '"ubuntu-24.04-arm"' || github.event_name == 'workflow_dispatch' && inputs.self_hosted_gcp && github.actor == github.repository_owner && '["self-hosted","gcp-ephemeral"]' || '"ubuntu-24.04"') }}
+    runs-on: ${{ fromJSON(matrix.platform == 'arm64' && '"ubuntu-24.04-arm"' || github.event_name == 'workflow_dispatch' && inputs.self_hosted_gcp && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && '["self-hosted","gcp-ephemeral"]' || '"ubuntu-24.04"') }}
     timeout-minutes: 100
     strategy:
       fail-fast: false

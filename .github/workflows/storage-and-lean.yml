@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
     inputs:
       self_hosted_gcp:
-        description: Opt in to the ephemeral GCP runner (repository owner only)
+        description: Owner must initiate dispatch and reruns to select GCP
         type: boolean
         default: false
 
@@ -25,7 +25,7 @@ permissions:
 jobs:
   local-checkpoint-storage:
     name: Local checkpoint storage
-    runs-on: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.self_hosted_gcp && github.actor == github.repository_owner && '["self-hosted","gcp-ephemeral"]' || '"ubuntu-24.04"') }}
+    runs-on: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.self_hosted_gcp && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && '["self-hosted","gcp-ephemeral"]' || '"ubuntu-24.04"') }}
     timeout-minutes: 10
     defaults:
       run:
@@ -42,7 +42,7 @@ jobs:
 
   lean:
     name: Lean build
-    runs-on: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.self_hosted_gcp && github.actor == github.repository_owner && '["self-hosted","gcp-ephemeral"]' || '"ubuntu-24.04"') }}
+    runs-on: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.self_hosted_gcp && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && '["self-hosted","gcp-ephemeral"]' || '"ubuntu-24.04"') }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
