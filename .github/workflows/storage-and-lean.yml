@@ -19,7 +19,7 @@ on:
         type: boolean
         default: false
       expected_head_sha:
-        description: Must match the selected ref's commit SHA exactly
+        description: Full 40-character reviewed commit SHA for the selected ref
         required: true
         type: string
 
@@ -45,12 +45,17 @@ jobs:
           EVENT_SHA: ${{ github.sha }}
           REPOSITORY_OWNER: ${{ github.repository_owner }}
         run: |
-          if [[ "$DISPATCH_ACTOR" != "$REPOSITORY_OWNER" || "$DISPATCH_TRIGGERING_ACTOR" != "$REPOSITORY_OWNER" ]]; then
+          DISPATCH_ACTOR_CANONICAL="${DISPATCH_ACTOR,,}"
+          DISPATCH_TRIGGERING_ACTOR_CANONICAL="${DISPATCH_TRIGGERING_ACTOR,,}"
+          REPOSITORY_OWNER_CANONICAL="${REPOSITORY_OWNER,,}"
+          if [[ "$DISPATCH_ACTOR_CANONICAL" != "$REPOSITORY_OWNER_CANONICAL" || "$DISPATCH_TRIGGERING_ACTOR_CANONICAL" != "$REPOSITORY_OWNER_CANONICAL" ]]; then
             echo "Manual dispatch and reruns must be initiated by the repository owner." >&2
             exit 1
           fi
-          if [[ "$EXPECTED_HEAD_SHA" != "$EVENT_SHA" ]]; then
-            echo "Expected SHA does not match the selected ref's head." >&2
+          EXPECTED_HEAD_SHA_CANONICAL="${EXPECTED_HEAD_SHA,,}"
+          EVENT_SHA_CANONICAL="${EVENT_SHA,,}"
+          if [[ ! "$EXPECTED_HEAD_SHA_CANONICAL" =~ ^[0-9a-f]{40}$ || ! "$EVENT_SHA_CANONICAL" =~ ^[0-9a-f]{40}$ || "$EXPECTED_HEAD_SHA_CANONICAL" != "$EVENT_SHA_CANONICAL" ]]; then
+            echo "Expected SHA must be a full commit SHA matching the selected ref." >&2
             exit 1
           fi
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -78,12 +83,17 @@ jobs:
           EVENT_SHA: ${{ github.sha }}
           REPOSITORY_OWNER: ${{ github.repository_owner }}
         run: |
-          if [[ "$DISPATCH_ACTOR" != "$REPOSITORY_OWNER" || "$DISPATCH_TRIGGERING_ACTOR" != "$REPOSITORY_OWNER" ]]; then
+          DISPATCH_ACTOR_CANONICAL="${DISPATCH_ACTOR,,}"
+          DISPATCH_TRIGGERING_ACTOR_CANONICAL="${DISPATCH_TRIGGERING_ACTOR,,}"
+          REPOSITORY_OWNER_CANONICAL="${REPOSITORY_OWNER,,}"
+          if [[ "$DISPATCH_ACTOR_CANONICAL" != "$REPOSITORY_OWNER_CANONICAL" || "$DISPATCH_TRIGGERING_ACTOR_CANONICAL" != "$REPOSITORY_OWNER_CANONICAL" ]]; then
             echo "Manual dispatch and reruns must be initiated by the repository owner." >&2
             exit 1
           fi
-          if [[ "$EXPECTED_HEAD_SHA" != "$EVENT_SHA" ]]; then
-            echo "Expected SHA does not match the selected ref's head." >&2
+          EXPECTED_HEAD_SHA_CANONICAL="${EXPECTED_HEAD_SHA,,}"
+          EVENT_SHA_CANONICAL="${EVENT_SHA,,}"
+          if [[ ! "$EXPECTED_HEAD_SHA_CANONICAL" =~ ^[0-9a-f]{40}$ || ! "$EVENT_SHA_CANONICAL" =~ ^[0-9a-f]{40}$ || "$EXPECTED_HEAD_SHA_CANONICAL" != "$EVENT_SHA_CANONICAL" ]]; then
+            echo "Expected SHA must be a full commit SHA matching the selected ref." >&2
             exit 1
           fi
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
