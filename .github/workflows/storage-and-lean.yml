@@ -12,6 +12,7 @@ on:
       - ".github/workflows/storage-and-lean.yml"
       - "fl/**"
       - "formal/lean/**"
+
   workflow_dispatch:
     inputs:
       self_hosted_gcp:
@@ -45,16 +46,11 @@ jobs:
           EVENT_SHA: ${{ github.sha }}
           REPOSITORY_OWNER: ${{ github.repository_owner }}
         run: |
-          DISPATCH_ACTOR_CANONICAL="${DISPATCH_ACTOR,,}"
-          DISPATCH_TRIGGERING_ACTOR_CANONICAL="${DISPATCH_TRIGGERING_ACTOR,,}"
-          REPOSITORY_OWNER_CANONICAL="${REPOSITORY_OWNER,,}"
-          if [[ "$DISPATCH_ACTOR_CANONICAL" != "$REPOSITORY_OWNER_CANONICAL" || "$DISPATCH_TRIGGERING_ACTOR_CANONICAL" != "$REPOSITORY_OWNER_CANONICAL" ]]; then
+          if [[ "${DISPATCH_ACTOR,,}" != "${REPOSITORY_OWNER,,}" || "${DISPATCH_TRIGGERING_ACTOR,,}" != "${REPOSITORY_OWNER,,}" ]]; then
             echo "Manual dispatch and reruns must be initiated by the repository owner." >&2
             exit 1
           fi
-          EXPECTED_HEAD_SHA_CANONICAL="${EXPECTED_HEAD_SHA,,}"
-          EVENT_SHA_CANONICAL="${EVENT_SHA,,}"
-          if [[ ! "$EXPECTED_HEAD_SHA_CANONICAL" =~ ^[0-9a-f]{40}$ || ! "$EVENT_SHA_CANONICAL" =~ ^[0-9a-f]{40}$ || "$EXPECTED_HEAD_SHA_CANONICAL" != "$EVENT_SHA_CANONICAL" ]]; then
+          if [[ ! "${EXPECTED_HEAD_SHA,,}" =~ ^[0-9a-f]{40}$ || ! "${EVENT_SHA,,}" =~ ^[0-9a-f]{40}$ || "${EXPECTED_HEAD_SHA,,}" != "${EVENT_SHA,,}" ]]; then
             echo "Expected SHA must be a full commit SHA matching the selected ref." >&2
             exit 1
           fi
@@ -83,16 +79,11 @@ jobs:
           EVENT_SHA: ${{ github.sha }}
           REPOSITORY_OWNER: ${{ github.repository_owner }}
         run: |
-          DISPATCH_ACTOR_CANONICAL="${DISPATCH_ACTOR,,}"
-          DISPATCH_TRIGGERING_ACTOR_CANONICAL="${DISPATCH_TRIGGERING_ACTOR,,}"
-          REPOSITORY_OWNER_CANONICAL="${REPOSITORY_OWNER,,}"
-          if [[ "$DISPATCH_ACTOR_CANONICAL" != "$REPOSITORY_OWNER_CANONICAL" || "$DISPATCH_TRIGGERING_ACTOR_CANONICAL" != "$REPOSITORY_OWNER_CANONICAL" ]]; then
+          if [[ "${DISPATCH_ACTOR,,}" != "${REPOSITORY_OWNER,,}" || "${DISPATCH_TRIGGERING_ACTOR,,}" != "${REPOSITORY_OWNER,,}" ]]; then
             echo "Manual dispatch and reruns must be initiated by the repository owner." >&2
             exit 1
           fi
-          EXPECTED_HEAD_SHA_CANONICAL="${EXPECTED_HEAD_SHA,,}"
-          EVENT_SHA_CANONICAL="${EVENT_SHA,,}"
-          if [[ ! "$EXPECTED_HEAD_SHA_CANONICAL" =~ ^[0-9a-f]{40}$ || ! "$EVENT_SHA_CANONICAL" =~ ^[0-9a-f]{40}$ || "$EXPECTED_HEAD_SHA_CANONICAL" != "$EVENT_SHA_CANONICAL" ]]; then
+          if [[ ! "${EXPECTED_HEAD_SHA,,}" =~ ^[0-9a-f]{40}$ || ! "${EVENT_SHA,,}" =~ ^[0-9a-f]{40}$ || "${EXPECTED_HEAD_SHA,,}" != "${EVENT_SHA,,}" ]]; then
             echo "Expected SHA must be a full commit SHA matching the selected ref." >&2
             exit 1
           fi
