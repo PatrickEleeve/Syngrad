@@ -90,6 +90,9 @@ jobs:
             # maturin-action looks up `python3`, which a Windows venv lacks;
             # without it the lookup lands on the Store alias stub and fails.
             cp "$bin/python.exe" "$bin/python3.exe"
+            echo "WHEEL_PYTHON=$bin/python.exe" >> "$GITHUB_ENV"
+          else
+            echo "WHEEL_PYTHON=$bin/python" >> "$GITHUB_ENV"
           fi
           echo "$bin" >> "$GITHUB_PATH"
           "$bin/python" -c 'import platform, sys; print(sys.version, platform.machine())'
@@ -99,7 +102,7 @@ jobs:
         with:
           command: build
           target: ${{ matrix.platform == 'macos-x86_64' && 'x86_64-apple-darwin' || '' }}
-          args: --locked --release -m privacy/python/Cargo.toml -o dist -i python
+          args: --locked --release -m privacy/python/Cargo.toml -o dist -i ${{ env.WHEEL_PYTHON || 'python' }}
 
       - name: Smoke-test installed wheel
         shell: bash
