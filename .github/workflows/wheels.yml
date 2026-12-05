@@ -24,8 +24,8 @@ on:
 permissions:
   contents: read
 
-# A newer commit on the same PR/branch cancels the older run so its jobs stop holding
-# the self-hosted runners. Runs on main (workflow_dispatch) get their own group so they
+# A newer commit on the same PR/branch cancels the older run so stale builds do not
+# waste runner capacity. Runs on main (workflow_dispatch) get their own group so they
 # are never cancelled, pending or in progress.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.ref == 'refs/heads/main' && github.run_id) || github.ref }}
@@ -34,29 +34,19 @@ concurrency:
 jobs:
   build:
     name: ${{ matrix.platform }} / py${{ matrix.python }}
-    # Self-hosted runners (GitHub-hosted minutes ran out):
-    #   patrick-wsl  — WSL2 Linux x86_64
-    #   patrick-win  — the same Windows laptop, native (SYSTEM service;
-    #                  Git Bash ahead of WSL's bash.exe on its PATH)
-    #   patrick-mini — Apple-silicon Mac mini; builds macos-x86_64 by
-    #                  cross-compiling and smoke-tests it under Rosetta
-    # No self-hosted linux-aarch64 host exists, so that row still uses a
-    # hosted arm runner and is only in the matrix when release.yml calls this
-    # workflow (it passes artifact_prefix; PR/dispatch runs do not). The
-    # release manifest still requires it. The platform list is computed rather
-    # than excluded, because `include` runs after `exclude` and would re-add
-    # an excluded platform as a standalone python-less job.
-    # A PR labelled no-macos-rust must never schedule the user's Mac runner.
-    # Release/workflow_call matrices remain complete; this is not Mac validation.
+    # Use GitHub-hosted runners for all platforms so pull requests from forks
+    # never execute on private self-hosted hardware.
+    # macos-15 (Apple Silicon) builds macos-x86_64 by cross-compiling and
+    # smoke-tests it under Rosetta. linux-aarch64 is included when release.yml
+    # calls this workflow (it passes artifact_prefix; PR/dispatch runs do not).
     runs-on: >-
       ${{ fromJSON(
         matrix.platform == 'linux-aarch64' && '"ubuntu-24.04-arm"' ||
-        matrix.platform == 'linux-x86_64' && '["self-hosted", "patrick-wsl"]' ||
-        matrix.platform == 'windows-x86_64' && '["self-hosted", "patrick-win"]' ||
-        '["self-hosted", "patrick-mini"]'
+        matrix.platform == 'linux-x86_64' && '"ubuntu-24.04"' ||
+        matrix.platform == 'windows-x86_64' && '"windows-latest"' ||
+        '"macos-15"'
       ) }}
-    # A stuck setup step should fail fast, not hold the single Windows runner.
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -77,16 +67,11 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
 
-      # setup-python cannot install CPython on these self-hosted hosts: on the
-      # Mac mini it needs `sudo installer -pkg` (no passwordless sudo), and on
-      # patrick-win its installer script fails under the SYSTEM service. uv's
-      # standalone builds need no installer; the macOS x86_64 one runs under
-      # Rosetta.
+      # Use uv standalone CPython builds on macOS and Windows so macos-x86_64
+      # can cross-compile and smoke-test cleanly under Rosetta on macos-15.
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
         if: runner.os != 'Linux'
         with:
-          # Exact version lets setup-uv use the runner tool cache without a
-          # latest-version manifest request on the metered connection.
           version: '0.13.6'
 
       - name: Set up Python (uv)

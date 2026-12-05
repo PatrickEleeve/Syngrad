@@ -90,7 +90,7 @@ remain in the report; the final phase, ledger and liabilities establish completi
 
 Local full archives, including checkpoints, logs, PostgreSQL state and SQLite
 journal backups, reside under
-`/Users/patrick/Developer/FLChain-ddp-paid-20261111/` in the two host directories.
+`<local-archive>/FLChain-ddp-paid-20261111/` in the two host directories.
 [Archive hashes](archive-checksums.json) and
 [local validation](local-archive-validation.json) were checked before deletion.
 Private PKI keys and DSNs were excluded. This directory contains selected public
