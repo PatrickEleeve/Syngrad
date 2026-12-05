@@ -108,8 +108,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python -m pip install --force-reinstall --no-deps dist/flchain_privacy*.whl
-          python -c "import flchain_privacy; print('flchain_privacy import ok')"
+          py="${WHEEL_PYTHON:-python}"
+          "$py" -m pip install --force-reinstall --no-deps dist/flchain_privacy*.whl
+          "$py" -c "import flchain_privacy; print('flchain_privacy import ok')"
 
       - name: Validate setup.ps1 parses
         if: matrix.platform == 'windows-x86_64'
