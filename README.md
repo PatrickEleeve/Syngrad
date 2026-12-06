@@ -1,16 +1,23 @@
-# FLChain
+# Syngrad
 
-> **Status**: Experimental testnet / research prototype. FLChain has **not**
-> undergone an independent third-party security audit and must not be used to
-> secure mainnet or real financial value. See [`SECURITY.md`](SECURITY.md) and
-> [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) for current security
-> boundaries and vulnerability reporting.
+> **Status**: Experimental testnet / research prototype. Syngrad (formerly
+> FLChain) has **not** undergone an independent third-party security audit and
+> must not be used to secure mainnet or real financial value. See
+> [`SECURITY.md`](SECURITY.md) and [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)
+> for current security boundaries and vulnerability reporting.
+>
+> *Naming note*: This repository was renamed from `FLChain` to `Syngrad`.
+> Internal Rust crates, Python packages, CLI binaries (`flchain-*`), Docker
+> images, and environment variables (`FLCHAIN_*`) currently retain their
+> `flchain` identifiers to preserve compatibility across the v0.5 testnet
+> series.
 
-Decentralized compute network for Federated Learning training tasks. Aura and
-GRANDPA provide consensus over DPoS-elected session authorities; the separate
-FL-PoW path checks contribution commitments, schedules sampled audits, and gates
-rewards without participating in fork choice or block finality. These controls
-do not prove every claimed training step or the provenance of every update.
+Decentralized compute network for verifiable Federated Learning and distributed
+training tasks. Aura and GRANDPA provide consensus over DPoS-elected session
+authorities; the separate FL-PoW path checks contribution commitments,
+schedules sampled audits, and gates rewards without participating in fork
+choice or block finality. These controls do not prove every claimed training
+step or the provenance of every update.
 
 **Cryptographic foundation**: salted Merkle commitments to the quantized update
 vector, sr25519 VRF audit selection, pairwise-masked secure aggregation
