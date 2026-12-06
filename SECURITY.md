@@ -2,9 +2,10 @@
 
 ## Project Status
 
-FLChain is an experimental, testnet-stage decentralized federated learning and
-compute network prototype. It has **not** undergone an independent third-party
-security audit and must not be used to secure mainnet or real financial value.
+Syngrad (formerly FLChain) is an experimental, testnet-stage decentralized
+federated learning and compute network prototype. It has **not** undergone an
+independent third-party security audit and must not be used to secure mainnet
+or real financial value.
 
 For the current protocol threat model, known residual risks, and security
 boundaries, see [`SECURITY_MODEL.md`](SECURITY_MODEL.md),
