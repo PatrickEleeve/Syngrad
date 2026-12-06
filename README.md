@@ -1,5 +1,11 @@
 # FLChain
 
+> **Status**: Experimental testnet / research prototype. FLChain has **not**
+> undergone an independent third-party security audit and must not be used to
+> secure mainnet or real financial value. See [`SECURITY.md`](SECURITY.md) and
+> [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) for current security
+> boundaries and vulnerability reporting.
+
 Decentralized compute network for Federated Learning training tasks. Aura and
 GRANDPA provide consensus over DPoS-elected session authorities; the separate
 FL-PoW path checks contribution commitments, schedules sampled audits, and gates
@@ -633,3 +639,16 @@ training/resume/inference and explicit GPU device leases. Actual GPU and
 multi-host acceptance, distributed training, arbitrary-model verification and
 production economics still require work. Production compute admission and
 incentive spending remain disabled by default.
+
+## Security
+
+Please report security vulnerabilities privately as described in
+[`SECURITY.md`](SECURITY.md).
+
+## License
+
+- Unless otherwise noted, this repository is licensed under the
+  [Apache License, Version 2.0](LICENSE).
+- The Substrate node binary crate under [`chain/node/`](chain/node/) is
+  licensed under the [GNU General Public License v3.0 or later](chain/node/LICENSE)
+  for compatibility with upstream Substrate client (`sc-*`) crates.

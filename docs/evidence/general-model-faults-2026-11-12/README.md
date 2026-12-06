@@ -59,7 +59,7 @@ and ledgers: [result.json](result.json).
 Reused prebuilt Linux node SHA256:
 `804233b4c1ec348303dfb7c22d0107c533243198d95bcf8f989b5537e1a227f4`.
 Runtime WASM SHA256: `307085fa69d14a8dff34a6c6a4e01902716c4709543345fde6b0f13c35f3efa8`.
-Full archive: `/Users/patrick/Developer/FLChain-general-faults-20261112/fault-evidence-final.tar.gz`.
+Full archive: `<local-archive>/FLChain-general-faults-20261112/fault-evidence-final.tar.gz`.
 SHA256: `f116da13af98f4672b3f5a8536ef571502e4a690133613b0d4df98daacf44ffd`; local/remote bytes verified before node shutdown.
 [Cleanup](cleanup.json) confirms the owned node/listeners stopped; WSL and runner
 labels unchanged. [Verifier preservation](baseline-preservation.json) compares

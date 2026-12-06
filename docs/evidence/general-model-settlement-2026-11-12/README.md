@@ -60,7 +60,7 @@ The final source matches those hashes. A preliminary campaign also passed but
 is not used as evidence for the final authorization/cleanup revision.
 
 Full local archive (both campaigns, checkpoints, CAS, journals and node logs):
-`/Users/patrick/Developer/FLChain-general-settlement-20261112/evidence-final.tar.gz`.
+`<local-archive>/FLChain-general-settlement-20261112/evidence-final.tar.gz`.
 SHA256: `c9208ef6cbaddc7f11c270333bc10320e0eb0d5054729c658b85c57f5de411a7` (verified against the remote archive before stopping the node).
 [Cleanup](cleanup.json) confirms the private node stopped and its RPC/P2P
 listeners are absent. WSL/shared runners were not restarted or relabeled.

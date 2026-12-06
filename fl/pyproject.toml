@@ -6,6 +6,7 @@ build-backend = "hatchling.build"
 name = "flchain-fl"
 version = "0.5.0"
 description = "Federated learning prototype components for FLChain"
+license = "Apache-2.0"
 requires-python = ">=3.11"
 dependencies = [
     "cffi>=1.15",
