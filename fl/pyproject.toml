@@ -23,15 +23,15 @@ flchain-ops-health = "flchain_fl.storage_health:main"
 [project.optional-dependencies]
 weights = ["numpy==2.3.5", "zstandard>=0.25,<0.26"]
 compute = ["psycopg[binary]>=3.2,<4"]
-torch = ["torch==2.10.0", "numpy==2.3.5"]
+torch = ["torch==2.13.0", "numpy==2.3.5"]
 flower = ["flwr>=1.27,<1.28"]
 substrate = ["substrate-interface>=1.0"]
 ipfs = ["ipfshttpclient>=0.8.0a2,<0.9"]
 privacy = ["opacus>=1.5,<1.6"]
 # M6 LoRA/adapter training path (WORKER_MODEL=lora)
-lora = ["torch==2.10.0", "transformers>=4.40", "peft>=0.10"]
+lora = ["torch==2.13.0", "transformers>=4.40", "peft>=0.10"]
 # Experimental offline causal-model runner; no paid verification policy.
-general-lm = ["torch==2.10.0", "transformers==4.57.6", "numpy==2.3.5", "safetensors>=0.4", "psutil>=7,<8"]
+general-lm = ["torch==2.13.0", "transformers==4.57.6", "numpy==2.3.5", "safetensors>=0.4", "psutil>=7,<8"]
 # M6 S3-compatible DA object store (FLCHAIN_OBJECT_STORE=s3)
 s3 = ["boto3>=1.35.99"]
 dev = [
@@ -55,7 +55,7 @@ all = [
     "peft>=0.10",
     "pytest>=8.3",
     "substrate-interface>=1.0",
-    "torch==2.10.0",
+    "torch==2.13.0",
     "transformers>=4.40",
 ]
 
