@@ -5,6 +5,12 @@ resources, execute it, recover failures, verify the agreed work and settle it.
 The existing FL commit/aggregate/audit protocol is one workload backend, not a
 universal proof for arbitrary computation.
 
+The [compute market validation plan](COMPUTE_MARKET_VALIDATION_PLAN.md) records
+the confirmed fundraising and provider-incentive goals and the immediate
+priority: validate one small test-token market before expanding this roadmap.
+Customer demand, sustainable provider income and token necessity are separate
+hypotheses; none is established by the engineering milestones below.
+
 ## Architecture and current boundaries
 
 | Layer | Responsibility | Current milestone |
@@ -96,7 +102,8 @@ artifacts, signed receipts, native escrow and disputes. See
 scope and remaining work. Its integrated CPU fixture does not connect the local
 language-model trainer below to distributed GPU training or payment verification.
 
-The broader expansion path remains:
+The broader technical expansion path remains, subject to the market plan's
+validation and stop decisions:
 
 1. Validate the durable scheduler across independent hosts: inventory freshness,
    atomic leases, idempotent dispatch, cancellation and failure recovery.

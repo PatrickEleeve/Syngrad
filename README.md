@@ -630,6 +630,13 @@ for the current protocol, interface, deployment, and weights documentation.
 
 ## General compute development
 
+The confirmed long-term goals are project fundraising and compute-provider
+incentives through FLChain's own token. The next priority is a small test-token
+market with real tasks, measured costs, verifiable results and failure recovery.
+The [compute market validation plan](docs/COMPUTE_MARKET_VALIDATION_PLAN.md)
+separates customer demand, provider economics and token utility, and records
+outstanding experiment decisions. It does not approve issuance or allocations.
+
 The [general compute foundation](docs/GENERAL_COMPUTE.md) includes local
 byte-level language-model pretraining and extensible model registration.
 The development runtime also includes native compute escrow, signed receipts,
