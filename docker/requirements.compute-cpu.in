@@ -1,6 +1,7 @@
 # CPU image dependency set; regenerate the adjacent hash lock with uv pip compile.
 torch==2.13.0+cpu
-filelock==4.2.4
+filelock==4.5.1
+setuptools==84.2.1
 typing_extensions==4.16.0
 sympy==1.14.0
 networkx==3.6.1

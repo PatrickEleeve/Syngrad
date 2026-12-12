@@ -13,7 +13,8 @@ Version tags use the `vX.Y.Z` format.
 - Replace python-ecdsa in the Substrate client and upgrade cryptography,
   Flower, Transformers and CPU PyTorch. See [compatibility notes](docs/COMPAT.md)
   for the client import change, CPU qualification and calibration requirements.
-- Check known affected versions in the Cargo and Python locks in CI.
+- Check known affected versions in the Cargo, Python and Docker locks in CI.
+  Source the CPU wheel from PyTorch and updated support packages from PyPI.
 
 ### Source quick start and release checks
 

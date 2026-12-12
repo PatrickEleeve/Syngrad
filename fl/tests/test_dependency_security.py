@@ -1,9 +1,11 @@
-"""Prevent regression of the affected versions in the two release lockfiles."""
+"""Guard the release and container locks against known affected versions."""
 
+import re
 import tomllib
 from pathlib import Path
 
 import pytest
+from packaging.utils import canonicalize_name
 from packaging.version import Version
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -24,7 +26,9 @@ FLOORS = {
         "yamux": "0.13.10",
     },
     "fl/uv.lock": {
-        "cryptography": "50.0.0",
+        "cryptography": "50.0.2",
+        "filelock": "4.3.0",
+        "setuptools": "84.1.0",
         "torch": "2.13.0",
         "transformers": "5.10.0",
         "ecdsa": None,  # GHSA-wj6h-64fc-37mp has no patched release.
@@ -45,3 +49,22 @@ def test_security_floors(manifest):
             continue
         minimum = FLOORS[manifest][name]
         assert minimum is not None and version >= Version(minimum), (name, version)
+
+
+@pytest.mark.parametrize(
+    "name,required",
+    [
+        ("requirements.compute-cpu.lock", {"torch", "filelock", "setuptools"}),
+        ("requirements.general-cpu.lock", {"transformers", "filelock"}),
+        ("general-service.lock", {"cryptography"}),
+    ],
+)
+def test_container_security_floors(name, required):
+    contents = (ROOT / "docker" / name).read_text(encoding="utf-8")
+    pins = re.findall(r"^([\w.-]+)==([^\s]+)", contents, re.MULTILINE)
+    assert required <= {canonicalize_name(package) for package, _ in pins}
+    for package, pinned in pins:
+        key = canonicalize_name(package)
+        if key in FLOORS["fl/uv.lock"]:
+            minimum = FLOORS["fl/uv.lock"][key]
+            assert minimum and Version(pinned) >= Version(minimum), (package, pinned)

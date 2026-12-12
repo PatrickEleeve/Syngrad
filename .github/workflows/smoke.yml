@@ -178,7 +178,7 @@ jobs:
 
       - name: Install FL stack (CPU torch)
         run: |
-          .venv/bin/python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          .venv/bin/python -m pip install --find-links https://download.pytorch.org/whl/cpu/torch/ 'torch==2.13.0+cpu' 'filelock>=4.3' 'setuptools>=84.1'
           .venv/bin/python -m pip install -e "fl[substrate,privacy,dev]"
 
       - name: Run three-daemon smoke

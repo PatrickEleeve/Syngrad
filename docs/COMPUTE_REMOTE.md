@@ -65,13 +65,13 @@ docker build -f docker/Dockerfile.compute --build-arg INSTALL_TORCH=1 \
   -t localhost:5001/flchain-compute:torch-cpu .
 ```
 
-Regenerate the CPU lock from its committed input file and the approved index:
+Regenerate the CPU lock from its committed input file and PyPI for support packages and the PyTorch CPU wheel page for Torch:
 
 ```sh
 SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt uv pip compile \
   docker/requirements.compute-cpu.in --python-version 3.11 \
   --python-platform x86_64-unknown-linux-gnu --generate-hashes \
-  --index-url https://download.pytorch.org/whl/cpu \
+  --only-binary :all: --find-links https://download.pytorch.org/whl/cpu/torch/ \
   --output-file docker/requirements.compute-cpu.lock
 ```
 

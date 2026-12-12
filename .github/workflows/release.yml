@@ -150,7 +150,7 @@ jobs:
           cache-dependency-path: fl/pyproject.toml
       - run: |
           python -m pip install --no-user -e ".[dev,flower,substrate,weights]" numpy==2.3.5
-          python -m pip install --no-user --index-url https://download.pytorch.org/whl/cpu torch==2.13.0
+          python -m pip install --no-user --find-links https://download.pytorch.org/whl/cpu/torch/ 'torch==2.13.0+cpu' 'filelock>=4.3' 'setuptools>=84.1'
       - name: Test Python components
         run: |
           python -m pytest tests/ -v \

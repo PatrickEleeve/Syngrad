@@ -18,7 +18,7 @@ RUN --mount=type=secret,id=build_ca \
     if [ "$INSTALL_TORCH" = 1 ]; then \
       case "$TORCH_INDEX_URL" in https://*) ;; *) exit 2 ;; esac; \
       if [ -f /run/secrets/build_ca ]; then export PIP_CERT=/run/secrets/build_ca; fi; \
-      python -m pip install --no-cache-dir --require-hashes --index-url "$TORCH_INDEX_URL" -r /opt/flchain-build/torch-requirements.lock; \
+      python -m pip install --no-cache-dir --require-hashes --only-binary=:all: --find-links "${TORCH_INDEX_URL%/}/torch/" -r /opt/flchain-build/torch-requirements.lock; \
     elif [ "$INSTALL_TORCH" != 0 ]; then exit 2; fi
 ARG COMPUTE_SOURCE_SHA256=unrecorded
 LABEL org.flchain.compute.source.sha256=${COMPUTE_SOURCE_SHA256}
