@@ -176,7 +176,7 @@ def test_worker_requires_one_more_survivor_than_the_share_threshold():
 
 
 def test_threshold_roster_signature_uses_the_registered_sr25519_key():
-    substrate = pytest.importorskip("substrateinterface")
+    substrate = pytest.importorskip("flchain_fl._substrate")
     signer = substrate.Keypair.create_from_uri("//Alice")
     digest = b"threshold-key-roster" * 2
     signature = bytes(signer.sign(digest))

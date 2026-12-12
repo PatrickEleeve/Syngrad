@@ -1,5 +1,22 @@
 # FLChain Interface & Compatibility Inventory
 
+## Dependency security update
+
+Runtime 54 and FL protocol 13 keep their existing wire encodings and storage.
+Node builders must use the committed Cargo lock and [SDK backports](../chain/vendor/README.md).
+The CPU worker, gang preflight and bounded CPU comparison process now require
+PyTorch 2.13.0. Rebuild the images together and requalify CPU replay before use.
+The separate CUDA reference remains on the reviewed 2.10.0+cu128 profile.
+Historical evidence applies only to the recorded environments. No workload,
+replay tolerance, signature domain or reward rule changes.
+
+Install `flchain-fl[substrate]` for RPC. The package now includes a
+[private client](../fl/flchain_fl/_substrate/README.md) and no longer installs
+the top-level `substrateinterface` module. Runtime profiles bind the client
+source hash under the existing `substrate-interface` key. Regenerate calibration
+evidence for the exact worker and verifier image. Flower simulations require
+1.46.x and the general model runner requires Transformers 5.27.1.
+
 ## Current candidate: runtime 54 / FL protocol 13
 
 See [ADR 0088](adr/0088-onchain-reward-kill-switch.md). Adds
@@ -762,7 +779,7 @@ should regenerate rather than copying those values into another manifest.
   spec-40 image. See ADR 0047.
 
 - Python package API (`flchain-fl` stays **0.4.0**; Python-only API break):
-  the optional Flower compatibility surface is pinned to `flwr>=1.27,<1.28`; older/newer Flower APIs are unsupported until
+  the optional Flower compatibility surface is pinned to `flwr>=1.46,<1.47`; older/newer Flower APIs are unsupported until
   their contract job is updated. `FedAvgChain` remains import-compatible but
   is deprecated and simulation-only. Construction requires Flower plus
   server-owned `initial_parameters`, ordered `parameter_names`, and a matching

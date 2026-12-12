@@ -92,8 +92,8 @@ def test_ss58_and_raw_pubkeys_compare_equal():
     """The chain returns ss58 strings, registrations carry raw bytes. A
     string comparison of the two renderings never matches, so enforcement
     would look wired up and do nothing."""
-    pytest.importorskip("substrateinterface")
-    from substrateinterface.utils.ss58 import ss58_encode
+    pytest.importorskip("flchain_fl._substrate")
+    from flchain_fl._substrate.utils.ss58 import ss58_encode
 
     assert _account_key(ss58_encode(ALICE)) == _account_key(ALICE)
     assert _account_key("0x" + ALICE.hex()) == _account_key(ALICE)

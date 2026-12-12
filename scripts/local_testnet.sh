@@ -415,7 +415,7 @@ start_worker() {
     echo "$name already running (pid $(cat "$(pid_file "$name")"))"
     return 0
   fi
-  check_python_modules grpc substrateinterface torch flchain_privacy
+  check_python_modules grpc flchain_fl._substrate torch flchain_privacy
   local runtime_fingerprint
   runtime_fingerprint="$(python_runtime_fingerprint worker)"
 
@@ -469,7 +469,7 @@ start_workers() {
 smoke_test() {
   start_node
   start_aggregator
-  check_python_modules grpc substrateinterface torch flchain_privacy
+  check_python_modules grpc flchain_fl._substrate torch flchain_privacy
   (
     cd "$ROOT_DIR"
     env \

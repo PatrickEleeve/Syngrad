@@ -1119,7 +1119,7 @@ def test_aggregator_enforces_per_worker_chunk_budget():
 def test_aggregator_signs_receipts_and_worker_persists_them(tmp_path, monkeypatch):
     from flchain_fl.receipts import ReceiptStore, receipt_digest_v3
 
-    substrate = pytest.importorskip("substrateinterface")
+    substrate = pytest.importorskip("flchain_fl._substrate")
     account = substrate.Keypair.create_from_uri("//WorkerR")
     signer = _FakeReceiptSigner()
     chain_pubkey = bytes(account.public_key)

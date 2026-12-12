@@ -824,7 +824,7 @@ def test_register_rejects_unsigned_chain_pubkey():
     pytest.importorskip("grpc")
     import grpc
 
-    substrate = pytest.importorskip("substrateinterface")
+    substrate = pytest.importorskip("flchain_fl._substrate")
     service = AggregatorWorkerService()
     keypair = substrate.Keypair.create_from_uri("//Alice")
     request = _signed_register_request("worker-a", 1, keypair)
@@ -841,7 +841,7 @@ def test_register_rejects_signature_from_another_key():
     pytest.importorskip("grpc")
     import grpc
 
-    substrate = pytest.importorskip("substrateinterface")
+    substrate = pytest.importorskip("flchain_fl._substrate")
     service = AggregatorWorkerService()
     victim = substrate.Keypair.create_from_uri("//Alice")
     attacker = substrate.Keypair.create_from_uri("//Eve")
@@ -861,7 +861,7 @@ def test_register_signature_binds_declared_shard():
     pytest.importorskip("grpc")
     import grpc
 
-    substrate = pytest.importorskip("substrateinterface")
+    substrate = pytest.importorskip("flchain_fl._substrate")
     service = AggregatorWorkerService()
     keypair = substrate.Keypair.create_from_uri("//Alice")
     request = _signed_register_request("worker-a", 1, keypair, shard=0)
@@ -875,7 +875,7 @@ def test_register_signature_binds_declared_shard():
 def test_register_accepts_valid_proof_of_possession():
     pytest.importorskip("grpc")
 
-    substrate = pytest.importorskip("substrateinterface")
+    substrate = pytest.importorskip("flchain_fl._substrate")
     service = AggregatorWorkerService()
     keypair = substrate.Keypair.create_from_uri("//Alice")
     response = service.Register(
@@ -897,7 +897,7 @@ def test_malicious_registration_cannot_squat_worker_binding():
     """A forged binding squat never lands, so the real worker registers."""
     pytest.importorskip("grpc")
 
-    substrate = pytest.importorskip("substrateinterface")
+    substrate = pytest.importorskip("flchain_fl._substrate")
     service = AggregatorWorkerService()
     victim = substrate.Keypair.create_from_uri("//Alice")
     attacker = substrate.Keypair.create_from_uri("//Eve")

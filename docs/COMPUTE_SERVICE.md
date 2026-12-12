@@ -226,7 +226,7 @@ substitute.
 
 Native development gang ranks additionally preflight dependencies using the
 same absolute interpreter and restricted environment as the actual rank command.
-Install CPU Torch 2.10.0 and NumPy 2.3.5 in that interpreter, or configure
+Install CPU Torch 2.13.0 and NumPy 2.3.5 in that interpreter, or configure
 reviewed absolute dependency roots explicitly. NumPy is required by distributed
 object gathering and checkpoint serialization; preflight exercises the actual
 Torch-to-NumPy byte conversion as well as imports. Parent-process imports, user-site packages and ambient

@@ -53,7 +53,7 @@ def main():
     signal.alarm(args.max_seconds)
     import numpy as np
     import torch
-    from substrateinterface import Keypair, SubstrateInterface
+    from flchain_fl._substrate import Keypair, SubstrateInterface
     from transformers import GPT2Config, GPT2LMHeadModel, LlamaConfig, LlamaForCausalLM
     from flchain_fl.general_lm import bundle_manifest, sha256
     from flchain_fl.general_lm_launch import launch

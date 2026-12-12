@@ -26,7 +26,7 @@ MODE="setup"
 ROLE="node"
 BUILD_FROM_SOURCE="${FLCHAIN_BUILD_FROM_SOURCE:-0}"
 NATIVE_PYTHON_CONVENIENCE="${FLCHAIN_NATIVE_PYTHON_CONVENIENCE:-0}"
-NATIVE_TORCH_VERSION="2.10.0"
+NATIVE_TORCH_VERSION="2.13.0"
 TORCH_CPU_INDEX="https://download.pytorch.org/whl/cpu"
 INSTALL_RECEIPT="$VENV_DIR/.flchain-install-receipt.json"
 
@@ -182,7 +182,7 @@ doctor() {
 
     if [[ -x "$VENV_DIR/bin/python" ]]; then
       ok "venv: $VENV_DIR"
-      local modules=(flchain_fl substrateinterface grpc flchain_privacy numpy)
+      local modules=(flchain_fl flchain_fl._substrate grpc flchain_privacy numpy)
       if [[ "$ROLE" == "worker" ]]; then
         modules+=(torch)
       fi
@@ -556,13 +556,13 @@ install_cpu_only_torch() {
   IFS=$'\t' read -r release_os release_arch <<<"$platform"
   say "installing fixed CPU-only Torch $NATIVE_TORCH_VERSION (native convenience path)"
   case "$release_os/$release_arch" in
-    linux/x86_64)
+    linux/x86_64|linux/aarch64)
       "$vpy" -m pip install --quiet --no-cache-dir --force-reinstall \
         --only-binary=:all: --no-deps --index-url "$TORCH_CPU_INDEX" \
         "torch==$NATIVE_TORCH_VERSION"
       ;;
-    linux/aarch64|macos/aarch64)
-      # Official Linux aarch64 and macOS wheels are CPU-only on PyPI.
+    macos/aarch64)
+      # Official macOS wheels are CPU-only on PyPI.
       "$vpy" -m pip install --quiet --no-cache-dir --force-reinstall \
         --only-binary=:all: --no-deps "torch==$NATIVE_TORCH_VERSION"
       ;;

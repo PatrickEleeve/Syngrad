@@ -174,7 +174,7 @@ jobs:
         # interpreter, including its sanitized rank subprocess environment.
         run: |
           python -m pip install --no-user -e ".[dev,substrate,weights]" numpy==2.3.5
-          python -m pip install --no-user --index-url https://download.pytorch.org/whl/cpu torch==2.10.0
+          python -m pip install --no-user --index-url https://download.pytorch.org/whl/cpu torch==2.13.0
           mkdir -p test-results
           if ! python -m flchain_fl.compute_distributed preflight-native > test-results/native-preflight.json 2> test-results/native-preflight.stderr; then
             cat test-results/native-preflight.stderr
@@ -231,7 +231,7 @@ jobs:
   # adapter against its exact supported API so an abstract-class or wire-type
   # mismatch cannot be hidden behind an optional import.
   flower-contract:
-    name: Flower 1.27 contract
+    name: Flower 1.46 contract
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     defaults:
@@ -250,7 +250,7 @@ jobs:
 
       - name: Require Flower and run the real API contract
         run: |
-          python -c "from importlib.metadata import version; v=version('flwr'); assert v.startswith('1.27.'), v"
+          python -c "from importlib.metadata import version; v=version('flwr'); assert v.startswith('1.46.'), v"
           python -m pytest contract_tests/test_strategy_flower.py -v
 
   # The general Python job exercises CPU gang training. This separate job
@@ -273,7 +273,7 @@ jobs:
 
       - name: Install CPU calibration dependencies
         run: |
-          pip install 'torch==2.10.0' --index-url https://download.pytorch.org/whl/cpu
+          pip install 'torch==2.13.0' --index-url https://download.pytorch.org/whl/cpu
           pip install -e "fl[dev,privacy]"
           python -c "import opacus, torch; print(torch.__version__, opacus.__version__)"
 
@@ -292,7 +292,7 @@ jobs:
       - name: General causal-model replay and crash recovery (CPU only)
         timeout-minutes: 10
         run: |
-          pip install --only-binary=:all: 'transformers==4.57.6' 'psutil>=7,<8' 'numpy==2.3.5' 'py-sr25519-bindings==0.2.4'
+          pip install --only-binary=:all: 'transformers==5.27.1' 'psutil>=7,<8' 'numpy==2.3.5' 'py-sr25519-bindings==0.2.4'
           python -c "import transformers, psutil, torch; assert not torch.cuda.is_available()"
           python -m pytest fl/tests/test_general_lm.py fl/tests/test_general_lm_capacity.py fl/tests/test_general_lm_shards.py fl/tests/test_general_lm_authorization.py fl/tests/test_compute_general_model.py fl/tests/test_compute_rpc.py -q -ra
           PYTHONPATH=fl:experiments/dual_gpu_acceptance python -m pytest experiments/dual_gpu_acceptance/test_acceptance.py -q -ra
@@ -367,7 +367,7 @@ jobs:
         # substrate: Rust-backed e2e tests register with signed sr25519 keys.
         run: |
           python -m pip install --no-user -e "fl[dev,substrate]" numpy==2.3.5
-          python -m pip install --no-user --index-url https://download.pytorch.org/whl/cpu torch==2.10.0
+          python -m pip install --no-user --index-url https://download.pytorch.org/whl/cpu torch==2.13.0
           mkdir -p fl/test-results
           if ! python -m flchain_fl.compute_distributed preflight-native > fl/test-results/native-preflight.json 2> fl/test-results/native-preflight.stderr; then
             cat fl/test-results/native-preflight.stderr

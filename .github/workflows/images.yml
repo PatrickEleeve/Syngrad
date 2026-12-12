@@ -387,7 +387,7 @@ jobs:
           if component == "worker":
               import torch
 
-              if str(torch.__version__).split("+", 1)[0] != "2.10.0":
+              if str(torch.__version__).split("+", 1)[0] != "2.13.0":
                   raise SystemExit(f"worker Torch version mismatch: {torch.__version__}")
               if torch.version.cuda is not None:
                   raise SystemExit(f"worker image must use CPU-only Torch, got CUDA {torch.version.cuda}")

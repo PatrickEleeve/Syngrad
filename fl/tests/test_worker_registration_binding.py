@@ -9,7 +9,7 @@ from __future__ import annotations
 import pytest
 
 pytest.importorskip("grpc")
-substrate = pytest.importorskip("substrateinterface")
+substrate = pytest.importorskip("flchain_fl._substrate")
 
 import grpc  # noqa: E402
 

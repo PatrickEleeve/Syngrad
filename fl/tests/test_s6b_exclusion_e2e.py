@@ -25,7 +25,7 @@ EPOCH = 4
 QUANT_BITS = 16
 SKETCH_DIM = 4
 
-substrate = pytest.importorskip("substrateinterface")
+substrate = pytest.importorskip("flchain_fl._substrate")
 
 ACCOUNTS = [substrate.Keypair.create_from_uri(f"//S6bWorker{i}") for i in range(4)]
 PUBKEYS = [bytes(account.public_key) for account in ACCOUNTS]

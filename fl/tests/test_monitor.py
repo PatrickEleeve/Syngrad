@@ -87,7 +87,7 @@ class _FakeSubstrate:
 class _AttemptSubstrate(_FakeSubstrate):
     def __init__(self, *, empty=False, interrupted=False):
         pytest.importorskip("scalecodec")
-        pytest.importorskip("substrateinterface")
+        pytest.importorskip("flchain_fl._substrate")
         super().__init__()
         self.empty = empty
         self.interrupted = interrupted
@@ -122,13 +122,13 @@ class _AttemptSubstrate(_FakeSubstrate):
         assert block_hash == "0xabc"
 
     def decode_scale(self, *args, **kwargs):
-        from substrateinterface import SubstrateInterface
+        from flchain_fl._substrate import SubstrateInterface
 
         self.config = {"strict_scale_decode": True}
         return SubstrateInterface.decode_scale(self, *args, **kwargs)
 
     def rpc_request(self, method, params):
-        from substrateinterface.storage import StorageKey
+        from flchain_fl._substrate.storage import StorageKey
 
         assert params[-1] == "0xabc"
         data = {}
@@ -166,7 +166,7 @@ class _AttemptSubstrate(_FakeSubstrate):
 
 
 def test_real_query_map_truncation_does_not_affect_snapshot():
-    SubstrateInterface = pytest.importorskip("substrateinterface").SubstrateInterface
+    SubstrateInterface = pytest.importorskip("flchain_fl._substrate").SubstrateInterface
     from scripts.monitor import _snapshot_rows, _scan_attempt_history
 
     substrate = _AttemptSubstrate()

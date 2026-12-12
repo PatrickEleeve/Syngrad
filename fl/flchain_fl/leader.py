@@ -95,7 +95,7 @@ def _same_account(left: Any, right: Any) -> bool:
     if str(left) == str(right):
         return True
     try:
-        from substrateinterface.utils.ss58 import ss58_decode
+        from flchain_fl._substrate.utils.ss58 import ss58_decode
     except ImportError:  # pragma: no cover - substrate-interface not installed
         return False
     try:

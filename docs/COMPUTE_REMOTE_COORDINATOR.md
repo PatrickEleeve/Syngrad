@@ -124,7 +124,7 @@ The general integer acceptance policy is `cpu-batch-v1` with
 reexecution. The new opt-in `byte-lm-train-v1` / `byte-lm-13m-replay-v1` pair
 supports only the exact fixture in
 [`byte-lm-13m-train.json`](../fl/examples/compute-workloads/byte-lm-13m-train.json).
-Install PyTorch 2.10.0 on the verifier and provision its bounded CPU replay child
+Install PyTorch 2.13.0 on the verifier and provision its bounded CPU replay child
 (8 GiB virtual address limit, 120 seconds). Fund v2 delivery with
 `{"version":2,"max_total_bytes":134217728,"shard_bytes":8388608}` for its
 ~103.5 MB checkpoint. All model/optimizer tensors are compared to complete CPU
@@ -152,7 +152,7 @@ this **operator-side service configuration**, never JobSpec/worker parameters:
 ```
 
 Use the same canonical workspace root as every managed Docker GPU executor.
-The comparison service runs CPU-only PyTorch 2.10.0; the installed reference
+The comparison service runs CPU-only PyTorch 2.13.0; the installed reference
 interpreter must provide PyTorch 2.10.0+cu128, CUDA 12.8 and the selected sm86 GPU.
 No submitted checkpoint enters the GPU process. The existing bounded CPU decoder
 compares all tensors after the independent GPU process exits. v2 requires both

@@ -1362,7 +1362,7 @@ def configured_api(config):
     """
     import time
     from pathlib import Path
-    from substrateinterface import SubstrateInterface, Keypair
+    from flchain_fl._substrate import SubstrateInterface, Keypair
     from .compute.control import SQLiteControlPlane
     from .compute_chain import (
         ComputeSettlementClient,

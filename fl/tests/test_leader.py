@@ -215,7 +215,7 @@ def test_leader_drops_laggards_only_after_the_grace_window(tmp_path):
 def test_same_account_matches_across_ss58_prefixes():
     import pytest
 
-    ss58 = pytest.importorskip("substrateinterface.utils.ss58")
+    ss58 = pytest.importorskip("flchain_fl._substrate.utils.ss58")
     from flchain_fl.leader import _same_account
 
     pubkey = "d43593c715fdd31c61141abd04a99fd6822c8558854ccde39a5684e7a56da27d"

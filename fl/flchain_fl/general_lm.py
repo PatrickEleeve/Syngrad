@@ -127,7 +127,7 @@ def load_model(root, expected_files):
         local_files_only=True,
         trust_remote_code=False,
         use_safetensors=True,
-        torch_dtype="float32",
+        dtype="float32",
         attn_implementation="eager",
     )
 

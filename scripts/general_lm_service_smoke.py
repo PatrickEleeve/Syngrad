@@ -63,8 +63,8 @@ def main():
     import psycopg
     from psycopg import sql
     from psycopg.conninfo import make_conninfo
-    import substrateinterface
-    from substrateinterface import Keypair
+    import flchain_fl._substrate as substrateinterface
+    from flchain_fl._substrate import Keypair
     from transformers import GPT2Config, GPT2LMHeadModel, LlamaConfig, LlamaForCausalLM
     from flchain_fl.compute import JobSpec, LogicalTask, ResourceProfile, NodeProfile
     from flchain_fl.compute.service import WorkerLoop

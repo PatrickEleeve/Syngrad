@@ -16,7 +16,7 @@ sys.path[:0] = [str(Path(__file__).resolve().parents[2] / x) for x in ("fl", "sc
 from compute_cluster_smoke import FinalizingTransport
 from flchain_fl.compute_chain import ComputeSettlementClient
 from flchain_fl.compute_rpc import enable_read_reconnect
-from substrateinterface import Keypair, SubstrateInterface
+from flchain_fl._substrate import Keypair, SubstrateInterface
 
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument("--allow-dev-keys", action="store_true")

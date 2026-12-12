@@ -47,7 +47,7 @@ def main():
 
     signal.signal(signal.SIGALRM, timeout)
     signal.alarm(args.max_seconds)
-    from substrateinterface import Keypair, SubstrateInterface
+    from flchain_fl._substrate import Keypair, SubstrateInterface
     import psycopg
     from psycopg import sql
     from psycopg.conninfo import make_conninfo

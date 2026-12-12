@@ -117,7 +117,7 @@ def test_store_round_trip_is_atomic_private_and_consuming(tmp_path):
 
 
 def test_authenticated_reveal_detects_transport_tampering(tmp_path):
-    Keypair = pytest.importorskip("substrateinterface").Keypair
+    Keypair = pytest.importorskip("flchain_fl._substrate").Keypair
 
     worker = Keypair.create_from_uri("//Alice")
     directory = tmp_path / "signed-reveals"
@@ -194,7 +194,7 @@ def test_reader_caps_total_tensor_allocation_before_torch_decode(tmp_path, monke
 
 def test_signed_reader_rejects_large_string_before_json_loads(tmp_path, monkeypatch):
     """A valid worker signature must not buy an allocation before auth checks."""
-    Keypair = pytest.importorskip("substrateinterface").Keypair
+    Keypair = pytest.importorskip("flchain_fl._substrate").Keypair
 
     worker = Keypair.create_from_uri("//Alice")
     directory = tmp_path / "large-signed-string"

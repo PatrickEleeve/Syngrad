@@ -6,6 +6,15 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Dependency security
+
+- Upgrade the node to Wasmtime 36.0.24, Hickory 0.26.4 and patched networking
+  dependencies. Update PyO3 to 0.29.3 and rpassword to 7.5.5.
+- Replace python-ecdsa in the Substrate client and upgrade cryptography,
+  Flower, Transformers and CPU PyTorch. See [compatibility notes](docs/COMPAT.md)
+  for the client import change, CPU qualification and calibration requirements.
+- Check known affected versions in the Cargo and Python locks in CI.
+
 ### Source quick start and release checks
 
 - Document a Python-only dropout demo and separate local builds from

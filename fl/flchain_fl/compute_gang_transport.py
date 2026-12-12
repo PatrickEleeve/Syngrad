@@ -1846,7 +1846,7 @@ class ConfiguredChainGangAuthorizer:
 
 def _configured_common(config):
     """Read-only setup: no funding, wallet custody or network policy changes."""
-    from substrateinterface import SubstrateInterface
+    from flchain_fl._substrate import SubstrateInterface
     from .chain_client import SubstrateRPCClient
     from .compute import JobSpec
     from .compute_chain import AuthorizationBinding, hex32

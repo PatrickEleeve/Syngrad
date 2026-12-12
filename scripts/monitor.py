@@ -121,7 +121,7 @@ def query_chain_status(
             )
 
         try:
-            from substrateinterface import SubstrateInterface  # type: ignore[import-untyped]
+            from flchain_fl._substrate import SubstrateInterface  # type: ignore[import-untyped]
         except ImportError:
             return NetworkStatus(
                 timestamp=now,
@@ -894,7 +894,7 @@ def _query_map(
 
 
 def _snapshot_rows(substrate: Any, storage_function: str, block_hash: str):
-    from substrateinterface.storage import StorageKey
+    from flchain_fl._substrate.storage import StorageKey
     from scalecodec.base import ScaleBytes
 
     substrate.init_runtime(block_hash=block_hash)

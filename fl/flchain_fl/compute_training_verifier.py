@@ -258,8 +258,8 @@ def _verify(config, input_dir, output_dir, *, prepared_reference=None):
 
         from .compute_workloads import run_builtin
 
-        if torch.__version__.split("+")[0] != "2.10.0":
-            return _verdict("INCONCLUSIVE", "reference requires PyTorch 2.10.0")
+        if torch.__version__.split("+")[0] != "2.13.0":
+            return _verdict("INCONCLUSIVE", "reference requires PyTorch 2.13.0")
         raw = _read_file(input_dir, "train.txt", 149)
         if len(raw) != 149 or hashlib.sha256(raw).hexdigest() != DATASET_SHA256:
             return _verdict("INCONCLUSIVE", "bound training input unavailable")

@@ -3,3 +3,4 @@
 *.proto text eol=lf
 fl/uv.lock text eol=lf
 chain/vendor/** text eol=lf linguist-vendored
+fl/flchain_fl/_substrate/** text eol=lf linguist-vendored

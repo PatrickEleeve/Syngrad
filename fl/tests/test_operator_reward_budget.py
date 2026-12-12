@@ -39,7 +39,7 @@ def test_operator_forwards_reward_budget(monkeypatch, script, budget):
     import flchain_fl
     import flchain_fl.chain_client as chain_client
 
-    monkeypatch.setitem(sys.modules, "substrateinterface", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "flchain_fl._substrate", SimpleNamespace())
     module = importlib.import_module(f"scripts.{script}")
     monkeypatch.setattr(flchain_fl, "SubstrateRPCClient", Client)
     monkeypatch.setattr(chain_client, "SubstrateRPCClient", Client)
@@ -61,7 +61,7 @@ def test_operator_forwards_reward_budget(monkeypatch, script, budget):
 
 @pytest.mark.parametrize("script", ["deploy_task", "run_experiment"])
 def test_operator_rejects_negative_reward_budget(monkeypatch, script):
-    monkeypatch.setitem(sys.modules, "substrateinterface", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "flchain_fl._substrate", SimpleNamespace())
     module = importlib.import_module(f"scripts.{script}")
     monkeypatch.setattr(sys, "argv", [script, "--reward-budget", "-1"])
     with pytest.raises(SystemExit) as error:

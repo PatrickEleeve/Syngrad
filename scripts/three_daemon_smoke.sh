@@ -219,7 +219,7 @@ import time
 from flchain_fl.chain_client import SubstrateRPCClient
 from flchain_fl.model_vector import flatten_state, flatten_trainable_state
 from flchain_fl.model_zoo import build_trainer
-from substrateinterface import Keypair
+from flchain_fl._substrate import Keypair
 
 controller = SubstrateRPCClient(
     os.environ["CHAIN_RPC_URL"], signer_uri="//Alice", sudo_uri="//Alice", auto_seal=False
@@ -662,7 +662,7 @@ env RECEIPT_ROOT="$RECEIPT_ROOT" SMOKE_WORKERS="$WORKERS" \
 import json
 import os
 
-from substrateinterface import Keypair
+from flchain_fl._substrate import Keypair
 
 from flchain_fl.payload_manifest import PAYLOAD_PROTOCOL_VERSION
 from flchain_fl.receipts import (

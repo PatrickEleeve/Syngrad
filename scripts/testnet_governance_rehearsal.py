@@ -2,7 +2,7 @@
 
 import time
 
-from substrateinterface import ExtrinsicReceipt, Keypair, SubstrateInterface
+from flchain_fl._substrate import ExtrinsicReceipt, Keypair, SubstrateInterface
 
 from flchain_fl.chain_client import (
     _account_identity_bytes,

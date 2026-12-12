@@ -659,7 +659,7 @@ def test_seed_freeze_uses_post_plan_outage_margin(
 def test_exchange_frozen_account_signature_blocks_shared_bearer_impersonation(
     monkeypatch,
 ):
-    substrate = pytest.importorskip("substrateinterface")
+    substrate = pytest.importorskip("flchain_fl._substrate")
     monkeypatch.setenv("FLCHAIN_DEPLOYMENT_MODE", "local")
     monkeypatch.setenv("FLCHAIN_THRESHOLD_UNMASK", "1")
     monkeypatch.delenv("FLCHAIN_UNMASK_RELAY_STATE_FILE", raising=False)
@@ -723,7 +723,7 @@ def test_exchange_frozen_account_signature_blocks_shared_bearer_impersonation(
 def test_setup_randomized_signatures_are_idempotent_and_restart_keeps_roster(
     monkeypatch, tmp_path
 ):
-    substrate = pytest.importorskip("substrateinterface")
+    substrate = pytest.importorskip("flchain_fl._substrate")
     path = tmp_path / "private-relay" / "state.json"
     monkeypatch.setenv("FLCHAIN_DEPLOYMENT_MODE", "local")
     monkeypatch.setenv("FLCHAIN_THRESHOLD_UNMASK", "1")
@@ -1040,7 +1040,7 @@ def test_production_threshold_setup_without_receipt_context_is_unavailable(
 ):
     genesis_hash = hashlib.sha256(b"production-genesis").digest()
     from flchain_fl.aggregator import _threshold_key_binding_digest
-    substrate = pytest.importorskip("substrateinterface")
+    substrate = pytest.importorskip("flchain_fl._substrate")
     account = substrate.Keypair.create_from_uri("//Alice")
     accounts = (bytes(account.public_key), b"b" * 32, b"c" * 32)
 

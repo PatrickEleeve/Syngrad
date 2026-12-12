@@ -26,12 +26,12 @@ from native_python_lock import LockError, role_locked_versions
 
 
 ROLE_MODULES = {
-    "aggregator": ("flchain_fl", "flchain_privacy", "grpc", "substrateinterface"),
+    "aggregator": ("flchain_fl", "flchain_privacy", "grpc", "flchain_fl._substrate"),
     "worker": (
         "flchain_fl",
         "flchain_privacy",
         "grpc",
-        "substrateinterface",
+        "flchain_fl._substrate",
         "torch",
     ),
 }
@@ -345,7 +345,10 @@ def main() -> int:
     specs: dict[str, importlib.machinery.ModuleSpec] = {}
     missing: list[str] = []
     for module in ROLE_MODULES[args.role]:
-        spec = importlib.util.find_spec(module)
+        try:
+            spec = importlib.util.find_spec(module)
+        except ModuleNotFoundError:
+            spec = None
         if spec is None:
             missing.append(module)
         else:

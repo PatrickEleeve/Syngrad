@@ -156,7 +156,7 @@ def test_real_https_requires_client_certificate_and_discards_forged_headers(tmp_
 
 
 def test_configured_startup_builds_actual_ports_and_pins_identity(tmp_path,monkeypatch):
-    substrateinterface=pytest.importorskip('substrateinterface')
+    substrateinterface=pytest.importorskip('flchain_fl._substrate')
     from flchain_fl.chain_client import SubstrateRPCClient
     from flchain_fl.compute_api import configured_api
     from flchain_fl.compute_chain import FinalizedAuthorizationReader

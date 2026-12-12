@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 grpc = pytest.importorskip("grpc")
-substrate = pytest.importorskip("substrateinterface")
+substrate = pytest.importorskip("flchain_fl._substrate")
 
 from flchain_fl._encoding import vector_prepare_digest
 from flchain_fl.aggregator import AggregatorWorkerService, _threshold_key_binding_digest

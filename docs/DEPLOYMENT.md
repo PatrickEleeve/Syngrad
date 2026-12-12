@@ -766,7 +766,7 @@ provide failover (leader rotates on timeout/challenge). Per aggregator host:
 
 `scripts/faucet.py` dispenses testnet tokens with a persisted per-address
 cooldown (default 1 / 12 h) and a global sliding-window cap (default 200 / h). It
-is import-light (no torch), guards the `substrate-interface` import, and reuses
+is import-light (no torch), guards the optional Substrate client import, and reuses
 the `chain_client` signing pattern:
 
 ```bash

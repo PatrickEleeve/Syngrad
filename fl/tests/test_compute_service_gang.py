@@ -76,7 +76,7 @@ def test_wrong_node_placement_is_released_before_authorization():
 def test_gang_rpc_constructor_matches_installed_substrate_api(monkeypatch):
     import inspect
 
-    substrate = pytest.importorskip("substrateinterface")
+    substrate = pytest.importorskip("flchain_fl._substrate")
     from flchain_fl.compute_gang_transport import _configured_common
 
     signature = inspect.signature(substrate.SubstrateInterface)

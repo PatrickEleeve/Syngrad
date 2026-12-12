@@ -6352,7 +6352,7 @@ def _verify_threshold_chain_signature(
     if len(public_key) != 32 or len(signature) != 64:
         return False
     try:
-        from substrateinterface import (  # type: ignore[import-untyped]
+        from flchain_fl._substrate import (  # type: ignore[import-untyped]
             Keypair,
             KeypairType,
         )

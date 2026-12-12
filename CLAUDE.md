@@ -135,7 +135,7 @@ flchain/
 │   │   ├── __init__.py
 │   │   ├── worker.py                  # Worker daemon: train loop, gradient commit
 │   │   ├── aggregator.py             # Secure aggregation server
-│   │   ├── strategy.py               # Strict Flower 1.27 simulation adapter
+│   │   ├── strategy.py               # Strict Flower 1.46 simulation adapter
 │   │   ├── dp.py                      # Differential privacy wrapper (Opacus)
 │   │   ├── secure_agg.py             # Bonawitz et al. pairwise masking protocol (semi-honest)
 │   │   ├── round_commitment.py       # Round commitment bundle (DP attestation, shard, identity)
@@ -692,7 +692,7 @@ def create_shard_assignments(
 # fl/flchain_fl/strategy.py
 
 """
-FedAvgChain is a deprecated Flower 1.27 compatibility facade for simulations.
+FedAvgChain is a deprecated Flower 1.46 compatibility facade for simulations.
 It is not an alternate production aggregation or chain-verification path.
 """
 
@@ -728,7 +728,7 @@ in `FitRes.metrics` to prevent accidental stale-round mixing. Those roots are
 simulation consistency guards, not the salted V2 chain commitment. The adapter
 rejects legacy `chain_client`, task/epoch/shard/account mapping, `verified`,
 `update_root`, `commitment_ref`, and metric-carried `model_update` interfaces.
-Install the exact supported line with `flchain-fl[flower]` (`flwr>=1.27,<1.28`).
+Install the exact supported line with `flchain-fl[flower]` (`flwr>=1.46,<1.47`).
 Without that optional extra the module remains importable, while construction
 fails with an explicit installation error. Production always uses
 `AggregatorGrpcServer`.
@@ -781,7 +781,7 @@ malformed verifier input into worker guilt.
 | Consensus | Aura slots over DPoS-elected authorities + GRANDPA finality (voter set rotated per session from the DPoS election) | Rust |
 | Update commitments | Salted Merkle payload root + sketch, PoTT transcript root (SHA-256 / blake2) | Rust + Python |
 | Gradient quantization | Fixed-point integer encoding (`quantize_vector`, scale 2^16) | Python |
-| FL framework | Native worker/aggregator path; Flower 1.27 adapter is simulation-only and production-disabled | Python |
+| FL framework | Native worker/aggregator path; Flower 1.46 adapter is simulation-only and production-disabled | Python |
 | Training | PyTorch + DeepSpeed ZeRO-3 + Megatron-LM | Python |
 | Differential privacy | Optional Opacus DP-SGD; scalar-policy attestation by default | Python |
 | Secure aggregation | Bonawitz protocol (semi-honest confidentiality model) | Python + Rust |

@@ -49,7 +49,7 @@ $InstallReceipt = Join-Path $VenvDir ".flchain-install-receipt.json"
 $Version = if ($env:FLCHAIN_VERSION) { $env:FLCHAIN_VERSION } else { "v0.5.0" }
 $BuildFromSource = if ($env:FLCHAIN_BUILD_FROM_SOURCE) { $env:FLCHAIN_BUILD_FROM_SOURCE } else { "0" }
 $NativePythonConvenience = if ($env:FLCHAIN_NATIVE_PYTHON_CONVENIENCE) { $env:FLCHAIN_NATIVE_PYTHON_CONVENIENCE } else { "0" }
-$NativeTorchVersion = "2.10.0"
+$NativeTorchVersion = "2.13.0"
 $TorchCpuIndex = "https://download.pytorch.org/whl/cpu"
 $ReleaseBaseUrl = if ($env:FLCHAIN_RELEASE_BASE_URL) {
     $env:FLCHAIN_RELEASE_BASE_URL.TrimEnd("/")
@@ -480,7 +480,7 @@ function Doctor {
 
         if (Test-Path $VenvPython) {
             Ok "venv: $VenvDir"
-            $modules = @("flchain_fl", "substrateinterface", "grpc", "flchain_privacy", "numpy")
+            $modules = @("flchain_fl", "flchain_fl._substrate", "grpc", "flchain_privacy", "numpy")
             if ($Role -eq "worker") { $modules += "torch" }
             foreach ($module in $modules) {
                 & $VenvPython -I -c "import $module" 2>$null
