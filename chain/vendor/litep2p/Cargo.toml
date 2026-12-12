@@ -1,0 +1,239 @@
+[package]
+edition = "2021"
+name = "litep2p"
+publish = false
+version = "0.13.3"
+build = "build.rs"
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "Peer-to-peer networking library"
+readme = "README.md"
+license = "MIT"
+repository = "https://github.com/paritytech/litep2p"
+
+[package.metadata.cargo-machete]
+ignored = ["serde_millis"]
+
+[features]
+fuzz = [
+    "serde/derive",
+    "serde/rc",
+    "bytes/serde",
+    "dep:serde_millis",
+    "cid/serde",
+    "multihash/serde",
+]
+quic = [
+    "dep:webpki",
+    "dep:quinn",
+    "dep:rustls",
+    "dep:ring",
+    "dep:rcgen",
+]
+rsa = ["dep:ring"]
+webrtc = ["dep:str0m"]
+websocket = ["dep:tokio-tungstenite"]
+
+[lib]
+name = "litep2p"
+path = "src/lib.rs"
+
+[dependencies.async-trait]
+version = "0.1.88"
+
+[dependencies.bs58]
+version = "0.5.1"
+
+[dependencies.bytes]
+version = "1.11.1"
+
+[dependencies.cid]
+version = "0.11.1"
+
+[dependencies.ed25519-dalek]
+version = "2.1.1"
+features = ["rand_core"]
+
+[dependencies.enum-display]
+version = "0.1.4"
+
+[dependencies.futures]
+version = "0.3.27"
+
+[dependencies.futures-timer]
+version = "3.0.3"
+
+[dependencies.hickory-resolver]
+version = "0.26.4"
+
+[dependencies.indexmap]
+version = "2.9.0"
+features = ["std"]
+
+[dependencies.ip_network]
+version = "0.4"
+
+[dependencies.libc]
+version = "0.2.158"
+
+[dependencies.mockall]
+version = "0.13.1"
+
+[dependencies.multiaddr]
+version = "0.17.0"
+
+[dependencies.multihash]
+version = "0.17.0"
+features = [
+    "std",
+    "multihash-impl",
+    "identity",
+    "sha2",
+    "sha3",
+    "blake2b",
+]
+default-features = false
+
+[dependencies.network-interface]
+version = "2.0.1"
+
+[dependencies.parking_lot]
+version = "0.12.3"
+
+[dependencies.pin-project]
+version = "1.1.10"
+
+[dependencies.prost]
+version = "0.13.5"
+
+[dependencies.quinn]
+version = "0.9.3"
+features = [
+    "tls-rustls",
+    "runtime-tokio",
+]
+optional = true
+default-features = false
+
+[dependencies.rand]
+version = "0.8.0"
+features = ["getrandom"]
+
+[dependencies.rcgen]
+version = "0.14.5"
+optional = true
+
+[dependencies.ring]
+version = "0.17.14"
+optional = true
+
+[dependencies.rustls]
+version = "0.20.7"
+features = ["dangerous_configuration"]
+optional = true
+default-features = false
+
+[dependencies.serde]
+version = "1.0.158"
+
+[dependencies.serde_millis]
+version = "0.1"
+optional = true
+
+[dependencies.sha2]
+version = "0.10.9"
+
+[dependencies.simple-dns]
+version = "0.11.0"
+
+[dependencies.smallvec]
+version = "1.15.0"
+
+[dependencies.snow]
+version = "0.9.3"
+features = ["ring-resolver"]
+default-features = false
+
+[dependencies.socket2]
+version = "0.5.9"
+features = ["all"]
+
+[dependencies.str0m]
+version = "0.11.1"
+optional = true
+
+[dependencies.thiserror]
+version = "2.0.12"
+
+[dependencies.tokio]
+version = "1.45.0"
+features = [
+    "rt",
+    "net",
+    "io-util",
+    "time",
+    "macros",
+    "sync",
+    "parking_lot",
+]
+
+[dependencies.tokio-stream]
+version = "0.1.17"
+
+[dependencies.tokio-tungstenite]
+version = "0.27.0"
+features = [
+    "rustls-tls-native-roots",
+    "url",
+]
+optional = true
+
+[dependencies.tokio-util]
+version = "0.7.15"
+features = [
+    "compat",
+    "io",
+    "codec",
+]
+
+[dependencies.tracing]
+version = "0.1.40"
+features = ["log"]
+
+[dependencies.uint]
+version = "0.10.0"
+
+[dependencies.unsigned-varint]
+version = "0.8.0"
+features = ["codec"]
+
+[dependencies.url]
+version = "2.5.4"
+
+[dependencies.webpki]
+version = "0.22.4"
+optional = true
+
+[dependencies.x25519-dalek]
+version = "2.0.1"
+
+[dependencies.x509-parser]
+version = "0.17.0"
+
+[dependencies.yamux]
+version = "0.13.10"
+
+[dependencies.yasna]
+version = "0.5.0"
+
+[dependencies.zeroize]
+version = "1.8.1"
+
+[build-dependencies.prost-build]
+version = "0.14"
+
+[profile.release]
+debug = 2

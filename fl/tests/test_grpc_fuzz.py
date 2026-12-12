@@ -204,7 +204,7 @@ def _health_check(worker_stub, chain: InMemoryChainClient, tag: str) -> None:
     worker_id = "healthy-canary"
     # The server requires payload commitments, so registration needs a
     # chain key that signs the registration digest.
-    substrate = pytest.importorskip("substrateinterface")
+    substrate = pytest.importorskip("flchain_fl._substrate")
     account = substrate.Keypair.create_from_uri("//HealthyCanary")
     chain_key = bytes(account.public_key)
     register_request = worker_pb2.WorkerRegisterRequest(

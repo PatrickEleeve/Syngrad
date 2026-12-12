@@ -147,7 +147,7 @@ def test_real_local_inventory_probe_distinguishes_measurement_from_declaration()
 
 
 def test_ss58_aliases_share_one_capacity_identity(configured):
-    ss58_encode = pytest.importorskip("substrateinterface.utils.ss58").ss58_encode
+    ss58_encode = pytest.importorskip("flchain_fl._substrate.utils.ss58").ss58_encode
 
     db, e, cache, chain, bindings, now = configured
     aliases = [ss58_encode(V[2:], ss58_format=prefix) for prefix in (0, 42)]

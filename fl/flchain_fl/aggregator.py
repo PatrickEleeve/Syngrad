@@ -249,7 +249,7 @@ def _account_key(account: "str | bytes") -> bytes:
         # public key — never reinterpret a malformed one as a name.
         return bytes.fromhex(text[2:])
     try:
-        from substrateinterface.utils.ss58 import ss58_decode
+        from flchain_fl._substrate.utils.ss58 import ss58_decode
 
         return bytes.fromhex(ss58_decode(text))
     except ImportError:
@@ -8399,7 +8399,7 @@ def _receipt_signer_from_env(*, required: bool = False) -> Any | None:
             )
         return None
     try:
-        from substrateinterface import Keypair  # type: ignore[import-untyped]
+        from flchain_fl._substrate import Keypair  # type: ignore[import-untyped]
 
         return Keypair.create_from_uri(signer_uri)
     except Exception as exc:  # pragma: no cover - optional dependency / bad URI
@@ -8939,7 +8939,7 @@ def _verify_sr25519_binding(public_key: bytes, digest: bytes, signature: bytes) 
     if len(public_key) != 32 or len(signature) != 64:
         return False
     try:
-        from substrateinterface import (  # type: ignore[import-untyped]
+        from flchain_fl._substrate import (  # type: ignore[import-untyped]
             Keypair,
             KeypairType,
         )

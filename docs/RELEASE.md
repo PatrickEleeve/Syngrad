@@ -191,7 +191,7 @@ exception and its evidence are recorded in the release notes.
   path. It installs exact, hash-locked wheel dependencies from the release
   lock, excludes Torch entirely from the aggregator, and records the selected
   release assets in `.venv/.flchain-install-receipt.json`. Native workers pin
-  CPU-only Torch to 2.10.0 and reject a CUDA build, but the Torch wheel itself
+  CPU-only Torch to 2.13.0 and reject a CUDA build, but the Torch wheel itself
   is not a manifest asset and is not hash-locked across every platform.
   Production therefore uses the role image by `@sha256:` digest.
 - Native Linux node selection must fail before download on musl, an

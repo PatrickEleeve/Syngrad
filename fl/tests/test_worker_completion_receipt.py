@@ -23,7 +23,7 @@ SHARD_INDEX = 3
 PAYLOAD_ROOT = b"r" * 32
 MASKED_PAYLOAD_HASH = b"m" * 32
 
-substrate = pytest.importorskip("substrateinterface")
+substrate = pytest.importorskip("flchain_fl._substrate")
 LEADER_SIGNER = substrate.Keypair.create_from_uri("//Alice")
 OTHER_SIGNER = substrate.Keypair.create_from_uri("//Charlie")
 WORKER_SIGNER = substrate.Keypair.create_from_uri("//Bob")

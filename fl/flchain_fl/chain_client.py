@@ -80,7 +80,7 @@ def _account_identity_bytes(account: Any) -> bytes:
         # public key — never reinterpret a malformed one as a name.
         return bytes.fromhex(text[2:])
     try:
-        from substrateinterface.utils.ss58 import ss58_decode
+        from flchain_fl._substrate.utils.ss58 import ss58_decode
 
         return bytes.fromhex(ss58_decode(text))
     except ImportError:
@@ -1826,14 +1826,14 @@ class SubstrateRPCClient:
             _validate_signer_uri("CHAIN_SUDO_URI", effective_sudo_uri)
 
         try:
-            from substrateinterface import (  # type: ignore[import-untyped]
+            from flchain_fl._substrate import (  # type: ignore[import-untyped]
                 Keypair,
                 SubstrateInterface,
             )
         except ImportError as exc:
             raise ImportError(
-                "The 'substrate-interface' package is required for SubstrateRPCClient. "
-                "Install it with: pip install substrate-interface"
+                "The 'substrate' extra is required for SubstrateRPCClient. "
+                "Install it with: pip install './fl[substrate]'"
             ) from exc
 
         self._rpc_url = rpc_url
@@ -1986,7 +1986,7 @@ class SubstrateRPCClient:
         self, worker: str, message: bytes, signature: bytes
     ) -> bool:
         """Verify a reveal envelope against the worker account stored on-chain."""
-        from substrateinterface import (  # type: ignore[import-untyped]
+        from flchain_fl._substrate import (  # type: ignore[import-untyped]
             Keypair,
             KeypairType,
         )
@@ -2541,7 +2541,7 @@ class SubstrateRPCClient:
         Compares by public key so ss58 prefix differences between the runtime
         and the client never cause a false mismatch.
         """
-        from substrateinterface.utils.ss58 import ss58_decode
+        from flchain_fl._substrate.utils.ss58 import ss58_decode
 
         own_pubkey = self._resolve_account_id(worker_id)
         if isinstance(own_pubkey, str):
@@ -4013,7 +4013,7 @@ class SubstrateRPCClient:
         target = self._resolve_account_id(worker)
         if target.startswith("0x"):
             return bytes.fromhex(target[2:])
-        from substrateinterface import Keypair  # type: ignore[import-untyped]
+        from flchain_fl._substrate import Keypair  # type: ignore[import-untyped]
 
         return bytes(Keypair(ss58_address=target).public_key)
 
@@ -4059,7 +4059,7 @@ class SubstrateRPCClient:
 
     def _committee_keypairs(self, committee_uris: list[str] | None):
         if committee_uris:
-            from substrateinterface import Keypair  # type: ignore[import-untyped]
+            from flchain_fl._substrate import Keypair  # type: ignore[import-untyped]
 
             return [Keypair.create_from_uri(uri) for uri in committee_uris]
         return [self._signer]
@@ -5420,7 +5420,7 @@ class SubstrateRPCClient:
         # URI; without it those queries raised and the collector silently
         # reported reward_total=0 for the whole run.
         if worker_id.startswith("//"):
-            from substrateinterface import Keypair  # type: ignore[import-untyped]
+            from flchain_fl._substrate import Keypair  # type: ignore[import-untyped]
 
             return Keypair.create_from_uri(worker_id).ss58_address
         # Anything else (e.g. a human-readable label like "worker-0") cannot be

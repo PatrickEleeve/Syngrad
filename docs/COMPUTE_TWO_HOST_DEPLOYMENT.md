@@ -1,6 +1,9 @@
 # Two-host CPU deployment preflight
 
-The accepted functional profile is **Linux x86-64, Python 3.12.16, Torch 2.10.0+cpu,
+The current CPU image and preflight require Torch 2.13.0+cpu. Repeat the
+two-host acceptance on this version before deployment.
+
+The previously accepted functional profile is **Linux x86-64, Python 3.12.16, Torch 2.10.0+cpu,
 NumPy 2.3.5, Gloo/TCP**, with the same immutable image and implementation on both
 nodes. On an ARM Mac, a Linux amd64 container running under Docker Desktop
 emulation can pass the runtime-only probe. A funded OCI job also requires the

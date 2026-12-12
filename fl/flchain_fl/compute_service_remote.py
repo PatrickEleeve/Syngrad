@@ -1653,7 +1653,7 @@ def configured_remote_port(config):
         raise ValueError(
             "DDP execution and replay require leases of at least 600 seconds"
         )
-    from substrateinterface import SubstrateInterface, Keypair
+    from flchain_fl._substrate import SubstrateInterface, Keypair
     from .chain_client import SubstrateRPCClient
 
     from .compute_rpc import enable_read_reconnect

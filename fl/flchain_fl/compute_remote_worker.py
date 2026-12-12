@@ -1164,7 +1164,7 @@ def require_supported_chain(rpc, *, genesis_hash, expected_spec_version):
 
 
 def configured_worker(config):
-    from substrateinterface import SubstrateInterface
+    from flchain_fl._substrate import SubstrateInterface
     from .compute import JobSpec
     from .compute_chain import AuthorizationBinding
     from .compute_executor import DockerCapabilities, DockerOCIBackend

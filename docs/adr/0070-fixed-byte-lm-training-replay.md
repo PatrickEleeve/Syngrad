@@ -19,7 +19,7 @@ extra parameters or inference. SGD momentum 0.9, FP32, dropout 0 are the existin
 installed workload implementation. This is a small repeated functional fixture,
 not a model-quality claim.
 
-The verifier requires PyTorch 2.10.0 and starts a fresh CPU process. It initializes
+The original verifier required PyTorch 2.10.0. The [dependency update](../COMPAT.md) pins the CPU verifier to 2.13.0. It starts a fresh CPU process. It initializes
 the model from the seed and reexecutes all 50 steps from bound data using installed
 `run_builtin`; no submitted state initializes the reference. Reusing reviewed
 model/training code provides independent execution, not implementation diversity.

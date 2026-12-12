@@ -37,7 +37,7 @@ def sha(path):
 def test_historical_cuda_passes_v2_but_forged_49_steps_do_not(tmp_path):
     import torch
 
-    assert torch.__version__ == "2.10.0+cpu", (
+    assert torch.__version__ == "2.13.0+cpu", (
         "use the bounded CPU comparison environment"
     )
     source = Path(__file__).parents[2]

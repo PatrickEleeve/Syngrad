@@ -36,7 +36,7 @@ def _reexec_into_venv_if_needed() -> None:
     activating the virtualenv first.
     """
     try:
-        import substrateinterface  # noqa: F401
+        import flchain_fl._substrate as substrateinterface  # noqa: F401
 
         return
     except ImportError:

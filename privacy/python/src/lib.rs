@@ -62,7 +62,7 @@ fn extract_dict_32_bytes(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<[u8; 3
     let item = dict
         .get_item(key)?
         .ok_or_else(|| PyValueError::new_err(format!("missing key: {key}")))?;
-    let bytes: Bound<'_, PyBytes> = item.downcast_into()?;
+    let bytes: Bound<'_, PyBytes> = item.cast_into()?;
     extract_32_bytes(&bytes, key)
 }
 
@@ -85,7 +85,7 @@ fn key_share_v2_common_from_dict(
     let dealer_item = dict
         .get_item("dealer")?
         .ok_or_else(|| PyValueError::new_err("missing key: dealer"))?;
-    let dealer_dict: Bound<'_, PyDict> = dealer_item.downcast_into()?;
+    let dealer_dict: Bound<'_, PyDict> = dealer_item.cast_into()?;
     let dealer = DealerInfoV2 {
         worker_id: dealer_dict
             .get_item("worker_id")?
@@ -116,7 +116,7 @@ fn key_share_v2_payload_from_dict(dict: &Bound<'_, PyDict>) -> PyResult<(HolderI
     let holder_item = dict
         .get_item("holder")?
         .ok_or_else(|| PyValueError::new_err("missing key: holder"))?;
-    let holder_dict: Bound<'_, PyDict> = holder_item.downcast_into()?;
+    let holder_dict: Bound<'_, PyDict> = holder_item.cast_into()?;
     let holder = HolderInfoV2 {
         worker_id: holder_dict
             .get_item("worker_id")?
@@ -136,7 +136,7 @@ fn signed_key_share_v2_from_dict(dict: &Bound<'_, PyDict>) -> PyResult<SignedKey
     let signature_item = dict
         .get_item("signature")?
         .ok_or_else(|| PyValueError::new_err("missing key: signature"))?;
-    let signature_bytes: Bound<'_, PyBytes> = signature_item.downcast_into()?;
+    let signature_bytes: Bound<'_, PyBytes> = signature_item.cast_into()?;
     Ok(SignedKeyShareV2 {
         holder,
         share,
@@ -156,11 +156,11 @@ fn dealer_from_dict(dict: &Bound<'_, PyDict>) -> PyResult<DealerInfo> {
     let x_item = dict
         .get_item("x25519_public_key")?
         .ok_or_else(|| PyValueError::new_err("missing key: x25519_public_key"))?;
-    let x_bytes: Bound<'_, PyBytes> = x_item.downcast_into()?;
+    let x_bytes: Bound<'_, PyBytes> = x_item.cast_into()?;
     let identity_item = dict
         .get_item("identity_public_key")?
         .ok_or_else(|| PyValueError::new_err("missing key: identity_public_key"))?;
-    let identity_bytes: Bound<'_, PyBytes> = identity_item.downcast_into()?;
+    let identity_bytes: Bound<'_, PyBytes> = identity_item.cast_into()?;
     Ok(DealerInfo {
         worker_id,
         x25519_public_key: extract_32_bytes(&x_bytes, "x25519_public_key")?,
@@ -183,7 +183,7 @@ fn key_share_from_dict(dict: &Bound<'_, PyDict>) -> PyResult<KeyShare> {
     let share_item = dict
         .get_item("share")?
         .ok_or_else(|| PyValueError::new_err("missing key: share"))?;
-    let share_bytes: Bound<'_, PyBytes> = share_item.downcast_into()?;
+    let share_bytes: Bound<'_, PyBytes> = share_item.cast_into()?;
     Ok(KeyShare {
         holder_id,
         bytes: extract_32_bytes(&share_bytes, "share")?,
@@ -209,11 +209,11 @@ fn signed_share_from_dict(dict: &Bound<'_, PyDict>) -> PyResult<SignedKeyShare> 
     let share_item = dict
         .get_item("share")?
         .ok_or_else(|| PyValueError::new_err("missing key: share"))?;
-    let share_bytes: Bound<'_, PyBytes> = share_item.downcast_into()?;
+    let share_bytes: Bound<'_, PyBytes> = share_item.cast_into()?;
     let sig_item = dict
         .get_item("signature")?
         .ok_or_else(|| PyValueError::new_err("missing key: signature"))?;
-    let sig_bytes: Bound<'_, PyBytes> = sig_item.downcast_into()?;
+    let sig_bytes: Bound<'_, PyBytes> = sig_item.cast_into()?;
     Ok(SignedKeyShare {
         holder_id,
         share: extract_32_bytes(&share_bytes, "share")?,
@@ -224,7 +224,7 @@ fn signed_share_from_dict(dict: &Bound<'_, PyDict>) -> PyResult<SignedKeyShare> 
 fn signed_shares_from_list(list: &Bound<'_, PyList>) -> PyResult<Vec<SignedKeyShare>> {
     let mut out = Vec::with_capacity(list.len());
     for item in list.iter() {
-        let dict: Bound<'_, PyDict> = item.downcast_into()?;
+        let dict: Bound<'_, PyDict> = item.cast_into()?;
         out.push(signed_share_from_dict(&dict)?);
     }
     Ok(out)
@@ -234,7 +234,7 @@ fn pubkey_map_from_dict(dict: &Bound<'_, PyDict>) -> PyResult<HashMap<String, [u
     let mut out = HashMap::with_capacity(dict.len());
     for (key, value) in dict.iter() {
         let worker_id: String = key.extract()?;
-        let pk_bytes: Bound<'_, PyBytes> = value.downcast_into()?;
+        let pk_bytes: Bound<'_, PyBytes> = value.cast_into()?;
         out.insert(worker_id, extract_32_bytes(&pk_bytes, "public_key")?);
     }
     Ok(out)
@@ -630,7 +630,7 @@ fn py_reconstruct_threshold_secret_v2(
     let (context, secret_kind, dealer) = key_share_v2_common_from_dict(context)?;
     let mut signed = Vec::with_capacity(shares.len());
     for item in shares.iter() {
-        let dict: Bound<'_, PyDict> = item.downcast_into()?;
+        let dict: Bound<'_, PyDict> = item.cast_into()?;
         signed.push(signed_key_share_v2_from_dict(&dict)?);
     }
     let secret = reconstruct_threshold_secret_v2(&context, secret_kind, &dealer, &signed)
@@ -650,7 +650,7 @@ fn py_sign_key_shares<'py>(
     let dealer = dealer_from_dict(dealer)?;
     let mut key_shares = Vec::with_capacity(shares.len());
     for item in shares.iter() {
-        let dict: Bound<'_, PyDict> = item.downcast_into()?;
+        let dict: Bound<'_, PyDict> = item.cast_into()?;
         key_shares.push(key_share_from_dict(&dict)?);
     }
     let signed = sign_key_shares(&sk, round, &dealer, &key_shares)
@@ -712,11 +712,11 @@ fn py_recover_aggregate(
 
     let mut dropped_workers = Vec::with_capacity(dropped.len());
     for item in dropped.iter() {
-        let dict: Bound<'_, PyDict> = item.downcast_into()?;
+        let dict: Bound<'_, PyDict> = item.cast_into()?;
         let dealer_item = dict
             .get_item("dealer")?
             .ok_or_else(|| PyValueError::new_err("missing key: dealer"))?;
-        let dealer_dict: Bound<'_, PyDict> = dealer_item.downcast_into()?;
+        let dealer_dict: Bound<'_, PyDict> = dealer_item.cast_into()?;
         let dealer = dealer_from_dict(&dealer_dict)?;
         let threshold = dict
             .get_item("threshold")?
@@ -725,7 +725,7 @@ fn py_recover_aggregate(
         let shares_item = dict
             .get_item("shares")?
             .ok_or_else(|| PyValueError::new_err("missing key: shares"))?;
-        let shares_list: Bound<'_, PyList> = shares_item.downcast_into()?;
+        let shares_list: Bound<'_, PyList> = shares_item.cast_into()?;
         let submitted_shares = signed_shares_from_list(&shares_list)?;
         dropped_workers.push(DroppedWorker {
             dealer,
@@ -779,7 +779,7 @@ impl PyRdpAccountant {
 // Module
 // ---------------------------------------------------------------------------
 
-#[pymodule]
+#[pymodule(gil_used = true)]
 fn flchain_privacy(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyRdpAccountant>()?;
 

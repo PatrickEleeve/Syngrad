@@ -25,7 +25,7 @@ def main():
     request = json.loads(args.request.read_text())
     if not request["url"].startswith("ws://127.0.0.1:"):
         raise ValueError("loopback development RPC required")
-    from substrateinterface import SubstrateInterface, Keypair
+    from flchain_fl._substrate import SubstrateInterface, Keypair
     from flchain_fl.compute import JobSpec, SQLiteControlPlane
     from flchain_fl.compute_chain import (
         AuthorizationBinding,

@@ -34,7 +34,7 @@ from flchain_fl.worker import (  # noqa: E402
 
 
 try:
-    from substrateinterface import Keypair as _Keypair
+    from flchain_fl._substrate import Keypair as _Keypair
 except ImportError:  # pragma: no cover - substrate extra not installed
     _Keypair = None
 

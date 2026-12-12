@@ -319,7 +319,7 @@ def test_client_stream_helper_resumes(monkeypatch):
 def test_stream_ack_carries_receipts_for_all_stored_chunks():
     from flchain_fl.receipts import receipt_digest_v3
 
-    substrate = pytest.importorskip("substrateinterface")
+    substrate = pytest.importorskip("flchain_fl._substrate")
     account = substrate.Keypair.create_from_uri("//WorkerRC")
     signer = _FakeReceiptSigner()
     chain_pubkey = bytes(account.public_key)
@@ -425,7 +425,7 @@ def test_stream_receipts_empty_without_signer_or_pubkey():
 def test_client_stream_helper_persists_receipts(tmp_path, monkeypatch):
     from flchain_fl.receipts import ReceiptStore
 
-    substrate = pytest.importorskip("substrateinterface")
+    substrate = pytest.importorskip("flchain_fl._substrate")
     account = substrate.Keypair.create_from_uri("//WorkerPR")
     signer = _FakeReceiptSigner()
     chain_pubkey = bytes(account.public_key)

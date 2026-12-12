@@ -6,7 +6,7 @@ and coordinate openings required to reconstruct FLChain's V2 update Merkle
 root, so this module deliberately makes no chain-verification claim.
 
 ``FedAvgChain`` remains available as a deprecated compatibility name. It is a
-concrete Flower 1.27 ``FedAvg`` subclass, reads model weights exclusively from
+concrete Flower 1.46 ``FedAvg`` subclass, reads model weights exclusively from
 ``FitRes.parameters``, and returns a Flower ``Parameters`` value. The adapter
 uses uniform aggregation by default (or an explicit server-owned weight map),
 never worker-reported loss or sample counts. Its server-owned positional model
@@ -34,7 +34,7 @@ from .ipfs_client import LocalFileStorage
 log = logging.getLogger(__name__)
 
 _OPTIONAL_EXTRA_MESSAGE = (
-    "FedAvgChain requires Flower 1.27; install the optional dependency with "
+    "FedAvgChain requires Flower 1.46; install the optional dependency with "
     "`pip install -e 'fl[flower]'` (or `pip install 'flchain-fl[flower]'`)."
 )
 _ROOT_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -74,7 +74,7 @@ try:
         _FLWR_VERSION = distribution_version("flwr")
     except PackageNotFoundError:
         _FLWR_VERSION = "unknown"
-    _FLWR_VERSION_SUPPORTED = bool(re.match(r"^1\.27(?:\.|$)", _FLWR_VERSION))
+    _FLWR_VERSION_SUPPORTED = bool(re.match(r"^1\.46(?:\.|$)", _FLWR_VERSION))
 except ImportError as exc:  # pragma: no cover - exercised in torch-free CI
     np = None  # type: ignore[assignment]
     Code = None  # type: ignore[assignment]
@@ -121,7 +121,7 @@ def _require_flower() -> None:
         return
     if _FLWR_AVAILABLE:
         raise RuntimeError(
-            "FedAvgChain supports Flower >=1.27,<1.28 only; found "
+            "FedAvgChain supports Flower >=1.46,<1.47 only; found "
             f"{_FLWR_VERSION!r}. Install the flchain-fl[flower] extra."
         )
     raise RuntimeError(_OPTIONAL_EXTRA_MESSAGE) from _FLWR_IMPORT_ERROR
@@ -310,7 +310,7 @@ def compute_model_version_root(
 
 
 class FedAvgChain(_FlowerFedAvg):
-    """Deprecated, simulation-only compatibility facade for Flower 1.27.
+    """Deprecated, simulation-only compatibility facade for Flower 1.46.
 
     ``initial_parameters`` and ordered ``parameter_names`` establish the only
     accepted tensor schema. Each client must echo the server-provided

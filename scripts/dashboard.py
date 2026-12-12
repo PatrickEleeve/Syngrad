@@ -34,7 +34,7 @@ from typing import Any
 def _reexec_into_venv_if_needed() -> None:
     """Chain polling needs substrate-interface; hop into .venv if it has it."""
     try:
-        import substrateinterface  # noqa: F401
+        import flchain_fl._substrate as substrateinterface  # noqa: F401
 
         return
     except ImportError:
@@ -349,7 +349,7 @@ def poller(
     while True:
         try:
             if substrate is None:
-                from substrateinterface import SubstrateInterface  # type: ignore[import-untyped]
+                from flchain_fl._substrate import SubstrateInterface  # type: ignore[import-untyped]
 
                 substrate = SubstrateInterface(url=rpc_url)
             snapshot.set(collect_status(substrate, aggregator_target))

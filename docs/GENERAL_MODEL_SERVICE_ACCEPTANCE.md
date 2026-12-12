@@ -6,7 +6,7 @@ Do not admit arbitrary models or generic GPU/FSDP profiles from this result.
 
 ## Image
 
-Build a digest-pinned torch 2.10.0 CPU base using `docker/Dockerfile.compute` and
+Build a digest-pinned torch 2.13.0 CPU base using `docker/Dockerfile.compute` and
 its existing CPU dependency lock. On Linux amd64 Python 3.12, stage binary wheels:
 
 ```sh

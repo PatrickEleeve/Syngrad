@@ -23,7 +23,8 @@ def report():
     [
         ("system", "Darwin"),
         ("machine", "aarch64"),
-        ("torch", "2.10.0"),
+        ("torch", "2.10.0+cpu"),
+        ("torch", "2.13.0"),
         ("cuda", "12.8"),
         ("gloo", False),
         ("gloo", 1),

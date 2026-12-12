@@ -1137,7 +1137,7 @@ def configured_port(config):
         ("ws://127.0.0.1:", "ws://localhost:")
     ):
         raise ValueError("local development RPC required")
-    from substrateinterface import SubstrateInterface, Keypair
+    from flchain_fl._substrate import SubstrateInterface, Keypair
 
     from .compute_rpc import enable_read_reconnect
 

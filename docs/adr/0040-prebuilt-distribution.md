@@ -107,7 +107,7 @@ release account; signed provenance is a follow-up hardening layer.
     supplies exact third-party versions and wheel hashes. Marker evaluation is
     fail-closed and specialized to CPython, the only supported native ABI.
     Aggregator requirements exclude Torch. Worker requirements add a fixed
-    CPU-only Torch 2.10.0 and reject CUDA at runtime; because cross-platform
+    CPU-only Torch 2.13.0 and reject CUDA at runtime; because cross-platform
     CPU-index Torch hashes are not available in the release lock, this single
     wheel is version-pinned but explicitly not claimed as hash-verified.
 14. A successful native installation writes a JSON receipt containing the

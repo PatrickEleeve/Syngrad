@@ -6,6 +6,18 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Dependency security
+
+- Upgrade the node to Wasmtime 36.0.24, Hickory 0.26.4 and patched networking
+  dependencies. Update PyO3 to 0.29.3 and rpassword to 7.5.5.
+- Replace python-ecdsa in the Substrate client and upgrade cryptography,
+  Flower, Transformers and CPU PyTorch. See [compatibility notes](docs/COMPAT.md)
+  for the client import change, CPU qualification and calibration requirements.
+- Check known affected versions in the Cargo, Python and Docker locks in CI.
+  Source the CPU wheel from PyTorch and updated support packages from PyPI.
+- Pin Node 24 actions, update trie-db to 0.30.1 and point the WASM builder
+  at the workspace lock when the target directory is outside the checkout.
+
 ### Source quick start and release checks
 
 - Document a Python-only dropout demo and separate local builds from

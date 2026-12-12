@@ -46,7 +46,7 @@ def test_review_actual_https_rejects_unpinned_controller_and_wrong_server_pin(cl
 
 
 def test_review_configuration_pins_finalized_runtime_during_best_head_upgrade(monkeypatch):
-    substrate=pytest.importorskip('substrateinterface')
+    substrate=pytest.importorskip('flchain_fl._substrate')
     from flchain_fl import compute_gang_transport as gang
     from flchain_fl.chain_client import SubstrateRPCClient
     seen=[];version=SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION

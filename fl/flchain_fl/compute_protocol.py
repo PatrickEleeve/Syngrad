@@ -140,7 +140,7 @@ CONTRACT_FIELDS = ('service','maturity','provider','signing_key','beneficiary','
 
 def account_id_bytes(value):
     if isinstance(value,str) and not value.startswith('0x'):
-        from substrateinterface.utils.ss58 import ss58_decode
+        from flchain_fl._substrate.utils.ss58 import ss58_decode
         value='0x'+ss58_decode(value)
     return fixed_bytes(value,32,'AccountId32')
 

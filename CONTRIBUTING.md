@@ -57,7 +57,7 @@ PyTorch CPU index:
 python3 -m venv .run/tests
 source .run/tests/bin/activate
 python -m pip install -e "./fl[dev,substrate,weights]"
-python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.10.0
+python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.13.0
 ```
 
 ## Verification Checks

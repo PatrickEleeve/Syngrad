@@ -22,7 +22,7 @@ from typing import Any
 
 RELEASE_RE = re.compile(r"^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$")
 HASH_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
-TORCH_VERSION = "2.10.0"
+TORCH_VERSION = "2.13.0"
 
 AGGREGATOR_ROOTS = {
     "cffi",
@@ -30,7 +30,20 @@ AGGREGATOR_ROOTS = {
     "grpcio",
     "numpy",
     "protobuf",
-    "substrate-interface",
+    "base58",
+    "certifi",
+    "eth-keys",
+    "eth-utils",
+    "idna",
+    "py-bip39-bindings",
+    "py-ed25519-zebra-bindings",
+    "py-sr25519-bindings",
+    "pycryptodome",
+    "pynacl",
+    "requests",
+    "scalecodec",
+    "websocket-client",
+    "xxhash",
 }
 WORKER_SUPPORT_ROOTS = AGGREGATOR_ROOTS | {
     "filelock",

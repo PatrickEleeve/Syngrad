@@ -56,7 +56,7 @@ FROM python:3.13-slim-bookworm
 ARG DEBIAN_MIRROR=https://deb.debian.org/debian
 ARG DEBIAN_SECURITY_MIRROR=https://security.debian.org/debian-security
 ARG PYTORCH_EXTRA_INDEX_URL=https://download.pytorch.org/whl/cpu
-ARG PYTORCH_VERSION=2.10.0
+ARG PYTORCH_VERSION=2.13.0
 ARG TARGETARCH
 ARG FLCHAIN_UID=10001
 ARG FLCHAIN_GID=10001
@@ -101,8 +101,7 @@ RUN case "${FLCHAIN_PIP_INDEX_URL}" in \
     pip install --no-cache-dir -e './fl[substrate,s3,gcs,ipfs]' && \
     pip install --no-cache-dir 'numpy>=2.0' && \
     case "${TARGETARCH}" in \
-        amd64) pip install --no-cache-dir --index-url "${PYTORCH_EXTRA_INDEX_URL}" "torch==${PYTORCH_VERSION}" ;; \
-        arm64) pip install --no-cache-dir "torch==${PYTORCH_VERSION}" ;; \
+        amd64|arm64) pip install --no-cache-dir --find-links "${PYTORCH_EXTRA_INDEX_URL%/}/torch/" "torch==${PYTORCH_VERSION}+cpu" "filelock>=4.3" "setuptools>=84.1" ;; \
         *) echo "unsupported worker image architecture: ${TARGETARCH}" >&2; exit 1 ;; \
     esac && \
     EXPECTED_TORCH="${PYTORCH_VERSION}" python -c 'import os, torch; expected=os.environ["EXPECTED_TORCH"]; actual=str(torch.__version__).split("+", 1)[0]; assert actual == expected and torch.version.cuda is None, (torch.__version__, torch.version.cuda)'

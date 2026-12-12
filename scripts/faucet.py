@@ -333,14 +333,14 @@ class FaucetService:
         if self._substrate is not None and self._signer is not None:
             return
         try:
-            from substrateinterface import (  # type: ignore[import-untyped]
+            from flchain_fl._substrate import (  # type: ignore[import-untyped]
                 Keypair,
                 SubstrateInterface,
             )
         except ImportError as exc:  # pragma: no cover - exercised only w/o dep
             raise ImportError(
-                "The 'substrate-interface' package is required to run the faucet. "
-                "Install it with: pip install substrate-interface"
+                "The 'substrate' extra is required to run the faucet. "
+                "Install it with: pip install './fl[substrate]'"
             ) from exc
         if self._signer is None:
             if not self._config.signer_uri:

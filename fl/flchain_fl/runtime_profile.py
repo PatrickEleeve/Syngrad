@@ -464,6 +464,18 @@ def package_versions() -> dict[str, str | None]:
     """Bind replay and policy-decoding dependencies from the running image."""
     versions: dict[str, str | None] = {}
     for distribution in RUNTIME_PACKAGE_DISTRIBUTIONS:
+        if distribution == "substrate-interface":
+            # Keep the profile key and bind the bundled client actually in use.
+            root = Path(__file__).with_name("_substrate")
+            files = sorted(root.rglob("*.py"))
+            if not files:
+                raise ValueError("missing bundled Substrate client")
+            digest = hashlib.sha256()
+            for path in files:
+                digest.update(path.relative_to(root).as_posix().encode() + b"\0")
+                digest.update(hashlib.sha256(path.read_bytes()).digest())
+            versions[distribution] = "1.8.1+syngrad." + digest.hexdigest()
+            continue
         try:
             versions[distribution] = metadata.version(distribution)
         except metadata.PackageNotFoundError:

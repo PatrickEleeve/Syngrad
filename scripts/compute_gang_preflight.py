@@ -18,7 +18,7 @@ PROFILE = {
     "system": "Linux",
     "machine": "x86_64",
     "python": "3.12.16",
-    "torch": "2.10.0+cpu",
+    "torch": "2.13.0+cpu",
     "numpy": "2.3.5",
     "cuda": None,
     "gloo": True,

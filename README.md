@@ -478,7 +478,7 @@ The explicitly acknowledged native aggregator and worker convenience roles
 create `.venv`; `local_testnet.sh` uses it automatically. Their `flchain-fl`,
 privacy-wheel, and dependency-lock assets are manifest-selected and hashed.
 Third-party PyPI dependencies are installed at the exact versions and wheel
-hashes recorded in the release lock. The worker alone installs Torch 2.10.0
+hashes recorded in the release lock. The worker alone installs Torch 2.13.0
 from a CPU-only channel and verifies CUDA is absent, but that Torch wheel is
 version-pinned rather than release-manifest/hash-pinned. Each successful
 install writes a role/version/asset-hash receipt into `.venv`; switching roles
@@ -511,7 +511,7 @@ docker compose --env-file docker/compose.env.example -f docker/docker-compose.ym
 # Choose one role for a given .venv; worker is the all-in-one superset.
 $env:FLCHAIN_NATIVE_PYTHON_CONVENIENCE = "1"
 .\scripts\setup.ps1 --role aggregator   # no PyTorch
-# Or, instead: .\scripts\setup.ps1 --role worker  # CPU-only Torch 2.10.0
+# Or, instead: .\scripts\setup.ps1 --role worker  # CPU-only Torch 2.13.0
 ```
 
 `setup.ps1` does not install Docker. If Docker is not already present, use the
