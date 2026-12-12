@@ -137,14 +137,14 @@ def test_manifest_declares_the_live_runtime_capabilities():
     } <= set(manifest["receipt_domain_separators"])
 
 
-def test_spec53_runtime_and_python_floor_require_protocol_v13():
+def test_spec54_runtime_and_python_floor_require_protocol_v13():
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     assert (
         manifest["runtime_spec_version"],
         manifest["fl_protocol_version"],
         manifest["python_min_supported_runtime_spec"],
         manifest["python_max_supported_runtime_spec"],
-    ) == (53, 13, 53, 53)
+    ) == (54, 13, 54, 54)
     # ADR 0059: the num_samples step budget is the audit reveal record
     # budget — a per-step batch larger than this could never be revealed.
     assert manifest["fl_pow_max_batch_size_per_step"] == 256
