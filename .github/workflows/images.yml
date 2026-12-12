@@ -18,22 +18,15 @@ permissions:
   packages: write
 
 jobs:
-  build-and-push:
-    name: ${{ matrix.component }} (linux/amd64, linux/arm64)
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
+  build-arch:
+    name: ${{ matrix.component }} (linux/${{ matrix.platform }})
+    runs-on: ${{ matrix.platform == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 100
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - component: node
-            dockerfile: docker/Dockerfile.node
-          - component: worker
-            dockerfile: docker/Dockerfile.worker
-          - component: aggregator
-            dockerfile: docker/Dockerfile.aggregator
-          - component: monitor
-            dockerfile: docker/Dockerfile.monitor
+        component: [node, worker, aggregator, monitor]
+        platform: [amd64, arm64]
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -56,13 +49,16 @@ jobs:
             echo "release images may only be published from their matching Git tag" >&2
             exit 1
           }
-          [[ "${GITHUB_REPOSITORY,,}" == "patrickeleeve/flchain" ]] || {
-            echo "release images may only be published by the canonical repository" >&2
+          [[ "${GITHUB_REPOSITORY,,}" == "patrickeleeve/syngrad" ]] || {
+            echo "release images may only be published by PatrickEleeve/Syngrad" >&2
             exit 1
           }
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+      - name: Free build space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          df -h /
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
@@ -74,20 +70,21 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push multi-platform image
+      - name: Build and push platform image by digest
         id: build
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
-          file: ${{ matrix.dockerfile }}
-          platforms: linux/amd64,linux/arm64
+          file: docker/Dockerfile.${{ matrix.component }}
+          platforms: linux/${{ matrix.platform }}
           outputs: type=image,name=ghcr.io/patrickeleeve/flchain-${{ matrix.component }},push-by-digest=true,name-canonical=true,push=true
+          build-args: FLCHAIN_CARGO_BUILD_JOBS=2
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ inputs.release_version }}
-          cache-from: type=gha,scope=release-${{ matrix.component }}
-          cache-to: type=gha,mode=max,scope=release-${{ matrix.component }}
+          cache-from: type=gha,scope=release-${{ matrix.component }}-${{ matrix.platform }}
+          cache-to: type=gha,mode=max,scope=release-${{ matrix.component }}-${{ matrix.platform }}
           provenance: mode=max
           sbom: true
 
@@ -102,25 +99,156 @@ jobs:
             exit 1
           fi
 
-      - name: Record immutable OCI digest
+      - name: Record platform OCI digest
+        shell: bash
+        env:
+          COMPONENT: ${{ matrix.component }}
+          PLATFORM: ${{ matrix.platform }}
+          OCI_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          mkdir -p oci-arch
+          [[ "$OCI_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || {
+            echo "invalid platform OCI digest: $OCI_DIGEST" >&2
+            exit 1
+          }
+          printf '%s\n' "$OCI_DIGEST" > "oci-arch/${COMPONENT}-${PLATFORM}.digest"
+
+      - name: Upload platform OCI digest
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: oci-arch-${{ matrix.component }}-${{ matrix.platform }}
+          path: oci-arch/${{ matrix.component }}-${{ matrix.platform }}.digest
+          if-no-files-found: error
+          retention-days: 7
+
+  merge-manifests:
+    name: Merge multi-arch manifest (${{ matrix.component }})
+    needs: build-arch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [node, worker, aggregator, monitor]
+
+    steps:
+      - name: Download platform digests
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: oci-arch-${{ matrix.component }}-*
+          path: oci-arch
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Assemble and push untagged multi-platform index by digest
+        id: merge
         shell: bash
         env:
           COMPONENT: ${{ matrix.component }}
           RELEASE_VERSION: ${{ inputs.release_version }}
-          OCI_DIGEST: ${{ steps.build.outputs.digest }}
+          GHCR_ACTOR: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          repo_path="patrickeleeve/flchain-${COMPONENT}"
+          repo="ghcr.io/${repo_path}"
+          amd64_digest="$(tr -d '[:space:]' < "oci-arch/${COMPONENT}-amd64.digest")"
+          arm64_digest="$(tr -d '[:space:]' < "oci-arch/${COMPONENT}-arm64.digest")"
+          docker buildx imagetools create --dry-run \
+            "${repo}@${amd64_digest}" \
+            "${repo}@${arm64_digest}" > index.json
+
+          index_digest="$(
+            python3 - <<'PY'
+          import base64
+          import hashlib
+          import json
+          import os
+          import urllib.request
+          from pathlib import Path
+
+          raw = Path("index.json").read_bytes()
+          doc = json.loads(raw.decode("utf-8"))
+          media_type = doc.get("mediaType")
+          if media_type not in (
+              "application/vnd.oci.image.index.v1+json",
+              "application/vnd.docker.distribution.manifest.list.v2+json",
+          ):
+              raise SystemExit(f"unexpected index mediaType: {media_type!r}")
+          arches = {
+              m.get("platform", {}).get("architecture")
+              for m in doc.get("manifests", [])
+              if m.get("platform", {}).get("os") == "linux"
+          }
+          if not {"amd64", "arm64"}.issubset(arches):
+              raise SystemExit(f"merged index missing required architectures: {sorted(arches)}")
+
+          digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+          repo_path = f"patrickeleeve/flchain-{os.environ['COMPONENT']}"
+          basic = base64.b64encode(
+              f"{os.environ['GHCR_ACTOR']}:{os.environ['GHCR_TOKEN']}".encode("utf-8")
+          ).decode("ascii")
+          token_req = urllib.request.Request(
+              f"https://ghcr.io/token?service=ghcr.io&scope=repository:{repo_path}:pull,push",
+              headers={"Authorization": f"Basic {basic}"},
+          )
+          with urllib.request.urlopen(token_req, timeout=30) as resp:
+              bearer = json.loads(resp.read().decode("utf-8"))["token"]
+
+          put_req = urllib.request.Request(
+              f"https://ghcr.io/v2/{repo_path}/manifests/{digest}",
+              data=raw,
+              method="PUT",
+              headers={
+                  "Authorization": f"Bearer {bearer}",
+                  "Content-Type": media_type,
+              },
+          )
+          with urllib.request.urlopen(put_req, timeout=60) as resp:
+              if resp.status not in (200, 201):
+                  raise SystemExit(f"unexpected GHCR manifest push status: {resp.status}")
+              returned = resp.headers.get("Docker-Content-Digest")
+              if returned and returned != digest:
+                  raise SystemExit(f"GHCR digest mismatch: {returned!r} != {digest!r}")
+          print(digest)
+          PY
+          )"
+
+          verified_digest="$(
+            docker buildx imagetools inspect "${repo}@${index_digest}" \
+              | awk '$1 == "Digest:" { print $2; found = 1; exit } END { if (!found) exit 1 }'
+          )"
+          [[ "$verified_digest" == "$index_digest" ]] || {
+            echo "verified multi-arch digest mismatch: $verified_digest != $index_digest" >&2
+            exit 1
+          }
+
           mkdir -p oci
-          python3 - <<'PY'
+          python3 - "$index_digest" <<'PY'
           import json
           import os
           import re
+          import sys
           from pathlib import Path
 
           component = os.environ["COMPONENT"]
           release = os.environ["RELEASE_VERSION"]
           git_sha = os.environ["GITHUB_SHA"]
-          digest = os.environ["OCI_DIGEST"]
+          digest = sys.argv[1]
           if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
               raise SystemExit(f"invalid OCI manifest digest: {digest!r}")
           value = {
@@ -144,8 +272,8 @@ jobs:
 
   smoke-images:
     name: Smoke immutable ${{ matrix.component }} image
-    needs: build-and-push
-    runs-on: ubuntu-latest
+    needs: merge-manifests
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       actions: read

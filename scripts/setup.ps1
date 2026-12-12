@@ -56,7 +56,7 @@ $TorchCpuIndex = "https://download.pytorch.org/whl/cpu"
 $ReleaseBaseUrl = if ($env:FLCHAIN_RELEASE_BASE_URL) {
     $env:FLCHAIN_RELEASE_BASE_URL.TrimEnd("/")
 } else {
-    "https://github.com/PatrickEleeve/FLChain/releases/download"
+    "https://github.com/PatrickEleeve/Syngrad/releases/download"
 }
 $script:Failures = 0
 

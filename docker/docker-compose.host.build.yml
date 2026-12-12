@@ -7,8 +7,8 @@
 # Docker's local cache.
 
 x-common-build-args: &common-build-args
-  DEBIAN_MIRROR: ${DEBIAN_MIRROR:-https://mirrors.aliyun.com/debian}
-  DEBIAN_SECURITY_MIRROR: ${DEBIAN_SECURITY_MIRROR:-https://mirrors.aliyun.com/debian-security}
+  DEBIAN_MIRROR: ${DEBIAN_MIRROR:-https://deb.debian.org/debian}
+  DEBIAN_SECURITY_MIRROR: ${DEBIAN_SECURITY_MIRROR:-https://security.debian.org/debian-security}
   FLCHAIN_UID: ${FLCHAIN_UID:-10001}
   FLCHAIN_GID: ${FLCHAIN_GID:-10001}
   # Opt-in restricted-network build knobs; empty keeps the default build.

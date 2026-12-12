@@ -16,16 +16,14 @@ at the end of this document.
 For the reward-free public network's independent-validator and external-observer
 gate, use [Testnet validator acceptance](TESTNET_VALIDATOR_ACCEPTANCE.md).
 
-> **Release status (2026-10-25): `v0.5.0` is not published yet.** The compose
-> files and setup scripts default to `v0.5.0`, the release prepared for the
-> runtime spec 54 / FL protocol 13 no-reward candidate (ADR 0088). Until its tag, GitHub Release and
-> GHCR images exist (the latest Release is `v0.3.0`, which is not a supported
-> fallback; `v0.4.0` was never published), every `docker compose ... pull`
-> below fails or hangs, and `scripts/setup.sh` exits with "release v0.5.0 is
-> not published".
-> Until a release is cut, build the images on each host as described in
+> **Release status:** The compose files and setup scripts pin `v0.5.0`, the
+> release prepared for the runtime spec 54 / FL protocol 13 no-reward candidate
+> (ADR 0088, matching `protocol/current-capabilities.json`). Prebuilt pulls
+> require the published `v0.5.0` GitHub Release and public GHCR images; when
+> running from source before the release is published or when testing local
+> changes, build images on each host as described in
 > [Building from source](#building-from-source-current-deployment-path) and
-> drop `pull` from the commands below.
+> omit `pull` from the commands below.
 
 ## Topology
 
