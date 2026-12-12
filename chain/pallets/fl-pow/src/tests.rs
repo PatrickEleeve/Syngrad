@@ -65,6 +65,7 @@ impl pallet_balances::Config for Test {
 }
 
 impl flchain_task_registry::Config for Test {
+    type MaxTrainSteps = ConstU32<500>;
     type MinVerifierBond = ConstU128<1_000>;
     type MaxVerifiers = ConstU32<64>;
     type MaxModelNameLen = ConstU32<64>;
@@ -510,7 +511,7 @@ fn excessive_steps_are_rejected() {
     // adjustment. PoTT derives audited step indices modulo k, so an absurd k
     // dilutes the audited fraction m/k to nothing.
     let params = TestShards::demo(3, 2);
-    let task = task(&params);
+    let mut task = task(&params);
     let worker = b"worker-1".to_vec();
     let vrf_pair = test_vrf_keypair();
     let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 1, &[9u8; 32]);
@@ -532,8 +533,14 @@ fn excessive_steps_are_rejected() {
     );
 
     // At the bound it still passes.
-    let at_bound = encode_commitment(&task, worker, 1, 500, vrf_data);
+    let at_bound = encode_commitment(&task, worker.clone(), 1, 500, vrf_data.clone());
     assert!(verify_commitment(&at_bound, &task, &context).is_ok());
+    task.min_train_steps = 501;
+    let above_bound = encode_commitment(&task, worker, 1, 501, vrf_data);
+    assert_eq!(
+        verify_commitment(&above_bound, &task, &context).unwrap_err(),
+        VerificationError::ExcessiveSteps
+    );
 }
 
 #[test]
@@ -5026,11 +5033,14 @@ fn forced_anomaly_audit_is_delayed_idempotent_and_scope_bound() {
         });
         System::set_block_number(10);
         assert_ok!(FlPow::request_anomaly_audit(0, &1, 1, 0));
+        let collateral = TaskRegistry::commitment_collateral(0).unwrap();
+        assert_eq!(collateral_reserved(1), collateral);
         assert!(FlPow::has_unresolved_audit_work(1, &1));
         assert!(FlPow::audit_steps_for(0, &1, 1, 0).is_none());
         assert_ok!(FlPow::request_anomaly_audit(0, &1, 1, 0));
         assert_eq!(FlPow::pending_audits(0).len(), 1);
         assert_eq!(FlPow::pending_selections_by_task(0), 1);
+        assert_eq!(collateral_reserved(1), collateral);
         System::set_block_number(11);
         let _ = <FlPow as Hooks<u64>>::on_initialize(11);
         assert!(FlPow::audit_steps_for(0, &1, 1, 0).is_some());
@@ -5038,6 +5048,10 @@ fn forced_anomaly_audit_is_delayed_idempotent_and_scope_bound() {
         // A pinned beacon and a pending vote are not final passing evidence.
         assert_eq!(FlPow::final_audit_verdict(0, &1, 1, 0), None);
         assert_eq!(FlPow::final_audit_verdict(0, &1, 2, 0), None);
+        let issuance = Balances::total_issuance();
+        assert_ok!(FlPow::finalize_audit(0, 1, 1, 0, false, 0));
+        assert_eq!(collateral_reserved(1), 0);
+        assert_eq!(Balances::total_issuance(), issuance - collateral);
     });
 }
 
@@ -5252,5 +5266,106 @@ fn unavailable_committee_timeout_releases_collateral_without_worker_fault() {
             FlPow::retry_audit_committee(RuntimeOrigin::signed(99), 0, 1, 1, 0),
             crate::Error::<Test>::AuditNotFound
         );
+    });
+}
+
+#[test]
+fn unavailable_committee_timeout_does_not_require_policy_or_beacon() {
+    for (beacon, policy) in [(false, true), (true, false), (false, false)] {
+        new_test_ext().execute_with(|| {
+            setup_worker1_v1_task(&test_vrf_keypair());
+            System::set_block_number(1);
+            let free = Balances::free_balance(1);
+            let bond = Balances::reserved_balance(1);
+            assert_ok!(FlPow::lock_commitment_collateral(0, &1, 1, 0));
+            assert!(FlPow::schedule_audit(0, &1, 1, 0, 0, 1));
+            let key = crate::audit_key(0, &1u64, 1, 0);
+            if beacon {
+                crate::AuditBeacons::<Test>::insert(key, ([0x33; 32], 50));
+            }
+            if !policy {
+                crate::AuditPolicySnapshots::<Test>::remove(key);
+            }
+            System::set_block_number(71);
+            let expected = if beacon {
+                crate::Error::<Test>::AuditPolicyNotFound
+            } else {
+                crate::Error::<Test>::AuditNotFound
+            };
+            assert_noop!(
+                FlPow::retry_audit_committee(RuntimeOrigin::signed(99), 0, 1, 1, 0),
+                expected
+            );
+            assert!(collateral_reserved(1) > 0);
+            System::set_block_number(72);
+            assert_ok!(FlPow::retry_audit_committee(
+                RuntimeOrigin::signed(99),
+                0,
+                1,
+                1,
+                0
+            ));
+            assert!(FlPow::pending_audits(0).is_empty());
+            assert_eq!(collateral_reserved(1), 0);
+            assert_eq!(Balances::free_balance(1), free);
+            assert_eq!(Balances::reserved_balance(1), bond);
+            assert_eq!(FlPow::missed_audit_reveals(1), 0);
+            assert!(crate::InconclusiveAuditKeys::<Test>::contains_key(key));
+            assert!(FlPow::audit_results(0).is_empty());
+        });
+    }
+}
+
+#[test]
+fn anomaly_collateral_is_atomic_on_insufficient_balance_and_queue_overflow() {
+    new_test_ext().execute_with(|| {
+        let pair = test_vrf_keypair();
+        setup_worker1_v1_task(&pair);
+        let mut commitment = worker1_shard0_commitment(&pair);
+        commitment.transcript_meta = Some(valid_transcript_meta(commitment.num_steps));
+        crate::VerifiedCommitments::<Test>::mutate(0, |entries| {
+            entries.try_push(commitment).unwrap()
+        });
+        System::set_block_number(10);
+        let collateral = TaskRegistry::commitment_collateral(0).unwrap();
+        assert_ok!(Balances::force_set_balance(
+            RuntimeOrigin::root(),
+            1,
+            collateral - 1
+        ));
+        assert_noop!(
+            FlPow::request_anomaly_audit(0, &1, 1, 0),
+            crate::Error::<Test>::InsufficientCommitmentCollateral
+        );
+        assert!(FlPow::pending_audits(0).is_empty());
+        assert_eq!(FlPow::pending_selections_by_task(0), 0);
+        assert_eq!(collateral_reserved(1), 0);
+        assert_ok!(Balances::force_set_balance(RuntimeOrigin::root(), 1, 1_000));
+        let selection = crate::AuditSelectionOf::<Test> {
+            worker: 2,
+            task_id: 0,
+            epoch: 1,
+            shard_index: 0,
+            vrf_pre_output: [0; 32],
+            submitted_at: 10,
+            num_leaves: 50,
+        };
+        crate::PendingAuditSelections::<Test>::mutate(11, |entries| {
+            while entries.try_push(selection.clone()).is_ok() {}
+        });
+        assert_noop!(
+            FlPow::request_anomaly_audit(0, &1, 1, 0),
+            crate::Error::<Test>::TooManyPendingAudits
+        );
+        assert_eq!(collateral_reserved(1), 0);
+        assert_eq!(Balances::free_balance(1), 1_000);
+        assert!(FlPow::pending_audits(0).is_empty());
+        assert_eq!(FlPow::pending_selections_by_task(0), 0);
+        crate::PendingAuditSelections::<Test>::remove(11);
+        assert_ok!(FlPow::request_anomaly_audit(0, &1, 1, 0));
+        assert_eq!(collateral_reserved(1), collateral);
+        assert_ok!(FlPow::finalize_audit(0, 1, 1, 0, true, 10_000));
+        assert_eq!(collateral_reserved(1), 0);
+        assert_eq!(Balances::free_balance(1), 1_000);
     });
 }

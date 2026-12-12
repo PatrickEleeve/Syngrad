@@ -3,9 +3,9 @@ EXTENDS Naturals
 
 CONSTANTS MissSlash, FailSlash, MaxAttempts
 
-VARIABLES phase, digest, windowOpen, attempts, disputed, slash, paid, settled, resolvedVia, coll, settles
+VARIABLES phase, digest, windowOpen, attempts, disputed, slash, paid, settled, resolvedVia, coll, settles, anomalyUsed
 
-vars == <<phase, digest, windowOpen, attempts, disputed, slash, paid, settled, resolvedVia, coll, settles>>
+vars == <<phase, digest, windowOpen, attempts, disputed, slash, paid, settled, resolvedVia, coll, settles, anomalyUsed>>
 Release == coll' = "released" /\ settles' = settles + 1
 Forfeit == coll' = "forfeited" /\ settles' = settles + 1
 Keep == UNCHANGED <<coll, settles>>
@@ -25,31 +25,47 @@ Init ==
   /\ resolvedVia = "none"
   /\ coll = "locked"
   /\ settles = 0
+  /\ anomalyUsed = FALSE
 
 NotSelected ==
   /\ Release
   /\ phase = "selecting"
   /\ phase' = "clear"
-  /\ UNCHANGED <<digest, windowOpen, attempts, disputed, slash, paid, settled, resolvedVia>>
+  /\ UNCHANGED <<digest, windowOpen, attempts, disputed, slash, paid, settled, resolvedVia, anomalyUsed>>
 
 SelectedWithCommittee ==
   /\ Keep
   /\ phase \in {"selecting", "noCommittee"}
   /\ phase' = "voting"
-  /\ UNCHANGED <<digest, windowOpen, attempts, disputed, slash, paid, settled, resolvedVia>>
+  /\ UNCHANGED <<digest, windowOpen, attempts, disputed, slash, paid, settled, resolvedVia, anomalyUsed>>
 
 SelectedNoCommittee ==
   /\ Keep
   /\ phase = "selecting"
   /\ phase' = "noCommittee"
-  /\ UNCHANGED <<digest, windowOpen, attempts, disputed, slash, paid, settled, resolvedVia>>
+  /\ UNCHANGED <<digest, windowOpen, attempts, disputed, slash, paid, settled, resolvedVia, anomalyUsed>>
+
+CommitteeTimeout ==
+  /\ phase = "noCommittee"
+  /\ phase' = "undecided"
+  /\ Release
+  /\ UNCHANGED <<digest, windowOpen, attempts, disputed, slash, paid, settled, resolvedVia, anomalyUsed>>
+
+AnomalyReaudit ==
+  /\ phase = "clear"
+  /\ ~settled
+  /\ ~anomalyUsed
+  /\ phase' = "noCommittee"
+  /\ coll' = "locked"
+  /\ anomalyUsed' = TRUE
+  /\ UNCHANGED <<digest, windowOpen, attempts, disputed, slash, paid, settled, resolvedVia, settles>>
 
 WorkerPublishesReveal ==
   /\ Keep
   /\ phase = "voting"
   /\ ~digest
   /\ digest' = TRUE
-  /\ UNCHANGED <<phase, windowOpen, attempts, disputed, slash, paid, settled, resolvedVia>>
+  /\ UNCHANGED <<phase, windowOpen, attempts, disputed, slash, paid, settled, resolvedVia, anomalyUsed>>
 
 CloseNoDigest ==
   /\ Forfeit
@@ -57,14 +73,14 @@ CloseNoDigest ==
   /\ ~digest
   /\ phase' = "missed"
   /\ slash' = slash + MissSlash
-  /\ UNCHANGED <<digest, windowOpen, attempts, disputed, paid, settled, resolvedVia>>
+  /\ UNCHANGED <<digest, windowOpen, attempts, disputed, paid, settled, resolvedVia, anomalyUsed>>
 
 CloseNoQuorum ==
   /\ Release
   /\ phase = "voting"
   /\ digest
   /\ phase' = "undecided"
-  /\ UNCHANGED <<digest, windowOpen, attempts, disputed, slash, paid, settled, resolvedVia>>
+  /\ UNCHANGED <<digest, windowOpen, attempts, disputed, slash, paid, settled, resolvedVia, anomalyUsed>>
 
 CloseWithVerdict(v) ==
   /\ Keep
@@ -73,7 +89,7 @@ CloseWithVerdict(v) ==
   /\ phase' = "provisional"
   /\ disputed' = v
   /\ windowOpen' = TRUE
-  /\ UNCHANGED <<digest, attempts, slash, paid, settled, resolvedVia>>
+  /\ UNCHANGED <<digest, attempts, slash, paid, settled, resolvedVia, anomalyUsed>>
 
 ClosePass == CloseWithVerdict("pass")
 CloseFail == CloseWithVerdict("fail")
@@ -83,7 +99,7 @@ WindowExpires ==
   /\ phase = "provisional"
   /\ windowOpen
   /\ windowOpen' = FALSE
-  /\ UNCHANGED <<phase, digest, attempts, disputed, slash, paid, settled, resolvedVia>>
+  /\ UNCHANGED <<phase, digest, attempts, disputed, slash, paid, settled, resolvedVia, anomalyUsed>>
 
 Prune ==
   /\ IF disputed = "pass" THEN Release ELSE Forfeit
@@ -91,7 +107,7 @@ Prune ==
   /\ ~windowOpen
   /\ phase' = IF disputed = "pass" THEN "finalPass" ELSE "finalFail"
   /\ resolvedVia' = "prune"
-  /\ UNCHANGED <<digest, windowOpen, attempts, disputed, slash, paid, settled>>
+  /\ UNCHANGED <<digest, windowOpen, attempts, disputed, slash, paid, settled, anomalyUsed>>
 
 Challenge ==
   /\ Keep
@@ -100,7 +116,7 @@ Challenge ==
   /\ attempts < MaxAttempts
   /\ phase' = "challenged"
   /\ attempts' = attempts + 1
-  /\ UNCHANGED <<digest, windowOpen, disputed, slash, paid, settled, resolvedVia>>
+  /\ UNCHANGED <<digest, windowOpen, disputed, slash, paid, settled, resolvedVia, anomalyUsed>>
 
 ChallengeDecides(v) ==
   /\ IF v = "pass" THEN Release ELSE Forfeit
@@ -108,7 +124,7 @@ ChallengeDecides(v) ==
   /\ phase' = IF v = "pass" THEN "finalPass" ELSE "finalFail"
   /\ resolvedVia' = "challenge"
   /\ windowOpen' = FALSE
-  /\ UNCHANGED <<digest, attempts, disputed, slash, paid, settled>>
+  /\ UNCHANGED <<digest, attempts, disputed, slash, paid, settled, anomalyUsed>>
 
 ChallengeUndecided ==
   /\ phase = "challenged"
@@ -121,7 +137,7 @@ ChallengeUndecided ==
             /\ Keep
             /\ windowOpen' = TRUE
             /\ UNCHANGED resolvedVia
-  /\ UNCHANGED <<digest, attempts, disputed, slash, paid, settled>>
+  /\ UNCHANGED <<digest, attempts, disputed, slash, paid, settled, anomalyUsed>>
 
 Settle ==
   /\ Keep
@@ -130,13 +146,13 @@ Settle ==
   /\ settled' = TRUE
   /\ paid' = (phase \in {"clear", "finalPass"})
   /\ slash' = IF phase = "finalFail" THEN slash + FailSlash ELSE slash
-  /\ UNCHANGED <<phase, digest, windowOpen, attempts, disputed, resolvedVia>>
+  /\ UNCHANGED <<phase, digest, windowOpen, attempts, disputed, resolvedVia, anomalyUsed>>
 
 SelectedNoSlot ==
   /\ phase = "selecting"
   /\ phase' = "dropped"
   /\ Release
-  /\ UNCHANGED <<digest, windowOpen, attempts, disputed, slash, paid, settled, resolvedVia>>
+  /\ UNCHANGED <<digest, windowOpen, attempts, disputed, slash, paid, settled, resolvedVia, anomalyUsed>>
 
 Done ==
   /\ Final
@@ -145,6 +161,7 @@ Done ==
 
 Next ==
   \/ NotSelected \/ SelectedNoSlot \/ SelectedWithCommittee \/ SelectedNoCommittee
+  \/ CommitteeTimeout \/ AnomalyReaudit
   \/ WorkerPublishesReveal \/ CloseNoDigest \/ CloseNoQuorum
   \/ ClosePass \/ CloseFail
   \/ WindowExpires \/ Prune \/ Challenge
@@ -159,7 +176,7 @@ FailedNeverPaid == phase \in {"finalFail", "missed", "undecided", "dropped"} => 
 SilenceNotCheaper == (phase = "missed" /\ settled) => slash >= FailSlash
 UndecidableNotPunished == phase = "undecided" => slash = 0
 ProvisionalNeedsWindowOrChallenge == phase \in {"finalPass", "finalFail"} => resolvedVia \in {"prune", "challenge"}
-SettledAtMostOnce == settles <= 1
+SettledAtMostOnce == settles <= (IF anomalyUsed THEN 2 ELSE 1)
 NothingLockedAtTheEnd == Final => coll # "locked"
 LockedWhileUnresolved == Unresolved => coll = "locked"
 ForfeitOnlyForOwnFault == coll = "forfeited" <=> phase \in {"finalFail", "missed"}

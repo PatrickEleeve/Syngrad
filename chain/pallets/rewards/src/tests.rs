@@ -45,6 +45,7 @@ impl pallet_balances::Config for Test {
 }
 
 impl pallet_task_registry::Config for Test {
+    type MaxTrainSteps = ConstU32<500>;
     type MinVerifierBond = ConstU128<1_000>;
     type MaxVerifiers = ConstU32<64>;
     type MaxModelNameLen = ConstU32<64>;
@@ -67,7 +68,7 @@ impl pallet_task_registry::Config for Test {
     type EconomicSafetyMarginX100 = ConstU32<300>;
     type AuditProbabilityBps = ConstU16<2_500>;
     type AuditFailureSlashBps = ConstU16<1_000>;
-    type MaxRewardPerCommitment = frame_support::traits::ConstU128<1>;
+    type MaxRewardPerCommitment = <Test as crate::Config>::BaseRewardPerCommitment;
     type AllowUnpricedTasks = frame_support::traits::ConstBool<true>;
     type MinAggregatorBond = ConstU128<5_000>;
     type DefaultUnbondingDelayBlocks = frame_support::traits::ConstU64<0>;
@@ -2330,14 +2331,12 @@ fn settle_epoch_rewards_distributes_to_contributors() {
 #[test]
 fn reward_pool_is_capped_by_task_escrow() {
     new_test_ext().execute_with(|| {
-        // Escrow only covers 1.5 commitments at 100 units each.
-        let task = create_funded_task(150);
+        let task = create_funded_task(200);
         note_commitment(task, 1, 10, 0, 256, 90, false);
         note_commitment(task, 1, 20, 1, 256, 90, false);
         note_commitment(task, 1, 30, 2, 256, 90, false);
 
-        // Draws: 100, then the remaining 50, then nothing.
-        assert_eq!(Rewards::epoch_reward_pool(1), 150);
+        assert_eq!(Rewards::epoch_reward_pool(1), 200);
         assert_eq!(TaskRegistry::task_reward_escrow(task), 0);
 
         assert_ok!(Rewards::settle_epoch_rewards_batch(
@@ -2350,8 +2349,29 @@ fn reward_pool_is_capped_by_task_escrow() {
             .iter()
             .map(|w| Rewards::reward_balances(*w))
             .sum();
-        assert!(total <= 150, "payout {total} exceeds funded pool");
+        assert!(total <= 200, "payout {total} exceeds funded pool");
+        assert_eq!(Rewards::reward_balances(30), 0);
         assert_eq!(Rewards::last_settled_epoch(), 1);
+    });
+}
+
+#[test]
+fn a_legacy_partial_budget_never_creates_full_contribution_credit() {
+    new_test_ext().execute_with(|| {
+        let task = create_funded_task(200);
+        assert_eq!(TaskRegistry::draw_task_reward(task, &REWARD_FUNDER, 50), 50);
+        note_commitment(task, 1, 10, 0, 256, 90, false);
+        note_commitment(task, 1, 20, 1, 256, 90, false);
+        assert_eq!(Rewards::epoch_reward_pool(1), 100);
+        assert_eq!(TaskRegistry::task_reward_escrow(task), 50);
+        assert!(!crate::EpochContributions::<Test>::contains_key(1, 20));
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::signed(99),
+            1,
+            8
+        ));
+        assert_eq!(Rewards::reward_balances(20), 0);
+        assert!(Rewards::reward_balances(10) <= 100);
     });
 }
 

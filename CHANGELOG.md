@@ -6,6 +6,24 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Audit-risk fixes (runtime 53 / FL 13)
+
+- Enforce MaxTrainSteps at commitment admission and task creation; require
+  whole-base-reward budgets and withhold contribution credit for legacy
+  partial funding.
+- Close committee-unavailable audits at their fixed horizon even without
+  policy/beacon prerequisites; release K without a worker penalty.
+- Atomically re-lock K for anomaly audits; unfunded requests fail without
+  clearing the aggregation evidence barrier.
+- Clip peer coordinates before leave-one-out alignment; round reliability
+  upward on PASS so full reliability is reachable; correct upper-median wording.
+- Add regression tests and update the collateral lifecycle model. No storage,
+  SCALE, call, error/event index, wire, receipt or domain changes. Python accepts
+  spec53 only; see ADR 0087 and COMPAT for the drain/legacy-task upgrade plan.
+- Keep digest-only withholding, committee collusion/blocking and second-vote
+  challenges Open-with-launch-assumption: permissioned workers and independent
+  permissioned verifiers are required, not implemented by these fixes.
+
 ### GCS audit-reveal transport
 
 - Add native GCS generation-pinned, write-once audit reveals with project/UBLA

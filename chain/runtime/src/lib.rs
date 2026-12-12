@@ -177,7 +177,8 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // 50: DA admission, reserve/reliability gates and verifier liabilities (ADR 0061).
     // 51: isolated native compute settlement and funded economic budgets.
     // 52: shared audit-miss sanctions, economic/quality/alignment corrections (ADR 0084).
-    spec_version: 52,
+    // 53: hard training/funding bounds, collateral retries, clipped alignment and reliability (ADR 0087).
+    spec_version: 53,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 2,
@@ -579,6 +580,7 @@ impl pallet_task_registry::TaskCompletionObserver for RuntimeTaskCompletionObser
 }
 
 impl pallet_task_registry::Config for Runtime {
+    type MaxTrainSteps = <Runtime as pallet_fl_pow::Config>::MaxTrainSteps;
     type MaxModelNameLen = ConstU32<64>;
     type MaxCrtPrimes = ConstU32<16>;
     type MaxAssignmentsPerTask = ConstU32<64>;

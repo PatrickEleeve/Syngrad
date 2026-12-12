@@ -1762,10 +1762,9 @@ def test_rpc_audit_reveal_digest_read_is_finalized_and_commit_shape_is_strict():
         client.commit_audit_reveal_digest(7, "5Worker", 9, 2, b"short")
 
 
-def test_chain_client_requires_runtime_spec_52():
-    # Spec 52 changes FL economic and alignment semantics.
-    assert SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION == 52
-    assert SubstrateRPCClient.MAX_SUPPORTED_SPEC_VERSION == 52
+def test_chain_client_requires_runtime_spec_53():
+    assert SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION == 53
+    assert SubstrateRPCClient.MAX_SUPPORTED_SPEC_VERSION == 53
 
 
 def test_skip_empty_task_epoch_composes_flpow_call_20():
@@ -1814,9 +1813,9 @@ def test_in_memory_skip_empty_task_epoch_gates_on_current_epoch_commitments():
 @pytest.mark.parametrize(
     ("spec_version", "error"),
     [
-        (51, "older than"),
-        (52, None),
-        (53, "newer than"),
+        (52, "older than"),
+        (53, None),
+        (54, "newer than"),
     ],
 )
 def test_runtime_capability_enforces_exact_supported_window(

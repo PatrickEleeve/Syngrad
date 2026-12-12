@@ -231,6 +231,9 @@ pub mod pallet {
         #[pallet::constant]
         type MaxAssignmentsPerTask: Get<u32>;
 
+        #[pallet::constant]
+        type MaxTrainSteps: Get<u32>;
+
         /// Number of distinct worker identities assigned to every model
         /// shard. The production runtime sets this to three: protocol-6
         /// threshold unmasking cannot form a valid cohort below that bound.
@@ -1187,7 +1190,10 @@ pub mod pallet {
                 Error::<T>::CrtPrimeCountMismatch
             );
             // LOW-14: a zero-step task trains nothing; refuse it.
-            ensure!(params.min_train_steps > 0, Error::<T>::InvalidMinTrainSteps);
+            ensure!(
+                params.min_train_steps > 0 && params.min_train_steps <= T::MaxTrainSteps::get(),
+                Error::<T>::InvalidMinTrainSteps
+            );
             // spec 45: rewards settlement never revisits epoch 0, so an
             // epoch-0 task's escrow and reward pool would lock forever.
             ensure!(params.epoch > 0, Error::<T>::InvalidEpoch);
@@ -1209,6 +1215,11 @@ pub mod pallet {
                 params.sketch_config.as_ref(),
             )?;
             Self::ensure_economically_deterred(params.expected_round_cost)?;
+            let base_reward = T::MaxRewardPerCommitment::get();
+            ensure!(
+                base_reward > 0 && reward_budget.saturated_into::<u128>() % base_reward == 0,
+                Error::<T>::InsufficientRewardBudget
+            );
             // S7: refuse a tier whose promise nothing on this chain keeps.
             // Silently downgrading to T1 would be worse than rejecting: the
             // creator would believe raw records never leave the silo while
@@ -2437,7 +2448,13 @@ pub mod pallet {
                 .or_else(|| WorkerCapabilities::<T>::get(who).map(|c| c.reliability_bps))
                 .unwrap_or_else(|| T::InitialWorkerReliabilityBps::get().min(10_000));
             let target: u32 = if passed { 10_000 } else { 0 };
-            let updated = ((u32::from(current) * 7 + target) / 8).min(10_000) as u16;
+            let weighted = u32::from(current) * 7 + target;
+            let updated = if passed {
+                weighted.div_ceil(8)
+            } else {
+                weighted / 8
+            }
+            .min(10_000) as u16;
             WorkerReliability::<T>::insert(who, updated);
             WorkerCapabilities::<T>::mutate(who, |maybe| {
                 if let Some(capability) = maybe {
