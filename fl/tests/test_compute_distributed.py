@@ -20,6 +20,7 @@ from flchain_fl.compute_distributed import (
     IslandTrainingPolicy,
     LocalGangTransport,
     LocalNodeProcess,
+    _session_processes,
     run_distributed,
     validate_distributed_params,
 )
@@ -202,9 +203,10 @@ class RankSignalTransport(LocalGangTransport):
             def act():
                 deadline = time.monotonic() + 15
                 while time.monotonic() < deadline:
-                    self.handles[0]._refresh()
-                    children = []
-                    for pid in self.handles[0].descendants:
+                    # The supervisor concurrently refreshes its descendants.
+                    # Discover ranks in a private snapshot for this session.
+                    ranks = _session_processes(self.handles[0].session)
+                    for pid, start in ranks.items():
                         try:
                             args = (
                                 Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
@@ -215,11 +217,15 @@ class RankSignalTransport(LocalGangTransport):
                             b"flchain_fl.compute_distributed" in args
                             and b"torch.distributed.run" not in args
                         ):
-                            children.append(pid)
-                    if children:
-                        os.kill(children[0], self.kind)
-                        self.signaled.set()
-                        return
+                            current = LocalNodeProcess._identity(pid)
+                            if not current or current[0] != start or current[1] == "Z":
+                                continue
+                            try:
+                                os.kill(pid, self.kind)
+                            except ProcessLookupError:
+                                continue
+                            self.signaled.set()
+                            return
                     time.sleep(0.01)
                 self.error = "rank never appeared"
 
