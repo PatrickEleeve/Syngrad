@@ -11,6 +11,7 @@ The SHA-256 values cover the original .crate archives before changes.
 
 | Crate | License | Upstream SHA-256 |
 | --- | --- | --- |
+| [litep2p 0.13.3](https://crates.io/crates/litep2p/0.13.3) | MIT | `cbf3924cf539a761465543592b34c4198d60db2cda16594769edd43451e5ab41` |
 | [libp2p 0.54.1](https://crates.io/crates/libp2p/0.54.1) | MIT | `bbbe80f9c7e00526cd6b838075b9c171919404a4732cb2fa8ece0a093223bfc4` |
 | [libp2p-dns 0.45.0](https://crates.io/crates/libp2p-dns/0.45.0) | MIT | `18694695e98ff9ce26ee245fdede7cd0b4186cb793b25da3258d9c053400a291` |
 | [libp2p-identify 0.45.0](https://crates.io/crates/libp2p-identify/0.45.0) | MIT | `1711b004a273be4f30202778856368683bd9a83c4c7dcc8f848847606831a4e3` |
@@ -35,6 +36,8 @@ The SHA-256 values cover the original .crate archives before changes.
   with this SDK. The mDNS dummy handler uses an exhaustive match on the
   uninhabited event type. Update swarm's LRU dependency and drop identify's
   unused LRU dependency. Only library sources and build metadata are retained.
-- The local `litep2p` compatibility crate forwards both SDK consumers to the
-  same upstream 0.15.3 implementation with RSA and WebSocket support.
-  It contains no transport implementation.
+- Backport the Hickory 0.26 resolver builder and initialization error handling
+  to `litep2p` 0.13.3. Keep the original system DNS selection, default DNS
+  provider, address family strategy and SDK multiaddr/peer ID types. The newer
+  litep2p 0.15 line changes both peer ID and multihash types. The build script
+  and schemas are required for Prost. Omit standalone examples, test targets and QUIC test certificates.
