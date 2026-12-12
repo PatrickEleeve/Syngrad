@@ -30,23 +30,40 @@ the network. See [security boundaries](docs/THREAT_MODEL.md) and
 
 Watch 3 honest workers and 1 cheating worker train a real PyTorch model on CPU
 (no GPU, Rust, Docker, or blockchain node required). The cheating worker skips
-real work by fabricating a training step and forging its own Merkle transcript;
-the PoTT verifier re-executes sampled steps, catches the fabrication
-(`reexecution_mismatch`), excludes & penalizes the cheater, and converges the
-global model using only verified honest updates.
+real training by fabricating poisoned parameter steps with a valid Merkle
+transcript; the PoTT verifier re-executes 5 sampled steps (including Protocol
+13's 3-step continuous rollout window), catches the fabrication
+(`reexecution_mismatch`), excludes & slashes the cheater until its bond is
+depleted and it is evicted, and converges the global model using only verified
+honest updates.
+
+On **Linux, macOS or WSL2**, run from the repository root:
 
 ```sh
 git clone https://github.com/PatrickEleeve/Syngrad.git
 cd Syngrad
 python3 -m venv .run/demo
-.run/demo/bin/python -m pip install ./fl
+.run/demo/bin/python -m pip install ./fl numpy==2.3.5
 # CPU-only PyTorch (skip if torch is already installed)
-.run/demo/bin/python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+.run/demo/bin/python -m pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cpu
 .run/demo/bin/python scripts/demo_verifiable_training.py
 ```
 
-On **Windows PowerShell**, use the Python launcher (`py -3.12 -m venv .run/demo`
-and `.\.run\demo\Scripts\python.exe`). Pass `--json` for machine-readable output.
+On **Windows PowerShell**, use the Python launcher:
+
+```powershell
+py -3.12 -m venv .run/demo
+.\.run\demo\Scripts\python.exe -m pip install ./fl numpy==2.3.5
+# CPU-only PyTorch (skip if torch is already installed)
+.\.run\demo\Scripts\python.exe -m pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cpu
+.\.run\demo\Scripts\python.exe scripts/demo_verifiable_training.py
+```
+
+Pass `--json` for machine-readable output. This is a single-machine local
+simulation using `InMemoryChainClient` and a local bond/reward ledger (auditing
+100% of active workers per round rather than the 25% VRF committee sampling
+used on chain); on-chain reward payouts remain halted in the public-testnet
+candidate.
 
 ### 2. Zero-Torch Dropout Recovery Demo (gRPC Secure Aggregation)
 
@@ -96,7 +113,7 @@ settlement are proven before opening arbitrary remote compute:
 | Stage | Focus | Status |
 |---|---|---|
 | **Stage 1 (`v0.5`, current)** | **Verifiable collaborative & federated AI training** — independent Substrate chain (`Dpos`, `TaskRegistry`, `FlPow`, `Aggregation`, `Rewards`), PoTT deterministic replay, Bonawitz SecAgg, S3/GCS audit reveals, and on-chain governance reward kill-switch ([ADR 0088](docs/adr/0088-onchain-reward-kill-switch.md)). | Testnet candidate implemented; multi-host soak & B4 GPU fleet calibration pending |
-| **Stage 2 (`v0.6+`, in progress)** | **General verifiable compute platform ("decentralized Modal")** — submit containerized GPU/CPU jobs, schedule across independent hosts, verify workload receipts, and settle on chain via `ComputeSettlement`, `ComputeEconomics`, and `ComputeGovernance`. | Foundation pallets, PostgreSQL scheduler, OCI executor, and HTTPS worker/artifact transport in development ([general compute docs](docs/GENERAL_COMPUTE.md), [API](docs/COMPUTE_API.md), [service](docs/COMPUTE_SERVICE.md), [coverage](docs/COMPUTE_DESIGN_COVERAGE.md)) |
+| **Stage 2 (`v0.6+`, in progress)** | **General verifiable compute platform ("decentralized Modal")** — target architecture for containerized GPU/CPU jobs scheduled across independent hosts with verified workload receipts and on-chain settlement via `ComputeSettlement`, `ComputeEconomics`, and `ComputeGovernance`. Current compute adapters execute **pinned, operator-registered workloads** only (no arbitrary untrusted container/code execution yet). | Foundation pallets, PostgreSQL scheduler, OCI executor, and HTTPS worker/artifact transport in development; **production compute admission & incentives remain disabled by default** ([general compute docs](docs/GENERAL_COMPUTE.md), [API](docs/COMPUTE_API.md), [service](docs/COMPUTE_SERVICE.md), [coverage](docs/COMPUTE_DESIGN_COVERAGE.md)) |
 
 ## How a round works
 
