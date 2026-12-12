@@ -349,10 +349,16 @@ class LoraBaseModel:
 def load_lora_base(name: str, *, revision: str | None = None) -> LoraBaseModel:
     """Load a causal-LM base with every dropout probability set to 0."""
     transformers, _peft = _require_lora_deps()
-    config = transformers.AutoConfig.from_pretrained(name, revision=revision)
+    config = transformers.AutoConfig.from_pretrained(
+        name, revision=revision, trust_remote_code=False
+    )
     _zero_config_dropout(config)
     model = transformers.AutoModelForCausalLM.from_pretrained(
-        name, revision=revision, config=config
+        name,
+        revision=revision,
+        config=config,
+        trust_remote_code=False,
+        use_safetensors=True,
     )
     return LoraBaseModel(
         model=model,

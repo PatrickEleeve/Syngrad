@@ -1,0 +1,76 @@
+version: 2
+updates:
+  # 1. Python FL / verifier workspace (fl/pyproject.toml + fl/uv.lock)
+  - package-ecosystem: "uv"
+    directory: "/fl"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    groups:
+      fl-python-security:
+        applies-to: security-updates
+        patterns: ["*"]
+      fl-python-minor-patch:
+        applies-to: version-updates
+        update-types: ["minor", "patch"]
+    ignore:
+      # PoTT replay determinism & reviewed CUDA 12.8 profile (AGENTS.md, ADR-0071)
+      - dependency-name: "torch"
+      - dependency-name: "numpy"
+      # Pinned to 4.57.6 in [general-lm] two-host GPU profile; ignore 5.x major jumps until re-baselined
+      - dependency-name: "transformers"
+        update-types: ["version-update:semver-major"]
+
+  # 2. Docker pinned requirement locks (docker/requirements.*.in / .lock)
+  - package-ecosystem: "pip"
+    directory: "/docker"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 3
+    groups:
+      docker-python:
+        applies-to: security-updates
+        patterns: ["*"]
+    ignore:
+      - dependency-name: "torch"
+      - dependency-name: "numpy"
+      - dependency-name: "transformers"
+        update-types: ["version-update:semver-major"]
+
+  # 3. Rust Substrate workspace + PyO3 privacy crate (Cargo.toml + Cargo.lock)
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    groups:
+      rust-security:
+        applies-to: security-updates
+        patterns: ["*"]
+      rust-patch-minor:
+        applies-to: version-updates
+        update-types: ["minor", "patch"]
+    ignore:
+      # Polkadot-SDK / Substrate runtime major upgrades require coordinated spec_version & migration review
+      - dependency-name: "sp-*"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "sc-*"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "frame-*"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "pallet-*"
+        update-types: ["version-update:semver-major"]
+
+  # 4. GitHub Actions workflows (also addresses Node 20 deprecation warnings in CI)
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 3
+    groups:
+      github-actions:
+        patterns: ["*"]
