@@ -10,6 +10,8 @@
 mod difficulty;
 mod dp_budget;
 
+#[cfg(feature = "runtime-benchmarks")]
+mod benchmarking;
 #[cfg(test)]
 mod tests;
 

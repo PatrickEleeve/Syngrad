@@ -60,6 +60,8 @@ impl crate::Config for Test {
     type EpochObservers = MockEpochObserver;
     type StakeCurrency = Balances;
     type WeightInfo = ();
+    #[cfg(feature = "runtime-benchmarks")]
+    type BenchmarkHelper = ();
 }
 
 pub(crate) fn new_test_ext() -> sp_io::TestExternalities {

@@ -67,7 +67,7 @@ from flchain_fl.transcript_audit import (  # noqa: E402
     MAX_AUDIT_RECORDS_PER_ROUND,
     default_epsilon,
     audit_rollout_windows,
-    continuous_rollout_deviation,
+    continuous_rollout_search,
 )
 
 
@@ -1356,9 +1356,12 @@ def _audit_with_context(
                     decoded = [dict(entries[step], batch=[
                         _decode_record(record) for record in entries[step]["batch"]
                     ]) for step in window]
-                    drift = continuous_rollout_deviation(reexecutor, decoded, decoded[0]["hyper_params"])
-                    target["deviation"] = max(float(target["deviation"]), drift)
-                    target["rollout_deviation"] = drift
+                    rollout = continuous_rollout_search(reexecutor, decoded, decoded[0]["hyper_params"])
+                    target["deviation"] = max(float(target["deviation"]), rollout.deviation)
+                    target["rollout_deviation"] = rollout.deviation
+                    target["rollout_guided"] = rollout.guided
+                    target["rollout_expansions"] = rollout.expansions
+                    target["rollout_replays"] = rollout.replays
                 except Exception as exc:
                     target["status"] = "inconclusive"
                     target["deviation"] = None

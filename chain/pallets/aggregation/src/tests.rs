@@ -346,7 +346,7 @@ fn task_params(
     }
 }
 
-fn new_test_ext() -> sp_io::TestExternalities {
+pub(crate) fn new_test_ext() -> sp_io::TestExternalities {
     ANOMALY_REQUESTS.with(|r| r.borrow_mut().clear());
     ANOMALY_REQUEST_ACCEPTED.with(|accepted| accepted.set(true));
     ANOMALY_VERDICTS.with(|r| r.borrow_mut().clear());

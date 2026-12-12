@@ -51,6 +51,8 @@
 // FRAME generics make some closure return types inherently verbose.
 #![allow(clippy::type_complexity)]
 
+#[cfg(feature = "runtime-benchmarks")]
+mod benchmarking;
 #[cfg(test)]
 mod tests;
 
