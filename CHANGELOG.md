@@ -6,6 +6,19 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### GCS audit-reveal transport
+
+- Add native GCS generation-pinned, write-once audit reveals with project/UBLA
+  pinning, exact Cloud KMS CMEK checks, bounded checksum-verified reads and
+  generation-specific janitor deletion; production gates accept `s3` or `gcs`.
+- Add split Terraform JSON templates, read-only IAM/KMS preflight and a
+  mutating, evidence-producing single-operator A5 acceptance harness. Live
+  operator evidence, inherited-IAM review, multi-host soak and B4 calibration
+  of the final source/image remain outstanding. Default CMEK is not an
+  encryption-only upload policy. See ADR 0086 and `docs/AUDIT_REVEAL_GCS.md`.
+- The runtime-source closure now includes the GCS adapter; regenerate fleet
+  fingerprints/calibration. No runtime/protocol bump or chain migration.
+
 ### Audit replay
 
 - Replace breadth-first continuous audit replay with deterministic best-first

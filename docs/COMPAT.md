@@ -1,5 +1,16 @@
 # FLChain Interface & Compatibility Inventory
 
+## GCS audit-reveal runtime-source inventory (ADR0086)
+
+The native GCS adapter is included in `runtime_profile.RUNTIME_SOURCE_FILES`;
+shared audit-store/worker source changes also affect the derived fingerprint.
+Regenerate B4 fleet fingerprints and calibration for the exact frozen
+commit/image before deployment. This is an additive transport choice, not a
+runtime/spec, FL protocol, storage, call-index, receipt or signature-domain
+change; no chain migration or reset is introduced. Existing calibration must
+not be reused. Live GCP and multi-host acceptance are still outstanding. See
+[ADR0086](adr/0086-gcs-audit-reveal-backend.md).
+
 ## Mathematical review candidate: runtime 52 / FL protocol 13
 
 [ADR 0085](adr/0085-best-first-continuous-rollout-replay.md) replaces the

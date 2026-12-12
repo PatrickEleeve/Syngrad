@@ -149,6 +149,11 @@ re-execution deterministically contradicts the commitment can support
 
 ## Compatibility and rollout
 
+[ADR 0086](0086-gcs-audit-reveal-backend.md) adds the native GCS/Cloud KMS
+transport with the same byte-identity and INCONCLUSIVE invariants. Its GCS
+control mapping and operator acceptance do not replace multi-host acceptance
+or change this ADR's chain/signature bindings.
+
 The new storage and call require runtime `spec_version = 36`. The envelope,
 signature domain and cross-component protocol context require
 `FL_PROTOCOL_VERSION = 5`; mixed v4/v5 sidecars must not process one live

@@ -306,6 +306,7 @@ RUNTIME_SOURCE_FILES = (
     "fl/flchain_fl/_encoding.py",
     "fl/flchain_fl/audit_committee.py",
     "fl/flchain_fl/audit_object_store.py",
+    "fl/flchain_fl/audit_object_store_gcs.py",
     "fl/flchain_fl/audit_reveal_state.py",
     "fl/flchain_fl/audit_reveal_v5.py",
     "fl/flchain_fl/audit_transport.py",
