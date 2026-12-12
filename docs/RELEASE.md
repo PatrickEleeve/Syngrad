@@ -1,7 +1,14 @@
 # Release Process
 
-This is a maintainer workflow. Ordinary users consume the resulting verified
-assets and never run Cargo, Maturin, or a Docker build.
+Maintainers use this workflow to publish verified assets. Until publication,
+start with the [local demo](../README.md#quick-start) or the
+[source build](../README.md#developer-source-build-explicit-opt-in).
+
+The current candidate is for **no-reward rehearsals**. Keep the halt enabled
+on both the patch and the generated raw chain spec. The seed-policy exception
+permits testing with no audit committee. It provides no calibration evidence.
+Record the [strict provenance check](DEPLOYMENT.md#1-production-chain-spec)
+separately when an eligible fleet corpus is available.
 
 FLChain releases use annotated `vX.Y.Z` Git tags. Every release must have:
 
@@ -21,8 +28,10 @@ FLChain releases use annotated `vX.Y.Z` Git tags. Every release must have:
    leave exactly one `## [Unreleased]` section above it.
 3. Confirm the default Compose files reference that exact version and contain
    no `build` section or mutable `latest` tag.
-4. Confirm CI and the on-demand Live smoke matrix are green for the release
-   commit.
+4. Confirm CI, Privacy wheels, Testnet release preflight and the on-demand
+   Live smoke matrix are green for the release commit. Record the SHA, run
+   links, platforms, skips and artifact digests. Repeat affected checks when
+   that SHA changes. A queued or skipped job supplies no acceptance evidence.
 5. Configure the release testnet **public identities** and optional bootnode /
    telemetry variables. The sudo variable is one `0x`-prefixed 32-byte
    AccountId. The validator variable is a JSON array whose entries contain
@@ -33,7 +42,9 @@ FLChain releases use annotated `vX.Y.Z` Git tags. Every release must have:
    public. On their first creation the workflow can stop at the anonymous-pull
    gate after uploading only untagged digests; make the packages public, then
    rerun the same tag workflow.
-7. From a clean `main`, run `scripts/release.sh vX.Y.Z`.
+7. From a clean `main`, run `scripts/release.sh vX.Y.Z --dry-run` with Python
+   3.11+. Review the notes and local checks. Only the subsequent invocation
+   without `--dry-run` creates and pushes the tag.
 8. The tag starts `.github/workflows/release.yml`. Do not create or edit the
    GitHub Release manually while it runs.
 

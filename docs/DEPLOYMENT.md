@@ -481,13 +481,25 @@ session keys associated with that validator account on chain.
 > the client, Aura, GRANDPA, and standard service tasks to it. No worker is
 > started when the endpoint list is empty.
 
-**Validate the production policy before shipping** — CI runs this on
-`chain/specs/production-genesis-patch.json`, and you should run it on your
-spec's genesis patch too:
+**Validate the no-reward testnet candidate.** CI runs the following structural
+check on the checked-in patch and the raw spec built from it. For a rehearsal,
+run it on the exact raw spec you will distribute as well.
+
+```bash
+python scripts/check_prod_spec.py --allow-seed-audit-policy chain/specs/production-genesis-patch.json
+```
+
+The seed warning is expected. The checker still requires
+`computeGovernance.rewardsHalted` to be explicitly true. This flag stops reward
+settlement, maturation and claims independently of audit selection. Contributions
+verified while halted receive no retroactive credit ([ADR 0088](adr/0088-onchain-reward-kill-switch.md)).
+
+**For a calibrated spec**, first run the default check without the exception.
 
 ```bash
 python scripts/check_prod_spec.py testnet-raw.json
-# exit 0 = structurally valid production security posture. It enforces:
+# exit 0 = the structural checks passed, including these requirements
+#   computeGovernance.rewardsHalted == true
 #   flPow.allowInsecureDemoParams  absent (retired in spec 44, ADR 0055)
 #   aggregation.allowUnattestedFinalize == false (MUST be present + false)
 #   flPow.dpBudgetLimitMilli       present and > 0
@@ -505,12 +517,12 @@ calibration. It does reject one known-bad policy. The checked-in patch and an
 unconfigured `--chain testnet` builder contain an explicit public-testnet seed
 policy (`[1;32]` runtime fingerprint, `[2;32]` manifest hash). Since spec 42
 (ADR 0050) no verifier declares that fingerprint, so a chain launched with it
-can never draw an audit committee and withholds every audited round's reward.
+cannot draw an audit committee. The separate on-chain halt applies to all rounds.
 The checker therefore fails on the seed policy. `--allow-seed-audit-policy`
 downgrades it to a warning for CI structure checks and rehearsal builds before
 B4 calibration; never pass it for a network that must pay rewards.
 
-After the campaign in `docs/FLEET_CALIBRATION.md` produces an eligible policy,
+After the campaign in [Fleet calibration](FLEET_CALIBRATION.md) produces an eligible policy,
 inject it **before** generating the raw spec. This removes the previous wiring
 gap where updating the JSON patch did not change the Rust testnet builder:
 
@@ -533,8 +545,9 @@ a direct five-field policy object. A wrapped candidate must have
 `production_eligible: true`; malformed, zero, oversized or ineligible values
 make `build-spec` fail closed. The strict checker hashes the manifest again,
 matches the complete artifact chain, and compares its policy with the patch or decoded
-raw `AuditPolicies[0]` value. Freeze and distribute that one verified raw spec;
-do not hand-edit separate copies per node.
+raw `AuditPolicies[0]` value. Freeze and distribute that one verified raw spec.
+Passing this check does not resume rewards. Independent verifier capacity,
+deployment evidence and the governance recovery decision remain separate gates.
 
 The same evidence campaign also freezes the worker/verifier image digest. Set
 `FLCHAIN_CAL_IMAGE=registry/name@sha256:<digest>` on every approved host and
