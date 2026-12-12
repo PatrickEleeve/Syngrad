@@ -92,14 +92,10 @@ its freeze target is stated in `docs/RELEASE.md` and resolves to the
 `spec_version` / `FL_PROTOCOL_VERSION` recorded in
 `protocol/current-capabilities.json` on the tag commit.
 
-> **Release status (2026-10-25): `v0.5.0` is not published yet.** The setup
-> scripts and Compose files in this checkout default to `v0.5.0`, but its tag,
-> GitHub Release and GHCR images do not exist yet. `v0.5.0` was never
-> published. The latest GitHub Release is `v0.3.0`, which predates spec 38 and
-> is not a supported fallback. Until `v0.5.0` is cut, the prebuilt paths below
-> stop immediately with "release v0.5.0 is not published", and
-> `docker compose pull` cannot fetch the images. **The source / local-image build is the currently supported
-> deployment path:** see
+> **Release status:** The setup scripts and Compose files in this checkout pin
+> `v0.5.0`. Prebuilt installation and `docker compose pull` require the
+> published `v0.5.0` GitHub Release and public GHCR images; before those
+> artifacts are published (or for local development), use
 > [Developer Source Build](#developer-source-build-explicit-opt-in) and
 > [docs/DEPLOYMENT.md, "Building from source"](docs/DEPLOYMENT.md#building-from-source-current-deployment-path).
 
@@ -107,9 +103,8 @@ its freeze target is stated in `docs/RELEASE.md` and resolves to the
 
 Python FL services are runnable end-to-end: the worker executes a real local
 training loop, the aggregator exposes a gRPC server, and the worker submits
-commitments over gRPC. The PyO3 bindings are designed to ship as a
-manifest-verified wheel built by release CI (not yet published for `v0.5.0`;
-see the release status above); until then `maturin` builds them from source. The
+commitments over gRPC. The PyO3 bindings ship as a manifest-verified wheel
+built by release CI (or built locally via `maturin` in developer source mode). The
 Substrate client is validated end-to-end against a live dev node: worker
 registration, sudo task/bootstrap calls, task deployment, multi-round worker
 execution, and commitment submission all work against the running
@@ -117,15 +112,13 @@ chain. The dev chain now seeds DPoS delegates at genesis and auto-produces
 blocks from delegate slots, while the Python client waits for inclusion on new
 heads instead of forcing `engine_createBlock` in the default script path. A
 first deployable single-node stack is available through the local deployment
-scripts. By default those scripts download and verify the fixed v0.5.0 node
-release instead of creating a local Cargo build; that release is not published
-yet, so they currently exit with a clear error and the source build is the
-working path. The single-node Docker Compose path is designed to pull
-versioned runtime images (same caveat; build them locally with the developer
-overlay until the release exists), with non-root Python
-containers, privilege dropping for the node, localhost-bound published ports,
-read-only root filesystems for the Python services, bounded container logs, and
-safer RPC defaults.
+scripts. By default those scripts download and verify the pinned `v0.5.0` node
+release instead of creating a local Cargo build (use `FLCHAIN_BUILD_FROM_SOURCE=1`
+to build from source). The single-node Docker Compose path pulls versioned
+runtime images (or builds them locally with the developer build overlay), with
+non-root Python containers, privilege dropping for the node, localhost-bound
+published ports, read-only root filesystems for the Python services, bounded
+container logs, and safer RPC defaults.
 
 > **Scope of "end-to-end" today.** The current worker trains a small
 > demonstration model on synthetic data. The V2 vector-aggregation →
@@ -303,32 +296,33 @@ Phase 4  Hardening           [#########-] ~90% (security-audit rounds + a projec
 ## Layout
 
 ```
-privacy/                       Rust: secure aggregation, threshold recovery, DP
+privacy/                       Rust + PyO3: Bonawitz SecAgg, Shamir/X25519 recovery, DP, SR25519 VRF
 chain/
-  runtime/                     WASM runtime (construct_runtime! with 4 pallets)
-  node/                        Substrate node binary (DPoS-gated dev consensus)
+  runtime/                     WASM runtime (Aura + GRANDPA + Session + 5 custom FLChain pallets)
+  node/                        Substrate node binary (Aura + GRANDPA service, chain specs)
   pallets/
-    fl-pow/                    On-chain contribution commitment checks and sampled audits
-    task-registry/             Training task lifecycle & shard assignment
-    rewards/                   Per-commitment rewards, worker-local quality factor, slashing, EMA reputation
-    dpos/                      Delegate election & slot rotation pallet
-fl/                            Python: FL worker, aggregator, verifier, DP, quantizer
-proto/                         Protobuf message definitions
-docs/                          Architecture, privacy, and API documentation
-scripts/                       Helper scripts (smoke tests)
+    dpos/                      DPoS validator election; SessionManager for Aura/GRANDPA keys
+    task-registry/             Training task lifecycle, worker/aggregator/verifier bonds, dataset commitments
+    fl-pow/                    Commitment verification, VRF audit selection, PoTT, committee votes
+    rewards/                   Contribution scoring, reward ledger, slashing, EMA reputation
+    aggregation/               Per-shard round state machine, openings, proposal, attestation
+fl/                            Python: FL worker, aggregator, verifier, chain client, DP, quantizer
+proto/                         Protobuf / gRPC message definitions
+docker/                        Multi-arch Dockerfiles and Compose stacks
+protocol/                      Generated protocol capability manifest (checked in)
+docs/                          Architecture, security, threat model, and deployment docs
+scripts/                       Setup, release verification, and operational scripts
 ```
 
 ## Quick Start
 
-> `v0.5.0` is **not published yet** (see the release status above). The
-> prebuilt commands in this section fail fast until it is; use
-> [Developer Source Build](#developer-source-build-explicit-opt-in) instead.
-
-The ordinary-user path consumes the fixed **v0.5.0** release. It verifies the
+The ordinary-user path consumes the pinned **v0.5.0** release. It verifies the
 release manifest, runtime/protocol compatibility, and SHA-256 before using any
 node or Python artifact. It never invokes Cargo or `maturin`, never installs an
 editable package from the checkout, never uses a mutable latest-release
-endpoint, and never writes a repository `target/` directory.
+endpoint, and never writes a repository `target/` directory. (If you are
+developing locally or before the `v0.5.0` release artifacts are published, use
+[Developer Source Build](#developer-source-build-explicit-opt-in).)
 
 Setup is role-specific so a node operator never downloads the machine-learning
 stack:
@@ -349,6 +343,9 @@ those systems. macOS and native Windows paths are unaffected.
 ### macOS, Linux, and Windows via WSL2
 
 ```bash
+git clone https://github.com/PatrickEleeve/Syngrad.git
+cd Syngrad
+
 # Pin the release used by both setup and the local node helper.
 export FLCHAIN_VERSION=v0.5.0
 

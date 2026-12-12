@@ -27,7 +27,7 @@ impl SubstrateCli for Cli {
     }
 
     fn support_url() -> String {
-        "https://github.com/paritytech/polkadot-sdk/issues".into()
+        "https://github.com/PatrickEleeve/Syngrad/issues".into()
     }
 
     fn copyright_start_year() -> i32 {

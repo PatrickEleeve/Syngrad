@@ -2,8 +2,8 @@
 
 FROM python:3.13-slim-bookworm
 
-ARG DEBIAN_MIRROR=https://mirrors.aliyun.com/debian
-ARG DEBIAN_SECURITY_MIRROR=https://mirrors.aliyun.com/debian-security
+ARG DEBIAN_MIRROR=https://deb.debian.org/debian
+ARG DEBIAN_SECURITY_MIRROR=https://security.debian.org/debian-security
 ARG FLCHAIN_UID=10001
 ARG FLCHAIN_GID=10001
 ARG FLCHAIN_PIP_INDEX_URL=

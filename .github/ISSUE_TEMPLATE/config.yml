@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a Security Vulnerability
+    url: https://github.com/PatrickEleeve/Syngrad/security/advisories/new
+    about: Privately report security vulnerabilities via GitHub Private Vulnerability Reporting (see SECURITY.md).

@@ -45,9 +45,9 @@ days under real-world instability.*
 
 | Machine | Host | Roles | Signer |
 |---|---|---|---|
-| machine-a | Mac mini `homeclaw@192.168.31.185` | validator + aggregator + worker + soak collector | `//Alice` |
-| machine-b | Windows 11 (this PC, WSL2 Ubuntu) `192.168.31.133` | validator + worker + operator + dashboard | `//Bob` (worker), `//Alice` (operator) |
-| machine-c | MacBook Pro `patrick@192.168.31.136` | validator + worker | `//Charlie` |
+| machine-a | Mac mini `<operator-a>@<lan-ip-a>` | validator + aggregator + worker + soak collector | `//Alice` |
+| machine-b | Windows 11 (WSL2 Ubuntu) `<lan-ip-b>` | validator + worker + operator + dashboard | `//Bob` (worker), `//Alice` (operator) |
+| machine-c | MacBook Pro `<operator-c>@<lan-ip-c>` | validator + worker | `//Charlie` |
 
 Cross-arch WASM is non-reproducible, so a single raw chain spec was exported
 once and mounted on all three nodes (`FLCHAIN_CHAIN_SPEC=/specs/local-raw.json`
@@ -172,7 +172,7 @@ Hard-won during bring-up; all resolved, recorded here so they aren't rediscovere
 
 **Environment / networking**
 - GitHub + Docker Hub blocked → Docker Desktop proxy via Clash (127.0.0.1:7897),
-  LAN segment (192.168.31.0/24) in the no-proxy exclude list.
+  LAN segment (`<lan-cidr>`) in the no-proxy exclude list.
 - **Windows CRLF breaks shebangs in WSL** → pipe every script through
   `tr -d '\r'` before running under WSL/ssh.
 - **wsl.exe / ssh silently mangle inline `$variables`, loops, and quotes** →

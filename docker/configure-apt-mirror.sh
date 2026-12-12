@@ -1,8 +1,8 @@
 #!/bin/sh
 set -eu
 
-debian_mirror="${1:-https://mirrors.aliyun.com/debian}"
-debian_security_mirror="${2:-https://mirrors.aliyun.com/debian-security}"
+debian_mirror="${1:-https://deb.debian.org/debian}"
+debian_security_mirror="${2:-https://security.debian.org/debian-security}"
 
 validate_mirror() {
     name="$1"

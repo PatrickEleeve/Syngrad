@@ -11,8 +11,8 @@ FLChain releases use annotated `vX.Y.Z` Git tags. Every release must have:
 - the public repository variables required to generate the canonical
   public-testnet raw chain spec: `FLCHAIN_RELEASE_TESTNET_SUDO_ACCOUNT_ID` and
   `FLCHAIN_RELEASE_TESTNET_VALIDATORS_JSON`
-- public access to the GitHub Release and GHCR packages when the release is
-  intended for users outside this private repository
+- public access to the GitHub Release and GHCR packages so external users can
+  download and verify release artifacts anonymously
 
 ## Standard Workflow
 
@@ -273,19 +273,20 @@ permission (or via the GitHub UI). Do not attempt to bypass the denial.
 - `v0.4.0` — **never published.** It was prepared for runtime spec 38 / FL
   protocol 6, and `main` moved on before a tag was cut. Its `CHANGELOG.md`
   section is kept as history. No tag will be created for it.
-- `v0.5.0` — **prepared, not published** (as of 2026-10-25). Its freeze
-  target is the runtime `spec_version` / `FL_PROTOCOL_VERSION` recorded in
-  `protocol/current-capabilities.json` (generated from
+- `v0.5.0` — **release candidate prepared for `PatrickEleeve/Syngrad`.** Its
+  freeze target is the runtime `spec_version` / `FL_PROTOCOL_VERSION` recorded
+  in `protocol/current-capabilities.json` (generated from
   `chain/runtime/src/lib.rs`) on the commit the tag is cut from; earlier
   revisions of this note named the spec 44 / FL protocol 9 line (VSS removed,
   ADR 0055; PoTT v4 from ADR 0052 unchanged) before the tree moved on. Spec 44
   changed the commitment layout with no migration, so any pre-spec-44 chain
-  must still be reset (`docs/COMPAT.md`). The checkout's defaults name
-  `v0.5.0`. Until the tag exists,
-  prebuilt setup fails fast and the documented deployment path is the source
-  build (`docs/DEPLOYMENT.md`, "Building from source"). The `flchain-fl`
-  package version is part of the runtime fingerprint
-  (`RUNTIME_PACKAGE_DISTRIBUTIONS`), so the version bump must land before B4
-  calibration, never after it. Known blockers to any release: the repository is
-  private (the workflow requires public), the release testnet variables are
-  unset, and the GHCR packages are not anonymously pullable.
+  must still be reset (`docs/COMPAT.md`). The checkout's defaults pin `v0.5.0`.
+  Until the `v0.5.0` tag and GHCR images are published, prebuilt setup fails
+  fast and the documented deployment path is the source build
+  (`docs/DEPLOYMENT.md`, "Building from source"). The `flchain-fl` package
+  version is part of the runtime fingerprint (`RUNTIME_PACKAGE_DISTRIBUTIONS`),
+  so the version bump must land before B4 calibration, never after it. Before
+  tagging `v0.5.0`, ensure the release testnet repository variables
+  (`FLCHAIN_RELEASE_TESTNET_SUDO_ACCOUNT_ID`,
+  `FLCHAIN_RELEASE_TESTNET_VALIDATORS_JSON`) are configured and all four GHCR
+  packages allow anonymous pulls.

@@ -2,8 +2,8 @@
 
 FROM rust:1.96.1-bookworm AS builder
 
-ARG DEBIAN_MIRROR=https://mirrors.aliyun.com/debian
-ARG DEBIAN_SECURITY_MIRROR=https://mirrors.aliyun.com/debian-security
+ARG DEBIAN_MIRROR=https://deb.debian.org/debian
+ARG DEBIAN_SECURITY_MIRROR=https://security.debian.org/debian-security
 
 COPY docker/configure-apt-mirror.sh /usr/local/bin/configure-apt-mirror
 
@@ -37,8 +37,8 @@ RUN cargo build --locked -p flchain-node --release
 
 FROM debian:bookworm-slim
 
-ARG DEBIAN_MIRROR=https://mirrors.aliyun.com/debian
-ARG DEBIAN_SECURITY_MIRROR=https://mirrors.aliyun.com/debian-security
+ARG DEBIAN_MIRROR=https://deb.debian.org/debian
+ARG DEBIAN_SECURITY_MIRROR=https://security.debian.org/debian-security
 ARG FLCHAIN_UID=10001
 ARG FLCHAIN_GID=10001
 

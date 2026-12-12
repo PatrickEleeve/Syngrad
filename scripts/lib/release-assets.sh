@@ -5,7 +5,7 @@
 # only) for the richer compatibility manifest.
 
 FLCHAIN_DEFAULT_VERSION="v0.5.0"
-FLCHAIN_DEFAULT_RELEASE_BASE_URL="https://github.com/PatrickEleeve/FLChain/releases/download"
+FLCHAIN_DEFAULT_RELEASE_BASE_URL="https://github.com/PatrickEleeve/Syngrad/releases/download"
 # Native Linux node binaries are built on these exact GNU libc baselines.
 # Keep the asset-name contract, release matrix, manifest validator, and docs in
 # sync when either baseline changes.

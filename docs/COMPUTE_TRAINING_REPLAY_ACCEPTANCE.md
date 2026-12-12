@@ -56,7 +56,7 @@ Then run (replace the package directory with its actual location):
 ```bash
 bash /path/to/training-replay-wsl/verify_13m_cuda_baseline.sh \
   /path/to/training-replay-wsl \
-  /home/patrick/FLChain-experiments/two-host-pr133-20261031/evidence/local-gpu-baseline/output
+  /path/to/experiments/two-host-pr133-20261031/evidence/local-gpu-baseline/output
 ```
 
 The runner requires bash, Git, Python 3 with venv support and package-index
