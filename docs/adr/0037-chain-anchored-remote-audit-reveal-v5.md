@@ -149,7 +149,7 @@ re-execution deterministically contradicts the commitment can support
 
 ## Compatibility and rollout
 
-[ADR 0085](0085-gcs-audit-reveal-backend.md) adds the native GCS/Cloud KMS
+[ADR 0086](0086-gcs-audit-reveal-backend.md) adds the native GCS/Cloud KMS
 transport with the same byte-identity and INCONCLUSIVE invariants. Its GCS
 control mapping and operator acceptance do not replace multi-host acceptance
 or change this ADR's chain/signature bindings.

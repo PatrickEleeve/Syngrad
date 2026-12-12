@@ -131,7 +131,7 @@ fingerprints/calibration when the replay source closure changes.
 
 See [the A5 GCP runbook](PRODUCTION_READINESS.md#native-gcp-path-implemented-operator-evidence-outstanding)
 for the full `scripts/accept_audit_reveal_gcs.py` command and
-[ADR 0085](adr/0085-gcs-audit-reveal-backend.md) for the threat model and AWS
+[ADR 0086](adr/0086-gcs-audit-reveal-backend.md) for the threat model and AWS
 control mapping. Unlike the preflight, acceptance **writes objects** and
 deliberately attempts forbidden operations. Use dedicated identities and a
 reserved task ID, never real worker data. The default `u64::MAX` task sentinel

@@ -81,7 +81,7 @@ class AuditRevealS3UnavailableError(AuditRevealRemoteUnavailableError):
     """S3, TLS, IAM or KMS did not provide a determinate reveal result."""
 
 
-class AuditRevealNotFoundError(AuditRevealS3UnavailableError):
+class AuditRevealNotFoundError(AuditRevealRemoteUnavailableError):
     """The requested object key does not currently exist."""
 
 

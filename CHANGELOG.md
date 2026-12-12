@@ -15,7 +15,7 @@ Version tags use the `vX.Y.Z` format.
   mutating, evidence-producing single-operator A5 acceptance harness. Live
   operator evidence, inherited-IAM review, multi-host soak and B4 calibration
   of the final source/image remain outstanding. Default CMEK is not an
-  encryption-only upload policy. See ADR 0085 and `docs/AUDIT_REVEAL_GCS.md`.
+  encryption-only upload policy. See ADR 0086 and `docs/AUDIT_REVEAL_GCS.md`.
 - The runtime-source closure now includes the GCS adapter; regenerate fleet
   fingerprints/calibration. No runtime/protocol bump or chain migration.
 

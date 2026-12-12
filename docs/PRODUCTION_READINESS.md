@@ -256,7 +256,7 @@ checkpoint/round object store. It pins project number and UBLA, checks exact
 versioned CMEK on reads, and uses generation-conditional writes/deletes.
 Writer IAM grants create/get but never delete; locked bucket retention is the
 COMPLIANCE analogue. Only the GCS service agent receives direct KMS decrypt.
-See [ADR 0085](adr/0085-gcs-audit-reveal-backend.md) and the
+See [ADR 0086](adr/0086-gcs-audit-reveal-backend.md) and the
 [GCP operator guide](AUDIT_REVEAL_GCS.md).
 
 Deploy `scripts/audit-reveal-gcs-base.tf.json` in one Terraform root per

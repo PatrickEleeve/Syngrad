@@ -1,4 +1,4 @@
-# ADR 0085: GCS audit-reveal backend
+# ADR 0086: GCS audit-reveal backend
 
 - Status: Accepted implementation; live A5 and B4 acceptance outstanding
 
