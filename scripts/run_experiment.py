@@ -65,6 +65,8 @@ _reexec_into_venv_if_needed()
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rpc-url", default="ws://127.0.0.1:9944")
+    parser.add_argument("--reward-budget", type=int, default=10_000,
+                        help="Per-task reward escrow (use 0 while rewards are halted)")
     parser.add_argument(
         "--rounds", type=int, default=5, help="training rounds (one task+epoch each)"
     )
@@ -124,6 +126,8 @@ def main() -> int:
         help="set CHAIN_ALLOW_DEV_KEYS=1 (required for //Alice etc.)",
     )
     args = parser.parse_args()
+    if args.reward_budget < 0:
+        parser.error("--reward-budget must be non-negative")
 
     if args.allow_dev_keys:
         os.environ["CHAIN_ALLOW_DEV_KEYS"] = "1"
@@ -190,6 +194,7 @@ def main() -> int:
             threshold=len(config.privacy.crt_primes),
             min_train_steps=config.worker.local_steps,
             epoch=epoch,
+            reward_budget=args.reward_budget,
         )
         client.assign_task(task_id)
         return task_id

@@ -1,8 +1,48 @@
 # FLChain Interface & Compatibility Inventory
 
+## Current candidate: runtime 54 / FL protocol 13
+
+See [ADR 0088](adr/0088-onchain-reward-kill-switch.md). Adds
+`ComputeGovernance.RewardsHalted`, genesis `rewardsHalted` and appended Action
+variants `HaltRewards` (Emergency) / `ResumeRewards` (Recovery), with
+`RewardsHalted` / `RewardsResumed` events and `InvalidRewardState`.
+Consumers add `RewardsActive: Get<bool>`;
+rewards, economics and settlement add `RewardsHalted`, and task-registry adds
+`RewardBearingTasksHalted`. Existing call and enum indices are preserved.
+Aggregation adds `RewardAlignmentRetention: Contains<(TaskId, u32)>`, wired
+to the rewards task/epoch liability index. Round pruning removes alignment
+only when no recorded reward contribution needs it, including epochs run
+entirely while halted; pre-halt alignment survives until resumed settlement.
+This cleanup adds no storage or storage migration.
+
+Reward audit tallies require a live per-task contribution, independently of
+the current halt state. `Rewards.EpochAuditFailureOverflowPresent` is a new
+bounded worker/epoch flag preserving deferred slashing for unindexed task
+overflow without recording reward audit tallies for those tasks. It defaults
+to false and is removed with worker settlement state. Existing overflow
+failure tallies remain recognized, so no storage rewrite is required.
+
+Python accepts spec 54 only; its switch query fails closed and task creation
+refuses nonzero budgets while halted. FL protocol stays 13: no wire, receipt
+or proof-domain change.
+
+The compute-governance storage-version migration from 0 to 1 sets the halt
+on upgrades from <54; fresh genesis uses the configured value. Production
+and public-testnet candidate genesis halt rewards; dev/local remain active.
+Pre-halt rights survive and resume, but unsettled epochs/liabilities continue
+to block unbonding while halted; halted verified commitments create no reward
+contribution or escrow draw. Drain audits, contributions and rounds **before**
+upgrading, or explicitly reset the test/development chain as in the v0.5.0
+notes; halting is not a drain or liability waiver. Upgrade node and daemons
+together and regenerate fingerprints/schema-2 B4 calibration evidence. The
+production patch has no governance members: resume requires governed
+genesis/upgrade provisioning and Recovery-track approval. No deployment,
+network migration or fleet certification is claimed.
+
 ## Audit-risk fixes: runtime 53 / FL protocol 13
 
-See [ADR 0087](adr/0087-audit-risk-fixes.md). Python accepts spec53 only.
+See [ADR 0087](adr/0087-audit-risk-fixes.md). That revision required spec53
+clients; current compatibility is above.
 Admission enforces an absolute training-step cap and whole-base-reward task
 budgets. Committee timeout works without policy/beacon; anomaly re-audits
 atomically reserve K and fail closed when unfunded. Alignment clips peer terms;
@@ -39,7 +79,8 @@ declarations together and rerun B4 against the final modelRuntimeFingerprint;
 previous fleet evidence does not cover these sources.
 
 See [ADR 0084](adr/0084-math-review-economic-and-statistical-boundaries.md).
-Python accepts spec52 only. MissingAuditReveal appends SlashReason index 7;
+That revision required spec52 clients; current compatibility is above.
+MissingAuditReveal appends SlashReason index 7;
 existing enum indices and call indices stay intact. RoundAuditPending and
 AbortedAuditEpochs are additive storage. MAD only requests cohort-wide audits;
 final evidence gates aggregation and aborted epochs do not settle.
@@ -53,7 +94,7 @@ all daemons and regenerate fingerprints/calibration together. No network
 migration, reset, deployment or hardware-fleet certification was performed.
 
 The compute sections below record the interface changes relative to their
-original spec51/FL12 baseline. The combined candidate requires spec52/FL13.
+original spec51/FL12 baseline. The combined candidate requires spec54/FL13.
 
 ## Experimental two-host general GPU service (ADR0082)
 

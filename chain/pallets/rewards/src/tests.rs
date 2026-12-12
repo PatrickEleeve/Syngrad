@@ -17,6 +17,7 @@ use pallet_fl_pow::FlPowObserver;
 use pallet_task_registry::{CreateTaskParams, VerificationProfile};
 
 type Block = frame_system::mocking::MockBlock<Test>;
+frame_support::parameter_types! { pub static RewardsActive: bool = true; }
 
 construct_runtime!(
     pub enum Test {
@@ -46,6 +47,7 @@ impl pallet_balances::Config for Test {
 
 impl pallet_task_registry::Config for Test {
     type MaxTrainSteps = ConstU32<500>;
+    type RewardsActive = RewardsActive;
     type MinVerifierBond = ConstU128<1_000>;
     type MaxVerifiers = ConstU32<64>;
     type MaxModelNameLen = ConstU32<64>;
@@ -264,6 +266,7 @@ fn set_legacy_sketch_reporter(task_id: u64, epoch: u32, worker: u64, reporter: u
 }
 
 impl crate::Config for Test {
+    type RewardsActive = RewardsActive;
     type MaxRewardRecipients = ConstU32<8>;
     type MaxSlashHistory = ConstU32<4>;
     type Currency = Balances;
@@ -284,6 +287,7 @@ impl crate::Config for Test {
 }
 
 fn new_test_ext() -> sp_io::TestExternalities {
+    RewardsActive::set(true);
     FINALIZED_ROUNDS.with(|set| set.borrow_mut().clear());
     TERMINAL_FAILED_ROUNDS.with(|set| set.borrow_mut().clear());
     ROUND_LOSS.with(|map| map.borrow_mut().clear());
@@ -330,6 +334,159 @@ fn fund_backed_reward(account: u64, amount: u128) {
     if Rewards::reputation_scores(account) == 0 {
         crate::ReputationScores::<Test>::insert(account, DEFAULT_REPUTATION);
     }
+}
+
+#[test]
+fn halted_rewards_preserve_claims_and_resume() {
+    new_test_ext().execute_with(|| {
+        fund_backed_reward(1, 100);
+        RewardsActive::set(false);
+        assert_noop!(
+            Rewards::claim_rewards(RuntimeOrigin::signed(1), 100),
+            crate::Error::<Test>::RewardsHalted
+        );
+        assert_noop!(
+            Rewards::mature_rewards(RuntimeOrigin::signed(1), 1),
+            crate::Error::<Test>::RewardsHalted
+        );
+        assert_noop!(
+            Rewards::settle_epoch_rewards_batch(RuntimeOrigin::signed(1), 1, 1),
+            crate::Error::<Test>::RewardsHalted
+        );
+        assert_noop!(
+            Rewards::claim_rewards(RuntimeOrigin::signed(2), 0),
+            crate::Error::<Test>::RewardsHalted
+        );
+        assert_eq!(crate::ClaimableRewards::<Test>::get(1), 100);
+        assert_eq!(crate::TotalRewardLiability::<Test>::get(), 100);
+        let root = sp_io::storage::root(sp_runtime::StateVersion::V1);
+        <Rewards as FlPowObserver<u64>>::on_verified_commitment(0, 1, &1, 0, 10, 10, false);
+        assert_eq!(sp_io::storage::root(sp_runtime::StateVersion::V1), root);
+        RewardsActive::set(true);
+        assert_ok!(Rewards::mature_rewards(RuntimeOrigin::signed(1), 1));
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::signed(1),
+            1,
+            1
+        ));
+        assert_ok!(Rewards::claim_rewards(RuntimeOrigin::signed(1), 100));
+        assert_eq!(crate::ClaimableRewards::<Test>::get(1), 0);
+    });
+}
+
+#[test]
+fn halt_preserves_funded_contributions_and_pending_maturity() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(10);
+        let task = create_funded_task(1_000);
+        note_commitment(task, 1, 7, 0, 256, 90, false);
+        RewardsActive::set(false);
+        let root = sp_io::storage::root(sp_runtime::StateVersion::V1);
+        note_commitment(task, 1, 8, 0, 256, 90, false);
+        assert_eq!(sp_io::storage::root(sp_runtime::StateVersion::V1), root);
+        assert_noop!(
+            Rewards::settle_epoch_rewards_batch(RuntimeOrigin::signed(99), 1, 8),
+            crate::Error::<Test>::RewardsHalted
+        );
+        assert_eq!(Rewards::epoch_reward_pool(1), 100);
+        assert_eq!(TaskRegistry::task_reward_escrow(task), 900);
+        RewardsActive::set(true);
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::signed(99),
+            1,
+            8
+        ));
+        let pending = Rewards::pending_reward_balances(7);
+        assert!(pending > 0);
+        System::set_block_number(12);
+        RewardsActive::set(false);
+        assert_noop!(
+            Rewards::mature_rewards(RuntimeOrigin::signed(99), 8),
+            crate::Error::<Test>::RewardsHalted
+        );
+        assert_eq!(Rewards::pending_reward_balances(7), pending);
+        RewardsActive::set(true);
+        assert_ok!(Rewards::mature_rewards(RuntimeOrigin::signed(99), 8));
+        assert_eq!(Rewards::claimable_rewards(7), pending);
+        note_commitment(task, 2, 8, 0, 256, 90, false);
+        assert_eq!(Rewards::epoch_reward_pool(2), 100);
+        assert_eq!(TaskRegistry::task_reward_escrow(task), 800);
+    });
+}
+
+#[test]
+fn halted_commitment_audits_leave_no_reward_stats_but_keep_audit_effects() {
+    new_test_ext().execute_with(|| {
+        let task = create_funded_task(1_000);
+        fund_backed_reward(8, 1_000);
+        RewardsActive::set(false);
+        for (worker, passed) in [(7, true), (8, false)] {
+            note_commitment(task, 1, worker, 0, 256, 90, false);
+            assert!(Rewards::epoch_task_contributions((task, 1, worker)).is_none());
+            <Rewards as FlPowObserver<u64>>::on_audit_resolved(task, 1, &worker, passed);
+            assert!(!crate::EpochAuditStats::<Test>::contains_key(1, worker));
+        }
+        assert_eq!(
+            pallet_task_registry::WorkerReliability::<Test>::get(7),
+            Some(5_625)
+        );
+        assert_eq!(
+            pallet_task_registry::WorkerReliability::<Test>::get(8),
+            Some(4_375)
+        );
+        assert_eq!(Rewards::slash_count(8), 1);
+        assert_eq!(Rewards::reward_balances(8), 900);
+        RewardsActive::set(true);
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::signed(99),
+            1,
+            8
+        ));
+        assert!(!crate::EpochAuditStats::<Test>::contains_key(1, 7));
+        assert!(!crate::EpochAuditStats::<Test>::contains_key(1, 8));
+    });
+}
+
+#[test]
+fn pre_halt_contribution_audited_while_halted_settles_after_resume() {
+    new_test_ext().execute_with(|| {
+        let task = create_funded_task(1_000);
+        note_commitment(task, 1, 7, 0, 256, 90, false);
+        RewardsActive::set(false);
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(task, 1, &7, true);
+        assert_eq!(Rewards::epoch_audit_stats(1, 7), (1, 0));
+        assert_noop!(
+            Rewards::settle_epoch_rewards_batch(RuntimeOrigin::signed(99), 1, 8),
+            crate::Error::<Test>::RewardsHalted
+        );
+        assert_eq!(Rewards::epoch_audit_stats(1, 7), (1, 0));
+        RewardsActive::set(true);
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::signed(99),
+            1,
+            8
+        ));
+        assert!(Rewards::pending_reward_balances(7) > 0);
+        assert!(!crate::EpochAuditStats::<Test>::contains_key(1, 7));
+        assert_eq!(Rewards::slash_count(7), 0);
+    });
+}
+
+#[test]
+fn halted_task_audit_does_not_tally_against_a_live_sibling_contribution() {
+    new_test_ext().execute_with(|| {
+        let tasks: Vec<u64> = (0..18).map(|_| create_funded_task(1_000)).collect();
+        for task in &tasks[..17] {
+            note_commitment(*task, 1, 7, 0, 256, 90, false);
+        }
+        let halted_task = tasks[17];
+        note_commitment(halted_task, 1, 8, 0, 256, 90, false);
+        assert!(Rewards::epoch_worker_tasks_overflow(1, 7));
+        RewardsActive::set(false);
+        note_commitment(halted_task, 1, 7, 0, 256, 90, false);
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(halted_task, 1, &7, true);
+        assert!(!crate::EpochAuditStats::<Test>::contains_key(1, 7));
+    });
 }
 
 /// Create a funded V1 task and return its id.
@@ -1255,7 +1412,8 @@ fn failed_untracked_overflow_task_slashes_once_without_orphan_live_state() {
         assert!(Rewards::epoch_task_contributions((omitted, 1, 7)).is_none());
 
         <Rewards as FlPowObserver<u64>>::on_audit_resolved(omitted, 1, &7, false);
-        assert_eq!(Rewards::epoch_audit_stats(1, 7), (0, 1));
+        assert!(!crate::EpochAuditStats::<Test>::contains_key(1, 7));
+        assert!(Rewards::epoch_audit_failure_overflow_present(1, 7));
         assert!(
             !Rewards::epoch_audit_failures((omitted, 1, 7)),
             "an unindexed task must not create a live per-task failure value"
@@ -1271,6 +1429,7 @@ fn failed_untracked_overflow_task_slashes_once_without_orphan_live_state() {
         assert_eq!(Rewards::reward_balances(7), 9_000);
         assert!(Rewards::epoch_contributions(1, 7).is_none());
         assert!(Rewards::epoch_audit_failure_overflow_slashed(1, 7));
+        assert!(!crate::EpochAuditFailureOverflowPresent::<Test>::contains_key(1, 7));
         for task in &tasks {
             assert!(Rewards::epoch_task_contributions((*task, 1, 7)).is_none());
             assert!(!Rewards::epoch_audit_failures((*task, 1, 7)));
@@ -1321,6 +1480,27 @@ fn worker_cleanup_does_not_scan_the_global_touched_task_prefix() {
             crate::EpochTouchedTasks::<Test>::iter_prefix(1).count(),
             513
         );
+    });
+}
+
+#[test]
+fn legacy_overflow_audit_tallies_still_trigger_deferred_slashing() {
+    new_test_ext().execute_with(|| {
+        fund_backed_reward(7, 10_000);
+        for _ in 0..17 {
+            let task = create_funded_task(1_000);
+            note_commitment(task, 1, 7, 0, 256, 90, false);
+        }
+        crate::EpochAuditStats::<Test>::insert(1, 7, (0, 1));
+        assert!(!Rewards::epoch_audit_failure_overflow_present(1, 7));
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::signed(99),
+            1,
+            8
+        ));
+        assert_eq!(Rewards::slash_count(7), 1);
+        assert_eq!(Rewards::reward_balances(7), 9_000);
+        assert!(!crate::EpochAuditStats::<Test>::contains_key(1, 7));
     });
 }
 

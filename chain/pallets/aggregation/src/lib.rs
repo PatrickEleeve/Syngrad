@@ -329,7 +329,7 @@ pub mod pallet {
     use codec::Encode;
     use flchain_task_registry::{TaskId, TaskStatus, VerificationProfile};
     use frame_support::pallet_prelude::*;
-    use frame_support::traits::ConstU32;
+    use frame_support::traits::{ConstU32, Contains};
     use frame_system::pallet_prelude::*;
 
     use crate::weights::WeightInfo;
@@ -357,6 +357,8 @@ pub mod pallet {
         #[pallet::constant]
         type FlProtocolVersion: Get<u32>;
         type AnomalyAudit: AnomalyAuditProvider<Self::AccountId>;
+        /// Whether unpaid reward contributions still need this epoch's alignment.
+        type RewardAlignmentRetention: frame_support::traits::Contains<(TaskId, u32)>;
         #[pallet::constant]
         type AnomalyAuditTimeoutBlocks: Get<u32>;
 
@@ -2315,11 +2317,11 @@ pub mod pallet {
             RoundLossReports::<T>::remove((task_id, shard_index, round_id));
             RoundLossValidationSet::<T>::remove((task_id, shard_index, round_id));
             RoundAttestationRoster::<T>::remove((task_id, shard_index, round_id));
-            // S5 scoring is consumed by reward settlement, not by this
-            // prune. `RoundPhase::Settled` only means the aggregation
-            // outcome was marked settled; `settle_epoch_rewards_batch` may
-            // not have run yet. Dropping alignment here would make the
-            // rewards pallet treat the worker as neutral 10_000.
+            if let Some(epoch) = outcome.task_epoch
+                && !T::RewardAlignmentRetention::contains(&(task_id, epoch))
+            {
+                Self::consume_round_alignment(task_id, epoch);
+            }
             // Drop THIS shard round's entry from the epoch index (other
             // shards' rounds share the epoch's list). Keep the key even
             // when the list becomes empty: a missing key means "this
@@ -2630,8 +2632,7 @@ pub mod pallet {
         }
 
         /// Drop the S5 scoring record after rewards settlement has read it.
-        /// `prune_round` leaves this map in place so a permissionless prune
-        /// cannot neutralize unpaid alignment.
+        /// `prune_round` preserves this map while reward liabilities need it.
         pub fn consume_round_alignment(task_id: TaskId, epoch: u32) {
             RoundAlignment::<T>::remove(task_id, epoch);
         }

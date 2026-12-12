@@ -1,5 +1,10 @@
 # FL-PoW Security Analysis and Remediation Design
 
+Runtime 53 enforces candidate no-reward mode through governance-owned
+`RewardsHalted`, not the seed audit policy or operator configuration: verified
+commitments while halted create no reward contribution or escrow draw (see
+[ADR 0088](adr/0088-onchain-reward-kill-switch.md)).
+
 Spec 50 / FL protocol 11 security admission and outstanding-liability rules are
 specified in [ADR 0061](adr/0061-security-admission-and-liability.md): production
 DA fails closed, cohort preparation is signed by the worker, slashed reserves

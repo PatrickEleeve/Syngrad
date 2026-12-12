@@ -222,6 +222,7 @@ pub mod pallet {
 
     #[pallet::config]
     pub trait Config: frame_system::Config<RuntimeEvent: From<Event<Self>>> {
+        type RewardsActive: Get<bool>;
         #[pallet::constant]
         type MaxModelNameLen: Get<u32>;
 
@@ -1029,6 +1030,7 @@ pub mod pallet {
         /// epoch that may slash its bond; retry once those resolve.
         WorkerLiabilityOutstanding,
         VerifierLiabilityOutstanding,
+        RewardBearingTasksHalted,
     }
 
     #[pallet::call]
@@ -1164,10 +1166,17 @@ pub mod pallet {
         ) -> DispatchResult {
             let creator = ensure_signed(origin)?;
             Self::ensure_storage_migrated()?;
-            ensure!(
-                reward_budget >= T::MinTaskRewardBudget::get(),
-                Error::<T>::InsufficientRewardBudget
-            );
+            if T::RewardsActive::get() {
+                ensure!(
+                    reward_budget >= T::MinTaskRewardBudget::get(),
+                    Error::<T>::InsufficientRewardBudget
+                );
+            } else {
+                ensure!(
+                    reward_budget.is_zero(),
+                    Error::<T>::RewardBearingTasksHalted
+                );
+            }
             ensure!(params.parameter_count > 0, Error::<T>::InvalidModelSpec);
             ensure!(
                 params.model_hash.iter().any(|byte| *byte != 0),
@@ -1215,11 +1224,13 @@ pub mod pallet {
                 params.sketch_config.as_ref(),
             )?;
             Self::ensure_economically_deterred(params.expected_round_cost)?;
-            let base_reward = T::MaxRewardPerCommitment::get();
-            ensure!(
-                base_reward > 0 && reward_budget.saturated_into::<u128>() % base_reward == 0,
-                Error::<T>::InsufficientRewardBudget
-            );
+            if T::RewardsActive::get() {
+                let base_reward = T::MaxRewardPerCommitment::get();
+                ensure!(
+                    base_reward > 0 && reward_budget.saturated_into::<u128>() % base_reward == 0,
+                    Error::<T>::InsufficientRewardBudget
+                );
+            }
             // S7: refuse a tier whose promise nothing on this chain keeps.
             // Silently downgrading to T1 would be worse than rejecting: the
             // creator would believe raw records never leave the silo while
@@ -2280,6 +2291,9 @@ pub mod pallet {
         /// ledger, so a partial reserve operation cannot create an unbacked
         /// reward claim.
         pub fn draw_task_reward(task_id: TaskId, beneficiary: &T::AccountId, amount: u128) -> u128 {
+            if !T::RewardsActive::get() {
+                return 0;
+            }
             let Some(creator) = TaskCreators::<T>::get(task_id) else {
                 return 0;
             };

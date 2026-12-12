@@ -6,6 +6,7 @@ use frame_support::{
 };
 use sp_runtime::BuildStorage;
 type Block = frame_system::mocking::MockBlock<Test>;
+frame_support::parameter_types! { pub static RewardsActive: bool = true; }
 construct_runtime!(pub enum Test { System:frame_system, Balances:pallet_balances, Economics:economics });
 #[derive_impl(frame_system::config_preludes::TestDefaultConfig)]
 impl frame_system::Config for Test {
@@ -31,6 +32,7 @@ impl BudgetPolicy for Policy {
 }
 parameter_types! { pub const Id:PalletId=PalletId(*b"cmp/eco!"); pub const Eta:Permill=Permill::from_percent(25); }
 impl Config for Test {
+    type RewardsActive = RewardsActive;
     type Currency = Balances;
     type GovernanceOrigin = frame_system::EnsureRoot<u128>;
     type Policy = Policy;
@@ -82,6 +84,7 @@ fn claim(jobs: Vec<u8>) -> DispatchResult {
     )
 }
 fn ext() -> sp_io::TestExternalities {
+    RewardsActive::set(true);
     ELIGIBLE.with(|m| m.borrow_mut().clear());
     let mut t = frame_system::GenesisConfig::<Test>::default()
         .build_storage()
@@ -105,6 +108,75 @@ fn fund(pool: u8) {
         0,
         100
     ));
+}
+
+#[test]
+fn halted_incentives_preserve_session_rights() {
+    ext().execute_with(|| {
+        fund(CONSENSUS);
+        assert_ok!(Economics::attest_session(
+            RuntimeOrigin::root(),
+            1,
+            CONSENSUS,
+            [9; 32],
+            vec![(2, 10)].try_into().unwrap()
+        ));
+        System::set_block_number(5);
+        RewardsActive::set(false);
+        assert_noop!(
+            Economics::attest_session(
+                RuntimeOrigin::root(),
+                2,
+                CONSENSUS,
+                [9; 32],
+                BoundedVec::default()
+            ),
+            Error::<Test>::RewardsHalted
+        );
+        assert_noop!(
+            Economics::settle_session(RuntimeOrigin::signed(2), 1),
+            Error::<Test>::RewardsHalted
+        );
+        assert_noop!(
+            Economics::seal_delivery_period(
+                RuntimeOrigin::root(),
+                0,
+                BoundedVec::default(),
+                0,
+                [0; 32]
+            ),
+            Error::<Test>::RewardsHalted
+        );
+        assert_noop!(
+            Economics::settle_delivery(RuntimeOrigin::signed(2), BoundedVec::default()),
+            Error::<Test>::RewardsHalted
+        );
+        assert_eq!(Committed::<Test>::get(CONSENSUS, 0), 10);
+        assert!(!SessionPaid::<Test>::get(1));
+        RewardsActive::set(true);
+        assert_ok!(Economics::settle_session(RuntimeOrigin::signed(2), 1));
+        assert_eq!(Balances::free_balance(2), 10);
+    });
+}
+
+#[test]
+fn halted_delivery_preserves_sealed_allocation_and_resumes() {
+    ext().execute_with(|| {
+        fund(DELIVERY);
+        eligible(1, 100, vec![(2, 20)]);
+        System::set_block_number(100);
+        RewardsActive::set(false);
+        assert_noop!(seal(0, vec![1], 20), Error::<Test>::RewardsHalted);
+        RewardsActive::set(true);
+        assert_ok!(seal(0, vec![1], 20));
+        RewardsActive::set(false);
+        assert_noop!(claim(vec![1]), Error::<Test>::RewardsHalted);
+        assert!(!DeliveryPaid::<Test>::get([1; 32]));
+        assert_eq!(Committed::<Test>::get(DELIVERY, 0), 20);
+        RewardsActive::set(true);
+        assert_ok!(claim(vec![1]));
+        assert_eq!(Balances::free_balance(2), 20);
+    });
 }
 #[test]
 fn cliff_and_exact_integer_vesting() {

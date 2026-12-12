@@ -112,8 +112,8 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
     fn prune_round() -> Weight {
         // Removes the outcome, attempt history and per-round bookkeeping.
         T::DbWeight::get()
-            .reads_writes(2, 3)
-            .saturating_add(Weight::from_parts(30_000_000, 0))
+            .reads_writes(4, 7)
+            .saturating_add(Weight::from_parts(30_000_000, 64 * 1024))
     }
 
     fn set_round_interval() -> Weight {

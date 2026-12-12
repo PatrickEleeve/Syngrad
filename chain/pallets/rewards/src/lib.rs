@@ -285,6 +285,7 @@ pub mod pallet {
     {
         #[pallet::constant]
         type MaxRewardRecipients: Get<u32>;
+        type RewardsActive: Get<bool>;
 
         #[pallet::constant]
         type MaxSlashHistory: Get<u32>;
@@ -853,6 +854,19 @@ pub mod pallet {
         ValueQuery,
     >;
 
+    /// Failed audit of an unindexed task with live aggregate reward liability.
+    #[pallet::storage]
+    #[pallet::getter(fn epoch_audit_failure_overflow_present)]
+    pub type EpochAuditFailureOverflowPresent<T: Config> = StorageDoubleMap<
+        _,
+        Blake2_128Concat,
+        u32,
+        Blake2_128Concat,
+        T::AccountId,
+        bool,
+        ValueQuery,
+    >;
+
     /// Maximum distinct V2 tasks tracked per (epoch, worker). Assignment is
     /// bounded per task and epochs are short, so this is generous. Exceeding
     /// it is an intentional boundary: the extra tasks are not tracked (and
@@ -1035,6 +1049,7 @@ pub mod pallet {
         /// The epoch's aggregation round already reached a terminal outcome;
         /// legacy sketch statuses are frozen.
         SketchRoundTerminal,
+        RewardsHalted,
     }
 
     #[pallet::call]
@@ -1141,7 +1156,7 @@ pub mod pallet {
             // indexes (worker, failed-audit and sketch tasks), never the
             // unbounded global EpochTouchedTasks prefix.
             let cleanup_tasks = 48u64;
-            Weight::from_parts(150_000_000, 48 * 1024)
+            Weight::from_parts(150_000_000, 52 * 1024)
                 .saturating_mul(u64::from(n))
                 .saturating_add(T::DbWeight::get().reads_writes(
                     // Cursor + contribution walk, O(1) FL-PoW audit-finality
@@ -1149,11 +1164,11 @@ pub mod pallet {
                     // finalized/terminal aggregation gates (at most two extra
                     // reads for each of 16 V2 task ids per recipient).
                     3u64.saturating_add(
-                        u64::from(n).saturating_mul(56u64.saturating_add(cleanup_tasks)),
+                        u64::from(n).saturating_mul(57u64.saturating_add(cleanup_tasks)),
                     ),
                     u64::from(n)
                         .saturating_mul(
-                            24u64.saturating_add(cleanup_tasks.saturating_mul(5)),
+                            25u64.saturating_add(cleanup_tasks.saturating_mul(5)),
                         )
                         .saturating_add(3),
                 ))
@@ -1164,6 +1179,10 @@ pub mod pallet {
             epoch: u32,
             max_recipients: u32,
         ) -> DispatchResult {
+            ensure!(
+                <T as Config>::RewardsActive::get(),
+                Error::<T>::RewardsHalted
+            );
             if ensure_root(origin.clone()).is_err() {
                 ensure_signed(origin)?;
             }
@@ -1190,6 +1209,10 @@ pub mod pallet {
                 ))
         })]
         pub fn mature_rewards(origin: OriginFor<T>, max_items: u32) -> DispatchResult {
+            ensure!(
+                <T as Config>::RewardsActive::get(),
+                Error::<T>::RewardsHalted
+            );
             if ensure_root(origin.clone()).is_err() {
                 ensure_signed(origin)?;
             }
@@ -1259,6 +1282,10 @@ pub mod pallet {
         )]
         #[frame_support::transactional]
         pub fn claim_rewards(origin: OriginFor<T>, amount: u128) -> DispatchResult {
+            ensure!(
+                <T as Config>::RewardsActive::get(),
+                Error::<T>::RewardsHalted
+            );
             let who = ensure_signed(origin)?;
             ensure!(amount > 0, Error::<T>::ZeroClaimAmount);
             Self::ensure_reward_pot_solvent()?;
@@ -1889,6 +1916,7 @@ pub mod pallet {
                 EpochTaskContributions::<T>::remove((task_id, epoch, account.clone()));
             }
             EpochAuditStats::<T>::remove(epoch, account);
+            EpochAuditFailureOverflowPresent::<T>::remove(epoch, account);
             EpochAuditInconclusivePresent::<T>::remove(epoch, account);
             EpochSketchTasks::<T>::remove(epoch, account);
             EpochSketchTasksOverflow::<T>::remove(epoch, account);
@@ -1938,6 +1966,10 @@ pub mod pallet {
             prev_epoch: u32,
             max_recipients: u32,
         ) -> Result<u32, DispatchError> {
+            ensure!(
+                <T as Config>::RewardsActive::get(),
+                Error::<T>::RewardsHalted
+            );
             Self::ensure_epoch_reward_pool_backed(prev_epoch)?;
             Self::ensure_reward_pot_solvent()?;
             if prev_epoch == 0 || SettledEpochs::<T>::get(prev_epoch) {
@@ -2039,7 +2071,10 @@ pub mod pallet {
                     // overflow itself as worker fault. A separately proven
                     // audit failure is still penalized once.
                     let (_, audit_failures) = EpochAuditStats::<T>::get(prev_epoch, &account);
-                    if !audit_failed.is_empty() || audit_failures > 0 {
+                    if !audit_failed.is_empty()
+                        || audit_failures > 0
+                        || EpochAuditFailureOverflowPresent::<T>::get(prev_epoch, &account)
+                    {
                         Self::mark_known_failed_tasks_slashed(prev_epoch, &account);
                         // Untracked failed-task IDs are recorded in
                         // EpochAuditOverflowedTasks by the observer. This
@@ -2408,6 +2443,9 @@ impl<T: pallet::Config> flchain_fl_pow::FlPowObserver<T::AccountId> for pallet::
         num_steps: u32,
         requires_sketch: bool,
     ) {
+        if !<T as pallet::Config>::RewardsActive::get() {
+            return;
+        }
         // LOW-6 / spec 23: a commitment for an epoch that already finished
         // settling can never be paid (the pool for it is gone), so neither
         // record it nor draw task escrow for it — drawing would burn escrow
@@ -2516,10 +2554,14 @@ impl<T: pallet::Config> flchain_fl_pow::FlPowObserver<T::AccountId> for pallet::
         flchain_task_registry::Pallet::<T>::note_worker_audit(worker, passed);
         // Spec 14: tally passes AND failures so settlement can fold an
         // audit pass-rate multiplier into the worker-local quality factor. Skip
-        // when THIS task's epoch is already settled so a late verdict
-        // cannot poison a later task that reuses the epoch number.
+        // unless this task has a live recorded contribution, so unfunded or
+        // late verdicts cannot poison a sibling task at the same epoch.
         let task_settled = pallet::TaskSettledEpochs::<T>::get(task_id, epoch);
-        if !task_settled {
+        let live_epoch = pallet::EpochContributions::<T>::contains_key(epoch, worker);
+        if !task_settled
+            && live_epoch
+            && pallet::EpochTaskContributions::<T>::contains_key((task_id, epoch, worker))
+        {
             pallet::EpochAuditStats::<T>::mutate(epoch, worker, |(passes, failures)| {
                 if passed {
                     *passes = passes.saturating_add(1);
@@ -2531,7 +2573,6 @@ impl<T: pallet::Config> flchain_fl_pow::FlPowObserver<T::AccountId> for pallet::
         if !passed {
             let tracked = pallet::EpochWorkerTasks::<T>::get(epoch, worker).contains(&task_id);
             let task_index_overflow = pallet::EpochWorkerTasksOverflow::<T>::get(epoch, worker);
-            let live_epoch = pallet::EpochContributions::<T>::contains_key(epoch, worker);
             // A live contribution for this task consumes the per-task flag at
             // settlement; a late verdict after settlement is penalized here.
             if live_epoch && !task_settled && tracked {
@@ -2540,8 +2581,9 @@ impl<T: pallet::Config> flchain_fl_pow::FlPowObserver<T::AccountId> for pallet::
             } else if live_epoch && !task_settled && task_index_overflow {
                 // This task was the seventeenth-or-later distinct task, so no
                 // unindexable live failure flag may be written. The worker-level
-                // failure tally above drives one fail-closed settlement slash;
-                // retain only the deliberate per-task idempotency marker.
+                // failure presence bit drives one fail-closed settlement slash;
+                // the per-task marker preserves late-verdict idempotency.
+                pallet::EpochAuditFailureOverflowPresent::<T>::insert(epoch, worker, true);
                 pallet::EpochAuditOverflowedTasks::<T>::insert(
                     (epoch, worker.clone(), task_id),
                     true,

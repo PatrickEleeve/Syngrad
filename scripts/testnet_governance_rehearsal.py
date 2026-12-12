@@ -38,6 +38,7 @@ def governed_spec(document, council, safety):
             ["Ordinary", {"threshold": 2, "delay": DELAY, "lifetime": 120}],
             ["Emergency", {"threshold": 2, "delay": 0, "lifetime": 120}],
         ],
+        "rewardsHalted": patch.get("computeGovernance", {}).get("rewardsHalted", True),
     }
     return document
 

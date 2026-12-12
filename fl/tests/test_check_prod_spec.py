@@ -70,6 +70,7 @@ def _patch_spec(
                     "flPow": fl_pow,
                     "aggregation": aggregation,
                     "taskRegistry": task_registry,
+                    "computeGovernance": {"rewardsHalted": True},
                 }
             }
         },
@@ -490,6 +491,25 @@ def test_patch_spec_production_ok():
     assert warnings == []
 
 
+@pytest.mark.parametrize("halted", [False, None, 1, "true"])
+def test_patch_spec_requires_explicit_reward_halt(halted):
+    spec = _patch_spec(
+        {
+            "dpBudgetLimitMilli": 100_000,
+            "requireTranscript": True,
+            "defaultAuditPolicy": _valid_audit_policy(),
+        },
+        {"allowUnattestedFinalize": False},
+    )
+    governance = spec["genesis"]["runtimeGenesis"]["patch"]["computeGovernance"]
+    if halted is None:
+        del governance["rewardsHalted"]
+    else:
+        governance["rewardsHalted"] = halted
+    violations, _ = check_spec(spec)
+    assert any("computeGovernance.rewardsHalted" in error for error in violations)
+
+
 @pytest.mark.parametrize(
     ("section", "field", "value"),
     [
@@ -712,7 +732,10 @@ def _raw_spec(
     audit_policy: str | None = "0x00000000",  # SCALE u32 policy id 0
     audit_policy_count: str | None = "0x01000000",  # SCALE u32 count 1
 ) -> dict:
-    top: dict[str, str] = {"0xdeadbeef": "0x00"}
+    top: dict[str, str] = {
+        "0xdeadbeef": "0x00",
+        "0x" + storage_key("ComputeGovernance", "RewardsHalted"): "0x01",
+    }
     if demo is not None:
         top["0x" + storage_key("FlPow", "AllowDemoParams")] = demo
     if unattested is not None:
@@ -746,6 +769,19 @@ def test_raw_spec_production_ok():
     )
     assert violations == []
     assert warnings == []
+
+
+@pytest.mark.parametrize("encoded", ["0x00", None, "0x02", "0x0100", "invalid"])
+def test_raw_spec_requires_explicit_reward_halt(encoded):
+    spec = _raw_spec(None, "0x00", budget="0xa086010000000000")
+    top = spec["genesis"]["raw"]["top"]
+    key = "0x" + storage_key("ComputeGovernance", "RewardsHalted")
+    if encoded is None:
+        del top[key]
+    else:
+        top[key] = encoded
+    violations, _ = check_spec(spec)
+    assert any("ComputeGovernance.RewardsHalted" in error for error in violations)
 
 
 @pytest.mark.parametrize(

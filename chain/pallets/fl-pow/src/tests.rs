@@ -66,6 +66,7 @@ impl pallet_balances::Config for Test {
 
 impl flchain_task_registry::Config for Test {
     type MaxTrainSteps = ConstU32<500>;
+    type RewardsActive = frame_support::traits::ConstBool<true>;
     type MinVerifierBond = ConstU128<1_000>;
     type MaxVerifiers = ConstU32<64>;
     type MaxModelNameLen = ConstU32<64>;

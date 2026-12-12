@@ -8,6 +8,7 @@ license.workspace = true
 codec.workspace = true
 frame-support.workspace = true
 frame-system.workspace = true
+log = { version = "0.4", default-features = false }
 scale-info.workspace = true
 serde = { workspace = true, features = ["derive"] }
 sp-io.workspace = true
@@ -19,4 +20,4 @@ sp-io = { workspace = true, features = ["std"] }
 
 [features]
 default = ["std"]
-std = ["codec/std", "frame-support/std", "frame-system/std", "scale-info/std", "serde/std", "sp-io/std", "sp-runtime/std", "sp-std/std"]
+std = ["codec/std", "frame-support/std", "frame-system/std", "log/std", "scale-info/std", "serde/std", "sp-io/std", "sp-runtime/std", "sp-std/std"]

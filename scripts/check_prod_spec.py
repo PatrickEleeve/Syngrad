@@ -484,6 +484,9 @@ def _check_seed_audit_policy(
     withheld. A spec carrying the seeds therefore cannot settle a quarter of
     its rounds, and is a violation unless the caller explicitly opts in with
     `allow_seed` (CI structure checks and pre-calibration rehearsal builds).
+    Production candidates must independently set
+    `ComputeGovernance.RewardsHalted = true`; the reward kill switch, not
+    unavailable audit committees, enforces no-reward mode.
     """
     if not isinstance(policy, dict):
         return
@@ -498,7 +501,8 @@ def _check_seed_audit_policy(
         "audit policy uses public-testnet seed provenance placeholder(s): "
         + ", ".join(seeds)
         + "; no verifier declares the seed fingerprint, so no audit committee "
-        "can be drawn and every audited round's reward is withheld. Write the "
+        "can be drawn. ComputeGovernance.RewardsHalted must remain true for "
+        "the no-reward candidate. Write the "
         "B4-calibrated policy into the spec and check it with "
         "--require-calibration-provenance"
     )
@@ -669,6 +673,9 @@ def check_spec(
         compute_enabled, _ = raw_bool("ComputeSettlement", "Enabled")
         if compute_enabled is True:
             violations.append("ComputeSettlement.Enabled must remain false pending compute production approval")
+        rewards_halted, _ = raw_bool("ComputeGovernance", "RewardsHalted")
+        if rewards_halted is not True:
+            violations.append("ComputeGovernance.RewardsHalted must be present and true (no-reward mode)")
         governance_active, _ = raw_bool("ComputeGovernance", "GovernanceAuthorityActive")
         if governance_active is True:
             violations.append("ComputeGovernance activation requires separate production governance approval")
@@ -842,6 +849,8 @@ def check_spec(
     if not isinstance(compute, dict) or compute.get("enabled", False) is not False:
         violations.append("computeSettlement.enabled must remain false pending compute production approval")
     governance = patch.get("computeGovernance", {})
+    if not isinstance(governance, dict) or governance.get("rewardsHalted") is not True:
+        violations.append("computeGovernance.rewardsHalted must be the JSON boolean true (no-reward mode)")
     if not isinstance(governance, dict) or any(governance.get(key, []) != [] for key in ("councilMembers", "safetyMembers", "trackPolicies")):
         violations.append("computeGovernance members and policies require separate production governance approval")
     fl_pow = patch.get("flPow") or {}
