@@ -56,7 +56,9 @@ agreement merely because the worker increases its magnitude.
   openings to guarantee a contiguous three-step window (five distinct steps).
   Replay propagates actual parameter AND optimizer states through that window,
   compares every prefix against one calibrated epsilon, and caps branching at
-  64 paths. Unsupported replay/branch overflow is INCONCLUSIVE. Calibration
+  64 replay expansions via best-first search (superseding the original 64-path
+  cap; [ADR 0085](0085-best-first-continuous-rollout-replay.md)). Unsupported
+  replay/budget exhaustion is INCONCLUSIVE. Calibration
   uses the identical whole-window metric. The 256-record cap remains; five
   batches of 51 fit, five of 52 do not. Golden vectors cover Rust and Python.
 - Calibration can warm up synthetic training and scale trainable initial

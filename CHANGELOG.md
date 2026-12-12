@@ -6,6 +6,16 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Audit replay
+
+- Replace breadth-first continuous audit replay with deterministic best-first
+  minimax search, bit-identical sibling deduplication and a 64-expansion budget
+  (ADR 0085). Guided matches remain admissible; guided misses and unavailable
+  replay remain INCONCLUSIVE. Calibration records guided status and search work.
+  Includes a local single-machine overflow measurement harness, not fleet
+  acceptance. Runtime/SCALE/wire/protocol versions are unchanged; runtime source
+  fingerprints change and final-fingerprint B4 calibration must be rerun.
+
 ### Tooling
 
 - Weight generation (B1) now works end to end: the runtime implements the

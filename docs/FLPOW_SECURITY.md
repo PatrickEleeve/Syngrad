@@ -280,7 +280,12 @@ existence check.
 **Cost (FL13).** Five distinct steps are opened. All five are replayed
 individually, plus one three-step continuous window. This is eight step
 executions on a single branch, with additional cost for numerical tie branches
-(capped at 64 paths), proof checks and transport. The earlier 0.6% claim applied
+(best-first search capped at 64 replay expansions, not paths; see
+[ADR 0085](adr/0085-best-first-continuous-rollout-replay.md)), proof checks and
+transport. Guided rollout matches are genuine executions; a guided miss or
+budget exhaustion is INCONCLUSIVE, never worker FAIL or automatic PASS.
+Calibration measures the same search without epsilon early stopping and
+records guided status and expansion/replay work. The earlier 0.6% claim applied
 to three single-step probes and is not a benchmark for this protocol.
 
 **Soundness argument.** The worker commits `transcript_root` before learning
