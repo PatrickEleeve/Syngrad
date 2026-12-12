@@ -87,20 +87,40 @@ node scripts/run_wasi.mjs target/wasm32-wasip1/release/examples/verify_cost.wasm
 
 On a representative validator host:
 
-1. Add the node `benchmark` subcommand (wire `frame-benchmarking-cli`'s
-   `BenchmarkCmd` into `chain/node/src/cli.rs` + `main.rs`, and add a
-   `runtime-benchmarks` feature to the runtime that enables
-   `flchain-dpos/runtime-benchmarks` and registers the pallet via
-   `define_benchmarks!` + the `frame_benchmarking::Benchmark` runtime API).
-2. Build the node with the feature and run:
+1. Install the SDK-matched standalone bencher once (a newer one fails with a
+   `TrackedStorageKey` SCALE-decode trap against this runtime):
 
    ```bash
-   cargo build -p flchain-node --release --features runtime-benchmarks
-   ./target/release/flchain-node benchmark pallet \
-       --chain dev --pallet pallet_dpos --extrinsic '*' \
-       --steps 50 --repeat 20 \
-       --output chain/pallets/dpos/src/weights.rs
+   cargo install frame-omni-bencher --version 0.17.3 --locked
    ```
+
+   The node needs no `benchmark` subcommand: the runtime exposes the
+   `Benchmark` runtime API under its `runtime-benchmarks` feature, and
+   `frame-benchmarking-cli` is deliberately not linked into the node (it pulls
+   in the polkadot/xcm tree, whose `runtime-benchmarks` features do not
+   compile together here).
+2. Run the wrapper, which builds the benchmark runtime WASM and drives it:
+
+   ```bash
+   scripts/benchmark_weights.sh pallet_dpos     # STEPS=50 REPEAT=20 by default
+   ```
+
+   Output lands in `target/benchmarks/<pallet>_weights.rs`. It does not touch
+   the checked-in `weights.rs`: merge by hand, keeping hand-tuned entries that
+   have no benchmark (for example `crank_delegation_cleanup`). Covered:
+   all of `pallet_dpos`, `pallet_fl_pow::{update_worker_record,
+   register_vrf_key}` and `pallet_aggregation::set_paused`.
+
+   **Not benchmarkable in-runtime, stays hand-tuned:** `submit_commitment`
+   verifies an sr25519 VRF proof, and the wasm runtime has no VRF signing
+   host function to build one in a benchmark setup. The audit-committee calls
+   and the aggregation round lifecycle need bonded workers, tasks and Merkle
+   openings that would have to be shipped as fixtures. Measuring those needs
+   either such fixtures or a host-side harness. For `submit_commitment` alone
+   there is now a host-side timing sample (below); the other calls remain
+   future work. A host
+   sample on a 4-vCPU VM put the three covered calls at 5-13 us of compute
+   (not hardware-representative), well under the existing DB-derived bounds.
 3. Point `type WeightInfo` at the generated `weights.rs` in the runtime (replace
    `SubstrateWeight<Runtime>`), rerun the workspace tests, and commit.
 
@@ -108,6 +128,25 @@ The `WeightInfo` indirection means step 3 is a drop-in replacement — no pallet
 code changes are required to adopt benchmarked weights.
 
 ---
+
+### Host-side sample of `submit_commitment`
+
+```bash
+cargo test -p flchain-fl-pow --release measure_submit_commitment_cost \
+    -- --ignored --nocapture
+```
+
+This times 200 real `submit_commitment` dispatches (sr25519 VRF verification,
+claim checks, in-memory mock storage) through a fresh pallet test fixture per
+dispatch. Historical sample before VSS removal on a 4-vCPU VM, native,
+143-bit demo parameters: min 108.9 us, median
+109.7 us, p95 123.9 us, max 143.6 us, against the 20 ms
+`SUBMIT_VERIFY_REF_TIME` the weight charges.
+
+That historical sample does not measure the current protocol: spec 44 removed
+VSS and its scalar proofs. Rerun the harness against the current checkout for
+current native timings. Neither result includes a real database or substitutes
+for wasm measurements on target hardware; do not copy it into `weights.rs`.
 
 ## Whitepaper evaluation reproduction pipeline
 

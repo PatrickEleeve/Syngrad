@@ -55,8 +55,11 @@ cheated" remain three distinct outcomes.
 from __future__ import annotations
 
 import hashlib
+import heapq
+import itertools
 import json
 import math
+import struct
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Sequence
@@ -971,18 +974,21 @@ class TranscriptAuditor:
                     opened["record"] for opened in revealed[index]["batch"]
                 ]) for index in window]
                 try:
-                    drift = continuous_rollout_deviation(self._reexecutor, entries, hyper_params)
+                    rollout = continuous_rollout_search(
+                        self._reexecutor, entries, hyper_params, epsilon=epsilon,
+                    )
                 except Exception as exc:  # backend/branch budget is never worker guilt
                     findings.append(AuditFinding(
                         FINDING_NOT_REEXECUTABLE, step=window[0],
                         detail=f"continuous rollout unavailable: {str(exc)[:100]}",
                     ))
                     continue
-                max_deviation = max(max_deviation, drift)
-                if drift > epsilon:
+                max_deviation = max(max_deviation, rollout.deviation)
+                if rollout.deviation > epsilon:
                     findings.append(AuditFinding(
-                        FINDING_ROLLOUT_MISMATCH, step=window[0],
-                        detail=f"window_linf={drift:.3e}>eps={epsilon:.3e}",
+                        FINDING_NOT_REEXECUTABLE if rollout.guided else FINDING_ROLLOUT_MISMATCH,
+                        step=window[0],
+                        detail=f"window_linf={rollout.deviation:.3e}>eps={epsilon:.3e}; guided={rollout.guided}",
                     ))
 
         expected_checked = len(expected_steps)
@@ -1828,49 +1834,89 @@ def audit_rollout_windows(steps: Sequence[int]) -> list[tuple[int, int, int]]:
     return []
 
 
-def continuous_rollout_deviation(
-    reexecutor: Any, entries: Sequence[dict[str, Any]], hyper_params: dict[str, Any],
-    *, max_paths: int = 64,
-) -> float:
-    """Minimum whole-path deviation over bounded genuine executions.
+MAX_ROLLOUT_EXPANSIONS = 64
 
-    Carry both parameters and optimizer state across the window. Never load a
-    worker's intermediate state as the next replay input. Branch overflow,
-    unsupported optimizer, and backend errors are inconclusive at the caller.
-    Calibration uses exactly this metric, including every intermediate prefix.
+
+@dataclass(frozen=True)
+class RolloutOutcome:
+    deviation: float
+    guided: bool
+    expansions: int
+    replays: int
+
+
+def continuous_rollout_search(
+    reexecutor: Any, entries: Sequence[dict[str, Any]], hyper_params: dict[str, Any],
+    *, epsilon: float | None = None, max_expansions: int = MAX_ROLLOUT_EXPANSIONS,
+) -> RolloutOutcome:
+    """Best-first bottleneck replay; epsilon permits a rejecting lower bound.
+
+    Replays counts candidate executions, including duplicates before sibling
+    deduplication. Guided candidates are genuine but not exhaustive: a miss
+    cannot establish worker guilt. Budget/backend errors remain unavailable.
     """
-    if len(entries) != 3 or max_paths < 1:
-        raise ValueError("rollout requires exactly three steps and a positive path budget")
+    if len(entries) != 3 or max_expansions < 1:
+        raise ValueError("rollout requires exactly three steps and a positive expansion budget")
+    if epsilon is not None and (not math.isfinite(epsilon) or epsilon < 0):
+        raise ValueError("rollout epsilon must be finite and nonnegative")
     if str(hyper_params.get("optimizer")) not in _OPTIMIZER_CONTINUITY_SUPPORTED:
         raise ValueError("optimizer is not supported for continuous replay")
     indices = [int(entry["index"]) for entry in entries]
     if indices != list(range(indices[0], indices[0] + 3)):
         raise ValueError("rollout steps are not contiguous")
-    paths = [(list(entries[0]["state_before"]), list(entries[0]["optimizer_before"]), 0.0)]
-    for entry in entries:
+    order = itertools.count()
+    frontier = [(0.0, next(order), 0, list(entries[0]["state_before"]),
+                 list(entries[0]["optimizer_before"]))]
+    guided = False
+    expansions = replays = 0
+    while frontier:
+        previous_deviation, _, depth, theta, optimizer = heapq.heappop(frontier)
+        if depth == len(entries) or (epsilon is not None and previous_deviation > epsilon):
+            return RolloutOutcome(previous_deviation, guided, expansions, replays)
+        if expansions >= max_expansions:
+            raise ValueError("continuous rollout expansion budget exceeded")
+        entry = entries[depth]
         successor = entry.get("optimizer_after")
         weight, unsupported = _optimizer_weight(hyper_params, successor or [], 0.0)
         if unsupported:
             raise ValueError(unsupported)
-        next_paths = []
-        for theta, optimizer, previous_deviation in paths:
+        expansions += 1
+        try:
             candidates = recompute_candidates_with_optimizer(
                 reexecutor, state_before=theta, optimizer_before=optimizer,
                 batch=entry["batch"], hyper_params=hyper_params,
                 claimed=entry["state_after"],
             )
-            for after, opt_after, markers in candidates:
-                if successor is not None and not _same_layout(opt_after, markers, successor):
-                    raise ValueError("rollout optimizer layout cannot be reconciled")
-                deviation = _combined_deviation(
-                    after, entry["state_after"], opt_after, successor, weight,
-                )
-                if not math.isfinite(deviation):
-                    raise ValueError("non-finite or incompatible rollout state")
-                next_paths.append((after, opt_after, max(previous_deviation, deviation)))
-                if len(next_paths) > max_paths:
-                    raise ValueError("continuous rollout branch budget exceeded")
-        if not next_paths:
+        except TieOverflowError as overflow:
+            candidates = overflow_candidates(overflow)
+            if not candidates:
+                raise
+            guided = True
+        if not candidates:
             raise ValueError("reexecutor returned no rollout candidates")
-        paths = next_paths
-    return min(deviation for _theta, _optimizer, deviation in paths)
+        replays += len(candidates)
+        siblings = set()
+        for after, opt_after, markers in candidates:
+            if successor is not None and not _same_layout(opt_after, markers, successor):
+                raise ValueError("rollout optimizer layout cannot be reconciled")
+            deviation = _combined_deviation(
+                after, entry["state_after"], opt_after, successor, weight,
+            )
+            if not math.isfinite(deviation):
+                raise ValueError("non-finite or incompatible rollout state")
+            key = (struct.pack(f">{len(after)}d", *after),
+                   struct.pack(f">{len(opt_after)}d", *opt_after))
+            if key in siblings:
+                continue
+            siblings.add(key)
+            heapq.heappush(frontier, (max(previous_deviation, deviation), next(order),
+                                     depth + 1, after, opt_after))
+    raise ValueError("reexecutor returned no rollout paths")
+
+
+def continuous_rollout_deviation(
+    reexecutor: Any, entries: Sequence[dict[str, Any]], hyper_params: dict[str, Any],
+    **kwargs: Any,
+) -> float:
+    """Float-only convenience interface to the same rollout search."""
+    return continuous_rollout_search(reexecutor, entries, hyper_params, **kwargs).deviation

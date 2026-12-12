@@ -7398,7 +7398,7 @@ def _build_worker_audit_reveal_store(
     """Build the worker-owned reveal writer against the connected chain.
 
     Development keeps the historical directory-only shorthand. Production
-    requires an explicit remote S3 backend unless the operator has also
+    requires an explicit remote s3 or gcs backend unless the operator has also
     acknowledged that this is a single-host rehearsal.
     """
     from .audit_object_store import AuditRevealStoreRole, build_audit_reveal_store
@@ -7424,7 +7424,7 @@ def _build_worker_audit_reveal_store(
     if not backend:
         if production:
             raise RuntimeError(
-                "production workers require FLCHAIN_AUDIT_REVEAL_STORE=s3; "
+                "production workers require FLCHAIN_AUDIT_REVEAL_STORE=s3 or gcs; "
                 "local storage requires both FLCHAIN_AUDIT_REVEAL_STORE=local "
                 "and FLCHAIN_SINGLE_HOST_REHEARSAL=1"
             )
@@ -7434,9 +7434,13 @@ def _build_worker_audit_reveal_store(
         store_env["FLCHAIN_AUDIT_REVEAL_STORE"] = "local"
         backend = "local"
 
-    if production and backend != "s3" and not (backend == "local" and rehearsal):
+    if (
+        production
+        and backend not in {"s3", "gcs"}
+        and not (backend == "local" and rehearsal)
+    ):
         raise RuntimeError(
-            "production workers require the remote S3 audit reveal store; "
+            "production workers require the remote s3 or gcs audit reveal store; "
             "FLCHAIN_AUDIT_REVEAL_STORE=local is allowed only with "
             "FLCHAIN_SINGLE_HOST_REHEARSAL=1"
         )

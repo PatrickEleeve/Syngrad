@@ -2265,6 +2265,7 @@ name = "flchain-aggregation"
 version = "0.1.0"
 dependencies = [
  "flchain-task-registry",
+ "frame-benchmarking",
  "frame-support",
  "frame-system",
  "pallet-balances",
@@ -2345,6 +2346,7 @@ version = "0.1.0"
 dependencies = [
  "flchain-dpos",
  "flchain-task-registry",
+ "frame-benchmarking",
  "frame-support",
  "frame-system",
  "pallet-balances",
@@ -2449,6 +2451,7 @@ dependencies = [
  "flchain-fl-pow",
  "flchain-rewards",
  "flchain-task-registry",
+ "frame-benchmarking",
  "frame-executive",
  "frame-support",
  "frame-system",

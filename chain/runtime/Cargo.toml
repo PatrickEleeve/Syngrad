@@ -10,6 +10,7 @@ flchain-compute-settlement = { path = "../pallets/compute-settlement", default-f
 flchain-compute-economics = { path = "../pallets/compute-economics", default-features = false }
 flchain-compute-governance = { path = "../pallets/compute-governance", default-features = false }
 codec.workspace = true
+frame-benchmarking = { workspace = true, optional = true }
 frame-executive.workspace = true
 frame-support.workspace = true
 frame-system.workspace = true
@@ -58,6 +59,7 @@ std = [
     "flchain-compute-economics/std",
     "flchain-compute-governance/std",
     "codec/std",
+    "frame-benchmarking?/std",
     "frame-executive/std",
     "frame-support/std",
     "frame-system/std",
@@ -92,4 +94,14 @@ std = [
     "sp-std/std",
     "sp-transaction-pool/std",
     "sp-version/std",
+]
+runtime-benchmarks = [
+    "dep:frame-benchmarking",
+    "flchain-aggregation/runtime-benchmarks",
+    "flchain-dpos/runtime-benchmarks",
+    "flchain-fl-pow/runtime-benchmarks",
+    "frame-benchmarking/runtime-benchmarks",
+    "frame-support/runtime-benchmarks",
+    "frame-system/runtime-benchmarks",
+    "sp-runtime/runtime-benchmarks",
 ]

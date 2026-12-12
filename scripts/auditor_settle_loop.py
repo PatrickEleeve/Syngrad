@@ -38,7 +38,7 @@ Run one instance per devnet (any machine), e.g. in the worker image:
       --entrypoint python docker-worker /app/loop.py
 
 Workers publish DP reveal material only after the corresponding commitment is
-present in ``PendingAudits``. Production uses the role-scoped remote S3 reveal
+present in ``PendingAudits``. Production uses the role-scoped remote s3 or gcs reveal
 repository; an explicitly acknowledged single-host rehearsal may retain the
 local directory repository. Missing or unavailable reveal infrastructure does
 not create a worker verdict. A local-only unverified bypass exists for
@@ -60,6 +60,7 @@ from flchain_fl.audit_object_store import (
     S3AuditRevealStore,
     build_audit_reveal_store,
 )
+from flchain_fl.audit_object_store_gcs import GCSAuditRevealStore
 from flchain_fl.audit_transport import AuditRevealStore, AuditRevealStoreError
 from flchain_fl.chain_client import SubstrateRPCClient, _validate_signer_uri
 from flchain_fl.config import normalize_deployment_mode
@@ -178,7 +179,7 @@ def build_chain() -> SubstrateRPCClient:
     )
 
 
-AuditRevealRepository = AuditRevealStore | S3AuditRevealStore
+AuditRevealRepository = AuditRevealStore | S3AuditRevealStore | GCSAuditRevealStore
 
 
 def _build_operator_audit_reveal_store(
@@ -210,7 +211,7 @@ def _build_operator_audit_reveal_store(
     if not backend:
         if production:
             raise RuntimeError(
-                "production operators require FLCHAIN_AUDIT_REVEAL_STORE=s3; "
+                "production operators require FLCHAIN_AUDIT_REVEAL_STORE=s3 or gcs; "
                 "local storage requires both FLCHAIN_AUDIT_REVEAL_STORE=local "
                 "and FLCHAIN_SINGLE_HOST_REHEARSAL=1"
             )
@@ -219,9 +220,13 @@ def _build_operator_audit_reveal_store(
         store_env["FLCHAIN_AUDIT_REVEAL_STORE"] = "local"
         backend = "local"
 
-    if production and backend != "s3" and not (backend == "local" and rehearsal):
+    if (
+        production
+        and backend not in {"s3", "gcs"}
+        and not (backend == "local" and rehearsal)
+    ):
         raise RuntimeError(
-            "production operators require the remote S3 audit reveal store; "
+            "production operators require the remote s3 or gcs audit reveal store; "
             "FLCHAIN_AUDIT_REVEAL_STORE=local is allowed only with "
             "FLCHAIN_SINGLE_HOST_REHEARSAL=1"
         )
@@ -267,9 +272,9 @@ def validate_audit_transport_config(
             "resolver consumes the shared reveal needed by verifier committees"
         )
     backend = str(reveal_backend or "").strip().lower()
-    if backend != "s3" and not (backend == "local" and single_host_rehearsal):
+    if backend not in {"s3", "gcs"} and not (backend == "local" and single_host_rehearsal):
         raise RuntimeError(
-            "production audit cleanup requires FLCHAIN_AUDIT_REVEAL_STORE=s3; "
+            "production audit cleanup requires FLCHAIN_AUDIT_REVEAL_STORE=s3 or gcs; "
             "local is allowed only with FLCHAIN_SINGLE_HOST_REHEARSAL=1"
         )
     if backend == "local" and not reveal_directory:

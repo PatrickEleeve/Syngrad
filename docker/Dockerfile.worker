@@ -98,7 +98,7 @@ RUN case "${FLCHAIN_PIP_INDEX_URL}" in \
         *) echo "FLCHAIN_PIP_INDEX_URL must use https://" >&2; exit 1 ;; \
     esac && \
     pip install --no-cache-dir /tmp/privacy/*.whl && \
-    pip install --no-cache-dir -e './fl[substrate,s3,ipfs]' && \
+    pip install --no-cache-dir -e './fl[substrate,s3,gcs,ipfs]' && \
     pip install --no-cache-dir 'numpy>=2.0' && \
     case "${TARGETARCH}" in \
         amd64) pip install --no-cache-dir --index-url "${PYTORCH_EXTRA_INDEX_URL}" "torch==${PYTORCH_VERSION}" ;; \

@@ -304,7 +304,8 @@ def test_an_honest_round_passes_re_execution(honest_round):
     assert result.max_deviation <= default_epsilon(DEFAULT_SCALE_LOG2)
 
 
-def test_a_fabricated_step_is_caught(honest_round):
+@pytest.mark.parametrize("in_window", [False, True])
+def test_a_fabricated_step_is_caught(honest_round, tmp_path, monkeypatch, in_window):
     # THE point of P2b. The worker reports a state_after it never computed —
     # exactly what a worker skipping the work would do — and the transcript
     # leaf still opens, because it fabricated the leaf too. Only re-execution
@@ -318,6 +319,10 @@ def test_a_fabricated_step_is_caught(honest_round):
         transcript_leaf,
     )
 
+    if in_window:
+        monkeypatch.setattr(__import__(__name__, fromlist=["STEPS"]), "STEPS", 8)
+        honest_round = _make_round(tmp_path, audited_count=5)
+
     # Deep-copy only the payload: the fixture also carries the torch module
     # and live chain/session objects, which are not copyable and must stay
     # shared anyway.
@@ -326,6 +331,10 @@ def test_a_fabricated_step_is_caught(honest_round):
     session = honest_round["session"]
 
     victim = reveal["steps"][0]
+    if in_window:
+        from flchain_fl.transcript_audit import audit_rollout_windows
+        start = audit_rollout_windows(honest_round["steps"])[0][0]
+        victim = next(entry for entry in reveal["steps"] if entry["index"] == start)
     victim["state_after"] = [value + 0.25 for value in victim["state_after"]]
 
     # Rebuild the transcript so the FORGED leaf is the committed one — a
@@ -2010,22 +2019,27 @@ def test_continuous_window_never_resets_optimizer_to_claimed_state():
     class Branching(Momentum):
         def step_candidates_with_optimizer(self, **kwargs):
             return super().step_candidates_with_optimizer(**kwargs) * 5
-    with pytest.raises(ValueError, match="branch budget"):
-        continuous_rollout_deviation(Branching(), honest, hyper, max_paths=8)
+    assert continuous_rollout_deviation(Branching(), honest, hyper, max_expansions=3) == 0
+    with pytest.raises(ValueError, match="expansion budget"):
+        continuous_rollout_deviation(Branching(), honest, hyper, max_expansions=2)
 
 
-@pytest.mark.parametrize("outcome", ["drift", "unavailable"])
+@pytest.mark.parametrize("outcome", ["drift", "unavailable", "guided_miss", "guided_match"])
 def test_continuous_window_result_controls_final_audit_verdict(tmp_path, monkeypatch, outcome):
     import flchain_fl.transcript_audit as audit_module
     monkeypatch.setattr(__import__(__name__, fromlist=["STEPS"]), "STEPS", 8)
     fixture = _make_round(tmp_path, audited_count=5)
+    original = audit_module.continuous_rollout_search
     def rollout(*args, **kwargs):
         if outcome == "unavailable":
-            raise ValueError("branch budget exceeded")
-        return 1.0
-    monkeypatch.setattr(audit_module, "continuous_rollout_deviation", rollout)
+            return original(*args, **kwargs, max_expansions=2)
+        return audit_module.RolloutOutcome(0.0 if outcome == "guided_match" else 1.0,
+                                           outcome.startswith("guided"), 3, 3)
+    monkeypatch.setattr(audit_module, "continuous_rollout_search", rollout)
     result = _audit(fixture)
-    if outcome == "unavailable":
+    if outcome == "guided_match":
+        assert result.verdict is AuditVerdict.PASS
+    elif outcome in {"unavailable", "guided_miss"}:
         assert result.verdict is AuditVerdict.INCONCLUSIVE
         assert any(f.kind == FINDING_NOT_REEXECUTABLE for f in result.findings)
     else:
