@@ -15,6 +15,8 @@ Version tags use the `vX.Y.Z` format.
   for the client import change, CPU qualification and calibration requirements.
 - Check known affected versions in the Cargo, Python and Docker locks in CI.
   Source the CPU wheel from PyTorch and updated support packages from PyPI.
+- Pin Node 24 actions, update trie-db to 0.30.1 and point the WASM builder
+  at the workspace lock when the target directory is outside the checkout.
 
 ### Source quick start and release checks
 

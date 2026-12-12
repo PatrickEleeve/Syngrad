@@ -68,7 +68,7 @@ updates:
       - dependency-name: "pallet-*"
         update-types: ["version-update:semver-major"]
 
-  # 4. GitHub Actions workflows (also addresses Node 20 deprecation warnings in CI)
+  # 4. GitHub Actions workflows (pinned Node 24 actions)
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
