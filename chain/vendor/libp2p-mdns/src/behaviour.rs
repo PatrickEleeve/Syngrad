@@ -28,7 +28,6 @@ use std::{
         VecDeque,
         hash_map::{Entry, HashMap},
     },
-    convert::Infallible,
     fmt,
     future::Future,
     io,
@@ -156,7 +155,7 @@ where
     local_peer_id: PeerId,
 
     /// Pending behaviour events to be emitted.
-    pending_events: VecDeque<ToSwarm<Event, Infallible>>,
+    pending_events: VecDeque<ToSwarm<Event, THandlerInEvent<Self>>>,
 }
 
 impl<P> Behaviour<P>

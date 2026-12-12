@@ -33,8 +33,8 @@ The SHA-256 values cover the original .crate archives before changes.
   and peer identity types unified with the SDK.
 - Use the upstream DNS and mDNS transports for Hickory 0.26 and the upstream
   Yamux adapter for 0.14. Align their core, swarm and identity dependencies
-  with this SDK. The mDNS dummy handler uses an exhaustive match on the
-  uninhabited event type. Update swarm's LRU dependency and drop identify's
+  with this SDK. The mDNS queue uses the SDK handler's input type and
+  exhaustively matches the uninhabited output event type. Update swarm's LRU dependency and drop identify's
   unused LRU dependency. Only library sources and build metadata are retained.
 - Backport the Hickory 0.26 resolver builder and initialization error handling
   to `litep2p` 0.13.3. Keep the original system DNS selection, default DNS

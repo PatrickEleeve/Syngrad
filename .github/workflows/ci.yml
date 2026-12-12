@@ -292,7 +292,7 @@ jobs:
       - name: General causal-model replay and crash recovery (CPU only)
         timeout-minutes: 10
         run: |
-          pip install --only-binary=:all: 'transformers==5.27.1' 'psutil>=7,<8' 'numpy==2.3.5' 'py-sr25519-bindings==0.2.4'
+          pip install --only-binary=:all: 'transformers==5.27.1' 'psutil>=7,<8' 'numpy==2.3.5' 'py-sr25519-bindings==0.2.4' 'requests>=2.34.2,<3'
           python -c "import transformers, psutil, torch; assert not torch.cuda.is_available()"
           python -m pytest fl/tests/test_general_lm.py fl/tests/test_general_lm_capacity.py fl/tests/test_general_lm_shards.py fl/tests/test_general_lm_authorization.py fl/tests/test_compute_general_model.py fl/tests/test_compute_rpc.py -q -ra
           PYTHONPATH=fl:experiments/dual_gpu_acceptance python -m pytest experiments/dual_gpu_acceptance/test_acceptance.py -q -ra
