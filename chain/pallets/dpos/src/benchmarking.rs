@@ -2,10 +2,9 @@
 //!
 //! These execute the real extrinsic logic and are run on-hardware via the
 //! generated test suite (`cargo test -p flchain-dpos --features runtime-benchmarks`).
-//! To generate production weight constants, build a node with the
-//! `runtime-benchmarks` feature and run `benchmark pallet --pallet pallet_dpos
-//! --extrinsic '*'` on representative validator hardware, then replace the
-//! `weights::SubstrateWeight` constants with the generated `weights.rs`.
+//! To generate production weight constants run `scripts/benchmark_weights.sh`
+//! on representative validator hardware (see `docs/BENCHMARKING.md`), then
+//! replace the `weights::SubstrateWeight` constants with the generated file.
 //!
 //! (The module is `#[cfg(feature = "runtime-benchmarks")]`-gated in `lib.rs`.)
 
@@ -60,11 +59,8 @@ mod benchmarks {
 
     #[benchmark]
     fn run_election() {
-        // NOTE: `run_election` now shares the keyed-candidate filter with the
-        // session planner, so on a runtime whose `SessionKeyRegistered` is not
-        // `Everything` the setup must register session keys for the candidates
-        // before this benchmark can promote them. The mock (`Everything`) used
-        // by the test suite exercises the full path.
+        // `run_election` shares the keyed-candidate filter with the session
+        // planner, so setup registers session keys through `BenchmarkHelper`.
         // Fill the candidate set so the election runs over the worst case.
         let n = T::MaxCandidates::get();
         let stake = T::MinCandidateStake::get();
@@ -72,6 +68,7 @@ mod benchmarks {
             let acct: T::AccountId = account("candidate", i, 0);
             fund::<T>(&acct, stake.saturating_mul(4));
             register::<T>(&acct, stake);
+            T::BenchmarkHelper::register_session_keys(&acct);
         }
 
         #[extrinsic_call]

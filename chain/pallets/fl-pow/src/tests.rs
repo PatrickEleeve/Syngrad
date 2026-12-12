@@ -168,7 +168,7 @@ impl crate::Config for Test {
     type EmptyEpochGraceBlocks = ConstU32<10>;
 }
 
-fn new_test_ext() -> sp_io::TestExternalities {
+pub(crate) fn new_test_ext() -> sp_io::TestExternalities {
     TEST_MIN_WORKERS_PER_SHARD.with(|value| value.set(1));
     let mut storage = frame_system::GenesisConfig::<Test>::default()
         .build_storage()
@@ -743,75 +743,121 @@ fn worker_selected_norm_telemetry_does_not_drive_security_decisions() {
     );
 }
 
+fn setup_valid_submission() -> (
+    flchain_task_registry::TrainingTaskOf<Test>,
+    crate::GradientCommitmentOf<Test>,
+) {
+    let vrf_pair = test_vrf_keypair();
+
+    assert_ok!(TaskRegistry::register_worker(
+        RuntimeOrigin::signed(1),
+        80,
+        5_000,
+        9_900,
+        4,
+    ));
+    declare_worker_fingerprint(1);
+    assert_ok!(TaskRegistry::create_task(
+        RuntimeOrigin::signed(1),
+        CreateTaskParams {
+            task_profile: Default::default(),
+            epoch: 1,
+            model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
+            parameter_count: 7_000_000_000,
+            num_shards: 4,
+            model_hash: [3u8; 32],
+            min_train_steps: 50,
+            crt_primes: BoundedVec::try_from(vec![59u64, 61, 67, 71]).expect("crt primes"),
+            verification_profile: VerificationProfile::V1Norm,
+            sketch_config: None,
+            expected_round_cost: 0,
+            privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
+        },
+        10_000,
+    ));
+    assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
+    assert_ok!(FlPow::update_worker_record(
+        RuntimeOrigin::root(),
+        1u64,
+        12_300,
+        100,
+    ));
+    assert_ok!(FlPow::register_vrf_key(
+        RuntimeOrigin::signed(1),
+        vrf_pair.public().0,
+    ));
+
+    let task = TaskRegistry::tasks(0).expect("task stored");
+
+    let submission_context_hash = current_submission_context_hash();
+    let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 0, &submission_context_hash);
+
+    let commitment = GradientCommitmentData {
+        worker: 1u64,
+        task_id: task.id,
+        shard_index: 0,
+        epoch: task.epoch,
+        num_samples: 128,
+        num_steps: 60,
+        dp_sigma_quantized: 800_000,
+        dp_noise_commitment: core::array::from_fn(|i| (i as u8).wrapping_mul(31)),
+        vrf_output: vrf_data,
+        submitted_at: 99,
+        model_hash: task.model_hash,
+        verification_profile: task.verification_profile,
+        update_root: [0u8; 32],
+        masked_payload_hash: [0u8; 32],
+        params_id: [0u8; 32],
+        vector_meta: None,
+        dp_policy: None,
+        transcript_meta: None,
+    };
+
+    (task, commitment)
+}
+
+/// Host-side wall-clock sample of one `submit_commitment` dispatch (VRF
+/// verification, claim checks, in-memory mock storage). Ignored by default:
+///
+/// ```text
+/// cargo test -p flchain-fl-pow --release measure_submit_commitment_cost \
+///     -- --ignored --nocapture
+/// ```
+///
+/// This is a NATIVE measurement with the mock runtime configuration.
+/// It is not a wasm number and not representative of
+/// validator hardware, so it must never be copied into `weights.rs`.
+#[test]
+#[ignore = "timing sample, run on demand"]
+fn measure_submit_commitment_cost() {
+    const ITERATIONS: usize = 200;
+    let mut micros = Vec::with_capacity(ITERATIONS);
+    for _ in 0..ITERATIONS {
+        new_test_ext().execute_with(|| {
+            let (_, commitment) = setup_valid_submission();
+            let started = std::time::Instant::now();
+            assert_ok!(FlPow::submit_commitment(
+                RuntimeOrigin::signed(1),
+                commitment.clone(),
+            ));
+            micros.push(started.elapsed().as_secs_f64() * 1e6);
+        });
+    }
+    micros.sort_by(|a, b| a.partial_cmp(b).expect("finite timings"));
+    println!(
+        "submit_commitment native sample over {ITERATIONS} runs: \
+             min {:.1} us, median {:.1} us, p95 {:.1} us, max {:.1} us",
+        micros[0],
+        micros[ITERATIONS / 2],
+        micros[ITERATIONS * 95 / 100],
+        micros[ITERATIONS - 1],
+    );
+}
+
 #[test]
 fn pallet_verifies_and_stores_commitments() {
     new_test_ext().execute_with(|| {
-        let vrf_pair = test_vrf_keypair();
-
-        assert_ok!(TaskRegistry::register_worker(
-            RuntimeOrigin::signed(1),
-            80,
-            5_000,
-            9_900,
-            4,
-        ));
-        declare_worker_fingerprint(1);
-        assert_ok!(TaskRegistry::create_task(
-            RuntimeOrigin::signed(1),
-            CreateTaskParams {
-                task_profile: Default::default(),
-                epoch: 1,
-                model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
-                parameter_count: 7_000_000_000,
-                num_shards: 4,
-                model_hash: [3u8; 32],
-                min_train_steps: 50,
-                crt_primes: BoundedVec::try_from(vec![59u64, 61, 67, 71]).expect("crt primes"),
-                verification_profile: VerificationProfile::V1Norm,
-                sketch_config: None,
-                expected_round_cost: 0,
-                privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
-            },
-            10_000,
-        ));
-        assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
-        assert_ok!(FlPow::update_worker_record(
-            RuntimeOrigin::root(),
-            1u64,
-            12_300,
-            100,
-        ));
-        assert_ok!(FlPow::register_vrf_key(
-            RuntimeOrigin::signed(1),
-            vrf_pair.public().0,
-        ));
-
-        let task = TaskRegistry::tasks(0).expect("task stored");
-
-        let submission_context_hash = current_submission_context_hash();
-        let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 0, &submission_context_hash);
-
-        let commitment = GradientCommitmentData {
-            worker: 1u64,
-            task_id: task.id,
-            shard_index: 0,
-            epoch: task.epoch,
-            num_samples: 128,
-            num_steps: 60,
-            dp_sigma_quantized: 800_000,
-            dp_noise_commitment: core::array::from_fn(|i| (i as u8).wrapping_mul(31)),
-            vrf_output: vrf_data,
-            submitted_at: 99,
-            model_hash: task.model_hash,
-            verification_profile: task.verification_profile,
-            update_root: [0u8; 32],
-            masked_payload_hash: [0u8; 32],
-            params_id: [0u8; 32],
-            vector_meta: None,
-            dp_policy: None,
-            transcript_meta: None,
-        };
-
+        let (task, commitment) = setup_valid_submission();
         assert_ok!(FlPow::submit_commitment(
             RuntimeOrigin::signed(1),
             commitment.clone(),

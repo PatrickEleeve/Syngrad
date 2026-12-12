@@ -487,6 +487,19 @@ impl frame_support::traits::Contains<AccountId> for SessionKeyFilter {
     }
 }
 
+#[cfg(feature = "runtime-benchmarks")]
+pub struct DposBenchmarkHelper;
+#[cfg(feature = "runtime-benchmarks")]
+impl pallet_dpos::BenchmarkHelper<AccountId> for DposBenchmarkHelper {
+    fn register_session_keys(who: &AccountId) {
+        let keys = SessionKeys {
+            aura: sp_core::sr25519::Public::from_raw([1u8; 32]).into(),
+            grandpa: sp_core::ed25519::Public::from_raw([2u8; 32]).into(),
+        };
+        pallet_session::NextKeys::<Runtime>::insert(who, keys);
+    }
+}
+
 impl pallet_dpos::Config for Runtime {
     type MaxCandidates = ConstU32<128>;
     type MaxActiveDelegates = ConstU32<21>;
@@ -506,6 +519,8 @@ impl pallet_dpos::Config for Runtime {
     type EpochObservers = (TaskRegistry, Rewards, FlPow);
     type StakeCurrency = Balances;
     type WeightInfo = pallet_dpos::weights::SubstrateWeight<Runtime>;
+    #[cfg(feature = "runtime-benchmarks")]
+    type BenchmarkHelper = DposBenchmarkHelper;
 }
 
 /// Reads the live dpos epoch so the task-registry storage migration can seed
@@ -1071,6 +1086,15 @@ pub type Executive = frame_executive::Executive<
     AllPalletsWithSystem,
 >;
 
+#[cfg(feature = "runtime-benchmarks")]
+mod benches {
+    frame_benchmarking::define_benchmarks!(
+        [pallet_dpos, Dpos]
+        [pallet_fl_pow, FlPow]
+        [pallet_aggregation, Aggregation]
+    );
+}
+
 impl_runtime_apis! {
     impl sp_api::Core<Block> for Runtime {
         fn version() -> RuntimeVersion {
@@ -1186,6 +1210,35 @@ impl_runtime_apis! {
 
         fn authorities() -> Vec<AuraId> {
             pallet_aura::Authorities::<Runtime>::get().into_inner()
+        }
+    }
+
+    #[cfg(feature = "runtime-benchmarks")]
+    impl frame_benchmarking::Benchmark<Block> for Runtime {
+        fn benchmark_metadata(extra: bool) -> (
+            Vec<frame_benchmarking::BenchmarkList>,
+            Vec<frame_support::traits::StorageInfo>,
+        ) {
+            use frame_benchmarking::BenchmarkList;
+            use frame_support::traits::StorageInfoTrait;
+
+            let mut list = Vec::<BenchmarkList>::new();
+            list_benchmarks!(list, extra);
+            (list, AllPalletsWithSystem::storage_info())
+        }
+
+        fn dispatch_benchmark(
+            config: frame_benchmarking::BenchmarkConfig,
+        ) -> Result<Vec<frame_benchmarking::BenchmarkBatch>, String> {
+            use frame_benchmarking::BenchmarkBatch;
+            use frame_support::traits::{TrackedStorageKey, WhitelistedStorageKeys};
+
+            let whitelist: Vec<TrackedStorageKey> =
+                AllPalletsWithSystem::whitelisted_storage_keys();
+            let mut batches = Vec::<BenchmarkBatch>::new();
+            let params = (&config, &whitelist);
+            add_benchmarks!(params, batches);
+            Ok(batches)
         }
     }
 
