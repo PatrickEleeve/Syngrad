@@ -68,7 +68,9 @@ jobs:
         env: { SKIP_WASM_BUILD: "1" }
 
       - name: cargo test (runtime-benchmarks — exercises pallet benchmarks)
-        run: cargo test -p flchain-dpos --features runtime-benchmarks
+        run: |
+          cargo test -p flchain-dpos -p flchain-fl-pow -p flchain-aggregation --features runtime-benchmarks
+          cargo check -p flchain-runtime --features runtime-benchmarks
         env: { SKIP_WASM_BUILD: "1" }
 
       - name: runtime WASM build (real wbuild, no skip)
