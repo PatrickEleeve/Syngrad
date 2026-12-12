@@ -26,9 +26,11 @@ from typing import Any, Iterable
 
 try:
     from native_python_lock import LockError as NativeLockError
+    from native_python_lock import TORCH_VERSION
     from native_python_lock import validate_lock as validate_native_python_lock
 except ModuleNotFoundError:  # Support ``python -m scripts.check_distribution``.
     from scripts.native_python_lock import LockError as NativeLockError
+    from scripts.native_python_lock import TORCH_VERSION
     from scripts.native_python_lock import validate_lock as validate_native_python_lock
 
 
@@ -1205,12 +1207,13 @@ def self_test() -> None:
         fl_wheel.write_bytes(original_fl_wheel)
 
         original_python_lock = python_lock.read_bytes()
+        # Universal newline handling also covers existing CRLF checkouts.
+        lock_text = python_lock.read_text(encoding="utf-8")
+        torch_pin = f'name = "torch"\nversion = "{TORCH_VERSION}"'
+        if lock_text.count(torch_pin) != 1:
+            _fail("self-test requires exactly one Torch version to mutate")
         python_lock.write_text(
-            original_python_lock.decode("utf-8").replace(
-                'name = "torch"\nversion = "2.10.0"',
-                'name = "torch"\nversion = "9.9.9"',
-                1,
-            ),
+            lock_text.replace(torch_pin, 'name = "torch"\nversion = "9.9.9"'),
             encoding="utf-8",
         )
         tampered_lock_manifest = json.loads(json.dumps(manifest))

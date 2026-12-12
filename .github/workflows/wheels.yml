@@ -225,7 +225,8 @@ jobs:
       - name: Verify macOS wheel architecture
         if: startsWith(matrix.platform, 'macos-')
         shell: bash
-        run: "${WHEEL_PYTHON:-python}" scripts/check_macos_wheel_arch.py "${{ matrix.platform }}" dist
+        run: |
+          "${WHEEL_PYTHON:-python}" scripts/check_macos_wheel_arch.py "${{ matrix.platform }}" dist
 
       - name: Smoke-test installed wheel
         shell: bash

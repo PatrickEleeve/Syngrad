@@ -644,9 +644,19 @@ def test_cli_rejects_seed_policy_unless_allowed(tmp_path):
     assert strict.returncode == 1
     assert "VIOLATION: audit policy uses public-testnet seed" in strict.stderr
     assert allowed.returncode == 0, allowed.stderr
+    assert "no-reward genesis structure OK" in allowed.stdout
+    assert "calibration provenance is not verified" in allowed.stdout
     assert "WARNING: audit policy uses public-testnet seed" in allowed.stderr
     assert contradictory.returncode == 2
     assert "contradicts" in contradictory.stderr
+
+
+def test_seed_exception_cannot_authorize_rewards():
+    spec = _seed_policy_patch_spec()
+    spec["genesis"]["runtimeGenesis"]["patch"]["computeGovernance"]["rewardsHalted"] = False
+    violations, warnings = check_spec(spec, allow_seed_audit_policy=True)
+    assert any("rewardsHalted" in error for error in violations)
+    assert any("public-testnet seed" in warning for warning in warnings)
 
 
 def test_patch_spec_dev_flags_flagged():
@@ -772,7 +782,8 @@ def test_raw_spec_production_ok():
 
 
 @pytest.mark.parametrize("encoded", ["0x00", None, "0x02", "0x0100", "invalid"])
-def test_raw_spec_requires_explicit_reward_halt(encoded):
+@pytest.mark.parametrize("allow_seed", [False, True])
+def test_raw_spec_requires_explicit_reward_halt(encoded, allow_seed):
     spec = _raw_spec(None, "0x00", budget="0xa086010000000000")
     top = spec["genesis"]["raw"]["top"]
     key = "0x" + storage_key("ComputeGovernance", "RewardsHalted")
@@ -780,7 +791,7 @@ def test_raw_spec_requires_explicit_reward_halt(encoded):
         del top[key]
     else:
         top[key] = encoded
-    violations, _ = check_spec(spec)
+    violations, _ = check_spec(spec, allow_seed_audit_policy=allow_seed)
     assert any("ComputeGovernance.RewardsHalted" in error for error in violations)
 
 

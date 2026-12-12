@@ -2,6 +2,16 @@
 
 Thank you for your interest in contributing to **Syngrad** (formerly FLChain).
 
+## First contribution
+
+Start with the [local dropout demo](README.md#quick-start). No node or GPU
+is needed. Try `--workers 6 --dropouts 2` and check the survivor count.
+For a small change, improve a reproducible example, add a regression fixture
+or pick a [starter issue](https://github.com/PatrickEleeve/Syngrad/labels/good%20first%20issue).
+Use the [issue forms](https://github.com/PatrickEleeve/Syngrad/issues/new/choose)
+for non-sensitive reports. Include the commit, OS, interpreter and smallest
+reproduction. Keep private data, training reveals, tokens and keys out of logs.
+
 ## Before You Start
 
 Read [`AGENTS.md`](AGENTS.md) and [`docs/COMPAT.md`](docs/COMPAT.md) before
@@ -35,7 +45,7 @@ protocol facts is [`protocol/current-capabilities.json`](protocol/current-capabi
 git clone https://github.com/PatrickEleeve/Syngrad.git
 cd Syngrad
 
-# Opt into the developer source build (builds the PyO3 privacy wheel and node)
+# Linux, macOS or WSL2. Setup builds the privacy wheel. The node builds on first start.
 export FLCHAIN_BUILD_FROM_SOURCE=1
 bash scripts/setup.sh --role worker
 ```
@@ -44,17 +54,32 @@ For fast Python-only iteration without a GPU, install CPU-only PyTorch from the
 PyTorch CPU index:
 
 ```bash
-cd fl
-python -m pip install -e ".[dev,substrate,weights]" numpy==2.3.5
+python3 -m venv .run/tests
+source .run/tests/bin/activate
+python -m pip install -e "./fl[dev,substrate,weights]"
 python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.10.0
 ```
 
 ## Verification Checks
 
-Run these checks before opening a pull request:
+Run from the repository root. Use Linux for the full suite because some
+compute tests import `fcntl`. Native Windows supports the quick start,
+manifest, distribution checks and portable tests. CI tests the local demo
+against the lowest compatible direct dependency wheels on both platforms.
+
+When editing workflows, run `actionlint -shellcheck= -pyflakes=` at the root
+to reproduce CI's workflow syntax and expression checks. For dependency
+changes, update `fl/pyproject.toml`, run `uv lock --project fl` and review
+the lock diff. Check generated gRPC imports against the declared minimum
+versions. Keep the reference training stack pinned until it is revalidated.
+
+On an existing CRLF checkout, `git ls-files --eol proto/*.proto fl/uv.lock`
+should show `w/lf`. If a file still has `w/crlf`, convert its line endings
+to LF in your editor before checking. Preserve the committed manifest digest.
 
 ```bash
 cargo fmt --all -- --check
+uv lock --project fl --check
 SKIP_WASM_BUILD=1 cargo clippy --workspace -- -D warnings
 SKIP_WASM_BUILD=1 cargo test --workspace
 python3 scripts/check_protocol_manifest.py --check
@@ -77,6 +102,15 @@ Note: Building a live node or raw chain spec requires a full runtime WASM build
 - For protocol changes, include a short ADR covering the invariant, threat
   model, chosen design, and rejected alternatives, plus cross-language golden
   vectors when Rust and Python encode the same bytes.
+
+## Maintenance
+
+Triage new reports by reproducibility and impact. Label a small, confirmed
+task `good first issue` with the affected files, expected behavior and a test
+command. Review the weekly [Dependabot batches](.github/dependabot.yml) by
+ecosystem. Check the lock diff, release checks and compatibility notes before
+merging. Keep calibration-sensitive upgrades separate from routine updates.
+Follow the [release checklist](docs/RELEASE.md) for evidence and publication.
 
 ## Licensing
 

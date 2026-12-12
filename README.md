@@ -1,23 +1,86 @@
 # Syngrad
 
-> **Status**: Experimental testnet / research prototype. Syngrad (formerly
-> FLChain) has **not** undergone an independent third-party security audit and
-> must not be used to secure mainnet or real financial value. See
-> [`SECURITY.md`](SECURITY.md) and [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)
-> for current security boundaries and vulnerability reporting.
->
-> *Naming note*: This repository was renamed from `FLChain` to `Syngrad`.
-> Internal Rust crates, Python packages, CLI binaries (`flchain-*`), Docker
-> images, and environment variables (`FLCHAIN_*`) currently retain their
-> `flchain` identifiers to preserve compatibility across the v0.5 testnet
-> series.
+Syngrad is a research testnet for federated learning. Workers train locally,
+commit to their updates and send masked contributions to an aggregator.
+Verifiers replay sampled training steps. Validators produce and finalize
+blocks independently of the training workload.
 
-Decentralized compute network for verifiable Federated Learning and distributed
-training tasks. Aura and GRANDPA provide consensus over DPoS-elected session
-authorities; the separate FL-PoW path checks contribution commitments,
-schedules sampled audits, and gates rewards without participating in fork
-choice or block finality. These controls do not prove every claimed training
-step or the provenance of every update.
+**Experimental, with rewards halted in the public-testnet candidate.**
+The seed audit policy cannot form an audit committee. Syngrad has not had
+an independent security audit. Use synthetic data and keep real funds off
+the network. See [security boundaries](docs/THREAT_MODEL.md) and
+[private reporting](SECURITY.md).
+
+[Quick start](#quick-start) · [Build a node](#developer-source-build-explicit-opt-in) ·
+[Architecture](docs/ARCHITECTURE.md) · [Contribute](CONTRIBUTING.md) ·
+[Release checklist](docs/RELEASE.md)
+
+## Quick Start
+
+Try a dropout recovery round on one computer with Git and Python 3.11–3.13.
+The example uses a temporary loopback gRPC server. It needs no GPU, Rust,
+Docker, blockchain node or release download.
+
+```sh
+git clone https://github.com/PatrickEleeve/Syngrad.git
+cd Syngrad
+```
+
+On **Linux, macOS or WSL2**, run from the repository root.
+
+```sh
+python3 -m venv .run/demo
+.run/demo/bin/python -m pip install ./fl
+.run/demo/bin/python scripts/phase4_chaos.py
+```
+
+On **Windows PowerShell**, use the Python launcher.
+
+```powershell
+py -3.12 -m venv .run/demo
+.\.run\demo\Scripts\python.exe -m pip install ./fl
+.\.run\demo\Scripts\python.exe scripts/phase4_chaos.py
+```
+
+Four workers register. One drops out. The aggregator must wait for recovery
+shares, reject a tampered opening, then recover the expected weighted average
+from the three remaining workers. Look for these fields in `summary`.
+
+```json
+{"success": true, "survivors": 3, "tamper_rejected": true, "aggregate_error": 0.0}
+```
+
+This exercises scalar masking on synthetic inputs. Vector training, threshold
+recovery, on-chain audits and settlement require the full stack. For a second
+experiment, run `scripts/long_run_convergence.py --rounds 1000` with the same
+interpreter to see loss and filtered updates in a separate simulation.
+
+**Running the full stack.** Use the [source build](#developer-source-build-explicit-opt-in)
+until the [v0.5.0 release](https://github.com/PatrickEleeve/Syngrad/releases)
+and public images are available. The [prebuilt installers](#prebuilt-installation)
+pin that version. Older releases are incompatible with the current client.
+
+## How a round works
+
+```mermaid
+flowchart LR
+    W[Workers] --> C[Commit] --> M[Mask] --> O[Opening]
+    O --> P[Propose] --> A[Attest] --> S[Settle]
+    C --> V[Sampled audit] --> S
+    D[DPoS session] --> B[Aura blocks] --> F[GRANDPA finality]
+```
+
+The top path shows the contribution lifecycle. The candidate blocks reward
+payouts on chain ([ADR 0088](docs/adr/0088-onchain-reward-kill-switch.md)).
+A sampled audit covers only the selected steps. It cannot establish the
+provenance of every update. See [FL verification](docs/FLPOW_SECURITY.md)
+and [consensus](docs/CONSENSUS.md).
+
+Syngrad was previously named FLChain. Crates, Python packages, commands,
+images and `FLCHAIN_*` settings keep their existing identifiers for compatibility.
+
+<details>
+<summary>Cryptography and current protocol capabilities</summary>
 
 **Cryptographic foundation**: salted Merkle commitments to the quantized update
 vector, sr25519 VRF audit selection, pairwise-masked secure aggregation
@@ -92,12 +155,7 @@ its freeze target is stated in `docs/RELEASE.md` and resolves to the
 `spec_version` / `FL_PROTOCOL_VERSION` recorded in
 `protocol/current-capabilities.json` on the tag commit.
 
-> **Release status:** The setup scripts and Compose files in this checkout pin
-> `v0.5.0`. Prebuilt installation and `docker compose pull` require the
-> published `v0.5.0` GitHub Release and public GHCR images; before those
-> artifacts are published (or for local development), use
-> [Developer Source Build](#developer-source-build-explicit-opt-in) and
-> [docs/DEPLOYMENT.md, "Building from source"](docs/DEPLOYMENT.md#building-from-source-current-deployment-path).
+</details>
 
 ## Project Status
 
@@ -210,19 +268,12 @@ Two audit rounds plus follow-ups (see `CHANGELOG.md`) hardened the stack:
   These defaults are not a production-readiness claim; the remaining launch
   gates are tracked in `docs/PRODUCTION_READINESS.md`.
 
-### Development Phases
+### Deployment evidence
 
-```
-Phase 1  Foundation          [##########] complete
-Phase 2  Privacy             [##########] complete (VSS later removed, ADR 0055)
-Phase 3  Incentives & Scale  [##########] ~95% (rewards/slashing on real staked bond, VRF audit w/ hardened entropy, adaptive difficulty, model sharding, low-mem multi-node; large-scale multi-machine validation pending)
-Phase 4  Hardening           [#########-] ~90% (security-audit rounds + a project-status remediation pass: ZK-hiding blinding fix, Mironov RDP bound in Rust, real stake slashing, fl-pow weights, verified block authoring + local multi-validator networking; V2 vector-aggregation closed loop foundations in place, Aura + GRANDPA finality wired with DPoS-rotated session keys)
-```
-
-> The single-host 3-validator chain builds and runs. See **Known Gaps** for the
-> production multi-machine topology, remote audit-reveal acceptance and
-> large-model/vector-dropout work that remain in progress. Repository tests do
-> not substitute for fleet calibration or WAN/failure-soak evidence.
+See [production readiness](docs/PRODUCTION_READINESS.md) for the evidence
+behind each launch decision. Outstanding work includes
+[fleet calibration](docs/FLEET_CALIBRATION.md), independent verifier
+capacity and [multi-host testing](docs/WAN_NETWORK_ACCEPTANCE.md).
 
 ### Known Gaps
 
@@ -298,7 +349,7 @@ Phase 4  Hardening           [#########-] ~90% (security-audit rounds + a projec
 ```
 privacy/                       Rust + PyO3: Bonawitz SecAgg, Shamir/X25519 recovery, DP, SR25519 VRF
 chain/
-  runtime/                     WASM runtime (Aura + GRANDPA + Session + 5 custom FLChain pallets)
+  runtime/                     WASM runtime, consensus and pallet composition
   node/                        Substrate node binary (Aura + GRANDPA service, chain specs)
   pallets/
     dpos/                      DPoS validator election; SessionManager for Aura/GRANDPA keys
@@ -306,6 +357,7 @@ chain/
     fl-pow/                    Commitment verification, VRF audit selection, PoTT, committee votes
     rewards/                   Contribution scoring, reward ledger, slashing, EMA reputation
     aggregation/               Per-shard round state machine, openings, proposal, attestation
+    compute-*/                 Compute settlement, economics and governance
 fl/                            Python: FL worker, aggregator, verifier, chain client, DP, quantizer
 proto/                         Protobuf / gRPC message definitions
 docker/                        Multi-arch Dockerfiles and Compose stacks
@@ -314,9 +366,50 @@ docs/                          Architecture, security, threat model, and deploym
 scripts/                       Setup, release verification, and operational scripts
 ```
 
-## Quick Start
+## Developer Source Build (Explicit Opt-In)
 
-The ordinary-user path consumes the pinned **v0.5.0** release. It verifies the
+From the repository root, choose **one** of the following paths. Native
+builds run on Linux, macOS or WSL2. Windows users can also use Docker Desktop
+with Linux containers. Allow several gigabytes for build output. On restricted networks
+(Docker Hub, crates.io or PyPI blocked) see
+[docs/DEPLOYMENT.md, "Restricted-network image builds"](docs/DEPLOYMENT.md#restricted-network-image-builds).
+
+```bash
+export FLCHAIN_BUILD_FROM_SOURCE=1
+bash scripts/setup.sh --role worker   # installs toolchain and builds the wheel
+bash scripts/local_testnet.sh up      # builds the node into target/
+bash scripts/local_testnet.sh status
+bash scripts/local_testnet.sh down    # stop when finished
+```
+
+For a local Docker build, use Bash with Docker Compose v2.
+
+```bash
+# Build one image at a time on small Docker VMs, then start without pulling.
+for service in node aggregator worker; do
+  docker compose --env-file docker/compose.env.example \
+    -f docker/docker-compose.yml -f docker/docker-compose.build.yml \
+    build "$service"
+done
+docker compose --env-file docker/compose.env.example \
+  -f docker/docker-compose.yml \
+  -f docker/docker-compose.build.yml up -d --no-build node aggregator worker
+docker compose --env-file docker/compose.env.example \
+  -f docker/docker-compose.yml -f docker/docker-compose.build.yml ps
+# Stop when finished.
+docker compose --env-file docker/compose.env.example \
+  -f docker/docker-compose.yml -f docker/docker-compose.build.yml down
+```
+
+The example env runs the single node on the `dev` spec: a lone node on the
+three-authority `local` spec never authors with 0 peers. Use `local` only for
+the multi-validator profile. See
+[docs/DEPLOYMENT.md, "Building from source"](docs/DEPLOYMENT.md#building-from-source-current-deployment-path)
+for ports, Compose project names (`-p`) and memory notes.
+
+## Prebuilt Installation
+
+Use this path only after **v0.5.0** is published. It verifies the
 release manifest, runtime/protocol compatibility, and SHA-256 before using any
 node or Python artifact. It never invokes Cargo or `maturin`, never installs an
 editable package from the checkout, never uses a mutable latest-release
@@ -425,36 +518,6 @@ $env:FLCHAIN_NATIVE_PYTHON_CONVENIENCE = "1"
 WSL2 node-binary path above. It supports Windows PowerShell 5.1 and PowerShell
 7, enforces TLS 1.2 with bounded downloads, and never silently uses a local
 wheel, compiler, or mutable release.
-
-### Developer Source Build (Explicit Opt-In)
-
-Until a release is published this is also the only working deployment path.
-It can create many gigabytes of Rust/Substrate output; on restricted networks
-(Docker Hub, crates.io or PyPI blocked) see
-[docs/DEPLOYMENT.md, "Restricted-network image builds"](docs/DEPLOYMENT.md#restricted-network-image-builds):
-
-```bash
-export FLCHAIN_BUILD_FROM_SOURCE=1
-bash scripts/setup.sh --role worker   # installs toolchain and builds the wheel
-bash scripts/local_testnet.sh up      # builds the node into target/
-
-# Local-image build (the supported Docker path until a release exists).
-# Build one image at a time on small Docker VMs, then start without pulling.
-for service in node aggregator worker; do
-  docker compose --env-file docker/compose.env.example \
-    -f docker/docker-compose.yml -f docker/docker-compose.build.yml \
-    build "$service"
-done
-docker compose --env-file docker/compose.env.example \
-  -f docker/docker-compose.yml \
-  -f docker/docker-compose.build.yml up -d --no-build node aggregator worker
-```
-
-The example env runs the single node on the `dev` spec: a lone node on the
-three-authority `local` spec never authors with 0 peers. Use `local` only for
-the multi-validator profile. See
-[docs/DEPLOYMENT.md, "Building from source"](docs/DEPLOYMENT.md#building-from-source-current-deployment-path)
-for ports, Compose project names (`-p`) and memory notes.
 
 ## Deployment
 

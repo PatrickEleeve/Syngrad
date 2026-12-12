@@ -28,6 +28,8 @@ Checks the genesis policies that MUST hold on any production FLChain network:
    ``session.keys`` stash/controller entry, or as an endowed ``balances``
    key — their private keys are public, so a chain governed by them can be
    taken over by anyone.
+10. The no-reward candidate requires ``ComputeGovernance.RewardsHalted``
+    explicitly true, including when the seed audit policy is allowed (ADR 0088).
 
 Supports both spec styles:
 
@@ -59,7 +61,8 @@ deep-validates step observations, re-derives audit outcomes and statistics,
 recomputes the manifest's canonical SHA-256, and requires the reports,
 manifest, candidate, and patch/raw genesis policy to agree.
 
-Exit code 0 = production-safe, 1 = violation, 2 = unreadable spec.
+Exit code 0 = requested checks passed, 1 = violation, 2 = invalid input.
+No result from this tool authorizes enabling rewards.
 Used by the M8 release pipeline; unit tests: fl/tests/test_check_prod_spec.py.
 """
 
@@ -2115,8 +2118,8 @@ def main() -> int:
         help="downgrade the public-testnet seed audit policy ([1;32] runtime "
         "fingerprint / [2;32] manifest hash) from a violation to a warning. "
         "Only for CI structure checks and rehearsal builds before B4 "
-        "calibration: a chain launched with the seeds cannot draw audit "
-        "committees and withholds every audited round's reward",
+        "calibration. The seed policy cannot draw audit committees. "
+        "The on-chain reward halt remains mandatory.",
     )
     parser.add_argument(
         "--require-calibration-provenance",
@@ -2199,10 +2202,10 @@ def main() -> int:
         print(f"{args.spec}: NOT production-safe ({len(violations)} violation(s))")
         return 1
     if artifacts_supplied:
-        print(f"{args.spec}: production security and calibration provenance OK")
+        print(f"{args.spec}: no-reward genesis structure and calibration provenance OK")
     else:
         print(
-            f"{args.spec}: production security structure OK "
+            f"{args.spec}: no-reward genesis structure OK "
             "(calibration provenance is not verified by this check)"
         )
     return 0

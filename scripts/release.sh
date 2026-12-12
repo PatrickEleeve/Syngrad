@@ -10,6 +10,7 @@ Creates an annotated release tag after verifying:
   - the working tree is clean
   - CHANGELOG.md contains a matching version section
   - every ordinary-user installer and Compose default selects the same version
+  - protocol, generated docs, no-reward genesis and distribution checks pass
 
 By default the script pushes the current branch and the tag to origin.
 Use --dry-run to validate inputs and print the release notes without tagging.
@@ -65,6 +66,12 @@ grep -q "^## \\[$version\\]" CHANGELOG.md || die "CHANGELOG.md is missing a sect
 PYTHONDONTWRITEBYTECODE=1 python3 scripts/check_distribution.py \
   check-composes --root . --expected-release "$version" \
   || die "distribution defaults do not match $version"
+python3 scripts/check_protocol_manifest.py --check
+python3 scripts/update_docs_from_manifest.py --check
+python3 scripts/check_distribution.py self-test
+# Match the release workflow. This candidate must keep on-chain rewards halted.
+python3 scripts/check_prod_spec.py --allow-seed-audit-policy \
+  chain/specs/production-genesis-patch.json
 
 notes="$(extract_notes "$version")"
 [[ -n "$notes" ]] || die "failed to extract release notes for $version"
