@@ -23,6 +23,8 @@
 
 Run the applicable checks from [`CONTRIBUTING.md`](../CONTRIBUTING.md) and paste results below:
 
+- [ ] `actionlint -shellcheck= -pyflakes=` for workflows
+- [ ] `uv lock --project fl --check` and `python scripts/phase4_chaos.py` for Python packaging
 - [ ] `cargo fmt --all -- --check`
 - [ ] `SKIP_WASM_BUILD=1 cargo clippy --workspace -- -D warnings`
 - [ ] `SKIP_WASM_BUILD=1 cargo test --workspace`

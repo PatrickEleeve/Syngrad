@@ -299,9 +299,9 @@ class DHMaskingProtocol:
         if _rust_privacy is None or not hasattr(_rust_privacy, "mask_vector"):
             raise ImportError(
                 "vector secure aggregation requires the flchain_privacy Rust "
-                "backend (mask_vector). Install the verified v0.4.0 wheel with "
-                "scripts/setup.sh (or scripts/setup.ps1 on Windows); only developers building from source should "
-                "set FLCHAIN_BUILD_FROM_SOURCE=1 before setup"
+                "backend (mask_vector). See the Developer Source Build in "
+                "README.md or install a matching published privacy wheel "
+                "with scripts/setup.sh (scripts/setup.ps1 on Windows)"
             )
         return [
             int(x)

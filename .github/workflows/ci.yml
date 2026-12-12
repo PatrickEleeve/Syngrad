@@ -1,6 +1,6 @@
 name: CI
 
-# Pushes, pull requests, and manual dispatches run on GitHub-hosted Ubuntu.
+# Ubuntu runs the full suite. Windows also checks the source quick start.
 on:
   push:
     branches: ["main"]
@@ -21,6 +21,53 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  workflows:
+    name: Lint GitHub Actions
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Check all workflows, including reusable release jobs
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/actionlint.tar.gz"
+          curl --fail --location --retry 3 -o "$archive" \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -shellcheck= -pyflakes=
+
+  quick-start:
+    name: Source quick start (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version: '0.13.6'
+      - name: Verify checkout bytes, dependency floors and local demo
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv venv --python 3.12
+          uv lock --project fl --check --python 3.12
+          uv run python scripts/check_protocol_manifest.py --check
+          uv run python scripts/check_distribution.py self-test
+          # Install the lowest compatible direct wheels independently of uv.lock.
+          uv pip install --only-binary :all: --resolution lowest-direct -r fl/pyproject.toml
+          uv pip install --no-deps ./fl
+          uv run python -c 'from flchain_fl.proto import chain_pb2_grpc, flchain_pb2_grpc, task_pb2_grpc, worker_pb2_grpc'
+          uv run python scripts/phase4_chaos.py
+
   # ─── Rust: check, lint, test ─────────────────────────────────────────────────
   rust:
     name: Rust tests

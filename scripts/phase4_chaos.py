@@ -93,8 +93,9 @@ def run_chaos(args: argparse.Namespace) -> dict[str, Any]:
 
         try:
             server.service.aggregate_round(task_id, epoch)
-        except RuntimeError:
-            pass
+        except RuntimeError as exc:
+            if "until dropout unmask shares are revealed" not in str(exc):
+                raise
         else:
             raise RuntimeError("aggregate unexpectedly succeeded before dropout shares were revealed")
 
@@ -112,7 +113,13 @@ def run_chaos(args: argparse.Namespace) -> dict[str, Any]:
                 epoch=epoch,
                 dropped_peer_ids=[first_dropped],
             )
-        except grpc.RpcError:
+        except grpc.RpcError as exc:
+            # A transport failure is no evidence that the commitment was checked.
+            if (
+                exc.code() != grpc.StatusCode.INVALID_ARGUMENT
+                or exc.details() != "DH unmask share does not match the precommitted opening"
+            ):
+                raise
             tamper_rejected = True
         finally:
             clients[first_survivor]._unmask_openings_by_round[round_key][first_dropped] = original_opening

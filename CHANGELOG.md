@@ -1,10 +1,25 @@
 # Changelog
 
-All notable changes to FLChain are documented in this file.
+All notable changes to Syngrad (formerly FLChain) are documented in this file.
 
 Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
+
+### Source quick start and release checks
+
+- Document a Python-only dropout demo and separate local builds from
+  unpublished binaries. The demo now requires the specific commitment rejection
+  and propagates transport failures.
+- Fix parsing of the reusable macOS wheel check. CI lints workflows, verifies
+  the lock and runs the demo against minimum dependencies on Windows and Linux.
+- Keep schema and lock bytes at LF on checkout, handle older CRLF locks in the
+  distribution self-test and require protobuf 6.31.1 or newer. Refresh the lock
+  to include the GCS extra.
+- Check installer and publisher identities together. Validate the no-reward
+  genesis and protocol before tagging. No runtime or wire changes. The updated
+  wheel guidance in `secure_agg.py` affects the source fingerprint, so derive
+  calibration evidence from the exact build being deployed.
 
 ### Audit-risk fixes (runtime 53 / FL 13)
 
