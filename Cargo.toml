@@ -56,5 +56,5 @@ sp-std = { version = "14.0.0", default-features = false }
 sp-transaction-pool = { version = "40.0.0", default-features = false }
 sp-version = { version = "43.0.0", default-features = false }
 substrate-wasm-builder = "31.1.0"
-pyo3 = { version = "0.24", features = ["extension-module"] }
+pyo3 = { version = "0.30", features = ["extension-module"] }
 thiserror = { version = "2", default-features = false }
