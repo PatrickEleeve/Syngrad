@@ -2,3 +2,4 @@
 # The manifest hashes raw schema bytes. Release builds also ship the exact lock.
 *.proto text eol=lf
 fl/uv.lock text eol=lf
+chain/vendor/** text eol=lf linguist-vendored

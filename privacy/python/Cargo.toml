@@ -15,4 +15,4 @@ pyo3 = { workspace = true, features = ["extension-module"] }
 sp-core = { workspace = true, features = ["std"] }
 
 [build-dependencies]
-pyo3-build-config = "0.24"
+pyo3-build-config = "0.29.3"

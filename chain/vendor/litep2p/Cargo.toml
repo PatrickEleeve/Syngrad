@@ -1,0 +1,13 @@
+# The two SDK consumers require ^0.13 and share the same public types.
+[package]
+name = "litep2p"
+version = "0.13.3"
+edition = "2021"
+publish = false
+
+[dependencies]
+upstream = { package = "litep2p", version = "=0.15.3", default-features = false }
+
+[features]
+rsa = ["upstream/rsa"]
+websocket = ["upstream/websocket"]
