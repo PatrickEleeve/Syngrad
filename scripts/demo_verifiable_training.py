@@ -10,16 +10,20 @@ or live blockchain node required:
   2. Honest workers train with PyTorch (`LocalTrainer` + `PottSession` +
      `PrfIndexLoader`), commit to their PoTT transcript and quantized update
      Merkle root, and submit reveals.
-  3. The cheating worker fabricates a training step (`state_after`), rebuilds
-     its own forged Merkle transcript tree (defeating naive structural checks),
-     and submits a poisoned update.
+  3. The cheating worker skips real forward/backward training, fabricates
+     poisoned parameter steps with a valid PoTT v4 optimizer-state layout and
+     authentic Merkle transcript (passing every structural check including
+     trajectory continuity, Merkle paths, and ADR 0045 update binding), and
+     submits the poisoned update.
   4. `TranscriptAuditor` + `TorchStepReexecutor` re-executes sampled steps:
-     - Honest workers PASS (`score_bps=10000`, `max_deviation <= epsilon`).
+     - Honest workers PASS (`score_bps=10000`, `max_deviation <= epsilon`),
+       including Protocol 13's 3-step continuous rollout window when
+       `audited_steps >= 5`.
      - The cheating worker FAILS (`reexecution_mismatch`), emits a verifiable
        `evidence_hash`, is excluded from aggregation, and is slashed in the
-       local bond/reward ledger.
-  5. Only verified honest updates are aggregated into the global model, driving
-     evaluation loss down round over round.
+       local bond/reward ledger until its bond is depleted and it is evicted.
+  5. Only verified honest dequantized committed updates are aggregated into
+     the global model, driving evaluation loss down round over round.
 
 Note: This is a single-machine local demonstration using `InMemoryChainClient`
 and synthetic regression data — not a multi-host fleet calibration or
@@ -29,9 +33,9 @@ production reward payout.
 from __future__ import annotations
 
 import argparse
-import copy
 import hashlib
 import json
+import math
 from pathlib import Path
 import sys
 import tempfile
@@ -42,6 +46,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "fl"))
 
 TASK_ID = 1
+BATCH_SIZE = 4
 UPDATE_BITS = 24
 UPDATE_CLIP = 5.0
 EPOCH_REWARD_POOL = 30.0
@@ -112,65 +117,62 @@ def _make_auditor_factory(torch: Any, lr: float):
     return build
 
 
-def _forge_cheater_reveal(
+def _run_cheater_fabricated_steps(
+    torch: Any,
     *,
-    reveal: dict[str, Any],
-    session: Any,
-    epoch: int,
-    perturbation: float = 0.35,
-) -> tuple[dict[str, Any], bytes]:
-    """Simulate a cheating worker fabricating a training step + Merkle tree.
+    trainer: Any,
+    recorder: Any,
+    num_steps: int,
+    poison_grad: float = 0.75,
+) -> None:
+    """Simulate a cheating worker that skips real training and fabricates steps.
 
-    The cheater mutates `state_after` on an audited step and rebuilds its own
-    transcript Merkle tree so that structural Merkle inclusion checks pass —
-    only deterministic PoTT step re-execution catches it.
+    Instead of running forward/backward passes over the dataset, the cheater
+    injects a deterministic fabricated gradient into SGD (producing poisoned
+    parameters and a genuine PoTT v4 typed optimizer-state layout) and records
+    every step through the same `TranscriptRecorder` pipeline as honest workers.
+
+    Because every step is recorded cleanly before `finish_round` and before the
+    audit beacon is revealed, all structural checks (trajectory continuity,
+    Merkle inclusion paths, ADR 0049 optimizer successor commitments, and
+    ADR 0045 update binding) pass — ONLY deterministic PoTT re-execution
+    (`reexecution_mismatch`) catches the cheater.
     """
-    from flchain_fl.pott import (
-        merkle_path,
-        merkle_root,
-        optimizer_state_hash,
-        state_hash,
-        transcript_leaf,
+    from flchain_fl.pott import quantize_norm
+
+    pott_v4 = (
+        int(recorder.transcript.hyper_params.get("pott_version", 1)) >= 4
     )
+    trainer.model.train()
+    for step in range(num_steps):
+        state_before = trainer.flatten_parameters(
+            trainer.model, trainable_only=pott_v4
+        )
+        optimizer_before = trainer.flatten_optimizer_state(
+            trainer.optimizer, typed=pott_v4
+        )
+        batch_indices = trainer.data_loader.indices_for_step(step)
 
-    forged = copy.deepcopy(reveal)
-    victim = forged["steps"][-1]
-    victim["state_after"] = [value + perturbation for value in victim["state_after"]]
+        trainer.optimizer.zero_grad()
+        for param in trainer.model.parameters():
+            if param.requires_grad:
+                param.grad = torch.full_like(param, poison_grad)
+        step_grad_norm = trainer.compute_gradient_norm(trainer.model)
+        trainer.optimizer.step()
 
-    transcript = session._store.get(TASK_ID, epoch, 0)
-    leaves = list(transcript.leaves)
-    version = int(forged["hyper_params"]["pott_version"])
-    scale_log2 = int(forged["scale_log2"])
-
-    new_before_hash = state_hash(
-        victim["state_before"], scale_log2=scale_log2, version=version
-    )
-    new_opt_hash = optimizer_state_hash(
-        victim["optimizer_before"], scale_log2=scale_log2, version=version
-    )
-    new_after_hash = state_hash(
-        victim["state_after"], scale_log2=scale_log2, version=version
-    )
-
-    leaves[victim["index"]] = transcript_leaf(
-        victim["index"],
-        new_before_hash,
-        new_opt_hash,
-        new_after_hash,
-        victim["grad_norm_quantized"],
-    )
-    forged_root = merkle_root(leaves)
-    forged["transcript_root"] = forged_root.hex()
-
-    if "trajectory" in forged and victim["index"] < len(forged["trajectory"]):
-        forged["trajectory"][victim["index"]]["state_after_hash"] = new_after_hash.hex()
-
-    for entry in forged["steps"]:
-        entry["leaf_path"] = [
-            node.hex() for node in merkle_path(leaves, entry["index"])
-        ]
-
-    return forged, forged_root
+        recorder.record_step(
+            index=step,
+            state_before=state_before,
+            optimizer_before=optimizer_before,
+            state_after=trainer.flatten_parameters(
+                trainer.model, trainable_only=pott_v4
+            ),
+            grad_norm_quantized=quantize_norm(
+                step_grad_norm,
+                scale_log2=recorder.transcript.scale_log2,
+            ),
+            batch_indices=batch_indices,
+        )
 
 
 def run_demo(args: argparse.Namespace) -> dict[str, Any]:
@@ -180,15 +182,17 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
         raise RuntimeError(
             "PyTorch is required for demo_verifiable_training.py. "
             "Install CPU PyTorch with:\n"
-            "  pip install torch --index-url https://download.pytorch.org/whl/cpu"
+            "  pip install numpy==2.3.5\n"
+            "  pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cpu"
         ) from exc
 
     from flchain_fl.chain_client import InMemoryChainClient
     from flchain_fl.data_loader import PrfIndexLoader
     from flchain_fl.gradient_quantizer import quantize_vector
-    from flchain_fl.model_vector import flatten_state
+    from flchain_fl.model_vector import flatten_state, unflatten
     from flchain_fl.pott import (
         DEFAULT_SCALE_LOG2,
+        MAX_AUDIT_RECORDS_PER_ROUND,
         UPDATE_BINDING_COORDS,
         derive_audit_steps,
         derive_update_coordinates,
@@ -202,6 +206,28 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
         TranscriptAuditor,
         default_epsilon,
     )
+
+    if not math.isfinite(args.learning_rate) or args.learning_rate <= 0:
+        raise ValueError("--learning-rate must be a finite positive number")
+    if args.audited_steps * BATCH_SIZE > MAX_AUDIT_RECORDS_PER_ROUND:
+        raise ValueError(
+            f"--audited-steps * {BATCH_SIZE} ({args.audited_steps * BATCH_SIZE}) "
+            f"exceeds MAX_AUDIT_RECORDS_PER_ROUND ({MAX_AUDIT_RECORDS_PER_ROUND})"
+        )
+
+    class _DemoChainClient(InMemoryChainClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.transcript_metas: dict[
+                tuple[int, str, int, int], dict[str, Any]
+            ] = {}
+
+        def get_commitment_transcript_meta(
+            self, task_id: int, worker: str, epoch: int, shard_index: int
+        ) -> dict[str, Any] | None:
+            return self.transcript_metas.get(
+                (int(task_id), str(worker), int(epoch), int(shard_index))
+            )
 
     start_wall = time.monotonic()
     use_color = (not args.no_color) and (not args.json) and sys.stdout.isatty()
@@ -242,6 +268,7 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
             "slashed": 0.0,
             "audits_passed": 0,
             "audits_failed": 0,
+            "evicted": False,
         }
         for name, is_cheater in all_workers
     }
@@ -270,6 +297,7 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
     rounds_report: list[dict[str, Any]] = []
     all_honest_passed = True
     all_cheaters_caught = True
+    active_cheater_rounds = 0
     cheater_reexec_caught_count = 0
 
     with tempfile.TemporaryDirectory(prefix="syngrad-demo-") as tmp_dir:
@@ -279,7 +307,43 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
             for idx, (name, _) in enumerate(all_workers)
         }
 
+        chain = _DemoChainClient()
+        chain.create_task(TASK_ID, "0x" + "00" * 32)
+        chain.tasks[TASK_ID].epoch = 0
+        chain.update_binding_params = {
+            TASK_ID: {"quantization_bits": UPDATE_BITS, "num_shards": 1}
+        }
+        worker_sessions: dict[str, Any] = {}
+        for worker_id, _ in all_workers:
+            worker_dir = tmp_root / worker_id
+            worker_dir.mkdir(parents=True, exist_ok=True)
+            session = PottSession(
+                PottConfig(
+                    task_id=TASK_ID,
+                    shard_index=0,
+                    worker_id=worker_id,
+                    state_dir=str(worker_dir),
+                    keep_rounds=max(8, args.rounds + 1),
+                )
+            )
+            init_loader = PrfIndexLoader(
+                worker_datasets[worker_id],
+                seed=b"\x00" * 32,
+                batch_size=BATCH_SIZE,
+            )
+            data_root_bytes, n_records = session.compute_data_root(init_loader)
+            chain.commit_task_dataset(
+                TASK_ID, data_root_bytes, n_records, worker_id=worker_id
+            )
+            worker_sessions[worker_id] = session
+
+        auditor = TranscriptAuditor(
+            chain,
+            reexecutor=TorchStepReexecutor(_make_auditor_factory(torch, lr)),
+        )
+
         for epoch in range(1, args.rounds + 1):
+            chain.tasks[TASK_ID].epoch = epoch
             round_beacon = hashlib.sha256(
                 f"syngrad-demo-beacon-{args.seed}-{epoch}".encode()
             ).digest()
@@ -289,6 +353,8 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
 
             verified_deltas: list[dict[str, Any]] = []
             round_workers_summary: list[dict[str, Any]] = []
+            active_workers = 0
+            evicted_workers = 0
 
             if not args.json:
                 print(
@@ -300,8 +366,37 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
                 )
 
             for worker_id, is_cheater in all_workers:
-                worker_dir = tmp_root / worker_id / f"epoch-{epoch}"
-                worker_dir.mkdir(parents=True, exist_ok=True)
+                if ledger[worker_id]["bond"] < SLASH_PENALTY:
+                    ledger[worker_id]["evicted"] = True
+                    evicted_workers += 1
+                    entry_summary = {
+                        "worker_id": worker_id,
+                        "role": "cheater" if is_cheater else "honest",
+                        "verdict": "evicted",
+                        "evicted": True,
+                        "passed": False,
+                        "score_bps": 0,
+                        "steps_reexecuted": 0,
+                        "max_deviation": 0.0,
+                        "findings": [],
+                        "evidence_hash": None,
+                    }
+                    round_workers_summary.append(entry_summary)
+                    if not args.json:
+                        badge = _ansi(
+                            "1;90", "EVICTED (bond depleted)", use_color=use_color
+                        )
+                        role_tag = (
+                            _ansi("33", "[cheater]", use_color=use_color)
+                            if is_cheater
+                            else _ansi("36", "[honest ]", use_color=use_color)
+                        )
+                        print(f"  {worker_id:<15} {role_tag} {badge}")
+                    continue
+
+                active_workers += 1
+                if is_cheater:
+                    active_cheater_rounds += 1
 
                 model = _build_model(torch)
                 model.load_state_dict(
@@ -313,7 +408,7 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
                     model=model,
                     optimizer=optimizer,
                     data_loader=PrfIndexLoader(
-                        dataset, seed=b"\x00" * 32, batch_size=4
+                        dataset, seed=b"\x00" * 32, batch_size=BATCH_SIZE
                     ),
                     loss_fn=lambda output, batch: torch.nn.functional.mse_loss(
                         output, batch["target"]
@@ -321,18 +416,7 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
                     config=TrainerConfig(max_grad_norm=2.0),
                 )
 
-                chain = InMemoryChainClient()
-                chain.create_task(TASK_ID, "0x" + "00" * 32)
-                session = PottSession(
-                    PottConfig(
-                        task_id=TASK_ID,
-                        shard_index=0,
-                        worker_id=worker_id,
-                        state_dir=str(worker_dir),
-                    )
-                )
-                session.ensure_dataset_committed(chain, trainer.data_loader)
-
+                session = worker_sessions[worker_id]
                 recorder = session.begin_round(
                     trainer,
                     epoch=epoch,
@@ -340,8 +424,16 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
                     num_steps=args.steps,
                     dp_sigma=0.0,
                 )
-                before_flat = flatten_state(trainer.model.state_dict())[0]
-                trainer.train_steps(args.steps)
+                before_flat, manifest = flatten_state(trainer.model.state_dict())
+                if is_cheater:
+                    _run_cheater_fabricated_steps(
+                        torch,
+                        trainer=trainer,
+                        recorder=recorder,
+                        num_steps=args.steps,
+                    )
+                else:
+                    trainer.train_steps(args.steps)
                 after_state = {
                     k: v.detach().clone()
                     for k, v in trainer.model.state_dict().items()
@@ -377,11 +469,26 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
                     num_shards=1,
                 )
 
-                data_root_bytes = session.compute_data_root(trainer.data_loader)[0]
-                chain.tasks[TASK_ID].epoch = epoch
-                chain.commit_task_dataset(TASK_ID, data_root_bytes, len(dataset))
-                chain.tasks[TASK_ID].epoch = epoch - 1
-                chain.dataset_commitments[(TASK_ID, "")]["effective_from_epoch"] = 0
+                committed_meta = {
+                    "training_commitment": meta["training_commitment"],
+                    "transcript_root": meta["transcript_root"],
+                    "num_leaves": meta["num_leaves"],
+                    "scale_log2": meta["scale_log2"],
+                }
+                chain.transcript_metas[(TASK_ID, worker_id, epoch, 0)] = committed_meta
+                chain.tasks[TASK_ID].submissions.append(
+                    {
+                        "worker": worker_id,
+                        "epoch": epoch,
+                        "shard_index": 0,
+                        "update_root": update_root,
+                        "vector_meta": {"vector_len": len(quantized)},
+                    }
+                )
+                chain.audit_beacons[(TASK_ID, worker_id, epoch, 0)] = (
+                    audit_beacon,
+                    meta["num_leaves"],
+                )
 
                 steps = derive_audit_steps(
                     audit_beacon, meta["num_leaves"], args.audited_steps
@@ -393,47 +500,8 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
                     epoch, steps, update_coordinates=coordinates
                 )
 
-                committed_meta = {
-                    "training_commitment": meta["training_commitment"],
-                    "transcript_root": meta["transcript_root"],
-                    "num_leaves": meta["num_leaves"],
-                    "scale_log2": meta["scale_log2"],
-                }
-
-                if is_cheater:
-                    reveal, forged_root = _forge_cheater_reveal(
-                        reveal=reveal,
-                        session=session,
-                        epoch=epoch,
-                        perturbation=0.35,
-                    )
-                    committed_meta["transcript_root"] = forged_root
-
-                chain.commitment_meta = committed_meta
-                chain.get_commitment_transcript_meta = lambda *_a, **_k: committed_meta
-                chain.tasks[TASK_ID].submissions.append(
-                    {
-                        "worker": "",
-                        "epoch": epoch,
-                        "shard_index": 0,
-                        "update_root": update_root,
-                        "vector_meta": {"vector_len": len(quantized)},
-                    }
-                )
-                chain.update_binding_params = {
-                    TASK_ID: {"quantization_bits": UPDATE_BITS, "num_shards": 1}
-                }
-                chain.audit_beacons[(TASK_ID, "", epoch, 0)] = (
-                    audit_beacon,
-                    meta["num_leaves"],
-                )
-
-                auditor = TranscriptAuditor(
-                    chain,
-                    reexecutor=TorchStepReexecutor(_make_auditor_factory(torch, lr)),
-                )
                 audit_result = auditor.audit(
-                    worker="",
+                    worker=worker_id,
                     task_id=TASK_ID,
                     epoch=epoch,
                     shard_index=0,
@@ -444,9 +512,15 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
                 finding_kinds = [f.kind for f in audit_result.findings]
                 if audit_result.passed:
                     ledger[worker_id]["audits_passed"] += 1
+                    dequantized_flat = [q / (1 << UPDATE_BITS) for q in quantized]
+                    dequantized_nested = unflatten(dequantized_flat, manifest)
                     verified_deltas.append(
                         {
-                            k: after_state[k] - global_state[k]
+                            k: torch.tensor(
+                                dequantized_nested[k],
+                                dtype=global_state[k].dtype,
+                                device=global_state[k].device,
+                            )
                             for k in global_state
                         }
                     )
@@ -457,6 +531,8 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
                     slash_amt = min(ledger[worker_id]["bond"], SLASH_PENALTY)
                     ledger[worker_id]["bond"] -= slash_amt
                     ledger[worker_id]["slashed"] += slash_amt
+                    if ledger[worker_id]["bond"] < SLASH_PENALTY:
+                        ledger[worker_id]["evicted"] = True
                     if not is_cheater:
                         all_honest_passed = False
                     elif FINDING_STEP_MISMATCH in finding_kinds:
@@ -466,6 +542,7 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
                     "worker_id": worker_id,
                     "role": "cheater" if is_cheater else "honest",
                     "verdict": audit_result.verdict.value,
+                    "evicted": False,
                     "passed": audit_result.passed,
                     "score_bps": audit_result.score_bps,
                     "steps_reexecuted": audit_result.steps_reexecuted,
@@ -495,13 +572,14 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
                         f"max_dev={audit_result.max_deviation:.2e}"
                     )
                     if not audit_result.passed:
+                        unique_findings = list(dict.fromkeys(finding_kinds))
                         detail += (
-                            f" finding={','.join(finding_kinds)} "
+                            f" finding={','.join(unique_findings)} "
                             f"evidence={entry_summary['evidence_hash'][:12]}..."
                         )
                     print(f"  {worker_id:<15} {role_tag} {badge:<20} {detail}")
 
-            # Aggregate only verified honest updates into the global model
+            # Aggregate only verified honest dequantized updates into the global model
             if verified_deltas:
                 for key in global_state:
                     avg_delta = sum(d[key] for d in verified_deltas) / len(
@@ -519,15 +597,16 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
                 {
                     "epoch": epoch,
                     "accepted_workers": len(verified_deltas),
-                    "rejected_workers": len(all_workers) - len(verified_deltas),
+                    "rejected_workers": active_workers - len(verified_deltas),
+                    "evicted_workers": evicted_workers,
                     "eval_mse_loss": round_loss,
                     "workers": round_workers_summary,
                 }
             )
             if not args.json:
                 print(
-                    f"  → Aggregated {len(verified_deltas)}/{len(all_workers)} "
-                    f"verified updates | Global eval MSE loss: "
+                    f"  → Aggregated {len(verified_deltas)}/{active_workers} "
+                    f"active verified updates | Global eval MSE loss: "
                     f"{_ansi('1;32', f'{round_loss:.4f}', use_color=use_color)}\n"
                 )
 
@@ -536,11 +615,11 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
         (1.0 - final_loss / initial_loss) * 100.0 if initial_loss > 0 else 0.0
     )
     elapsed_s = time.monotonic() - start_wall
-    expected_cheater_catches = args.rounds * args.cheating_workers
     success = (
         all_honest_passed
         and all_cheaters_caught
-        and cheater_reexec_caught_count == expected_cheater_catches
+        and active_cheater_rounds > 0
+        and cheater_reexec_caught_count == active_cheater_rounds
         and final_loss < initial_loss
     )
 
@@ -581,7 +660,7 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
         print("  " + "-" * 72)
         print(
             f"  Global MSE loss: {initial_loss:.4f} → {final_loss:.4f} "
-            f"({loss_reduction_pct:.1f}% reduction) in {elapsed_s:.2f}s"
+            f"({loss_reduction_pct:.2f}% reduction) in {elapsed_s:.2f}s"
         )
         status_text = (
             _ansi("1;32", "DEMO PASSED — all cheaters caught, honest model converged", use_color=use_color)
@@ -594,7 +673,9 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
     return report
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    from flchain_fl.pott import MAX_AUDIT_RECORDS_PER_ROUND
+
     parser = argparse.ArgumentParser(
         description=(
             "Run a local end-to-end verifiable collaborative training demo "
@@ -602,12 +683,12 @@ def main() -> int:
         )
     )
     parser.add_argument("--rounds", type=int, default=5, help="Training rounds (default: 5)")
-    parser.add_argument("--steps", type=int, default=6, help="SGD steps per round (default: 6)")
+    parser.add_argument("--steps", type=int, default=8, help="SGD steps per round (default: 8)")
     parser.add_argument(
         "--audited-steps",
         type=int,
-        default=3,
-        help="Sampled PoTT steps re-executed per audit (default: 3)",
+        default=5,
+        help="Sampled PoTT steps re-executed per audit (default: 5)",
     )
     parser.add_argument(
         "--honest-workers",
@@ -626,7 +707,7 @@ def main() -> int:
     parser.add_argument("--json", action="store_true", help="Print JSON report only")
     parser.add_argument("--output", type=Path, help="Optional path to write JSON report")
     parser.add_argument("--no-color", action="store_true", help="Disable ANSI terminal colors")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if args.rounds < 1:
         parser.error("--rounds must be at least 1")
@@ -634,6 +715,13 @@ def main() -> int:
         parser.error("--steps must be at least 2")
     if args.audited_steps < 1 or args.audited_steps > args.steps:
         parser.error("--audited-steps must be between 1 and --steps")
+    if args.audited_steps * BATCH_SIZE > MAX_AUDIT_RECORDS_PER_ROUND:
+        parser.error(
+            f"--audited-steps * {BATCH_SIZE} ({args.audited_steps * BATCH_SIZE}) "
+            f"exceeds MAX_AUDIT_RECORDS_PER_ROUND ({MAX_AUDIT_RECORDS_PER_ROUND})"
+        )
+    if not math.isfinite(args.learning_rate) or args.learning_rate <= 0:
+        parser.error("--learning-rate must be a finite positive number")
     if args.honest_workers < 1:
         parser.error("--honest-workers must be at least 1")
     if args.cheating_workers < 1:
