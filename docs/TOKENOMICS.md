@@ -11,7 +11,7 @@ budget, and backed reward liability.
 Runtime 53's governance reward halt blocks settlement, maturation, claims and
 new reward contributions without erasing pre-halt rights; unsettled liabilities
 still block unbonding until resumption and settlement (see
-[ADR 0085](adr/0085-onchain-reward-kill-switch.md)).
+[ADR 0088](adr/0088-onchain-reward-kill-switch.md)).
 
 ---
 

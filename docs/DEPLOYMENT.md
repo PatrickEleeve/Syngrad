@@ -18,7 +18,7 @@ gate, use [Testnet validator acceptance](TESTNET_VALIDATOR_ACCEPTANCE.md).
 
 > **Release status (2026-10-25): `v0.5.0` is not published yet.** The compose
 > files and setup scripts default to `v0.5.0`, the release prepared for the
-> runtime spec 53 / FL protocol 13 no-reward candidate (ADR 0085). Until its tag, GitHub Release and
+> runtime spec 54 / FL protocol 13 no-reward candidate (ADR 0088). Until its tag, GitHub Release and
 > GHCR images exist (the latest Release is `v0.3.0`, which is not a supported
 > fallback; `v0.4.0` was never published), every `docker compose ... pull`
 > below fails or hangs, and `scripts/setup.sh` exits with "release v0.5.0 is

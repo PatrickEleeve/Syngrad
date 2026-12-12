@@ -36,8 +36,8 @@ Version tags use the `vX.Y.Z` format.
   audit committees; it is not a switch that disables rewards. Reward-bearing
   operation requires a spec verified against an eligible B4 fleet calibration
   manifest and matching bonded verifiers.
-- The candidate requires runtime spec **53** and FL protocol **13**. The
-  Python client accepts spec 53 only. Move the node and all daemons together;
+- The candidate requires runtime spec **54** and FL protocol **13**. The
+  Python client accepts spec 54 only. Move the node and all daemons together;
   for an existing testnet, drain outstanding audits, contributions and rounds
   before upgrading, or explicitly reset the chain. Regenerate fingerprints
   and use schema-2 calibration evidence for this protocol (see `docs/COMPAT.md`).
@@ -51,12 +51,12 @@ Version tags use the `vX.Y.Z` format.
   pre-halt rights while refusing reward settlement, maturation, claims and
   new reward liabilities. Halted verified commitments draw no task escrow;
   zero-budget tasks bypass the normal reward minimum only while halted.
-- Require halted production specs; upgrades from <53 halt via storage-version
+- Require halted production specs; upgrades from <54 halt via storage-version
   migration. Pending liabilities still block unbonding. The production patch
   needs governed genesis/upgrade provisioning before it can resume; Python
-  accepts spec 53 only and fails closed. See ADR 0085.
+  accepts spec 54 only and fails closed. See ADR 0088.
 
-### Mathematical review (included in runtime 53 / FL 13; introduced in 52)
+### Mathematical review (included in runtime 54 / FL 13; introduced in 52)
 
 - Share attributable reveal-miss and failed-audit offence escalation without
   manufacturing a fraud verdict; include unearned rewards in economic admission.

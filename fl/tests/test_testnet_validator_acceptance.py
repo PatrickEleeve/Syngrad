@@ -53,6 +53,7 @@ def manifest(tmp_path):
         ("TaskRegistry", "AllowUnpriced", "0x00"), ("FlPow", "RequireTranscript", "0x01"),
         ("FlPow", "RequirePayloadRoot", "0x01"), ("FlPow", "AuditPolicyCount", "0x01000000"),
         ("FlPow", "DefaultAuditPolicy", "0x00000000"), ("ComputeSettlement", "Enabled", "0x00"),
+        ("ComputeGovernance", "RewardsHalted", "0x01"),
     )}
     top["0x" + _audit_policy_map_storage_key(0)] = "0x" + _encode_scale_audit_policy({
         "epsilonQuantized": 8_000_000, "epsilonScale": 6, "minReexecutedSteps": 5,

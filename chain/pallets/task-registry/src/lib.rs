@@ -1171,11 +1171,6 @@ pub mod pallet {
                     reward_budget >= T::MinTaskRewardBudget::get(),
                     Error::<T>::InsufficientRewardBudget
                 );
-                let base_reward = T::MaxRewardPerCommitment::get();
-                ensure!(
-                    base_reward > 0 && reward_budget.saturated_into::<u128>() % base_reward == 0,
-                    Error::<T>::InsufficientRewardBudget
-                );
             } else {
                 ensure!(
                     reward_budget.is_zero(),
@@ -1229,6 +1224,13 @@ pub mod pallet {
                 params.sketch_config.as_ref(),
             )?;
             Self::ensure_economically_deterred(params.expected_round_cost)?;
+            if T::RewardsActive::get() {
+                let base_reward = T::MaxRewardPerCommitment::get();
+                ensure!(
+                    base_reward > 0 && reward_budget.saturated_into::<u128>() % base_reward == 0,
+                    Error::<T>::InsufficientRewardBudget
+                );
+            }
             // S7: refuse a tier whose promise nothing on this chain keeps.
             // Silently downgrading to T1 would be worse than rejecting: the
             // creator would believe raw records never leave the silo while

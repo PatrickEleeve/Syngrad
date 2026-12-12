@@ -75,7 +75,7 @@ all daemons and regenerate fingerprints/calibration together. No network
 migration, reset, deployment or hardware-fleet certification was performed.
 
 The compute sections below record the interface changes relative to their
-original spec51/FL12 baseline. The combined candidate requires spec53/FL13.
+original spec51/FL12 baseline. The combined candidate requires spec54/FL13.
 
 ## Experimental two-host general GPU service (ADR0082)
 

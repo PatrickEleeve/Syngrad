@@ -1,7 +1,7 @@
-# ADR 0085 — On-chain reward kill switch
+# ADR 0088 — On-chain reward kill switch
 
 Status: implemented candidate; not deployed or fleet-calibrated.
-Candidate: runtime 53 / FL protocol 13 (unchanged).
+Candidate: runtime 54 / FL protocol 13 (unchanged).
 
 ## Invariant and threat model
 
@@ -33,11 +33,11 @@ payouts. No-reward mode must be enforced on chain, independently of clients.
   and customer-funded compute available. Existing compute contracts retain
   settlement rights; this switch gates protocol-funded job admission, not
   their existing contractual payments.
-- Upgrades from <53 run a storage-version-1 migration that halts rewards.
+- Upgrades from <54 run a storage-version-1 migration that halts rewards.
   Fresh genesis uses its configured value (default false for dev/local);
   the production patch and public-testnet candidate explicitly set true.
   The production checker requires exact true in patch and raw specs. Python
-  accepts spec 53 only and fails closed when querying the switch.
+  accepts spec 54 only and fails closed when querying the switch.
 - The production patch has no governance members or adopted policies.
   Lifting the halt therefore needs a governed genesis/upgrade before a
   Recovery-track resume; an operator flag cannot activate it. B4 calibration
