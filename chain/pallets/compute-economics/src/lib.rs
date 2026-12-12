@@ -93,6 +93,7 @@ pub mod pallet {
     use super::*;
     #[pallet::config]
     pub trait Config: frame_system::Config<RuntimeEvent: From<Event<Self>>> {
+        type RewardsActive: Get<bool>;
         type Currency: Currency<Self::AccountId, Balance = u128>;
         type GovernanceOrigin: EnsureOrigin<Self::RuntimeOrigin>;
         type SessionServiceOrigin: EnsureOrigin<Self::RuntimeOrigin>;
@@ -276,6 +277,7 @@ pub mod pallet {
         PeriodNotClosed,
         ZeroAllocation,
         TooManyLegacyEntries,
+        RewardsHalted,
     }
     #[pallet::call]
     impl<T: Config> Pallet<T> {
@@ -426,6 +428,7 @@ pub mod pallet {
             recipients: BoundedVec<(T::AccountId, u128), T::MaxRecipients>,
         ) -> DispatchResult {
             T::SessionServiceOrigin::ensure_origin(origin)?;
+            ensure!(T::RewardsActive::get(), Error::<T>::RewardsHalted);
             Self::require_commitment_ledger()?;
             ensure!(Self::now() >= PauseUntil::<T>::get(), Error::<T>::Paused);
             ensure!(
@@ -480,6 +483,7 @@ pub mod pallet {
         #[pallet::weight(Weight::from_parts(80_000_000, 12_000))]
         #[frame_support::transactional]
         pub fn settle_session(origin: OriginFor<T>, session: u32) -> DispatchResult {
+            ensure!(T::RewardsActive::get(), Error::<T>::RewardsHalted);
             ensure_signed(origin)?;
             let (pool, year, at, _, recipients) =
                 SessionAwards::<T>::get(session).ok_or(Error::<T>::Missing)?;
@@ -507,6 +511,7 @@ pub mod pallet {
             origin: OriginFor<T>,
             jobs: BoundedVec<[u8; 32], T::MaxRecipients>,
         ) -> DispatchResult {
+            ensure!(T::RewardsActive::get(), Error::<T>::RewardsHalted);
             ensure_signed(origin)?;
             Self::settle_sealed(jobs.into_inner())
         }
@@ -522,6 +527,7 @@ pub mod pallet {
             budget: u128,
             evidence: [u8; 32],
         ) -> DispatchResult {
+            ensure!(T::RewardsActive::get(), Error::<T>::RewardsHalted);
             T::GovernanceOrigin::ensure_origin(origin)?;
             Self::require_commitment_ledger()?;
             ensure!(Self::now() >= PauseUntil::<T>::get(), Error::<T>::Paused);

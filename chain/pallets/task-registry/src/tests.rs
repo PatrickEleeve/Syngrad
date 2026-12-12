@@ -14,6 +14,7 @@ use crate::{
 };
 
 type Block = frame_system::mocking::MockBlock<Test>;
+frame_support::parameter_types! { pub static RewardsActive: bool = true; }
 
 thread_local! {
     static COMPLETION_DRAINED: RefCell<bool> = const { RefCell::new(true) };
@@ -105,6 +106,8 @@ impl pallet_balances::Config for Test {
 }
 
 impl crate::Config for Test {
+    type MaxTrainSteps = ConstU32<500>;
+    type RewardsActive = RewardsActive;
     type MinVerifierBond = ConstU128<1_000>;
     type MaxVerifiers = ConstU32<64>;
     type MaxModelNameLen = ConstU32<32>;
@@ -158,6 +161,7 @@ fn v2_sketch_config() -> SketchConfig {
 }
 
 fn new_test_ext() -> sp_io::TestExternalities {
+    RewardsActive::set(true);
     COMPLETION_DRAINED.with(|value| *value.borrow_mut() = true);
     COMPLETION_OBSERVER_REJECTS.with(|value| *value.borrow_mut() = false);
     COMPLETION_REQUESTS_OBSERVED.with(|values| values.borrow_mut().clear());
@@ -1688,6 +1692,135 @@ fn default_task_params(
 }
 
 #[test]
+fn task_minimum_steps_cannot_raise_the_hard_cap() {
+    new_test_ext().execute_with(|| {
+        for steps in [0, 501, u32::MAX] {
+            let mut params = default_task_params(1);
+            params.min_train_steps = steps;
+            assert_noop!(
+                TaskRegistry::create_task(RuntimeOrigin::signed(CREATOR), params, BUDGET),
+                crate::Error::<Test>::InvalidMinTrainSteps
+            );
+        }
+        let mut params = default_task_params(1);
+        params.min_train_steps = 500;
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::signed(CREATOR),
+            params,
+            BUDGET
+        ));
+    });
+}
+
+#[test]
+fn task_budget_requires_whole_reward_units() {
+    new_test_ext().execute_with(|| {
+        TestMaxReward::set(100);
+        for budget in [0, BUDGET + 1, BUDGET + 99] {
+            assert_noop!(
+                TaskRegistry::create_task(
+                    RuntimeOrigin::signed(CREATOR),
+                    default_task_params(1),
+                    budget
+                ),
+                crate::Error::<Test>::InsufficientRewardBudget
+            );
+        }
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::signed(CREATOR),
+            default_task_params(1),
+            BUDGET,
+        ));
+        TestMaxReward::set(0);
+        assert_noop!(
+            TaskRegistry::create_task(
+                RuntimeOrigin::signed(CREATOR),
+                default_task_params(1),
+                BUDGET
+            ),
+            crate::Error::<Test>::InsufficientRewardBudget
+        );
+        TestMaxReward::set(1);
+    });
+}
+
+#[test]
+fn passing_audits_reach_full_reliability_and_failures_keep_floor_rounding() {
+    new_test_ext().execute_with(|| {
+        for _ in 0..100 {
+            TaskRegistry::note_worker_audit(&1, true);
+        }
+        assert_eq!(crate::WorkerReliability::<Test>::get(1), Some(10_000));
+        TaskRegistry::note_worker_audit(&1, true);
+        assert_eq!(crate::WorkerReliability::<Test>::get(1), Some(10_000));
+        TaskRegistry::note_worker_audit(&1, false);
+        assert_eq!(crate::WorkerReliability::<Test>::get(1), Some(8_750));
+        crate::WorkerReliability::<Test>::insert(1, 9_993);
+        TaskRegistry::note_worker_audit(&1, false);
+        assert_eq!(crate::WorkerReliability::<Test>::get(1), Some(8_743));
+        crate::WorkerReliability::<Test>::insert(1, 0);
+        TaskRegistry::note_worker_audit(&1, false);
+        assert_eq!(crate::WorkerReliability::<Test>::get(1), Some(0));
+    });
+}
+
+#[test]
+fn no_reward_tasks_and_escrow_survive_reward_halt() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        assert_noop!(
+            TaskRegistry::create_task(RuntimeOrigin::signed(CREATOR), default_task_params(1), 0),
+            crate::Error::<Test>::InsufficientRewardBudget
+        );
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::signed(CREATOR),
+            default_task_params(1),
+            BUDGET
+        ));
+        RewardsActive::set(false);
+        assert_noop!(
+            TaskRegistry::create_task(
+                RuntimeOrigin::signed(CREATOR),
+                default_task_params(1),
+                BUDGET
+            ),
+            crate::Error::<Test>::RewardBearingTasksHalted
+        );
+        assert_eq!(TaskRegistry::draw_task_reward(0, &REWARD_POT, 100), 0);
+        assert_eq!(TaskRegistry::task_reward_escrow(0), BUDGET);
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::signed(CREATOR),
+            default_task_params(1),
+            0
+        ));
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            16,
+            1_000,
+            9_900,
+            1
+        ));
+        assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::signed(CREATOR), 1));
+        request_and_complete_task(RuntimeOrigin::signed(CREATOR), 1);
+        assert_eq!(
+            TaskRegistry::tasks(1).unwrap().status,
+            TaskStatus::Completed
+        );
+        RewardsActive::set(true);
+        assert_eq!(TaskRegistry::draw_task_reward(0, &REWARD_POT, 100), 100);
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::signed(CREATOR),
+            default_task_params(1),
+            BUDGET
+        ));
+        assert_noop!(
+            TaskRegistry::create_task(RuntimeOrigin::signed(CREATOR), default_task_params(1), 0),
+            crate::Error::<Test>::InsufficientRewardBudget
+        );
+    });
+}
+
+#[test]
 fn create_task_escrows_reward_budget_from_creator() {
     new_test_ext().execute_with(|| {
         let free_before = pallet_balances::Pallet::<Test>::free_balance(CREATOR);
@@ -3157,7 +3290,7 @@ fn reward_only_cheating_is_rejected_and_overflow_fails_closed() {
         assert_ok!(TaskRegistry::create_task(
             RuntimeOrigin::signed(CREATOR),
             priced_params(1),
-            BUDGET
+            BUDGET + 10
         ));
         TestMaxReward::set(u128::MAX);
         assert_noop!(

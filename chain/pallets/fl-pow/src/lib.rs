@@ -10,6 +10,8 @@
 mod difficulty;
 mod dp_budget;
 
+#[cfg(feature = "runtime-benchmarks")]
+mod benchmarking;
 #[cfg(test)]
 mod tests;
 
@@ -1768,7 +1770,7 @@ pub mod pallet {
 
             let context = VerificationContext {
                 min_train_steps: CurrentDifficultyK::<T>::get().max(T::MinTrainSteps::get()),
-                max_train_steps: T::MaxTrainSteps::get(),
+                max_train_steps: <T as Config>::MaxTrainSteps::get(),
                 audit_probability: T::AuditProbability::get(),
                 max_norm_deviation_multiplier: T::MaxNormDeviationMultiplier::get(),
                 min_dp_sigma_quantized: T::MinDpSigmaQuantized::get(),
@@ -3119,19 +3121,6 @@ pub mod pallet {
                     && !AuditChallenges::<T>::contains_key(key),
                 Error::<T>::AuditVoteOpen
             );
-            // A legacy/corrupt or partially scheduled audit may lack pinned
-            // entropy. Sampling then would let the caller choose a different
-            // committee timing, so retry only after both immutable replay
-            // bindings exist.
-            ensure!(
-                AuditBeacons::<T>::contains_key(key),
-                Error::<T>::AuditNotFound
-            );
-            ensure!(
-                AuditPolicySnapshots::<T>::contains_key(key),
-                Error::<T>::AuditPolicyNotFound
-            );
-
             // Bound infrastructure-only waiting by one entropy + vote +
             // challenge horizon from the original request. Retrying cannot
             // move this deadline. Never treat absent verifiers as worker fault.
@@ -3159,6 +3148,15 @@ pub mod pallet {
                 });
                 return Ok(());
             }
+
+            ensure!(
+                AuditBeacons::<T>::contains_key(key),
+                Error::<T>::AuditNotFound
+            );
+            ensure!(
+                AuditPolicySnapshots::<T>::contains_key(key),
+                Error::<T>::AuditPolicyNotFound
+            );
 
             // `false` is intentionally not an extrinsic error: rolling the
             // transaction back would also erase the coverage event. Pending
@@ -4202,6 +4200,9 @@ pub mod pallet {
                 .ok_or(Error::<T>::TranscriptMetaMissing)?
                 .num_leaves;
             let now = frame_system::Pallet::<T>::block_number().saturated_into::<u64>();
+            if !CommitmentCollaterals::<T>::contains_key(key) {
+                Self::lock_commitment_collateral(task_id, worker, epoch, shard_index)?;
+            }
             ensure!(
                 Self::schedule_audit(task_id, worker, epoch, shard_index, 0, now),
                 Error::<T>::TooManyPendingAudits
@@ -4302,7 +4303,7 @@ pub mod pallet {
                 observed_round_time_ms,
                 T::TargetRoundTimeMs::get(),
                 T::MinTrainSteps::get(),
-                T::MaxTrainSteps::get(),
+                <T as Config>::MaxTrainSteps::get(),
             );
 
             if new_k == previous_k {

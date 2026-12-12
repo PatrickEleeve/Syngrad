@@ -5,6 +5,7 @@ use frame_support::{
 use sp_core::Pair;
 use sp_runtime::{AccountId32, BuildStorage};
 type Block = frame_system::mocking::MockBlock<Test>;
+frame_support::parameter_types! { pub static RewardsActive: bool = true; }
 construct_runtime!(pub enum Test { System:frame_system, Balances:pallet_balances, Compute:crate });
 #[derive_impl(frame_system::config_preludes::TestDefaultConfig)]
 impl frame_system::Config for Test {
@@ -29,6 +30,7 @@ impl frame_support::traits::Get<bool> for DynamicAdmission {
     }
 }
 impl Config for Test {
+    type RewardsActive = RewardsActive;
     type ValidatorRevenueAccount = ValidatorRevenue;
     type RiskAccount = RiskRevenue;
     type EmergencyOrigin = frame_system::EnsureRoot<AccountId32>;
@@ -56,6 +58,7 @@ fn pair() -> sr25519::Pair {
     sr25519::Pair::from_seed(&[42; 32])
 }
 fn ext() -> sp_io::TestExternalities {
+    RewardsActive::set(true);
     let mut s = frame_system::GenesisConfig::<Test>::default()
         .build_storage()
         .unwrap();
@@ -74,6 +77,47 @@ fn ext() -> sp_io::TestExternalities {
     let mut e: sp_io::TestExternalities = s.into();
     e.execute_with(|| System::set_block_number(1));
     e
+}
+
+#[test]
+fn reward_halt_blocks_only_protocol_funded_job_creation() {
+    ext().execute_with(|| {
+        RewardsActive::set(false);
+        assert_noop!(
+            Compute::create_job_with_policy(
+                RuntimeOrigin::signed(a(1)),
+                H256::repeat_byte(1),
+                H256::repeat_byte(2),
+                100,
+                true,
+                false
+            ),
+            Error::<Test>::RewardsHalted
+        );
+        assert!(!Jobs::<Test>::contains_key(H256::repeat_byte(1)));
+        assert_ok!(Compute::create_job_with_policy(
+            RuntimeOrigin::signed(a(1)),
+            H256::repeat_byte(1),
+            H256::repeat_byte(2),
+            100,
+            false,
+            false
+        ));
+        RewardsActive::set(true);
+        assert_ok!(Compute::create_job_with_policy(
+            RuntimeOrigin::signed(a(1)),
+            H256::repeat_byte(3),
+            H256::repeat_byte(2),
+            100,
+            true,
+            false
+        ));
+        assert!(
+            Jobs::<Test>::get(H256::repeat_byte(3))
+                .unwrap()
+                .protocol_funded
+        );
+    });
 }
 fn terms() -> Contract<AccountId32, u64> {
     Contract {

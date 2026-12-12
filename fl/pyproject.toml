@@ -34,6 +34,7 @@ lora = ["torch==2.10.0", "transformers>=4.40", "peft>=0.10"]
 general-lm = ["torch==2.10.0", "transformers==4.57.6", "numpy==2.3.5", "safetensors>=0.4", "psutil>=7,<8"]
 # M6 S3-compatible DA object store (FLCHAIN_OBJECT_STORE=s3)
 s3 = ["boto3>=1.35.99"]
+gcs = ["google-cloud-storage>=2.18"]
 dev = [
     "cffi>=1.15",
     "cryptography>=40.0",
@@ -44,6 +45,7 @@ dev = [
 all = [
     "zstandard>=0.25,<0.26",
     "boto3>=1.35.99",
+    "google-cloud-storage>=2.18",
     "cffi>=1.15",
     "cryptography>=40.0",
     "flwr>=1.27,<1.28",

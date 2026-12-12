@@ -271,7 +271,7 @@ def test_host_compose_persists_pott_and_supports_remote_reveal_mount():
     assert "[s3,ipfs,substrate]" in aggregator_image
     worker_image = (ROOT / "docker" / "Dockerfile.worker").read_text(encoding="utf-8")
     assert "/var/lib/flchain-audit" in worker_image
-    assert "[substrate,s3,ipfs]" in worker_image
+    assert "[substrate,s3,gcs,ipfs]" in worker_image
     spec_overlay = (ROOT / "docker" / "docker-compose.spec.yml").read_text(
         encoding="utf-8"
     )
@@ -450,6 +450,112 @@ def _valid_audit_reveal_s3_env() -> dict[str, str]:
     }
 
 
+def _valid_audit_reveal_gcs_env() -> dict[str, str]:
+    return {
+        "FLCHAIN_AUDIT_REVEAL_STORE": "gcs",
+        "FLCHAIN_AUDIT_REVEAL_GCS_BUCKET": "flchain-private-audit-reveals",
+        "FLCHAIN_AUDIT_REVEAL_GCS_PROJECT_NUMBER": "123456789012",
+        "FLCHAIN_AUDIT_REVEAL_GCS_KMS_KEY_NAME": (
+            "projects/flchain/locations/us-central1/keyRings/audit/cryptoKeys/reveals"
+        ),
+        "FLCHAIN_AUDIT_REVEAL_GCS_LOCATION": "us-central1",
+        "FLCHAIN_AUDIT_REVEAL_GCS_MIN_RETENTION_DAYS": "30",
+    }
+
+
+@pytest.mark.parametrize("role", ["worker", "verifier", "operator"])
+def test_production_gcs_audit_reveals_accepted(role):
+    env = _valid_audit_reveal_gcs_env()
+    assert (
+        audit_reveal_store_findings(env, mode="production", enabled_roles={role}) == []
+    )
+    env["FLCHAIN_AUDIT_REVEAL_REQUIRE_AUTH"] = "1"
+    env["FLCHAIN_AUDIT_REVEAL_GENESIS_HASH"] = "0x" + "ab" * 32
+    env["FLCHAIN_AUDIT_REVEAL_GCS_PREFIX"] = "private/audit-reveals"
+    env["FLCHAIN_AUDIT_REVEAL_GCS_MIN_RETENTION_DAYS"] = "3650"
+    assert (
+        audit_reveal_store_findings(env, mode="production", enabled_roles={role}) == []
+    )
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    ["BUCKET", "PROJECT_NUMBER", "KMS_KEY_NAME", "LOCATION", "MIN_RETENTION_DAYS"],
+)
+@pytest.mark.parametrize("value", [None, "", "   "])
+def test_production_gcs_audit_reveals_require_security_pins(suffix, value):
+    env = _valid_audit_reveal_gcs_env()
+    key = "FLCHAIN_AUDIT_REVEAL_GCS_" + suffix
+    if value is None:
+        env.pop(key)
+    else:
+        env[key] = value
+    findings = audit_reveal_store_findings(
+        env, mode="production", enabled_roles={"worker"}
+    )
+    assert any(key in item for item in findings)
+
+
+@pytest.mark.parametrize(
+    "suffix,value",
+    [
+        ("BUCKET", "UPPER-bucket"),
+        ("BUCKET", "a" * 64),
+        ("BUCKET", "ab"),
+        ("BUCKET", "192.0.2.1"),
+        ("BUCKET", "google-audit"),
+        ("BUCKET", "bad..bucket"),
+        ("PROJECT_NUMBER", "project-id"),
+        ("PROJECT_NUMBER", "１２３"),
+        (
+            "KMS_KEY_NAME",
+            "projects/p/locations/us-central1/keyRings/a/cryptoKeys/b/cryptoKeyVersions/1",
+        ),
+        ("KMS_KEY_NAME", "short"),
+        ("KMS_KEY_NAME", "projects/p/locations/us-central1/cryptoKeys/b"),
+        ("LOCATION", "europe-west1"),
+        ("LOCATION", "US CENTRAL1"),
+        ("MIN_RETENTION_DAYS", "0"),
+        ("MIN_RETENTION_DAYS", "3651"),
+        ("MIN_RETENTION_DAYS", "01"),
+        ("MIN_RETENTION_DAYS", "+1"),
+        ("MIN_RETENTION_DAYS", "1.0"),
+        ("MIN_RETENTION_DAYS", "no"),
+        ("PREFIX", ""),
+        ("PREFIX", "../reveals"),
+        ("PREFIX", "audit//reveals"),
+        ("PREFIX", "audit/./reveals"),
+        ("PREFIX", "audit?reveals"),
+    ],
+)
+def test_production_gcs_audit_reveals_reject_invalid_fields(suffix, value):
+    env = _valid_audit_reveal_gcs_env()
+    key = "FLCHAIN_AUDIT_REVEAL_GCS_" + suffix
+    env[key] = value
+    findings = audit_reveal_store_findings(
+        env, mode="production", enabled_roles={"operator"}
+    )
+    assert any(key in item for item in findings)
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("FLCHAIN_SINGLE_HOST_REHEARSAL", "1"),
+        ("FLCHAIN_AUDIT_REVEAL_REQUIRE_AUTH", "0"),
+        ("FLCHAIN_AUDIT_REVEAL_GENESIS_HASH", "bad"),
+        ("FLCHAIN_AUDIT_REVEAL_S3_BUCKET", "inactive-bucket"),
+    ],
+)
+def test_production_gcs_audit_reveals_reject_unsafe_common_settings(key, value):
+    env = _valid_audit_reveal_gcs_env()
+    env[key] = value
+    findings = audit_reveal_store_findings(
+        env, mode="production", enabled_roles={"worker"}
+    )
+    assert any(key in item for item in findings)
+
+
 def _write_matching_chain_spec(path: Path, env: dict[str, str]) -> None:
     manifest = json.loads(
         Path(env["FLCHAIN_CALIBRATION_MANIFEST"]).read_text(encoding="utf-8")
@@ -475,6 +581,7 @@ def _write_matching_chain_spec(path: Path, env: dict[str, str]) -> None:
                     "defaultAuditPolicy": policy,
                 },
                 "aggregation": {"allowUnattestedFinalize": False},
+                "computeGovernance": {"rewardsHalted": True},
                 "taskRegistry": {
                     "unbondingDelayBlocks": 201_600,
                     "allowUnpricedTasks": False,
@@ -1639,6 +1746,21 @@ def test_audit_reveal_s3_offline_preflight_disclaims_fleet_acceptance():
     assert "base and per-worker policy templates" in result.stdout
     assert "Custom S3-compatible endpoints" in result.stdout
     assert "not AWS S3 equivalence evidence" in result.stdout
+
+
+def test_audit_reveal_gcs_offline_preflight_disclaims_fleet_acceptance():
+    result = subprocess.run(
+        [sys.executable, "scripts/check_audit_reveal_gcs.py", "--offline-template-only"],
+        cwd=str(ROOT), text=True, capture_output=True, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "base and per-worker policy templates" in result.stdout
+    assert "not multi-host" in result.stdout
+    assert "fleet-acceptance" in result.stdout
+    assert "Actual IAM bindings" in result.stdout
+    assert "403 is expected until expiry" in result.stdout
+    assert "cleanup must retry" in result.stdout
+    assert "does not enforce encryption-only uploads" in result.stdout
 
 
 

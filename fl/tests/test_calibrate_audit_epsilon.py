@@ -1326,3 +1326,19 @@ def test_unavailable_rollout_input_produces_valid_inconclusive_report(monkeypatc
     end = next(item for item in report["step_observations"] if item["step"] == window[-1])
     assert end["status"] == "inconclusive"
     assert end["deviation"] is None
+
+
+def test_guided_rollout_is_measured_and_records_search_work(monkeypatch):
+    from flchain_fl.transcript_audit import RolloutOutcome
+    bundle = cal.emit(**dict(EMIT_KW, rounds=1, steps=8, audited_steps=5))
+    def guided(*args, **kwargs):
+        assert "epsilon" not in kwargs
+        return RolloutOutcome(0.002, True, 4, 17)
+    monkeypatch.setattr(cal, "continuous_rollout_search", guided)
+    observations, *_ = cal._audit_with_context(bundle, audit_host_id="host-b")
+    end = next(item for item in observations if "rollout_guided" in item)
+    assert end["status"] == "measured"
+    assert end["rollout_guided"] is True
+    assert end["rollout_expansions"] == 4
+    assert end["rollout_replays"] == 17
+    assert end["deviation"] >= 0.002

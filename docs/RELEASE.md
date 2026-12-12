@@ -276,7 +276,9 @@ permission (or via the GitHub UI). Do not attempt to bypass the denial.
 - `v0.5.0` — **release candidate prepared for `PatrickEleeve/Syngrad`.** Its
   freeze target is the runtime `spec_version` / `FL_PROTOCOL_VERSION` recorded
   in `protocol/current-capabilities.json` (generated from
-  `chain/runtime/src/lib.rs`) on the commit the tag is cut from; earlier
+  `chain/runtime/src/lib.rs`) on the commit the tag is cut from. The current
+  candidate is spec 54 / FL protocol 13, with on-chain rewards halted in
+  production genesis and on upgrade (ADR 0088). Earlier
   revisions of this note named the spec 44 / FL protocol 9 line (VSS removed,
   ADR 0055; PoTT v4 from ADR 0052 unchanged) before the tree moved on. Spec 44
   changed the commitment layout with no migration, so any pre-spec-44 chain

@@ -94,7 +94,7 @@ where
     // Training Transcript design (docs/FLPOW_SECURITY.md S1) derives audited
     // step indices modulo k, so an absurd k makes the audited fraction m/k
     // vanish. Bound it here.
-    if commitment.num_steps > context.max_train_steps.max(task.min_train_steps) {
+    if commitment.num_steps > context.max_train_steps {
         return Err(VerificationError::ExcessiveSteps);
     }
     // MED-6: `num_samples` is worker-declared and enters the rewards

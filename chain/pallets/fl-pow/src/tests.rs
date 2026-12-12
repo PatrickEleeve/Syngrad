@@ -65,6 +65,8 @@ impl pallet_balances::Config for Test {
 }
 
 impl flchain_task_registry::Config for Test {
+    type MaxTrainSteps = ConstU32<500>;
+    type RewardsActive = frame_support::traits::ConstBool<true>;
     type MinVerifierBond = ConstU128<1_000>;
     type MaxVerifiers = ConstU32<64>;
     type MaxModelNameLen = ConstU32<64>;
@@ -168,7 +170,7 @@ impl crate::Config for Test {
     type EmptyEpochGraceBlocks = ConstU32<10>;
 }
 
-fn new_test_ext() -> sp_io::TestExternalities {
+pub(crate) fn new_test_ext() -> sp_io::TestExternalities {
     TEST_MIN_WORKERS_PER_SHARD.with(|value| value.set(1));
     let mut storage = frame_system::GenesisConfig::<Test>::default()
         .build_storage()
@@ -510,7 +512,7 @@ fn excessive_steps_are_rejected() {
     // adjustment. PoTT derives audited step indices modulo k, so an absurd k
     // dilutes the audited fraction m/k to nothing.
     let params = TestShards::demo(3, 2);
-    let task = task(&params);
+    let mut task = task(&params);
     let worker = b"worker-1".to_vec();
     let vrf_pair = test_vrf_keypair();
     let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 1, &[9u8; 32]);
@@ -532,8 +534,14 @@ fn excessive_steps_are_rejected() {
     );
 
     // At the bound it still passes.
-    let at_bound = encode_commitment(&task, worker, 1, 500, vrf_data);
+    let at_bound = encode_commitment(&task, worker.clone(), 1, 500, vrf_data.clone());
     assert!(verify_commitment(&at_bound, &task, &context).is_ok());
+    task.min_train_steps = 501;
+    let above_bound = encode_commitment(&task, worker, 1, 501, vrf_data);
+    assert_eq!(
+        verify_commitment(&above_bound, &task, &context).unwrap_err(),
+        VerificationError::ExcessiveSteps
+    );
 }
 
 #[test]
@@ -743,75 +751,121 @@ fn worker_selected_norm_telemetry_does_not_drive_security_decisions() {
     );
 }
 
+fn setup_valid_submission() -> (
+    flchain_task_registry::TrainingTaskOf<Test>,
+    crate::GradientCommitmentOf<Test>,
+) {
+    let vrf_pair = test_vrf_keypair();
+
+    assert_ok!(TaskRegistry::register_worker(
+        RuntimeOrigin::signed(1),
+        80,
+        5_000,
+        9_900,
+        4,
+    ));
+    declare_worker_fingerprint(1);
+    assert_ok!(TaskRegistry::create_task(
+        RuntimeOrigin::signed(1),
+        CreateTaskParams {
+            task_profile: Default::default(),
+            epoch: 1,
+            model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
+            parameter_count: 7_000_000_000,
+            num_shards: 4,
+            model_hash: [3u8; 32],
+            min_train_steps: 50,
+            crt_primes: BoundedVec::try_from(vec![59u64, 61, 67, 71]).expect("crt primes"),
+            verification_profile: VerificationProfile::V1Norm,
+            sketch_config: None,
+            expected_round_cost: 0,
+            privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
+        },
+        10_000,
+    ));
+    assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
+    assert_ok!(FlPow::update_worker_record(
+        RuntimeOrigin::root(),
+        1u64,
+        12_300,
+        100,
+    ));
+    assert_ok!(FlPow::register_vrf_key(
+        RuntimeOrigin::signed(1),
+        vrf_pair.public().0,
+    ));
+
+    let task = TaskRegistry::tasks(0).expect("task stored");
+
+    let submission_context_hash = current_submission_context_hash();
+    let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 0, &submission_context_hash);
+
+    let commitment = GradientCommitmentData {
+        worker: 1u64,
+        task_id: task.id,
+        shard_index: 0,
+        epoch: task.epoch,
+        num_samples: 128,
+        num_steps: 60,
+        dp_sigma_quantized: 800_000,
+        dp_noise_commitment: core::array::from_fn(|i| (i as u8).wrapping_mul(31)),
+        vrf_output: vrf_data,
+        submitted_at: 99,
+        model_hash: task.model_hash,
+        verification_profile: task.verification_profile,
+        update_root: [0u8; 32],
+        masked_payload_hash: [0u8; 32],
+        params_id: [0u8; 32],
+        vector_meta: None,
+        dp_policy: None,
+        transcript_meta: None,
+    };
+
+    (task, commitment)
+}
+
+/// Host-side wall-clock sample of one `submit_commitment` dispatch (VRF
+/// verification, claim checks, in-memory mock storage). Ignored by default:
+///
+/// ```text
+/// cargo test -p flchain-fl-pow --release measure_submit_commitment_cost \
+///     -- --ignored --nocapture
+/// ```
+///
+/// This is a NATIVE measurement with the mock runtime configuration.
+/// It is not a wasm number and not representative of
+/// validator hardware, so it must never be copied into `weights.rs`.
+#[test]
+#[ignore = "timing sample, run on demand"]
+fn measure_submit_commitment_cost() {
+    const ITERATIONS: usize = 200;
+    let mut micros = Vec::with_capacity(ITERATIONS);
+    for _ in 0..ITERATIONS {
+        new_test_ext().execute_with(|| {
+            let (_, commitment) = setup_valid_submission();
+            let started = std::time::Instant::now();
+            assert_ok!(FlPow::submit_commitment(
+                RuntimeOrigin::signed(1),
+                commitment.clone(),
+            ));
+            micros.push(started.elapsed().as_secs_f64() * 1e6);
+        });
+    }
+    micros.sort_by(|a, b| a.partial_cmp(b).expect("finite timings"));
+    println!(
+        "submit_commitment native sample over {ITERATIONS} runs: \
+             min {:.1} us, median {:.1} us, p95 {:.1} us, max {:.1} us",
+        micros[0],
+        micros[ITERATIONS / 2],
+        micros[ITERATIONS * 95 / 100],
+        micros[ITERATIONS - 1],
+    );
+}
+
 #[test]
 fn pallet_verifies_and_stores_commitments() {
     new_test_ext().execute_with(|| {
-        let vrf_pair = test_vrf_keypair();
-
-        assert_ok!(TaskRegistry::register_worker(
-            RuntimeOrigin::signed(1),
-            80,
-            5_000,
-            9_900,
-            4,
-        ));
-        declare_worker_fingerprint(1);
-        assert_ok!(TaskRegistry::create_task(
-            RuntimeOrigin::signed(1),
-            CreateTaskParams {
-                task_profile: Default::default(),
-                epoch: 1,
-                model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
-                parameter_count: 7_000_000_000,
-                num_shards: 4,
-                model_hash: [3u8; 32],
-                min_train_steps: 50,
-                crt_primes: BoundedVec::try_from(vec![59u64, 61, 67, 71]).expect("crt primes"),
-                verification_profile: VerificationProfile::V1Norm,
-                sketch_config: None,
-                expected_round_cost: 0,
-                privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
-            },
-            10_000,
-        ));
-        assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
-        assert_ok!(FlPow::update_worker_record(
-            RuntimeOrigin::root(),
-            1u64,
-            12_300,
-            100,
-        ));
-        assert_ok!(FlPow::register_vrf_key(
-            RuntimeOrigin::signed(1),
-            vrf_pair.public().0,
-        ));
-
-        let task = TaskRegistry::tasks(0).expect("task stored");
-
-        let submission_context_hash = current_submission_context_hash();
-        let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 0, &submission_context_hash);
-
-        let commitment = GradientCommitmentData {
-            worker: 1u64,
-            task_id: task.id,
-            shard_index: 0,
-            epoch: task.epoch,
-            num_samples: 128,
-            num_steps: 60,
-            dp_sigma_quantized: 800_000,
-            dp_noise_commitment: core::array::from_fn(|i| (i as u8).wrapping_mul(31)),
-            vrf_output: vrf_data,
-            submitted_at: 99,
-            model_hash: task.model_hash,
-            verification_profile: task.verification_profile,
-            update_root: [0u8; 32],
-            masked_payload_hash: [0u8; 32],
-            params_id: [0u8; 32],
-            vector_meta: None,
-            dp_policy: None,
-            transcript_meta: None,
-        };
-
+        let (task, commitment) = setup_valid_submission();
         assert_ok!(FlPow::submit_commitment(
             RuntimeOrigin::signed(1),
             commitment.clone(),
@@ -4980,11 +5034,14 @@ fn forced_anomaly_audit_is_delayed_idempotent_and_scope_bound() {
         });
         System::set_block_number(10);
         assert_ok!(FlPow::request_anomaly_audit(0, &1, 1, 0));
+        let collateral = TaskRegistry::commitment_collateral(0).unwrap();
+        assert_eq!(collateral_reserved(1), collateral);
         assert!(FlPow::has_unresolved_audit_work(1, &1));
         assert!(FlPow::audit_steps_for(0, &1, 1, 0).is_none());
         assert_ok!(FlPow::request_anomaly_audit(0, &1, 1, 0));
         assert_eq!(FlPow::pending_audits(0).len(), 1);
         assert_eq!(FlPow::pending_selections_by_task(0), 1);
+        assert_eq!(collateral_reserved(1), collateral);
         System::set_block_number(11);
         let _ = <FlPow as Hooks<u64>>::on_initialize(11);
         assert!(FlPow::audit_steps_for(0, &1, 1, 0).is_some());
@@ -4992,6 +5049,10 @@ fn forced_anomaly_audit_is_delayed_idempotent_and_scope_bound() {
         // A pinned beacon and a pending vote are not final passing evidence.
         assert_eq!(FlPow::final_audit_verdict(0, &1, 1, 0), None);
         assert_eq!(FlPow::final_audit_verdict(0, &1, 2, 0), None);
+        let issuance = Balances::total_issuance();
+        assert_ok!(FlPow::finalize_audit(0, 1, 1, 0, false, 0));
+        assert_eq!(collateral_reserved(1), 0);
+        assert_eq!(Balances::total_issuance(), issuance - collateral);
     });
 }
 
@@ -5206,5 +5267,106 @@ fn unavailable_committee_timeout_releases_collateral_without_worker_fault() {
             FlPow::retry_audit_committee(RuntimeOrigin::signed(99), 0, 1, 1, 0),
             crate::Error::<Test>::AuditNotFound
         );
+    });
+}
+
+#[test]
+fn unavailable_committee_timeout_does_not_require_policy_or_beacon() {
+    for (beacon, policy) in [(false, true), (true, false), (false, false)] {
+        new_test_ext().execute_with(|| {
+            setup_worker1_v1_task(&test_vrf_keypair());
+            System::set_block_number(1);
+            let free = Balances::free_balance(1);
+            let bond = Balances::reserved_balance(1);
+            assert_ok!(FlPow::lock_commitment_collateral(0, &1, 1, 0));
+            assert!(FlPow::schedule_audit(0, &1, 1, 0, 0, 1));
+            let key = crate::audit_key(0, &1u64, 1, 0);
+            if beacon {
+                crate::AuditBeacons::<Test>::insert(key, ([0x33; 32], 50));
+            }
+            if !policy {
+                crate::AuditPolicySnapshots::<Test>::remove(key);
+            }
+            System::set_block_number(71);
+            let expected = if beacon {
+                crate::Error::<Test>::AuditPolicyNotFound
+            } else {
+                crate::Error::<Test>::AuditNotFound
+            };
+            assert_noop!(
+                FlPow::retry_audit_committee(RuntimeOrigin::signed(99), 0, 1, 1, 0),
+                expected
+            );
+            assert!(collateral_reserved(1) > 0);
+            System::set_block_number(72);
+            assert_ok!(FlPow::retry_audit_committee(
+                RuntimeOrigin::signed(99),
+                0,
+                1,
+                1,
+                0
+            ));
+            assert!(FlPow::pending_audits(0).is_empty());
+            assert_eq!(collateral_reserved(1), 0);
+            assert_eq!(Balances::free_balance(1), free);
+            assert_eq!(Balances::reserved_balance(1), bond);
+            assert_eq!(FlPow::missed_audit_reveals(1), 0);
+            assert!(crate::InconclusiveAuditKeys::<Test>::contains_key(key));
+            assert!(FlPow::audit_results(0).is_empty());
+        });
+    }
+}
+
+#[test]
+fn anomaly_collateral_is_atomic_on_insufficient_balance_and_queue_overflow() {
+    new_test_ext().execute_with(|| {
+        let pair = test_vrf_keypair();
+        setup_worker1_v1_task(&pair);
+        let mut commitment = worker1_shard0_commitment(&pair);
+        commitment.transcript_meta = Some(valid_transcript_meta(commitment.num_steps));
+        crate::VerifiedCommitments::<Test>::mutate(0, |entries| {
+            entries.try_push(commitment).unwrap()
+        });
+        System::set_block_number(10);
+        let collateral = TaskRegistry::commitment_collateral(0).unwrap();
+        assert_ok!(Balances::force_set_balance(
+            RuntimeOrigin::root(),
+            1,
+            collateral - 1
+        ));
+        assert_noop!(
+            FlPow::request_anomaly_audit(0, &1, 1, 0),
+            crate::Error::<Test>::InsufficientCommitmentCollateral
+        );
+        assert!(FlPow::pending_audits(0).is_empty());
+        assert_eq!(FlPow::pending_selections_by_task(0), 0);
+        assert_eq!(collateral_reserved(1), 0);
+        assert_ok!(Balances::force_set_balance(RuntimeOrigin::root(), 1, 1_000));
+        let selection = crate::AuditSelectionOf::<Test> {
+            worker: 2,
+            task_id: 0,
+            epoch: 1,
+            shard_index: 0,
+            vrf_pre_output: [0; 32],
+            submitted_at: 10,
+            num_leaves: 50,
+        };
+        crate::PendingAuditSelections::<Test>::mutate(11, |entries| {
+            while entries.try_push(selection.clone()).is_ok() {}
+        });
+        assert_noop!(
+            FlPow::request_anomaly_audit(0, &1, 1, 0),
+            crate::Error::<Test>::TooManyPendingAudits
+        );
+        assert_eq!(collateral_reserved(1), 0);
+        assert_eq!(Balances::free_balance(1), 1_000);
+        assert!(FlPow::pending_audits(0).is_empty());
+        assert_eq!(FlPow::pending_selections_by_task(0), 0);
+        crate::PendingAuditSelections::<Test>::remove(11);
+        assert_ok!(FlPow::request_anomaly_audit(0, &1, 1, 0));
+        assert_eq!(collateral_reserved(1), collateral);
+        assert_ok!(FlPow::finalize_audit(0, 1, 1, 0, true, 10_000));
+        assert_eq!(collateral_reserved(1), 0);
+        assert_eq!(Balances::free_balance(1), 1_000);
     });
 }

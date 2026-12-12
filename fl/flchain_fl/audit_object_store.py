@@ -21,7 +21,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn
 from urllib.parse import urlsplit
 
 from .audit_transport import (
@@ -39,12 +39,16 @@ from .audit_transport import (
 )
 from .settlement import AuditReveal
 
+if TYPE_CHECKING:
+    from .audit_object_store_gcs import GCSAuditRevealStore
+
 __all__ = [
     "AuditRevealConflictError",
     "AuditRevealIntegrityError",
     "AuditRevealNotFoundError",
     "AuditRevealObjectRef",
     "AuditRevealRoleError",
+    "AuditRevealRemoteUnavailableError",
     "AuditRevealS3UnavailableError",
     "AuditRevealStoreRole",
     "S3AuditRevealStore",
@@ -69,11 +73,15 @@ class AuditRevealStoreRole(str, Enum):
     JANITOR = "janitor"
 
 
-class AuditRevealS3UnavailableError(OSError):
+class AuditRevealRemoteUnavailableError(OSError):
+    """Remote storage did not provide a determinate reveal result."""
+
+
+class AuditRevealS3UnavailableError(AuditRevealRemoteUnavailableError):
     """S3, TLS, IAM or KMS did not provide a determinate reveal result."""
 
 
-class AuditRevealNotFoundError(AuditRevealS3UnavailableError):
+class AuditRevealNotFoundError(AuditRevealRemoteUnavailableError):
     """The requested object key does not currently exist."""
 
 
@@ -476,8 +484,8 @@ def build_audit_reveal_store(
     signer: AuditRevealSigner | None = None,
     verifier: AuditRevealVerifier | None = None,
     client: Any | None = None,
-) -> AuditRevealStore | S3AuditRevealStore:
-    """Build an explicitly selected local or secure S3 reveal repository."""
+) -> AuditRevealStore | S3AuditRevealStore | GCSAuditRevealStore:
+    """Build an explicitly selected local, S3 or GCS reveal repository."""
     environ = dict(os.environ if env is None else env)
     backend = environ.get("FLCHAIN_AUDIT_REVEAL_STORE", "").strip().lower()
     chosen_role = role or environ.get("FLCHAIN_AUDIT_REVEAL_ROLE", "")
@@ -513,15 +521,17 @@ def build_audit_reveal_store(
             verifier=verifier,
             require_auth=require_auth,
         )
-    if backend != "s3":
+    if backend not in {"s3", "gcs"}:
         raise ValueError(
-            "FLCHAIN_AUDIT_REVEAL_STORE must explicitly be local or s3"
+            "FLCHAIN_AUDIT_REVEAL_STORE must explicitly be local, s3 or gcs"
         )
     if not chosen_role:
-        raise ValueError("S3 audit reveal store requires an explicit role")
+        raise ValueError(
+            f"{backend.upper()} audit reveal store requires an explicit role"
+        )
     if genesis_hash is None:
         raise ValueError(
-            "S3 audit reveal store requires caller-pinned chain genesis_hash"
+            f"{backend.upper()} audit reveal store requires caller-pinned chain genesis_hash"
         )
     pinned_genesis = _normalize_genesis_hash(genesis_hash)
     configured_genesis = environ.get("FLCHAIN_AUDIT_REVEAL_GENESIS_HASH", "").strip()
@@ -533,8 +543,24 @@ def build_audit_reveal_store(
     def required(name: str) -> str:
         value = environ.get(name, "").strip()
         if not value:
-            raise ValueError(f"S3 audit reveal store requires {name}")
+            raise ValueError(f"{backend.upper()} audit reveal store requires {name}")
         return value
+
+    if backend == "gcs":
+        from .audit_object_store_gcs import GCSAuditRevealStore
+
+        return GCSAuditRevealStore(
+            required("FLCHAIN_AUDIT_REVEAL_GCS_BUCKET"),
+            genesis_hash=pinned_genesis,
+            expected_project_number=required("FLCHAIN_AUDIT_REVEAL_GCS_PROJECT_NUMBER"),
+            kms_key_name=required("FLCHAIN_AUDIT_REVEAL_GCS_KMS_KEY_NAME"),
+            role=chosen_role,
+            signer=signer,
+            verifier=verifier,
+            prefix=environ.get("FLCHAIN_AUDIT_REVEAL_GCS_PREFIX", "audit-reveals"),
+            client=client,
+            require_auth=True,
+        )
 
     return S3AuditRevealStore(
         required("FLCHAIN_AUDIT_REVEAL_S3_BUCKET"),

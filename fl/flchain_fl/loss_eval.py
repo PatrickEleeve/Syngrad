@@ -295,7 +295,10 @@ def _build_lora_eval_task(spec: ValidationSetSpec) -> _EvalTask:
 
     def _seeded() -> Any:
         model = transformers.AutoModelForCausalLM.from_pretrained(
-            base, revision=revision
+            base,
+            revision=revision,
+            trust_remote_code=False,
+            use_safetensors=True,
         )
         lora_config = peft.LoraConfig(
             task_type=peft.TaskType.CAUSAL_LM,

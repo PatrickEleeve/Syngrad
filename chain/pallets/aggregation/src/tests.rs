@@ -52,6 +52,8 @@ impl pallet_task_registry::TaskCompletionObserver for MockTaskCompletionObserver
 }
 
 impl pallet_task_registry::Config for Test {
+    type MaxTrainSteps = ConstU32<500>;
+    type RewardsActive = frame_support::traits::ConstBool<true>;
     type MinVerifierBond = ConstU128<1_000>;
     type MaxVerifiers = ConstU32<64>;
     type MaxModelNameLen = ConstU32<32>;
@@ -87,17 +89,25 @@ impl pallet_task_registry::Config for Test {
 
 frame_support::parameter_types! {
     pub static FlProtocolVersionForTest: u32 = 1;
+    pub static RetainRewardAlignment: bool = true;
+}
+
+impl frame_support::traits::Contains<(u64, u32)> for RetainRewardAlignment {
+    fn contains(_: &(u64, u32)) -> bool {
+        RetainRewardAlignment::get()
+    }
 }
 
 std::thread_local! {
     static ANOMALY_REQUESTS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
     static ANOMALY_VERDICTS: std::cell::RefCell<Vec<(u64, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static ANOMALY_REQUEST_ACCEPTED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 pub struct MockAnomalyAudit;
 impl crate::AnomalyAuditProvider<u64> for MockAnomalyAudit {
     fn request(_: u64, _: u32, _: u16, worker: &u64) -> bool {
         ANOMALY_REQUESTS.with(|r| r.borrow_mut().push(*worker));
-        true
+        ANOMALY_REQUEST_ACCEPTED.with(|accepted| accepted.get())
     }
     fn verdict(_: u64, _: u32, _: u16, worker: &u64) -> Option<bool> {
         ANOMALY_VERDICTS.with(|r| {
@@ -110,6 +120,7 @@ impl crate::AnomalyAuditProvider<u64> for MockAnomalyAudit {
 }
 
 impl crate::Config for Test {
+    type RewardAlignmentRetention = RetainRewardAlignment;
     type AnomalyAudit = MockAnomalyAudit;
     type AnomalyAuditTimeoutBlocks = ConstU32<100>;
     type FlProtocolVersion = FlProtocolVersionForTest;
@@ -344,8 +355,10 @@ fn task_params(
     }
 }
 
-fn new_test_ext() -> sp_io::TestExternalities {
+pub(crate) fn new_test_ext() -> sp_io::TestExternalities {
+    RetainRewardAlignment::set(true);
     ANOMALY_REQUESTS.with(|r| r.borrow_mut().clear());
+    ANOMALY_REQUEST_ACCEPTED.with(|accepted| accepted.set(true));
     ANOMALY_VERDICTS.with(|r| r.borrow_mut().clear());
     FlProtocolVersionForTest::set(1);
     clear_mock_commitments();
@@ -2067,7 +2080,7 @@ fn settled_closed_rounds_prune_only_after_retention() {
 }
 
 #[test]
-fn prune_preserves_round_alignment_until_rewards_consume_it() {
+fn prune_preserves_only_alignment_needed_by_rewards() {
     // Codex P1: aggregation `Settled` is not reward settlement. A
     // permissionless prune past retention must leave the S5 scores so
     // `settle_epoch_rewards_batch` does not treat missing alignment as
@@ -2101,6 +2114,12 @@ fn prune_preserves_round_alignment_until_rewards_consume_it() {
             task
         ));
 
+        assert_ok!(Aggregation::settle_round(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            2
+        ));
+
         // Plant after later cranks: `open_round` clears THIS epoch's shard
         // entries, so an earlier insert would not survive the setup.
         let entry: BoundedVec<(u16, u64, i32), ConstU32<64>> =
@@ -2124,6 +2143,22 @@ fn prune_preserves_round_alignment_until_rewards_consume_it() {
         Aggregation::consume_round_alignment(task, epoch);
         assert!(Aggregation::round_alignment(task, epoch).is_empty());
         assert_eq!(Aggregation::worker_alignment_bps(task, epoch, &7), None);
+
+        let second_epoch = Aggregation::round_outcomes((task, 0, 2))
+            .unwrap()
+            .task_epoch
+            .unwrap();
+        crate::RoundAlignment::<Test>::insert(
+            task,
+            second_epoch,
+            BoundedVec::<(u16, u64, i32), ConstU32<64>>::try_from(vec![(0, 7, 200)]).unwrap(),
+        );
+        RetainRewardAlignment::set(false);
+        assert_ok!(Aggregation::prune_round(RuntimeOrigin::root(), task, 2));
+        assert!(!crate::RoundAlignment::<Test>::contains_key(
+            task,
+            second_epoch
+        ));
     });
 }
 
@@ -6069,6 +6104,53 @@ fn anomaly_unverifiable_or_failed_closes_without_leader_penalty_or_retry() {
             assert!(Aggregation::aborted_audit_epoch(task, epoch));
         });
     }
+}
+
+#[test]
+fn rejected_anomaly_requests_keep_the_evidence_barrier_until_abort() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        let epoch = TaskRegistry::tasks(task).unwrap().epoch;
+        ANOMALY_REQUEST_ACCEPTED.with(|accepted| accepted.set(false));
+        let vectors: Vec<_> = (1..=6)
+            .map(|worker| {
+                worker_vector(vec![if worker == 6 { 9_000 } else { 10 }; 8], worker as u8)
+            })
+            .collect();
+        for (index, vector) in vectors.iter().enumerate() {
+            register_v2_commitment(task, epoch, info_for(index as u64 + 1, vector));
+        }
+        let leader = run_to_seed_finalized(task);
+        for (index, vector) in vectors.iter().enumerate() {
+            assert_ok!(Aggregation::submit_openings(
+                RuntimeOrigin::signed(index as u64 + 1),
+                task,
+                bounded_openings(openings_for(task, vector)),
+            ));
+        }
+        let bond = aggregator_bond(leader);
+        assert_ok!(Aggregation::close_openings(
+            RuntimeOrigin::signed(leader),
+            task,
+            vec![]
+        ));
+        assert!(Aggregation::round_audit_pending(task, 0));
+        ANOMALY_REQUESTS.with(|requests| assert_eq!(requests.borrow().len(), 6));
+        assert_ok!(Aggregation::crank_round(RuntimeOrigin::signed(99), task));
+        assert_eq!(
+            Aggregation::rounds(task, 0).unwrap().phase,
+            RoundPhase::SeedFinalized
+        );
+        assert!(Aggregation::canonical_checkpoint(task, 0).is_none());
+        System::set_block_number(Aggregation::rounds(task, 0).unwrap().phase_deadline + 1);
+        assert_ok!(Aggregation::crank_round(RuntimeOrigin::signed(99), task));
+        assert!(Aggregation::aborted_audit_epoch(task, epoch));
+        assert_eq!(
+            Aggregation::rounds(task, 0).unwrap().phase,
+            RoundPhase::Closed
+        );
+        assert_eq!(aggregator_bond(leader), bond);
+    });
 }
 
 #[test]

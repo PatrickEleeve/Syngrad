@@ -1906,11 +1906,14 @@ class SubstrateRPCClient:
     #: Spec 49 bootstraps finalized V2 preparation from an assigned cohort
     #: and atomically retires empty rounds on epoch rescue (ADR 0060).
     #: Runtime and clients must upgrade together; FL protocol remains 10.
-    MIN_SUPPORTED_SPEC_VERSION = 52
+    #: Spec 53 hardens admission, collateral retries and reward quality (ADR 0087).
+    #: Spec 54 adds the on-chain governance reward kill switch (ADR 0088). Unknown
+    #: reward-switch state must never authorize a reward-bearing task.
+    MIN_SUPPORTED_SPEC_VERSION = 54
     #: Newer runtimes may change DP-policy bounds or commitment semantics.
     #: Refuse unknown versions until this client has been reviewed against
     #: their capability manifest.
-    MAX_SUPPORTED_SPEC_VERSION = 52
+    MAX_SUPPORTED_SPEC_VERSION = 54
 
     def _check_runtime_capability(self) -> None:
         mode = normalize_deployment_mode(os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local"))
@@ -2055,6 +2058,12 @@ class SubstrateRPCClient:
         existing = self._query_value("TaskRegistry", "Tasks", [task_id])
         if existing is not None:
             return "exists"
+
+        if int(reward_budget) != 0 and self.rewards_halted():
+            raise ValueError(
+                "On-chain rewards are halted or unavailable; "
+                "new tasks require reward_budget=0 until governance resumes rewards"
+            )
 
         next_task_id = self._query_value("TaskRegistry", "NextTaskId")
         if next_task_id != task_id:
@@ -5359,6 +5368,17 @@ class SubstrateRPCClient:
                 return False
             cursor = parent
         return False
+
+    def rewards_halted(self) -> bool:
+        """Fail closed: only an explicit on-chain boolean false enables rewards.
+
+        Missing, malformed or unreadable storage is treated as halted. The
+        runtime remains authoritative if governance changes after this query.
+        """
+        try:
+            return self._query_value("ComputeGovernance", "RewardsHalted") is not False
+        except ConnectionError:
+            return True
 
     def _query_value(
         self,

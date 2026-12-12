@@ -6,18 +6,79 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Audit-risk fixes (runtime 53 / FL 13)
+
+- Enforce MaxTrainSteps at commitment admission and task creation; require
+  whole-base-reward budgets and withhold contribution credit for legacy
+  partial funding.
+- Close committee-unavailable audits at their fixed horizon even without
+  policy/beacon prerequisites; release K without a worker penalty.
+- Atomically re-lock K for anomaly audits; unfunded requests fail without
+  clearing the aggregation evidence barrier.
+- Clip peer coordinates before leave-one-out alignment; round reliability
+  upward on PASS so full reliability is reachable; correct upper-median wording.
+- Add regression tests and update the collateral lifecycle model. No storage,
+  SCALE, call, error/event index, wire, receipt or domain changes. Python accepts
+  spec53 only; see ADR 0087 and COMPAT for the drain/legacy-task upgrade plan.
+- Keep digest-only withholding, committee collusion/blocking and second-vote
+  challenges Open-with-launch-assumption: permissioned workers and independent
+  permissioned verifiers are required, not implemented by these fixes.
+
+### GCS audit-reveal transport
+
+- Add native GCS generation-pinned, write-once audit reveals with project/UBLA
+  pinning, exact Cloud KMS CMEK checks, bounded checksum-verified reads and
+  generation-specific janitor deletion; production gates accept `s3` or `gcs`.
+- Add split Terraform JSON templates, read-only IAM/KMS preflight and a
+  mutating, evidence-producing single-operator A5 acceptance harness. Live
+  operator evidence, inherited-IAM review, multi-host soak and B4 calibration
+  of the final source/image remain outstanding. Default CMEK is not an
+  encryption-only upload policy. See ADR 0086 and `docs/AUDIT_REVEAL_GCS.md`.
+- The runtime-source closure now includes the GCS adapter; regenerate fleet
+  fingerprints/calibration. No runtime/protocol bump or chain migration.
+
+### Audit replay
+
+- Replace breadth-first continuous audit replay with deterministic best-first
+  minimax search, bit-identical sibling deduplication and a 64-expansion budget
+  (ADR 0085). Guided matches remain admissible; guided misses and unavailable
+  replay remain INCONCLUSIVE. Calibration records guided status and search work.
+  Includes a local single-machine overflow measurement harness, not fleet
+  acceptance. Runtime/SCALE/wire/protocol versions are unchanged; runtime source
+  fingerprints change and final-fingerprint B4 calibration must be rerun.
+
+### Tooling
+
+- Weight generation (B1) now works end to end: the runtime implements the
+  `Benchmark` runtime API behind a new `runtime-benchmarks` feature, and
+  `scripts/benchmark_weights.sh` drives it with the SDK-matched
+  `frame-omni-bencher` 0.17.3. `pallet_dpos::Config` gains a
+  `runtime-benchmarks`-only `BenchmarkHelper` so `run_election` benchmarks
+  against the real session-key filter (previously `NoCandidates`). No change
+  to default builds, storage, call indices or `spec_version`. Generated
+  numbers are host-specific and are not committed; the data gap on target
+  hardware remains. Also benchmarked: fl-pow `update_worker_record` and
+  `register_vrf_key`, aggregation `set_paused`. `submit_commitment`, audit
+  and round-lifecycle calls cannot be set up inside the wasm runtime (no VRF
+  signing host function, no fixtures) and keep their hand-tuned weights. An ignored
+  test, `measure_submit_commitment_cost`, gives a host-side native timing
+  sample of `submit_commitment` using a fresh current-protocol fixture per
+  dispatch; it is not a weight or target-hardware calibration.
+
 ## [v0.5.0] - 2026-11-19
 
 ### Testnet candidate scope
 
 - This is an **uncalibrated, no-reward testnet candidate** for synthetic
-  workloads and operational rehearsals. Do not admit reward-bearing tasks or
-  enable production compute incentives. The seed audit policy does not form
+  workloads and operational rehearsals. The chain enforces no-reward mode via
+  `ComputeGovernance.RewardsHalted`, set at candidate genesis and by the upgrade
+  migration; do not enable production compute incentives. The seed audit policy
+  does not form
   audit committees; it is not a switch that disables rewards. Reward-bearing
   operation requires a spec verified against an eligible B4 fleet calibration
   manifest and matching bonded verifiers.
-- The candidate requires runtime spec **52** and FL protocol **13**. The
-  Python client accepts spec 52 only. Move the node and all daemons together;
+- The candidate requires runtime spec **54** and FL protocol **13**. The
+  Python client accepts spec 54 only. Move the node and all daemons together;
   for an existing testnet, drain outstanding audits, contributions and rounds
   before upgrading, or explicitly reset the chain. Regenerate fingerprints
   and use schema-2 calibration evidence for this protocol (see `docs/COMPAT.md`).
@@ -25,7 +86,18 @@ Version tags use the `vX.Y.Z` format.
   to enable production admission or payments. These notes do not signal that
   the release has been published or a public network has been deployed.
 
-### Mathematical review (runtime 52 / FL 13)
+### On-chain reward kill switch
+
+- Add governance Emergency-track halt and Recovery-track resume, preserving
+  pre-halt rights while refusing reward settlement, maturation, claims and
+  new reward liabilities. Halted verified commitments draw no task escrow;
+  zero-budget tasks bypass the normal reward minimum only while halted.
+- Require halted production specs; upgrades from <54 halt via storage-version
+  migration. Pending liabilities still block unbonding. The production patch
+  needs governed genesis/upgrade provisioning before it can resume; Python
+  accepts spec 54 only and fails closed. See ADR 0088.
+
+### Mathematical review (included in runtime 54 / FL 13; introduced in 52)
 
 - Share attributable reveal-miss and failed-audit offence escalation without
   manufacturing a fraud verdict; include unearned rewards in economic admission.

@@ -1,0 +1,157 @@
+{
+  "terraform": {
+    "required_version": ">= 1.5, < 2.0",
+    "required_providers": {
+      "google": {
+        "source": "hashicorp/google",
+        "version": "~> 6.0"
+      }
+    }
+  },
+  "provider": {
+    "google": {
+      "project": "${var.project_id}"
+    }
+  },
+  "variable": {
+    "project_id": {
+      "type": "string",
+      "description": "GCP project ID",
+      "validation": [
+        {
+          "condition": "${can(regex(\"^[a-z][a-z0-9-]{4,28}[a-z0-9]$\", var.project_id))}",
+          "error_message": "Invalid GCP project ID."
+        }
+      ]
+    },
+    "bucket_name": {
+      "type": "string",
+      "description": "GCS bucket name",
+      "validation": [
+        {
+          "condition": "${can(regex(\"^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$\", var.bucket_name)) && alltrue([for p in split(\".\", var.bucket_name) : length(p) <= 63]) && !can(regex(\"^[0-9]+\\\\.[0-9]+\\\\.[0-9]+\\\\.[0-9]+$\", var.bucket_name)) && !strcontains(var.bucket_name, \"..\") && !strcontains(var.bucket_name, \".-\") && !strcontains(var.bucket_name, \"-.\") && !startswith(var.bucket_name, \"goog\") && !strcontains(var.bucket_name, \"google\") && !strcontains(var.bucket_name, \"g00gle\")}",
+          "error_message": "Invalid GCS bucket name."
+        }
+      ]
+    },
+    "audit_reveal_prefix": {
+      "type": "string",
+      "description": "Safe audit reveal object prefix",
+      "default": "audit-reveals",
+      "validation": [
+        {
+          "condition": "${can(regex(\"^[A-Za-z0-9][A-Za-z0-9._/-]*$\", var.audit_reveal_prefix)) && alltrue([for p in split(\"/\", var.audit_reveal_prefix) : !contains([\"\", \".\", \"..\"], p)])}",
+          "error_message": "Invalid Safe audit reveal object prefix."
+        }
+      ]
+    },
+    "genesis_hash": {
+      "type": "string",
+      "description": "Lowercase 64-hex chain genesis hash",
+      "validation": [
+        {
+          "condition": "${can(regex(\"^[0-9a-f]{64}$\", var.genesis_hash))}",
+          "error_message": "Invalid Lowercase 64-hex chain genesis hash."
+        }
+      ]
+    },
+    "reader_service_account": {
+      "type": "string",
+      "description": "Reader service account email",
+      "validation": [
+        {
+          "condition": "${can(regex(\"^[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z][a-z0-9-]{4,28}[a-z0-9]\\\\.iam\\\\.gserviceaccount\\\\.com$\", var.reader_service_account))}",
+          "error_message": "Invalid Reader service account email."
+        }
+      ]
+    },
+    "janitor_service_account": {
+      "type": "string",
+      "description": "Janitor service account email",
+      "validation": [
+        {
+          "condition": "${can(regex(\"^[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z][a-z0-9-]{4,28}[a-z0-9]\\\\.iam\\\\.gserviceaccount\\\\.com$\", var.janitor_service_account))}",
+          "error_message": "Invalid Janitor service account email."
+        }
+      ]
+    },
+    "writer_role_id": {
+      "type": "string",
+      "description": "Full project custom writer_role_id",
+      "validation": [
+        {
+          "condition": "${can(regex(\"^projects/[^/]+/roles/[A-Za-z0-9_.]{3,64}$\", var.writer_role_id))}",
+          "error_message": "Invalid Full project custom writer_role_id."
+        }
+      ]
+    },
+    "bucket_metadata_role_id": {
+      "type": "string",
+      "description": "Full project custom bucket_metadata_role_id",
+      "validation": [
+        {
+          "condition": "${can(regex(\"^projects/[^/]+/roles/[A-Za-z0-9_.]{3,64}$\", var.bucket_metadata_role_id))}",
+          "error_message": "Invalid Full project custom bucket_metadata_role_id."
+        }
+      ]
+    },
+    "writer_service_account": {
+      "type": "string",
+      "description": "Writer service account email",
+      "validation": [
+        {
+          "condition": "${can(regex(\"^[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z][a-z0-9-]{4,28}[a-z0-9]\\\\.iam\\\\.gserviceaccount\\\\.com$\", var.writer_service_account))}",
+          "error_message": "Invalid Writer service account email."
+        }
+      ]
+    },
+    "worker_prefix": {
+      "type": "string",
+      "description": "Opaque audit_reveal_worker_prefix(worker), lowercase 64-hex",
+      "validation": [
+        {
+          "condition": "${can(regex(\"^[0-9a-f]{64}$\", var.worker_prefix))}",
+          "error_message": "Invalid Opaque audit_reveal_worker_prefix(worker), lowercase 64-hex."
+        }
+      ]
+    }
+  },
+  "resource": {
+    "google_storage_bucket_iam_member": {
+      "writer": {
+        "bucket": "${var.bucket_name}",
+        "role": "${var.writer_role_id}",
+        "member": "serviceAccount:${var.writer_service_account}",
+        "condition": {
+          "title": "flchain-audit-writer",
+          "expression": "resource.name.startsWith(\"projects/_/buckets/${var.bucket_name}/objects/${var.audit_reveal_prefix}/${var.genesis_hash}/workers/${var.worker_prefix}/\")"
+        },
+        "lifecycle": {
+          "precondition": [
+            {
+              "condition": "${var.writer_service_account != var.reader_service_account && var.writer_service_account != var.janitor_service_account && var.reader_service_account != var.janitor_service_account}",
+              "error_message": "Writer, reader and janitor service accounts must all differ."
+            },
+            {
+              "condition": "${startswith(var.writer_role_id, \"projects/${var.project_id}/roles/\") && startswith(var.bucket_metadata_role_id, \"projects/${var.project_id}/roles/\") && var.writer_role_id != var.bucket_metadata_role_id}",
+              "error_message": "Distinct role IDs must belong to the configured project."
+            }
+          ]
+        }
+      },
+      "writer_metadata": {
+        "bucket": "${var.bucket_name}",
+        "role": "${var.bucket_metadata_role_id}",
+        "member": "serviceAccount:${var.writer_service_account}"
+      }
+    }
+  },
+  "output": {
+    "worker_prefix": {
+      "value": "${var.worker_prefix}"
+    },
+    "writer_service_account": {
+      "value": "${var.writer_service_account}"
+    }
+  }
+}

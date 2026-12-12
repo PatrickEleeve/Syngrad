@@ -186,6 +186,7 @@ pub mod pallet {
     use super::*;
     #[pallet::config]
     pub trait Config: frame_system::Config {
+        type RewardsActive: Get<bool>;
         type EmergencyOrigin: EnsureOrigin<Self::RuntimeOrigin>;
         #[pallet::constant]
         type MaxPause: Get<BlockNumberFor<Self>>;
@@ -396,6 +397,7 @@ pub mod pallet {
         Insolvent,
         MissingRoleApproval,
         QuoteMismatch,
+        RewardsHalted,
     }
     #[pallet::call]
     impl<T: Config> Pallet<T> {
@@ -1148,6 +1150,10 @@ pub mod pallet {
             protocol_funded: bool,
             test_job: bool,
         ) -> DispatchResult {
+            ensure!(
+                !protocol_funded || T::RewardsActive::get(),
+                Error::<T>::RewardsHalted
+            );
             Self::create_job(origin, job, spec_hash, budget)?;
             Jobs::<T>::mutate(job, |j| {
                 if let Some(j) = j {

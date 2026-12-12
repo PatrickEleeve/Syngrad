@@ -1762,10 +1762,73 @@ def test_rpc_audit_reveal_digest_read_is_finalized_and_commit_shape_is_strict():
         client.commit_audit_reveal_digest(7, "5Worker", 9, 2, b"short")
 
 
-def test_chain_client_requires_runtime_spec_52():
-    # Spec 52 changes FL economic and alignment semantics.
-    assert SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION == 52
-    assert SubstrateRPCClient.MAX_SUPPORTED_SPEC_VERSION == 52
+def test_chain_client_requires_runtime_spec_54():
+    assert SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION == 54
+    assert SubstrateRPCClient.MAX_SUPPORTED_SPEC_VERSION == 54
+
+
+@pytest.mark.parametrize("value", [True, None, 0, 1, "false", "true", {}, []])
+def test_rewards_halted_fails_closed_unless_storage_is_boolean_false(value):
+    client = object.__new__(SubstrateRPCClient)
+    queries = []
+
+    def query(module, storage):
+        queries.append((module, storage))
+        return value
+
+    client._query_value = query
+    assert client.rewards_halted() is True
+    assert queries == [("ComputeGovernance", "RewardsHalted")]
+
+
+def test_rewards_halted_allows_only_explicit_false_and_fails_closed_on_rpc_error():
+    client = object.__new__(SubstrateRPCClient)
+    client._query_value = lambda *_: False
+    assert client.rewards_halted() is False
+
+    def unavailable(*_):
+        raise ConnectionError("storage unavailable")
+
+    client._query_value = unavailable
+    assert client.rewards_halted() is True
+
+
+@pytest.mark.parametrize("halted", [True, False, None, "unavailable"])
+@pytest.mark.parametrize("reward_budget", [0, 10_000])
+def test_rpc_task_creation_respects_reward_halt(halted, reward_budget):
+    client = object.__new__(SubstrateRPCClient)
+    calls = []
+
+    def query(module, storage, params=None):
+        if (module, storage) == ("TaskRegistry", "Tasks"):
+            return None
+        if (module, storage) == ("TaskRegistry", "NextTaskId"):
+            return 7
+        assert (module, storage) == ("ComputeGovernance", "RewardsHalted")
+        if halted == "unavailable":
+            raise ConnectionError("storage unavailable")
+        return halted
+
+    client._query_value = query
+    client._substrate = SimpleNamespace(compose_call=lambda **kwargs: kwargs)
+    client._signer = object()
+    client._submit_call = lambda call, keypair=None: calls.append(call) or "submitted"
+    kwargs = {"parameter_count": 1_000, "reward_budget": reward_budget}
+    if reward_budget != 0 and halted is not False:
+        with pytest.raises(
+            ValueError, match="rewards are halted or unavailable.*reward_budget=0"
+        ):
+            client.create_task(7, "ab" * 32, **kwargs)
+        assert calls == []
+    else:
+        assert client.create_task(7, "ab" * 32, **kwargs) == "submitted"
+        assert calls[0]["call_params"]["reward_budget"] == reward_budget
+
+
+def test_rpc_existing_task_is_idempotent_even_if_rewards_cannot_be_read():
+    client = object.__new__(SubstrateRPCClient)
+    client._query_value = lambda *_: {"epoch": 1}
+    assert client.create_task(7, "ab" * 32) == "exists"
 
 
 def test_skip_empty_task_epoch_composes_flpow_call_20():
@@ -1814,9 +1877,9 @@ def test_in_memory_skip_empty_task_epoch_gates_on_current_epoch_commitments():
 @pytest.mark.parametrize(
     ("spec_version", "error"),
     [
-        (51, "older than"),
-        (52, None),
-        (53, "newer than"),
+        (53, "older than"),
+        (54, None),
+        (55, "newer than"),
     ],
 )
 def test_runtime_capability_enforces_exact_supported_window(

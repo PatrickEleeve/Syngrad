@@ -10,7 +10,8 @@
 //! opened coordinates, at the same chain-derived indices.
 //!
 //! ```text
-//! loo_c   = agg[c] − open_i[c]                        # leave-one-out
+//! agg[c]  = Σ_j clamp(open_j[c], ±cap)
+//! loo_c   = agg[c] − clamp(open_i[c], ±cap)           # leave-one-out
 //! raw_i   = Σ_c clamp(open_i[c], ±cap) · sign(loo_c)
 //! norm_i  = Σ_{c: loo_c != 0} abs(clamp(open_i[c], ±cap))
 //! align_i = raw_i · 10_000 / max(norm_i, median_j(norm_j), 1)
@@ -51,14 +52,13 @@ pub fn alignment_bps(sketches: &[&[i128]], cap_multiple_x100: u32) -> Vec<i32> {
     // wrapping: a saturated total still has the right SIGN, which is all the
     // leave-one-out step reads, whereas a wrapped one flips it and would
     // score an honest worker as adversarial.
+    let cap = coordinate_cap(sketches, cap_multiple_x100);
     let mut aggregate = sp_std::vec![0i128; dim];
     for sketch in sketches {
         for (coord, value) in sketch.iter().enumerate() {
-            aggregate[coord] = aggregate[coord].saturating_add(*value);
+            aggregate[coord] = aggregate[coord].saturating_add((*value).clamp(-cap, cap));
         }
     }
-
-    let cap = coordinate_cap(sketches, cap_multiple_x100);
 
     let mut raw: Vec<i128> = Vec::with_capacity(sketches.len());
     let mut norms: Vec<i128> = Vec::with_capacity(sketches.len());
@@ -68,12 +68,12 @@ pub fn alignment_bps(sketches: &[&[i128]], cap_multiple_x100: u32) -> Vec<i32> {
         for (coord, value) in sketch.iter().enumerate() {
             // LEAVE-ONE-OUT: remove this worker's own contribution before
             // reading the consensus direction, so it cannot grade itself.
-            let loo = aggregate[coord].saturating_sub(*value);
+            let clipped = (*value).clamp(-cap, cap);
+            let loo = aggregate[coord].saturating_sub(clipped);
             let direction = match loo.signum() {
                 0 => continue, // peers cancel out here; no direction to agree with
                 s => s,
             };
-            let clipped = (*value).clamp(-cap, cap);
             total = total.saturating_add(clipped.saturating_mul(direction));
             norm = norm.saturating_add(clipped.saturating_abs());
         }
@@ -227,6 +227,27 @@ mod tests {
         let ragged: Vec<Vec<i128>> =
             sp_std::vec![sp_std::vec![1i128, 2, 3], sp_std::vec![1i128, 2]];
         assert!(alignment_bps(&refs(&ragged), CAP).is_empty());
+        assert!(alignment_bps(&[&[]], CAP).is_empty());
+    }
+
+    #[test]
+    fn a_peer_spike_cannot_flip_the_clipped_leave_one_out_direction() {
+        let honest = [100i128; 4];
+        let clipped = [-400i128; 4];
+        let spike = [-1_000_000i128; 4];
+        let baseline = alignment_bps(
+            &[
+                &honest, &honest, &honest, &honest, &honest, &honest, &clipped,
+            ],
+            CAP,
+        );
+        let attacked = alignment_bps(
+            &[&honest, &honest, &honest, &honest, &honest, &honest, &spike],
+            CAP,
+        );
+        assert_eq!(attacked, baseline);
+        assert!(attacked[..6].iter().all(|score| *score > 0));
+        assert!(attacked[6] < 0);
     }
 
     #[test]

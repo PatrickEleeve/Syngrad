@@ -153,7 +153,7 @@ fn coord_budget(dim: usize, budget_bps: u16) -> u32 {
     (scaled as u32).max(1)
 }
 
-/// Lower median (element `n/2` of the sorted values) — deterministic and
+/// Upper median (element `n/2` of the sorted values) — deterministic and
 /// integer, where an averaging median would need a rounding convention that
 /// every reimplementation would have to match exactly.
 ///
@@ -170,6 +170,13 @@ fn median_of(values: &mut [i128]) -> i128 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn median_uses_the_upper_middle_element() {
+        assert_eq!(super::median_of(&mut []), 0);
+        assert_eq!(super::median_of(&mut [1]), 1);
+        assert_eq!(super::median_of(&mut [9, 1]), 9);
+        assert_eq!(super::median_of(&mut [9, 1, 5, 3]), 5);
+    }
     const PARAMS: RobustParams = RobustParams {
         tau_x100: 350,
         coord_budget_bps: 2_000, // 20% of coordinates

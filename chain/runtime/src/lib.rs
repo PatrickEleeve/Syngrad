@@ -177,7 +177,11 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // 50: DA admission, reserve/reliability gates and verifier liabilities (ADR 0061).
     // 51: isolated native compute settlement and funded economic budgets.
     // 52: shared audit-miss sanctions, economic/quality/alignment corrections (ADR 0084).
-    spec_version: 52,
+    // 53: hard training/funding bounds, collateral retries, clipped alignment and reliability (ADR 0087).
+    // 54: FL_PROTOCOL_VERSION 13 (unchanged). On-chain reward kill switch (ADR 0088):
+    // ComputeGovernance.RewardsHalted, HaltRewards/ResumeRewards actions;
+    // upgrading from <54 halts rewards until governance explicitly resumes them.
+    spec_version: 54,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 2,
@@ -487,6 +491,19 @@ impl frame_support::traits::Contains<AccountId> for SessionKeyFilter {
     }
 }
 
+#[cfg(feature = "runtime-benchmarks")]
+pub struct DposBenchmarkHelper;
+#[cfg(feature = "runtime-benchmarks")]
+impl pallet_dpos::BenchmarkHelper<AccountId> for DposBenchmarkHelper {
+    fn register_session_keys(who: &AccountId) {
+        let keys = SessionKeys {
+            aura: sp_core::sr25519::Public::from_raw([1u8; 32]).into(),
+            grandpa: sp_core::ed25519::Public::from_raw([2u8; 32]).into(),
+        };
+        pallet_session::NextKeys::<Runtime>::insert(who, keys);
+    }
+}
+
 impl pallet_dpos::Config for Runtime {
     type MaxCandidates = ConstU32<128>;
     type MaxActiveDelegates = ConstU32<21>;
@@ -506,6 +523,8 @@ impl pallet_dpos::Config for Runtime {
     type EpochObservers = (TaskRegistry, Rewards, FlPow);
     type StakeCurrency = Balances;
     type WeightInfo = pallet_dpos::weights::SubstrateWeight<Runtime>;
+    #[cfg(feature = "runtime-benchmarks")]
+    type BenchmarkHelper = DposBenchmarkHelper;
 }
 
 /// Reads the live dpos epoch so the task-registry storage migration can seed
@@ -564,6 +583,8 @@ impl pallet_task_registry::TaskCompletionObserver for RuntimeTaskCompletionObser
 }
 
 impl pallet_task_registry::Config for Runtime {
+    type MaxTrainSteps = <Runtime as pallet_fl_pow::Config>::MaxTrainSteps;
+    type RewardsActive = compute_governance::RewardsActiveGate;
     type MaxModelNameLen = ConstU32<64>;
     type MaxCrtPrimes = ConstU32<16>;
     type MaxAssignmentsPerTask = ConstU32<64>;
@@ -733,7 +754,17 @@ impl pallet_aggregation::AnomalyAuditProvider<AccountId> for EvidenceDrivenAudit
     }
 }
 
+pub struct RewardAlignmentRetention;
+impl frame_support::traits::Contains<(pallet_task_registry::TaskId, u32)>
+    for RewardAlignmentRetention
+{
+    fn contains((task_id, epoch): &(pallet_task_registry::TaskId, u32)) -> bool {
+        pallet_rewards::EpochTouchedTasks::<Runtime>::contains_key(epoch, task_id)
+    }
+}
+
 impl pallet_aggregation::Config for Runtime {
+    type RewardAlignmentRetention = RewardAlignmentRetention;
     type AnomalyAudit = EvidenceDrivenAudit;
     // Includes delayed entropy, base vote, challenge window and second vote.
     type AnomalyAuditTimeoutBlocks = ConstU32<1600>;
@@ -1030,6 +1061,7 @@ parameter_types! {
 }
 
 impl pallet_rewards::Config for Runtime {
+    type RewardsActive = compute_governance::RewardsActiveGate;
     type MaxRewardRecipients = ConstU32<32>;
     type MaxSlashHistory = ConstU32<16>;
     type Currency = Balances;
@@ -1070,6 +1102,15 @@ pub type Executive = frame_executive::Executive<
     Runtime,
     AllPalletsWithSystem,
 >;
+
+#[cfg(feature = "runtime-benchmarks")]
+mod benches {
+    frame_benchmarking::define_benchmarks!(
+        [pallet_dpos, Dpos]
+        [pallet_fl_pow, FlPow]
+        [pallet_aggregation, Aggregation]
+    );
+}
 
 impl_runtime_apis! {
     impl sp_api::Core<Block> for Runtime {
@@ -1189,6 +1230,35 @@ impl_runtime_apis! {
         }
     }
 
+    #[cfg(feature = "runtime-benchmarks")]
+    impl frame_benchmarking::Benchmark<Block> for Runtime {
+        fn benchmark_metadata(extra: bool) -> (
+            Vec<frame_benchmarking::BenchmarkList>,
+            Vec<frame_support::traits::StorageInfo>,
+        ) {
+            use frame_benchmarking::BenchmarkList;
+            use frame_support::traits::StorageInfoTrait;
+
+            let mut list = Vec::<BenchmarkList>::new();
+            list_benchmarks!(list, extra);
+            (list, AllPalletsWithSystem::storage_info())
+        }
+
+        fn dispatch_benchmark(
+            config: frame_benchmarking::BenchmarkConfig,
+        ) -> Result<Vec<frame_benchmarking::BenchmarkBatch>, String> {
+            use frame_benchmarking::BenchmarkBatch;
+            use frame_support::traits::{TrackedStorageKey, WhitelistedStorageKeys};
+
+            let whitelist: Vec<TrackedStorageKey> =
+                AllPalletsWithSystem::whitelisted_storage_keys();
+            let mut batches = Vec::<BenchmarkBatch>::new();
+            let params = (&config, &whitelist);
+            add_benchmarks!(params, batches);
+            Ok(batches)
+        }
+    }
+
     impl sp_genesis_builder::GenesisBuilder<Block> for Runtime {
         fn build_state(json: Vec<u8>) -> sp_genesis_builder::Result {
             genesis_builder_helper::build_state::<RuntimeGenesisConfig>(json)
@@ -1248,7 +1318,8 @@ mod tests {
 
     use super::{
         AccountId, Aggregation, Balances, Dpos, FlPow, Rewards, Runtime, RuntimeEvent,
-        RuntimeOrigin, System, TaskRegistry, new_test_ext,
+        RuntimeOrigin, System, TaskRegistry, new_test_ext, pallet_aggregation,
+        pallet_compute_governance, pallet_rewards,
     };
     use flchain_rewards::SlashReason;
     use flchain_task_registry::{CreateTaskParams, SketchConfig, VerificationProfile};
@@ -1360,6 +1431,93 @@ mod tests {
             ));
             assert_eq!(Rewards::claimable_rewards(&alice), 0);
             assert_eq!(Rewards::reward_pot_balance(), 0);
+        });
+    }
+
+    #[test]
+    fn halted_epoch_alignment_prunes_without_losing_pre_halt_rewards() {
+        use flchain_fl_pow::FlPowObserver;
+        use pallet_aggregation::{RoundOutcomeData, RoundPhase, RoundStateData};
+
+        new_test_ext().execute_with(|| {
+            let worker = account(1);
+            fund(&worker, 100_000);
+            assert_ok!(TaskRegistry::create_task(
+                RuntimeOrigin::signed(worker.clone()),
+                CreateTaskParams {
+                    task_profile: Default::default(),
+                    epoch: 1,
+                    model_name: b"alignment".to_vec().try_into().unwrap(),
+                    parameter_count: 1_000,
+                    num_shards: 1,
+                    model_hash: [1; 32],
+                    min_train_steps: 50,
+                    crt_primes: vec![59].try_into().unwrap(),
+                    verification_profile: VerificationProfile::V2Sketch,
+                    sketch_config: Some(v2_sketch_config()),
+                    expected_round_cost: 0,
+                    privacy_tier: Default::default(),
+                },
+                10_000,
+            ));
+            <Rewards as FlPowObserver<AccountId>>::on_verified_commitment(
+                0, 1, &worker, 0, 256, 50, true,
+            );
+            assert!(pallet_rewards::EpochTouchedTasks::<Runtime>::contains_key(1, 0));
+            pallet_rewards::EpochSketchStatus::<Runtime>::insert(
+                (0, 1, &worker),
+                pallet_rewards::SketchVerificationStatus::Verified,
+            );
+            pallet_compute_governance::RewardsHalted::<Runtime>::put(true);
+            <Rewards as FlPowObserver<AccountId>>::on_verified_commitment(
+                0, 2, &worker, 0, 256, 50, true,
+            );
+            <Rewards as FlPowObserver<AccountId>>::on_audit_resolved(0, 2, &worker, true);
+            assert!(!pallet_rewards::EpochAuditStats::<Runtime>::contains_key(2, &worker));
+            <Rewards as FlPowObserver<AccountId>>::on_audit_resolved(0, 1, &worker, true);
+            assert_eq!(Rewards::epoch_audit_stats(1, &worker), (1, 0));
+            assert!(!pallet_rewards::EpochTouchedTasks::<Runtime>::contains_key(2, 0));
+            pallet_aggregation::Rounds::<Runtime>::insert(
+                0, 0,
+                RoundStateData {
+                    round_id: 3, attempt: 1, phase: RoundPhase::Open,
+                    leader: worker.clone(), opened_at: 1, phase_deadline: 10,
+                    ended_at: None, seed: None, proposal: None,
+                },
+            );
+            for epoch in [1, 2] {
+                let alignment: BoundedVec<_, <Runtime as pallet_aggregation::Config>::MaxAlignmentEntriesPerEpoch> =
+                    vec![(0, worker.clone(), 200)].try_into().unwrap();
+                pallet_aggregation::RoundAlignment::<Runtime>::insert(0, epoch, alignment);
+                pallet_aggregation::FinalizedEpochRounds::<Runtime>::insert(
+                    0, epoch,
+                    BoundedVec::<_, <Runtime as pallet_aggregation::Config>::MaxTaskShards>::try_from(vec![(0, epoch)]).unwrap(),
+                );
+                pallet_aggregation::RoundOutcomes::<Runtime>::insert(
+                    (0, 0, epoch),
+                    RoundOutcomeData {
+                        round_id: epoch, shard_index: 0, attempt: 1,
+                        leader: worker.clone(), phase: RoundPhase::Settled,
+                        proposal: None, finalized_at: Some(1), settled_at: Some(1),
+                        ended_at: 1, task_epoch: Some(epoch), loss_report: None,
+                    },
+                );
+                assert_ok!(Aggregation::prune_round(RuntimeOrigin::root(), 0, epoch));
+            }
+            assert_eq!(Aggregation::worker_alignment_bps(0, 1, &worker), Some(200));
+            assert!(!pallet_aggregation::RoundAlignment::<Runtime>::contains_key(0, 2));
+            assert_noop!(
+                Rewards::settle_epoch_rewards_batch(RuntimeOrigin::signed(worker.clone()), 1, 32),
+                pallet_rewards::Error::<Runtime>::RewardsHalted
+            );
+            pallet_compute_governance::RewardsHalted::<Runtime>::put(false);
+            assert_ok!(Rewards::settle_epoch_rewards_batch(
+                RuntimeOrigin::signed(worker.clone()), 1, 32
+            ));
+            assert!(Rewards::pending_reward_balances(&worker) > 0);
+            assert!(!pallet_rewards::EpochAuditStats::<Runtime>::contains_key(1, &worker));
+            assert!(!pallet_aggregation::RoundAlignment::<Runtime>::contains_key(0, 1));
+            assert!(!pallet_rewards::EpochTouchedTasks::<Runtime>::contains_key(1, 0));
         });
     }
 
@@ -2019,6 +2177,7 @@ parameter_types! {
     pub ComputeEta: sp_runtime::Permill = compute_governance::delivery_eta();
 }
 impl pallet_compute_settlement::Config for Runtime {
+    type RewardsActive = compute_governance::RewardsActiveGate;
     type Currency = Balances;
     type Enable = compute_governance::ComputeAdmissionGate;
     type EscrowId = ComputeEscrowId;
@@ -2034,6 +2193,7 @@ impl pallet_compute_settlement::Config for Runtime {
     type MaxPause = ConstU64<43_200>;
 }
 impl pallet_compute_economics::Config for Runtime {
+    type RewardsActive = compute_governance::RewardsActiveGate;
     type Currency = Balances;
     type Policy = compute_governance::ComputeBudgetPolicy;
     type GovernanceOrigin = frame_system::EnsureRoot<AccountId>;

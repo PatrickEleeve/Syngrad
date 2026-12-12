@@ -12,6 +12,16 @@ pub mod weights;
 #[cfg(feature = "runtime-benchmarks")]
 mod benchmarking;
 
+#[cfg(feature = "runtime-benchmarks")]
+pub trait BenchmarkHelper<AccountId> {
+    fn register_session_keys(who: &AccountId);
+}
+
+#[cfg(feature = "runtime-benchmarks")]
+impl<AccountId> BenchmarkHelper<AccountId> for () {
+    fn register_session_keys(_who: &AccountId) {}
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -152,6 +162,12 @@ pub mod pallet {
 
         /// Weight information for the pallet's extrinsics and epoch-boundary hook.
         type WeightInfo: crate::weights::WeightInfo;
+
+        /// Benchmark-only hook: puts whatever `SessionKeyRegistered` checks
+        /// on record for an account, so `run_election` can be benchmarked on
+        /// a runtime with a real key filter.
+        #[cfg(feature = "runtime-benchmarks")]
+        type BenchmarkHelper: crate::BenchmarkHelper<Self::AccountId>;
     }
 
     #[pallet::pallet]
