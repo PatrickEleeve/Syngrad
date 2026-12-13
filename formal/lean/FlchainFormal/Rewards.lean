@@ -925,7 +925,7 @@ theorem fundEpoch_of_multiple (base k n : Nat) (hb : 0 < base) :
     | succ k =>
       have hd : draw base (base * (k + 1)) = base := by
         unfold draw
-        exact if_pos (Nat.le_mul_of_pos_right _ (by omega))
+        exact ite_eq_left (Nat.le_mul_of_pos_right _ (by omega))
       have hsub : base * (k + 1) - base = base * k := by
         rw [Nat.mul_succ]; omega
       have hmin : min (k + 1) (n + 1) = min k n + 1 := by omega

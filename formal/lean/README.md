@@ -14,6 +14,16 @@ calibration and real training dynamics are outside the model.
 
 ## Check
 
+Install elan, the Lean version manager, if `lean` and `lake` are not already
+on `PATH`. The `lean-toolchain` file in this directory pins
+`leanprover/lean4:v4.35.0`:
+
+```bash
+curl https://elan.lean-lang.org/elan-init.sh -sSf | sh
+source "$HOME/.elan/env"   # or open a new terminal
+lean --version             # Lean (version 4.35.0, ...)
+```
+
 ```bash
 cd formal/lean
 lake build        # Lean 4.35.0, core only, no Mathlib; about 30 s
@@ -54,8 +64,9 @@ implementation still need review against the model.
   on the stated inputs. The model treats the operator gate as given.
   It does not prove governance, real-world identity independence or liveness.
 
-From the repository root, run `bash scripts/check_audit_models.sh` with
-Java and curl. For offline runs, set `TLA2TOOLS_JAR` to a local copy of
+From the repository root, run `bash scripts/check_audit_models.sh`. It
+needs a Java runtime and curl; a headless JRE is enough (`javac` is not
+used). For offline runs, set `TLA2TOOLS_JAR` to a local copy of
 the pinned jar. Both paths verify its SHA-256. TLC checks the two spec 52
 baselines and `formal/tla/Spec54.tla`. The last model covers one commitment,
 a bounded challenge history, one possible re-audit and one FL liability.
