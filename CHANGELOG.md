@@ -6,6 +6,43 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+## [v0.5.0] - 2026-12-12
+
+### Testnet candidate scope
+
+- This is an **uncalibrated, no-reward software and rehearsal release** for
+  synthetic workloads, local verification, and operational rehearsals. **No
+  standing 24/7 public testnet bootnodes are operated for `v0.5.0`.** The chain
+  enforces no-reward mode via `ComputeGovernance.RewardsHalted`, set at
+  candidate genesis and by the upgrade migration; do not enable production
+  compute incentives. The seed audit policy does not form audit committees; it
+  is not a switch that disables rewards. Reward-bearing operation requires a
+  spec verified against an eligible B4 fleet calibration manifest and matching
+  bonded verifiers.
+- The release requires runtime spec **54** and FL protocol **13**. The Python
+  client accepts spec 54 only. Move the node and all daemons together; for an
+  existing testnet, drain outstanding audits, contributions and rounds before
+  upgrading, or explicitly reset the chain. Regenerate fingerprints and use
+  schema-2 calibration evidence for this protocol (see `docs/COMPAT.md`).
+- Compute and settlement results below are development evidence, not approval
+  to enable production admission or payments.
+
+### Developer onboarding, governance & research reproducibility
+
+- Add a single-command 5-outcome CPU PyTorch verifiable training demo
+  (`scripts/demo_verifiable_training.py`) exercising honest training (`PASS`),
+  fabricated steps (`FAIL: reexecution_mismatch`), post-commit tampered
+  transcripts (`FAIL: transcript_path_invalid`), verifier infrastructure faults
+  (`INCONCLUSIVE: not_reexecutable`, zero slash), and the ADR 0088 reward halt
+  (`DISABLED`), paired with a core mechanism diagram (`docs/assets/core-mechanism.svg`)
+  and automated regression tests.
+- Add `MAINTAINERS.md`, `GOVERNANCE.md`, `ROADMAP.md`, `CITATION.cff`, and a
+  unified `docs/RESEARCH_REPRODUCIBILITY.md` verification portal covering formal
+  Lean 4 / TLA+ models, adversarial campaigns, cross-hardware CPU/GPU
+  calibration boundaries, and independent reproduction steps.
+- Update grouped Rust (`#175`), Python (`#189`, `#185`), and GitHub Actions
+  (`#182`) dependencies and refine `.github/dependabot.yml`.
+
 ### Deployment and audit verification
 
 - Align the Linux CPU compute lock with Python 3.12 and check the offline
@@ -103,27 +140,6 @@ Version tags use the `vX.Y.Z` format.
   test, `measure_submit_commitment_cost`, gives a host-side native timing
   sample of `submit_commitment` using a fresh current-protocol fixture per
   dispatch; it is not a weight or target-hardware calibration.
-
-## [v0.5.0] - 2026-11-19
-
-### Testnet candidate scope
-
-- This is an **uncalibrated, no-reward testnet candidate** for synthetic
-  workloads and operational rehearsals. The chain enforces no-reward mode via
-  `ComputeGovernance.RewardsHalted`, set at candidate genesis and by the upgrade
-  migration; do not enable production compute incentives. The seed audit policy
-  does not form
-  audit committees; it is not a switch that disables rewards. Reward-bearing
-  operation requires a spec verified against an eligible B4 fleet calibration
-  manifest and matching bonded verifiers.
-- The candidate requires runtime spec **54** and FL protocol **13**. The
-  Python client accepts spec 54 only. Move the node and all daemons together;
-  for an existing testnet, drain outstanding audits, contributions and rounds
-  before upgrading, or explicitly reset the chain. Regenerate fingerprints
-  and use schema-2 calibration evidence for this protocol (see `docs/COMPAT.md`).
-- Compute and settlement results below are development evidence, not approval
-  to enable production admission or payments. These notes do not signal that
-  the release has been published or a public network has been deployed.
 
 ### On-chain reward kill switch
 

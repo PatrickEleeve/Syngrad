@@ -18,10 +18,11 @@ an independent security audit. Use synthetic data and keep real funds off
 the network. See [security boundaries](docs/THREAT_MODEL.md) and
 [private reporting](SECURITY.md).
 
-[Quick start](#quick-start) · [Vision & roadmap](#vision--roadmap) ·
-[Build a node](#developer-source-build-explicit-opt-in) ·
+[Quick start](#quick-start) · [Roadmap](ROADMAP.md) ·
+[Research & reproducibility](docs/RESEARCH_REPRODUCIBILITY.md) ·
 [Architecture](docs/ARCHITECTURE.md) ·
 [General compute](docs/GENERAL_COMPUTE.md) ·
+[Governance](GOVERNANCE.md) · [Maintainers](MAINTAINERS.md) ·
 [Contribute](CONTRIBUTING.md) · [Release checklist](docs/RELEASE.md)
 
 ## Quick Start
