@@ -2402,6 +2402,126 @@ def test_describe_dispatch_error_retains_indices_when_metadata_is_unavailable():
     assert _describe_dispatch_error(substrate, "BadOrigin") == "BadOrigin"
 
 
+def test_describe_dispatch_error_insufficient_commitment_collateral_is_actionable():
+    # Issue #200: FlPow.InsufficientCommitmentCollateral (pallet index 6,
+    # error index 79) must surface as an actionable message, not a generic
+    # ExtrinsicFailed. No live node: metadata is stubbed.
+    from types import SimpleNamespace
+
+    from flchain_fl.chain_client import _describe_dispatch_error
+
+    class _Metadata:
+        def get_module_error(self, module_index, error_index):
+            assert (module_index, error_index) == (6, 79)
+            return SimpleNamespace(
+                name="InsufficientCommitmentCollateral", docs=[]
+            )
+
+    substrate = SimpleNamespace(metadata=_Metadata())
+    raw = {"Module": {"index": 6, "error": "0x4f000000"}}
+    message = _describe_dispatch_error(substrate, raw)
+    assert "InsufficientCommitmentCollateral" in message
+    # Missing-collateral condition and how to inspect free vs reserved.
+    assert "free balance" in message
+    assert "collateral K" in message
+    assert "data.free" in message
+    assert "data.reserved" in message
+    assert "free vs" in message and "reserved" in message
+    assert "get_free_balance" in message
+    assert "get_reserved_balance" in message
+
+    # Fallback: an already-decoded string naming the error gets the hint too.
+    fallback = _describe_dispatch_error(
+        SimpleNamespace(metadata=_Metadata()),
+        "FlPow.InsufficientCommitmentCollateral",
+    )
+    assert "data.free" in fallback and "data.reserved" in fallback
+
+    # Other errors are untouched (no collateral hint).
+    class _OtherMetadata:
+        def get_module_error(self, module_index, error_index):
+            return SimpleNamespace(name="DuplicateCommitment", docs=[])
+
+    other = _describe_dispatch_error(
+        SimpleNamespace(metadata=_OtherMetadata()),
+        {"Module": {"index": 6, "error": "0x27000000"}},
+    )
+    assert "DuplicateCommitment" in other
+    assert "data.free is at least K" not in other
+
+
+def test_assert_block_success_surfaces_insufficient_commitment_collateral_hint():
+    # Full decoded path (ExtrinsicFailed event -> _ExtrinsicDispatchFailure)
+    # without a live node.
+    from flchain_fl.chain_client import _ExtrinsicDispatchFailure
+
+    class _CollateralSubstrate:
+        RAW = "0xcccc"
+        HASH = _extrinsic_hash_of(RAW)
+
+        class _Metadata:
+            def get_module_error(self, module_index, error_index):
+                assert (module_index, error_index) == (6, 79)
+                return {"name": "InsufficientCommitmentCollateral"}
+
+        metadata = _Metadata()
+
+        def rpc_request(self, method, params):
+            assert method == "chain_getBlock"
+            return {"result": {"block": {"extrinsics": [self.RAW]}}}
+
+        def get_events(self, block_hash):
+            return [
+                _FakeEvent(
+                    {
+                        "phase": "ApplyExtrinsic",
+                        "extrinsic_idx": 0,
+                        "module_id": "System",
+                        "event_id": "ExtrinsicFailed",
+                        "attributes": {
+                            "dispatch_error": {
+                                "Module": {"index": 6, "error": "0x4f000000"}
+                            }
+                        },
+                    }
+                )
+            ]
+
+    client = _make_test_client(_CollateralSubstrate())
+    with pytest.raises(
+        _ExtrinsicDispatchFailure, match="InsufficientCommitmentCollateral"
+    ) as caught:
+        client._assert_block_success("0xhead", _CollateralSubstrate.HASH)
+    assert caught.value.module_index == 6
+    assert caught.value.error_index == 79
+    assert caught.value.error_name == "InsufficientCommitmentCollateral"
+    text = str(caught.value)
+    assert "free balance" in text
+    assert "data.free" in text and "data.reserved" in text
+
+
+def test_get_free_and_reserved_balance_read_system_account():
+    client = _make_test_client(_FlakySubstrate())
+    queries = []
+
+    def query(module, storage_function, params):
+        queries.append((module, storage_function, params))
+        return {"data": {"free": 123, "reserved": 456}}
+
+    client._query_value = query
+    client._resolve_account_id = lambda _worker_id: "5Alice"
+    assert client.get_free_balance("5Alice") == 123
+    assert client.get_reserved_balance("5Alice") == 456
+    assert queries == [
+        ("System", "Account", ["5Alice"]),
+        ("System", "Account", ["5Alice"]),
+    ]
+
+    client._query_value = lambda *_args: None
+    assert client.get_free_balance("5Alice") == 0
+    assert client.get_reserved_balance("5Alice") == 0
+
+
 def test_inclusion_timeout_is_not_retryable():
     # Regression: "timed out waiting for extrinsic" was in the retryable
     # set, but an inclusion timeout only means we stopped LOOKING — the

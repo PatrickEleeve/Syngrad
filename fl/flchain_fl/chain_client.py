@@ -4781,15 +4781,27 @@ class SubstrateRPCClient:
             return 0
         return int(result.get("peers", 0))
 
-    def get_reserved_balance(self, worker_id: str) -> int:
-        """Total reserved (bonded) balance — decreases when a slash burns bond."""
+    def _account_balance_field(self, worker_id: str, field_name: str) -> int:
         account = self._query_value(
             "System", "Account", [self._resolve_account_id(worker_id)]
         )
         if not isinstance(account, dict):
             return 0
         data = account.get("data", {})
-        return int(data.get("reserved", 0)) if isinstance(data, dict) else 0
+        return int(data.get(field_name, 0)) if isinstance(data, dict) else 0
+
+    def get_free_balance(self, worker_id: str) -> int:
+        """Total free (spendable) balance in ``System.Account`` ``data.free``.
+
+        Per-commitment collateral (K) is reserved out of this free balance,
+        so this is the amount that must cover K before ``submit_commitment``.
+        Reserved balance does not count toward K.
+        """
+        return self._account_balance_field(worker_id, "free")
+
+    def get_reserved_balance(self, worker_id: str) -> int:
+        """Total reserved (bonded) balance — decreases when a slash burns bond."""
+        return self._account_balance_field(worker_id, "reserved")
 
     def get_task_verification_profile(self, task_id: int) -> str:
         """Return the on-chain task's verification profile ("V1Norm"/"V2Sketch")."""
@@ -5194,7 +5206,9 @@ class SubstrateRPCClient:
             # with an undecodable ``{'Module': ...}`` message.
             if isinstance(exc, _ExtrinsicDispatchFailure):
                 raise
-            message = f"Extrinsic submission failed: {exc}"
+            message = _append_insufficient_commitment_collateral_hint(
+                f"Extrinsic submission failed: {exc}"
+            )
             if _INCLUSION_TIMEOUT_MARKER in str(exc).lower():
                 # Carry the hash: only the pool can say whether resubmitting
                 # this call is safe (see `_submit_call`).
@@ -6104,6 +6118,30 @@ def _module_dispatch_error_details(
     return module_index, error_index, name
 
 
+_INSUFFICIENT_COMMITMENT_COLLATERAL = "InsufficientCommitmentCollateral"
+
+_INSUFFICIENT_COMMITMENT_COLLATERAL_HINT = (
+    "InsufficientCommitmentCollateral: the signer account's free balance "
+    "cannot cover this commitment's collateral K (or the task's collateral "
+    "amount is unknown or overflows). Fund the signer so that "
+    "System.Account data.free is at least K before retrying; data.reserved "
+    "is already locked and does not count toward K. Inspect free vs "
+    "reserved balance for the signer via get_free_balance/get_reserved_balance "
+    "(System.Account data.free/data.reserved) and top up the free balance."
+)
+
+
+def _append_insufficient_commitment_collateral_hint(text: str) -> str:
+    """Append the actionable collateral hint when ``text`` names that error."""
+
+    if (
+        _INSUFFICIENT_COMMITMENT_COLLATERAL in text
+        and _INSUFFICIENT_COMMITMENT_COLLATERAL_HINT not in text
+    ):
+        return f"{text}; {_INSUFFICIENT_COMMITMENT_COLLATERAL_HINT}"
+    return text
+
+
 def _describe_dispatch_error(substrate: Any, dispatch_error: Any) -> str:
     """Render a dispatch error with a bounded, metadata-decoded identity.
 
@@ -6115,12 +6153,17 @@ def _describe_dispatch_error(substrate: Any, dispatch_error: Any) -> str:
 
     details = _module_dispatch_error_details(substrate, dispatch_error)
     if details is None:
-        return str(dispatch_error)
+        return _append_insufficient_commitment_collateral_hint(
+            str(dispatch_error)
+        )
     module_index, error_index, name = details
     summary = f"Module(index={module_index}, error={error_index}"
     if name:
         summary += f", name={name}"
-    return f"{summary}); raw={dispatch_error}"
+    message = f"{summary}); raw={dispatch_error}"
+    # Applies when the metadata-decoded name is the collateral error (and,
+    # as a fallback, when the raw repr already carries that literal name).
+    return _append_insufficient_commitment_collateral_hint(message)
 
 
 def _normalize_extrinsic_hash(value: Any) -> str:
