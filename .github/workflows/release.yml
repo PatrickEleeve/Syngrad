@@ -627,7 +627,7 @@ jobs:
 
           inspect_digest() {
             docker buildx imagetools inspect "$1" \
-              | awk '$1 == "Digest:" { print $2; found = 1; exit } END { if (!found) exit 1 }'
+              | awk '!found && $1 == "Digest:" { print $2; found = 1 } END { if (!found) exit 1 }'
           }
 
           inspect_optional_tag() {
@@ -636,7 +636,7 @@ jobs:
             output_file="$(mktemp)"
             error_file="$(mktemp)"
             if docker buildx imagetools inspect "$reference" >"$output_file" 2>"$error_file"; then
-              awk '$1 == "Digest:" { print $2; found = 1; exit } END { if (!found) exit 2 }' \
+              awk '!found && $1 == "Digest:" { print $2; found = 1 } END { if (!found) exit 2 }' \
                 "$output_file"
               status=$?
               rm -f "$output_file" "$error_file"
@@ -700,7 +700,7 @@ jobs:
 
           inspect_digest() {
             docker buildx imagetools inspect "$1" \
-              | awk '$1 == "Digest:" { print $2; found = 1; exit } END { if (!found) exit 1 }'
+              | awk '!found && $1 == "Digest:" { print $2; found = 1 } END { if (!found) exit 1 }'
           }
 
           inspect_optional_tag() {
@@ -709,7 +709,7 @@ jobs:
             output_file="$(mktemp)"
             error_file="$(mktemp)"
             if docker buildx imagetools inspect "$reference" >"$output_file" 2>"$error_file"; then
-              awk '$1 == "Digest:" { print $2; found = 1; exit } END { if (!found) exit 2 }' \
+              awk '!found && $1 == "Digest:" { print $2; found = 1 } END { if (!found) exit 2 }' \
                 "$output_file"
               status=$?
               rm -f "$output_file" "$error_file"
@@ -772,7 +772,7 @@ jobs:
             promoted="$(
               DOCKER_CONFIG="$anonymous_config" docker buildx imagetools inspect \
                 "$repository:$GITHUB_REF_NAME" \
-                | awk '$1 == "Digest:" { print $2; found = 1; exit } END { if (!found) exit 1 }'
+                | awk '!found && $1 == "Digest:" { print $2; found = 1 } END { if (!found) exit 1 }'
             )"
             [[ "$promoted" == "$digest" ]] || {
               echo "anonymous semantic tag verification failed for $repository" >&2

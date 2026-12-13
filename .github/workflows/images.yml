@@ -231,7 +231,7 @@ jobs:
 
           verified_digest="$(
             docker buildx imagetools inspect "${repo}@${index_digest}" \
-              | awk '$1 == "Digest:" { print $2; found = 1; exit } END { if (!found) exit 1 }'
+              | awk '!found && $1 == "Digest:" { print $2; found = 1 } END { if (!found) exit 1 }'
           )"
           [[ "$verified_digest" == "$index_digest" ]] || {
             echo "verified multi-arch digest mismatch: $verified_digest != $index_digest" >&2
