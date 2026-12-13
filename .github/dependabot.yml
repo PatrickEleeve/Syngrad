@@ -47,6 +47,9 @@ updates:
       docker-python:
         applies-to: security-updates
         patterns: ["*"]
+      docker-python-minor-patch:
+        applies-to: version-updates
+        update-types: ["minor", "patch"]
     ignore:
       - dependency-name: "torch"
         update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
@@ -78,6 +81,8 @@ updates:
       - dependency-name: "frame-*"
         update-types: ["version-update:semver-major"]
       - dependency-name: "pallet-*"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "substrate-wasm-builder"
         update-types: ["version-update:semver-major"]
 
   # 4. GitHub Actions workflows (pinned Node 24 actions)

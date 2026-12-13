@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+message: "If you use Syngrad (formerly FLChain) in academic research, benchmarks, or derivative systems, please cite it using the metadata below."
+type: software
+title: "Syngrad: Verifiable Distributed AI Training and Compute with Proof-of-Training-Transcript (PoTT)"
+abstract: "Syngrad is an open-source verifiable distributed compute and collaborative AI training system combining an independent Substrate blockchain (DPoS + Aura + GRANDPA), Proof-of-Training-Transcript (PoTT) deterministic step re-execution, Bonawitz pairwise-masked secure aggregation, and formal Lean 4 / TLA+ protocol models."
+authors:
+  - family-names: Pan
+    given-names: Patrick
+    alias: PatrickEleeve
+repository-code: "https://github.com/PatrickEleeve/Syngrad"
+url: "https://github.com/PatrickEleeve/Syngrad"
+license: Apache-2.0
+version: "0.5.0"
+date-released: "2026-12-12"
+keywords:
+  - verifiable-training
+  - proof-of-training-transcript
+  - federated-learning
+  - secure-aggregation
+  - substrate
+  - distributed-compute
+  - formal-verification
