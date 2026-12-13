@@ -102,6 +102,12 @@ Note: Building a live node or raw chain spec requires a full runtime WASM build
 - For protocol changes, include a short ADR covering the invariant, threat
   model, chosen design, and rejected alternatives, plus cross-language golden
   vectors when Rust and Python encode the same bytes.
+- **No automated drive-by PRs**: automated issue-scanning or batch-generated
+  submissions without real local verification (e.g. placeholder verification
+  text, unrun formal/proof edits, or missing acceptance command outputs) will
+  be closed without running CI. Human contributors using AI-assisted tools are
+  welcome, provided you review every changed line, run the relevant acceptance
+  commands yourself, and include authentic verification results.
 
 ## Maintenance
 

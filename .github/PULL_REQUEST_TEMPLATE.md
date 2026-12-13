@@ -21,8 +21,9 @@
 
 ## Verification
 
-Run the applicable checks from [`CONTRIBUTING.md`](../CONTRIBUTING.md) and paste results below:
+Run the applicable checks from [`CONTRIBUTING.md`](../CONTRIBUTING.md) and paste real command output below. Automated issue-scanning or unverified batch drive-by PRs will be closed without running CI.
 
+- [ ] I reviewed every changed line myself and ran the applicable acceptance commands locally (not an unverified automated batch submission)
 - [ ] `actionlint -shellcheck= -pyflakes=` for workflows
 - [ ] `uv lock --project fl --check` and `python scripts/phase4_chaos.py` for Python packaging
 - [ ] `cargo fmt --all -- --check`
