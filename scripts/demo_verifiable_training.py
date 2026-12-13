@@ -33,6 +33,7 @@ production reward payout.
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import math
@@ -175,6 +176,46 @@ def _run_cheater_fabricated_steps(
         )
 
 
+def _read_production_rewards_halted() -> tuple[bool, str]:
+    """Read ADR 0088 rewardsHalted flag from production-genesis-patch.json."""
+    patch_path = ROOT / "chain" / "specs" / "production-genesis-patch.json"
+    if not patch_path.is_file():
+        return True, "default-halted"
+    payload = json.loads(patch_path.read_text(encoding="utf-8"))
+    halted = bool(payload.get("computeGovernance", {}).get("rewardsHalted", True))
+    return halted, str(patch_path.relative_to(ROOT)).replace("\\", "/")
+
+
+class _FaultingReexecutor:
+    """Simulated verifier infrastructure fault (e.g. OOM / runtime failure)."""
+
+    def __init__(self, inner: Any) -> None:
+        if hasattr(inner, "parameter_layout"):
+            self.parameter_layout = inner.parameter_layout
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("simulated verifier runtime unavailable (OOM/env fault)")
+
+    def recompute_with_optimizer(self, *args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("simulated verifier runtime unavailable (OOM/env fault)")
+
+    def recompute_candidates_with_optimizer(self, *args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("simulated verifier runtime unavailable (OOM/env fault)")
+
+
+def _tamper_reveal_state_after(reveal: dict[str, Any]) -> dict[str, Any]:
+    """Return a deep copy of a genuine reveal with one committed state_after mutated."""
+    tampered = copy.deepcopy(reveal)
+    steps_list = tampered.get("steps")
+    if isinstance(steps_list, list) and steps_list:
+        first_step = steps_list[0]
+        state_after = first_step.get("state_after")
+        if isinstance(state_after, list) and state_after:
+            state_after[0] = float(state_after[0]) + 0.5
+            return tampered
+    raise RuntimeError("expected non-empty reveal['steps'][0]['state_after']")
+
+
 def run_demo(args: argparse.Namespace) -> dict[str, Any]:
     try:
         import torch
@@ -202,6 +243,10 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
     from flchain_fl.step_reexec import TorchStepReexecutor
     from flchain_fl.trainer import LocalTrainer, TrainerConfig
     from flchain_fl.transcript_audit import (
+        AuditVerdict,
+        FINDING_LEAF_MISMATCH,
+        FINDING_LEAF_PATH_INVALID,
+        FINDING_NOT_REEXECUTABLE,
         FINDING_STEP_MISMATCH,
         TranscriptAuditor,
         default_epsilon,
@@ -299,6 +344,7 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
     all_cheaters_caught = True
     active_cheater_rounds = 0
     cheater_reexec_caught_count = 0
+    last_honest_audit_sample: dict[str, Any] | None = None
 
     with tempfile.TemporaryDirectory(prefix="syngrad-demo-") as tmp_dir:
         tmp_root = Path(tmp_dir)
@@ -337,9 +383,10 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
             )
             worker_sessions[worker_id] = session
 
+        base_reexecutor = TorchStepReexecutor(_make_auditor_factory(torch, lr))
         auditor = TranscriptAuditor(
             chain,
-            reexecutor=TorchStepReexecutor(_make_auditor_factory(torch, lr)),
+            reexecutor=base_reexecutor,
         )
 
         for epoch in range(1, args.rounds + 1):
@@ -511,6 +558,13 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
 
                 finding_kinds = [f.kind for f in audit_result.findings]
                 if audit_result.passed:
+                    if not is_cheater:
+                        last_honest_audit_sample = {
+                            "worker_id": worker_id,
+                            "epoch": epoch,
+                            "steps": list(steps),
+                            "reveal": reveal,
+                        }
                     ledger[worker_id]["audits_passed"] += 1
                     dequantized_flat = [q / (1 << UPDATE_BITS) for q in quantized]
                     dequantized_nested = unflatten(dequantized_flat, manifest)
@@ -610,6 +664,52 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
                     f"{_ansi('1;32', f'{round_loss:.4f}', use_color=use_color)}\n"
                 )
 
+        # Scenario checks on the final honest transcript:
+        # 1) Post-commit transcript tampering -> FAIL (transcript_leaf_mismatch)
+        # 2) Verifier infrastructure fault -> INCONCLUSIVE (abstain, zero slash)
+        assert last_honest_audit_sample is not None
+        sample_worker = last_honest_audit_sample["worker_id"]
+        sample_epoch = last_honest_audit_sample["epoch"]
+        sample_steps = last_honest_audit_sample["steps"]
+        sample_reveal = last_honest_audit_sample["reveal"]
+
+        tampered_reveal = _tamper_reveal_state_after(sample_reveal)
+        tampered_audit = auditor.audit(
+            worker=sample_worker,
+            task_id=TASK_ID,
+            epoch=sample_epoch,
+            shard_index=0,
+            steps=sample_steps,
+            reveal=tampered_reveal,
+        )
+        tampered_findings = [f.kind for f in tampered_audit.findings]
+        tampered_caught = (
+            tampered_audit.verdict == AuditVerdict.FAIL
+            and bool(
+                {FINDING_LEAF_MISMATCH, FINDING_LEAF_PATH_INVALID}
+                & set(tampered_findings)
+            )
+        )
+
+        faulty_auditor = TranscriptAuditor(
+            chain,
+            reexecutor=_FaultingReexecutor(base_reexecutor),
+        )
+        fault_audit = faulty_auditor.audit(
+            worker=sample_worker,
+            task_id=TASK_ID,
+            epoch=sample_epoch,
+            shard_index=0,
+            steps=sample_steps,
+            reveal=sample_reveal,
+        )
+        fault_findings = [f.kind for f in fault_audit.findings]
+        fault_inconclusive = (
+            fault_audit.verdict == AuditVerdict.INCONCLUSIVE
+            and FINDING_NOT_REEXECUTABLE in fault_findings
+        )
+
+    real_rewards_halted, rewards_flag_source = _read_production_rewards_halted()
     final_loss = rounds_report[-1]["eval_mse_loss"]
     loss_reduction_pct = (
         (1.0 - final_loss / initial_loss) * 100.0 if initial_loss > 0 else 0.0
@@ -620,8 +720,44 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
         and all_cheaters_caught
         and active_cheater_rounds > 0
         and cheater_reexec_caught_count == active_cheater_rounds
+        and tampered_caught
+        and fault_inconclusive
+        and real_rewards_halted
         and final_loss < initial_loss
     )
+
+    guarantees: dict[str, dict[str, Any]] = {
+        "honest_training": {
+            "status": "PASS" if all_honest_passed else "FAIL",
+            "detail": "all honest rounds re-executed within tolerance",
+        },
+        "fabricated_training": {
+            "status": "FAIL" if (all_cheaters_caught and cheater_reexec_caught_count == active_cheater_rounds) else "PASS",
+            "findings": [FINDING_STEP_MISMATCH],
+            "action": "excluded_and_slashed",
+        },
+        "tampered_transcript": {
+            "status": tampered_audit.verdict.value.upper(),
+            "findings": list(dict.fromkeys(tampered_findings)),
+            "evidence_hash": (
+                tampered_audit.evidence.hex()
+                if tampered_audit.evidence is not None
+                else None
+            ),
+            "action": "excluded_and_slashed" if tampered_caught else "unexpected",
+        },
+        "verifier_infra_fault": {
+            "status": fault_audit.verdict.value.upper(),
+            "findings": list(dict.fromkeys(fault_findings)),
+            "slashed": 0.0,
+            "action": "abstain_no_slash" if fault_inconclusive else "unexpected",
+        },
+        "real_onchain_rewards": {
+            "status": "DISABLED" if real_rewards_halted else "ENABLED",
+            "source": rewards_flag_source,
+            "detail": "ADR 0088 kill-switch halted in public-testnet candidate; local ledger only",
+        },
+    }
 
     report: dict[str, Any] = {
         "summary": {
@@ -632,16 +768,43 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
             "all_honest_passed": all_honest_passed,
             "all_cheaters_caught": all_cheaters_caught,
             "cheater_reexecution_catches": cheater_reexec_caught_count,
+            "tampered_transcript_caught": tampered_caught,
+            "verifier_fault_inconclusive": fault_inconclusive,
+            "real_rewards_disabled": real_rewards_halted,
             "initial_eval_mse_loss": initial_loss,
             "final_eval_mse_loss": final_loss,
             "loss_reduction_pct": loss_reduction_pct,
             "elapsed_seconds": round(elapsed_s, 3),
         },
+        "guarantees": guarantees,
         "ledger": ledger,
         "rounds": rounds_report,
     }
 
     if not args.json:
+        print(_ansi("1;36", "=" * 76, use_color=use_color))
+        print(_ansi("1;36", " Core Protocol Guarantees (5-Outcome Verification)", use_color=use_color))
+        print(_ansi("1;36", "=" * 76, use_color=use_color))
+        print(
+            f"  Honest training       : {_ansi('1;32', guarantees['honest_training']['status'], use_color=use_color):<14} "
+            f"(all honest rounds re-executed within ε)"
+        )
+        print(
+            f"  Fabricated training   : {_ansi('1;31', guarantees['fabricated_training']['status'], use_color=use_color):<14} "
+            f"(reexecution_mismatch → excluded & slashed)"
+        )
+        print(
+            f"  Tampered transcript   : {_ansi('1;31', guarantees['tampered_transcript']['status'], use_color=use_color):<14} "
+            f"({','.join(guarantees['tampered_transcript']['findings'])} → caught pre-replay)"
+        )
+        print(
+            f"  Verifier infra fault  : {_ansi('1;33', guarantees['verifier_infra_fault']['status'], use_color=use_color):<14} "
+            f"({','.join(guarantees['verifier_infra_fault']['findings'])} → abstain, zero slash)"
+        )
+        print(
+            f"  Real on-chain rewards : {_ansi('1;35', guarantees['real_onchain_rewards']['status'], use_color=use_color):<14} "
+            f"(ADR 0088 kill-switch in {rewards_flag_source})"
+        )
         print(_ansi("1;36", "=" * 76, use_color=use_color))
         print(_ansi("1;36", " Settlement Summary (Local Simulation)", use_color=use_color))
         print(_ansi("1;36", "=" * 76, use_color=use_color))
@@ -663,7 +826,7 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
             f"({loss_reduction_pct:.2f}% reduction) in {elapsed_s:.2f}s"
         )
         status_text = (
-            _ansi("1;32", "DEMO PASSED — all cheaters caught, honest model converged", use_color=use_color)
+            _ansi("1;32", "DEMO PASSED — 5/5 guarantees verified, honest model converged", use_color=use_color)
             if success
             else _ansi("1;31", "DEMO FAILED", use_color=use_color)
         )

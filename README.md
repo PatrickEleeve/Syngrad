@@ -26,16 +26,31 @@ the network. See [security boundaries](docs/THREAT_MODEL.md) and
 
 ## Quick Start
 
-### 1. Verifiable Training Demo: Honest Workers vs. Cheating Worker
+### 1. Verifiable Training Demo (5-Minute Quickstart): All 5 Core Guarantees
+
+![Syngrad core mechanism and five-outcome audit flow](docs/assets/core-mechanism.svg)
 
 Watch 3 honest workers and 1 cheating worker train a real PyTorch model on CPU
-(no GPU, Rust, Docker, or blockchain node required). The cheating worker skips
-real training by fabricating poisoned parameter steps with a valid Merkle
-transcript; the PoTT verifier re-executes 5 sampled steps (including Protocol
-13's 3-step continuous rollout window), catches the fabrication
-(`reexecution_mismatch`), excludes & slashes the cheater until its bond is
-depleted and it is evicted, and converges the global model using only verified
-honest updates.
+(no GPU, Rust, Docker, or blockchain node required — runs in ~4 seconds). In one
+command, `scripts/demo_verifiable_training.py` exercises all five protocol
+guarantees using the real `TranscriptAuditor` + `TorchStepReexecutor`:
+
+- **Honest training → `PASS`**: sampled steps (including Protocol 13's 3-step
+  continuous rollout window) re-execute within tolerance `ε` and aggregate into
+  the global model.
+- **Fabricated training → `FAIL`**: a worker that skips real forward/backward
+  steps with a structurally valid Merkle transcript is caught by deterministic
+  replay (`reexecution_mismatch`), excluded, slashed, and evicted once its bond
+  is depleted.
+- **Tampered training transcript → `FAIL`**: mutating a committed reveal state
+  fails cryptographic Merkle verification (`transcript_path_invalid`) before
+  replay.
+- **Verifier infrastructure fault → `INCONCLUSIVE`**: a simulated verifier
+  runtime failure returns `not_reexecutable` and abstains with **zero slash**
+  (infrastructure failure is never scored as worker `FAIL`).
+- **Real on-chain rewards → `DISABLED`**: checked live against
+  `chain/specs/production-genesis-patch.json` (`computeGovernance.rewardsHalted`,
+  [ADR 0088](docs/adr/0088-onchain-reward-kill-switch.md)).
 
 On **Linux, macOS or WSL2**, run from the repository root:
 
@@ -57,6 +72,22 @@ py -3.12 -m venv .run/demo
 # CPU-only PyTorch (skip if torch is already installed)
 .\.run\demo\Scripts\python.exe -m pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cpu
 .\.run\demo\Scripts\python.exe scripts/demo_verifiable_training.py
+```
+
+Expected headline output:
+
+```text
+============================================================================
+ Core Protocol Guarantees (5-Outcome Verification)
+============================================================================
+  Honest training       : PASS           (all honest rounds re-executed within ε)
+  Fabricated training   : FAIL           (reexecution_mismatch → excluded & slashed)
+  Tampered transcript   : FAIL           (transcript_path_invalid → caught pre-replay)
+  Verifier infra fault  : INCONCLUSIVE   (not_reexecutable → abstain, zero slash)
+  Real on-chain rewards : DISABLED       (ADR 0088 kill-switch in chain/specs/production-genesis-patch.json)
+============================================================================
+  Global MSE loss: 8.8846 → 0.0110 (99.88% reduction)
+  Result: DEMO PASSED — 5/5 guarantees verified, honest model converged
 ```
 
 Pass `--json` for machine-readable output. This is a single-machine local

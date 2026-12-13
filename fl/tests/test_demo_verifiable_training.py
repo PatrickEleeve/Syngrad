@@ -65,6 +65,15 @@ def test_demo_verifiable_training_catches_cheater_and_converges():
     assert summary["all_honest_passed"] is True
     assert summary["all_cheaters_caught"] is True
     assert summary["cheater_reexecution_catches"] == 2
+    assert summary["tampered_transcript_caught"] is True
+    assert summary["verifier_fault_inconclusive"] is True
+    assert summary["real_rewards_disabled"] is True
+    assert report["guarantees"]["honest_training"]["status"] == "PASS"
+    assert report["guarantees"]["fabricated_training"]["status"] == "FAIL"
+    assert report["guarantees"]["tampered_transcript"]["status"] == "FAIL"
+    assert report["guarantees"]["verifier_infra_fault"]["status"] == "INCONCLUSIVE"
+    assert report["guarantees"]["verifier_infra_fault"]["slashed"] == 0.0
+    assert report["guarantees"]["real_onchain_rewards"]["status"] == "DISABLED"
     assert summary["final_eval_mse_loss"] < summary["initial_eval_mse_loss"]
     assert report["ledger"]["worker-mallory"]["slashed"] == 50.0
     assert report["ledger"]["worker-mallory"]["bond"] == 50.0

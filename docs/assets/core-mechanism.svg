@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" width="960" height="440" role="img" aria-label="Syngrad verifiable collaborative training mechanism and five-outcome audit flow">
+  <defs>
+    <style>
+      .bg { fill: #0d1117; }
+      .card { fill: #161b22; stroke: #30363d; stroke-width: 1.5; rx: 10; }
+      .title { fill: #f0f6fc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 18px; font-weight: 700; }
+      .subtitle { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12px; }
+      .hdr { fill: #e6edf3; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 13px; font-weight: 700; }
+      .txt { fill: #c9d1d9; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11.5px; }
+      .mono { fill: #79c0ff; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; }
+      .badge-pass { fill: #1f6f3b; stroke: #3fb950; stroke-width: 1; rx: 5; }
+      .badge-fail { fill: #6e1c23; stroke: #f85149; stroke-width: 1; rx: 5; }
+      .badge-inc { fill: #5c4312; stroke: #d29922; stroke-width: 1; rx: 5; }
+      .badge-dis { fill: #3b235a; stroke: #a371f7; stroke-width: 1; rx: 5; }
+      .btxt { fill: #ffffff; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; font-weight: 700; text-anchor: middle; }
+      .arrow { stroke: #58a6ff; stroke-width: 2; fill: none; marker-end: url(#arrowhead); }
+      .arrow-muted { stroke: #8b949e; stroke-width: 1.5; fill: none; stroke-dasharray: 4 3; marker-end: url(#arrowhead-muted); }
+    </style>
+    <marker id="arrowhead" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#58a6ff" />
+    </marker>
+    <marker id="arrowhead-muted" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#8b949e" />
+    </marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="960" height="440" rx="12" />
+
+  <!-- Header -->
+  <text class="title" x="28" y="36">Syngrad Core Mechanism: Verifiable Training (PoTT) + Secure Aggregation + Substrate Chain</text>
+  <text class="subtitle" x="28" y="56">Commit -&gt; Mask -&gt; Opening -&gt; Propose -&gt; Attest -&gt; Settle | VRF-sampled committee re-execution separates honest work, cheating, and infra faults</text>
+
+  <!-- Step 1: Workers -->
+  <rect class="card" x="28" y="78" width="210" height="236" />
+  <text class="hdr" x="44" y="102">1. Workers (Local Training)</text>
+  <text class="txt" x="44" y="124">Train from canonical global</text>
+  <text class="txt" x="44" y="140">weights with PRF batches.</text>
+  <text class="mono" x="44" y="166">commit(transcript_root,</text>
+  <text class="mono" x="44" y="182">  update_root, data_root)</text>
+  <line x1="44" y1="200" x2="222" y2="200" stroke="#30363d" />
+  <text class="txt" x="44" y="220">• Honest SGD trajectory</text>
+  <text class="txt" x="44" y="242">• Fabricated / poisoned steps</text>
+  <text class="txt" x="44" y="264">• Post-commit tampered reveal</text>
+  <text class="subtitle" x="44" y="294">Bonawitz SecAgg masks updates</text>
+
+  <!-- Arrow 1->2 -->
+  <path class="arrow" d="M 238 196 L 274 196" />
+
+  <!-- Step 2: Chain & VRF -->
+  <rect class="card" x="278" y="78" width="218" height="236" />
+  <text class="hdr" x="294" y="102">2. Substrate Chain + VRF</text>
+  <text class="subtitle" x="294" y="120">DPoS -&gt; Aura -&gt; GRANDPA</text>
+  <text class="txt" x="294" y="146">• Locks commitments on chain</text>
+  <text class="txt" x="294" y="168">• sr25519 VRF draws audit</text>
+  <text class="txt" x="294" y="184">  committee &amp; sampled steps</text>
+  <text class="txt" x="294" y="206">• Enforces per-shard epoch</text>
+  <text class="txt" x="294" y="222">  barrier (pallet-aggregation)</text>
+  <line x1="294" y1="242" x2="480" y2="242" stroke="#30363d" />
+  <text class="mono" x="294" y="264">TranscriptAuditor:</text>
+  <text class="txt" x="294" y="282">Merkle check + 5-step replay</text>
+  <text class="txt" x="294" y="298">(+ 3-step rollout window)</text>
+
+  <!-- Arrow 2->3 -->
+  <path class="arrow" d="M 496 196 L 532 196" />
+
+  <!-- Step 3: 5 Outcomes -->
+  <rect class="card" x="536" y="78" width="396" height="236" />
+  <text class="hdr" x="552" y="102">3. Five Verifiable Audit &amp; Settlement Outcomes</text>
+
+  <!-- Row 1: PASS -->
+  <rect class="badge-pass" x="552" y="116" width="112" height="24" />
+  <text class="btxt" x="608" y="132">PASS</text>
+  <text class="txt" x="676" y="132">Honest training within ε -&gt; aggregated</text>
+
+  <!-- Row 2: FAIL Fabricated -->
+  <rect class="badge-fail" x="552" y="150" width="112" height="24" />
+  <text class="btxt" x="608" y="166">FAIL</text>
+  <text class="txt" x="676" y="166">Fabricated steps -&gt; reexecution_mismatch</text>
+
+  <!-- Row 3: FAIL Tampered -->
+  <rect class="badge-fail" x="552" y="184" width="112" height="24" />
+  <text class="btxt" x="608" y="200">FAIL</text>
+  <text class="txt" x="676" y="200">Tampered transcript -&gt; Merkle proof invalid</text>
+
+  <!-- Row 4: INCONCLUSIVE -->
+  <rect class="badge-inc" x="552" y="218" width="112" height="24" />
+  <text class="btxt" x="608" y="234">INCONCLUSIVE</text>
+  <text class="txt" x="676" y="234">Verifier infra fault -&gt; abstain, zero slash</text>
+
+  <!-- Row 5: DISABLED -->
+  <rect class="badge-dis" x="552" y="252" width="112" height="24" />
+  <text class="btxt" x="608" y="268">DISABLED</text>
+  <text class="txt" x="676" y="268">Real on-chain rewards halted (ADR 0088)</text>
+
+  <text class="subtitle" x="552" y="300">Unknown or unverifiable is never PASS; infra failure is never worker FAIL.</text>
+
+  <!-- Bottom bar: Run locally -->
+  <rect class="card" x="28" y="334" width="904" height="82" />
+  <text class="hdr" x="44" y="358">Verify All Five Outcomes Locally in ~5 Seconds (CPU PyTorch, no GPU/Docker/Node needed)</text>
+  <text class="mono" x="44" y="382">$ python scripts/demo_verifiable_training.py</text>
+  <text class="subtitle" x="44" y="402">Runs 3 honest workers + 1 cheating worker + post-commit transcript tamper check + verifier fault abstention check + ADR 0088 kill-switch check</text>
+</svg>
