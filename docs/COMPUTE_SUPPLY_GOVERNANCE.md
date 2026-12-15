@@ -6,6 +6,15 @@ balances. The production genesis patch does not enable a supply policy.
 `ComputeEconomics` spends funded balances; its budget accounting does not enforce
 a global issuance cap by itself.
 
+The project owner's confirmed goal is an eventual FLChain token for both project
+fundraising and compute-provider incentives. The
+[compute market validation plan](COMPUTE_MARKET_VALIDATION_PLAN.md) requires
+separate evidence for demand, sustainable provider economics and token utility
+before reviewing fundraising scale or allocations. Confirming these goals does
+not approve the candidate supply, allocations, issuance or production activation.
+Fundraising proceeds, customer revenue, provider payments, subsidies and treasury
+costs must remain distinct; test CMP settlement does not establish cash revenue.
+
 ## Adopted regime
 
 The conservative first regime is a **fixed supply after adoption**: it permits

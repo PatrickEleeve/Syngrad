@@ -5,6 +5,16 @@ blockchain design. The complete requirement map and remaining work are in
 [COMPUTE_DESIGN_COVERAGE.md](COMPUTE_DESIGN_COVERAGE.md). The executable service
 and recovery procedures are in [COMPUTE_SERVICE.md](COMPUTE_SERVICE.md).
 
+## Planned market validation (no results yet)
+
+The [compute market validation plan](COMPUTE_MARKET_VALIDATION_PLAN.md) defines
+the next bounded test-token experiment and its evidence contract. Workload,
+baseline, quality rubric, pass/fail thresholds, resources and schedule remain
+to be selected before execution. Future reports must link their raw evidence,
+cost worksheet, recovery timeline and finalized settlement records here, with
+customer demand, provider income before subsidies and token necessity assessed
+separately. The technical results below do not establish those market hypotheses.
+
 ## PR #133 corrective validation
 
 ADR0066 addresses the initial PR's collateral consent, cancellation, output
