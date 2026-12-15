@@ -13,7 +13,7 @@ clap = { version = "4.5", features = ["derive"] }
 codec.workspace = true
 flchain-runtime = { path = "../runtime" }
 futures = "0.3.31"
-jsonrpsee = { version = "0.24.10", features = ["server"] }
+jsonrpsee = { version = "0.26.2", features = ["server"] }
 log = "0.4.22"
 sc-basic-authorship = "0.53.0"
 sc-cli = { version = "0.57.0", default-features = false }
