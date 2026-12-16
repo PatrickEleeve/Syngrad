@@ -52,6 +52,9 @@ impl pallet_task_registry::Config for Test {
     type MaxVerifiers = ConstU32<64>;
     type MaxModelNameLen = ConstU32<64>;
     type MaxCrtPrimes = ConstU32<16>;
+    type MaxActiveWorkers = ConstU32<64>;
+    type MaxPendingTasksPerEpoch = ConstU32<64>;
+    type MaxTasksPerAssignmentCall = ConstU32<2>;
     type MaxAssignmentsPerTask = ConstU32<64>;
     type MinWorkersPerShard = ConstU32<1>;
     type MaxActiveTasks = ConstU32<64>;
@@ -123,6 +126,8 @@ impl pallet_fl_pow::Config for Test {
     // spec 47: worker-side audit-reveal miss slash (ADR 0058), same 500bps
     // as the verifier missed-reveal constant and the production runtime.
     type MissedAuditRevealSlashBps = ConstU32<1_000>;
+    type MaxArchivedCommitmentEpochs = ConstU32<3>;
+    type MaxTaskAuditEntries = ConstU32<64>;
     type MaxVerifiedCommitmentsPerTask = ConstU32<16>;
     // spec 57: commitment batches (ADR 0094); not used by these tests.
     type BatchProtocolVersion = ConstU32<14>;

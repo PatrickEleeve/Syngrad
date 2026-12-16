@@ -206,7 +206,16 @@ def collect_status(substrate: Any, aggregator_target: str | None) -> dict[str, A
     # Verified commitments, flattened across tasks. Each entry carries the
     # fields the charts need: epoch, steps, samples, worker.
     commitments: list[dict[str, Any]] = []
-    for task_id, values in _query_map(substrate, "FlPow", "VerifiedCommitments"):
+    # The two maps must share a head to avoid double-counting a rotation.
+    for key, values in (
+        row
+        for storage in ("VerifiedCommitments", "ArchivedCommitmentPages")
+        for row in substrate.query_map(
+            module="FlPow", storage_function=storage, block_hash=head,
+            ignore_decoding_errors=False,
+        )
+    ):
+        task_id = key[0] if isinstance(key, (tuple, list)) else key
         for commitment in _value_of(values) or []:
             entry = _value_of(commitment) or {}
             commitments.append(

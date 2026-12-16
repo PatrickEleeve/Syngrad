@@ -1,7 +1,7 @@
 name: Live smoke
 
 # The three-daemon smoke exercises a V2 development round on a real local
-# chain: release node + gRPC aggregator + three distinct worker accounts per
+# chain: release node + gRPC aggregator + five distinct worker accounts per
 # shard + leader + verifier + operator, protocol-6 threshold unmasking and
 # completion receipts ON, committee attestation ON (no unattested dev bridge),
 # loss report on-chain, and the verifier's four verdict dimensions (da /
@@ -11,12 +11,12 @@ name: Live smoke
 # per-push.
 #
 # Nightly matrix (B3 of docs/PRODUCTION_READINESS.md):
-#   * default      — unary data plane, one shard / three-worker cohort
+#   * default      — unary data plane, one shard / five-worker cohort
 #   * streaming    — SMOKE_STREAMING=1: WorkerDataPlaneV2 streaming upload
 #                    + signed transport and protocol-6 completion receipts
-#   * shard-ranges — two shards / six workers, concurrent per-shard rounds +
+#   * shard-ranges — two shards / ten workers, concurrent per-shard rounds +
 #                    the all-shards epoch barrier (spec 22)
-#   * strict-pott  — three transcript-bound submissions after epoch recovery
+#   * strict-pott  — five transcript-bound submissions after epoch recovery
 #   * empty-epoch  — strict PoTT rejection, permissionless recovery and recheck
 # plus the in-memory 3-worker e2e suite (fl/tests/test_e2e.py — excluded
 # from the per-push CI pytest, wired here instead).
@@ -134,22 +134,22 @@ jobs:
             streaming: "0"
             shard_ranges: "0"
             num_shards: "1"
-            workers: "3"
+            workers: "5"
           - variant: streaming
             streaming: "1"
             shard_ranges: "0"
             num_shards: "1"
-            workers: "3"
+            workers: "5"
           - variant: shard-ranges
             streaming: "0"
             shard_ranges: "1"
             num_shards: "2"
-            workers: "6"
+            workers: "10"
           - variant: strict-pott
             streaming: "0"
             shard_ranges: "0"
             num_shards: "1"
-            workers: "3"
+            workers: "5"
             strict_pott: "1"
           # Strict PoTT recovery: assigned workers precommit data and the
           # first signed probe must be rejected. The first epoch
@@ -160,7 +160,7 @@ jobs:
             streaming: "0"
             shard_ranges: "0"
             num_shards: "1"
-            workers: "3"
+            workers: "5"
             empty_epoch: "1"
     name: Three-daemon smoke (${{ matrix.variant }})
     runs-on: ubuntu-24.04

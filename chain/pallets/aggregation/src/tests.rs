@@ -58,8 +58,11 @@ impl pallet_task_registry::Config for Test {
     type MaxVerifiers = ConstU32<64>;
     type MaxModelNameLen = ConstU32<32>;
     type MaxCrtPrimes = ConstU32<8>;
+    type MaxActiveWorkers = ConstU32<8>;
+    type MaxPendingTasksPerEpoch = ConstU32<8>;
+    type MaxTasksPerAssignmentCall = ConstU32<2>;
     type MaxAssignmentsPerTask = ConstU32<8>;
-    type MinWorkersPerShard = ConstU32<1>;
+    type MinWorkersPerShard = AssignmentCohort;
     type MaxActiveTasks = ConstU32<8>;
     type EpochProvider = ConstU32<0>;
     type TaskEpochObserver = ();
@@ -89,6 +92,7 @@ impl pallet_task_registry::Config for Test {
 
 frame_support::parameter_types! {
     pub static FlProtocolVersionForTest: u32 = 1;
+    pub static AssignmentCohort: u32 = 1;
     pub static RetainRewardAlignment: bool = true;
 }
 
@@ -365,6 +369,7 @@ fn task_params(
 }
 
 pub(crate) fn new_test_ext() -> sp_io::TestExternalities {
+    AssignmentCohort::set(1);
     RetainRewardAlignment::set(true);
     ANOMALY_REQUESTS.with(|r| r.borrow_mut().clear());
     ANOMALY_REQUEST_ACCEPTED.with(|accepted| accepted.set(true));
@@ -5869,6 +5874,68 @@ fn s6a_scores_the_cohort_and_flags_a_coordinate_wise_outlier() {
             })
         )));
     });
+}
+
+#[test]
+fn five_holder_policy_checks_actual_openings_and_holds_flagged_cohorts() {
+    for (n, flagged) in [(3u64, false), (4, false), (5, false), (5, true)] {
+        new_test_ext().execute_with(|| {
+            let task = setup_v2_task();
+            AssignmentCohort::set(5);
+            let epoch = TaskRegistry::tasks(task).unwrap().epoch;
+            let vectors: Vec<_> = (1..=n)
+                .map(|w| {
+                    let data = if flagged && w == 5 {
+                        vec![9_000; 8]
+                    } else {
+                        vec![10, -20, 30, -4, 5, 60, -7, 8]
+                    };
+                    worker_vector(data, w as u8)
+                })
+                .collect();
+            for (w, v) in (1..=n).zip(&vectors) {
+                register_v2_commitment(task, epoch, info_for(w, v));
+            }
+            let leader = run_to_seed_finalized(task);
+            for (w, v) in (1..=n).zip(&vectors) {
+                assert_ok!(Aggregation::submit_openings(
+                    RuntimeOrigin::signed(w),
+                    task,
+                    bounded_openings(openings_for(task, v))
+                ));
+            }
+            assert_ok!(Aggregation::close_openings(
+                RuntimeOrigin::signed(leader),
+                task,
+                vec![]
+            ));
+            assert_eq!(Aggregation::round_audit_pending(task, 0), n < 5 || flagged);
+            if flagged {
+                let phase = Aggregation::rounds(task, 0).unwrap();
+                assert_eq!(phase.phase, RoundPhase::SeedFinalized);
+                assert_eq!(Aggregation::round_participants(task, 0).unwrap().len(), 5);
+                let before = aggregator_bond(leader);
+                System::set_block_number(phase.phase_deadline + 1);
+                assert_ok!(Aggregation::crank_round(RuntimeOrigin::signed(99), task));
+                assert!(Aggregation::aborted_audit_epoch(task, epoch));
+                assert!(Aggregation::canonical_checkpoint(task, 0).is_none());
+                assert_eq!(aggregator_bond(leader), before);
+                return;
+            }
+            if n < 5 {
+                ANOMALY_VERDICTS.with(|r| *r.borrow_mut() = (1..n).map(|w| (w, true)).collect());
+                assert_ok!(Aggregation::crank_round(RuntimeOrigin::signed(99), task));
+                assert!(Aggregation::round_audit_pending(task, 0));
+                ANOMALY_VERDICTS.with(|r| r.borrow_mut().push((n, true)));
+                assert_ok!(Aggregation::crank_round(RuntimeOrigin::signed(99), task));
+            }
+            assert_eq!(
+                Aggregation::rounds(task, 0).unwrap().phase,
+                RoundPhase::OpeningsVerified
+            );
+            assert_eq!(Aggregation::round_excluded(task, 0).is_some(), n == 5);
+        });
+    }
 }
 
 #[test]

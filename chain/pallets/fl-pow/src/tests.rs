@@ -71,7 +71,10 @@ impl flchain_task_registry::Config for Test {
     type MaxVerifiers = ConstU32<64>;
     type MaxModelNameLen = ConstU32<64>;
     type MaxCrtPrimes = ConstU32<16>;
-    type MaxAssignmentsPerTask = ConstU32<64>;
+    type MaxActiveWorkers = ConstU32<80>;
+    type MaxPendingTasksPerEpoch = ConstU32<64>;
+    type MaxTasksPerAssignmentCall = ConstU32<2>;
+    type MaxAssignmentsPerTask = ConstU32<80>;
     type MinWorkersPerShard = TestMinWorkersPerShard;
     type MaxActiveTasks = ConstU32<64>;
     type EpochProvider = ConstU32<0>;
@@ -142,7 +145,9 @@ impl crate::Config for Test {
     // FAIL rate, so silence stays strictly cheaper than a proven fraud
     // verdict but is no longer free.
     type MissedAuditRevealSlashBps = ConstU32<1_000>;
-    type MaxVerifiedCommitmentsPerTask = ConstU32<64>;
+    type MaxArchivedCommitmentEpochs = ConstU32<3>;
+    type MaxTaskAuditEntries = ConstU32<320>;
+    type MaxVerifiedCommitmentsPerTask = ConstU32<80>;
     type MinTrainSteps = ConstU32<50>;
     type MaxTrainSteps = ConstU32<500>;
     type BlockTimeMs = ConstU64<3_000>;
@@ -431,7 +436,7 @@ fn full_audit_buffer_does_not_reject_an_honest_commitment() {
     // an AuditDropped event.
     new_test_ext().execute_with(|| {
         System::set_block_number(1);
-        let cap: u32 = 64; // mock MaxVerifiedCommitmentsPerTask
+        let cap: u32 = 320; // mock MaxTaskAuditEntries
         for index in 0..cap {
             assert!(FlPow::schedule_audit(
                 0,
@@ -1000,6 +1005,8 @@ fn pallet_verifies_and_stores_commitments() {
         // the old commitment slot.
         crate::SettledAuditVotes::<Test>::remove(audit);
         crate::InconclusiveAuditKeys::<Test>::insert(audit, ());
+        // Model the delayed selection having drained before final cleanup.
+        crate::PendingSelectionsByEpochWorker::<Test>::remove(1, 1);
         assert_ok!(FlPow::prune_verified_commitments(
             RuntimeOrigin::root(),
             0,
@@ -1162,6 +1169,7 @@ fn pallet_requires_v2_payload_metadata_for_sketch_tasks() {
         // the last V2 commitment disappears; future guard reads therefore do
         // not fall back to decoding the proof-bearing vector.
         crate::PendingAudits::<Test>::remove(0);
+        crate::PendingSelectionsByEpochWorker::<Test>::remove(1, 1);
         assert_ok!(FlPow::prune_verified_commitments(
             RuntimeOrigin::root(),
             0,
@@ -1511,7 +1519,9 @@ fn advance_task_epoch_requires_current_epoch_commitment_then_advances() {
         // The same worker+shard can submit again in the NEW epoch (the
         // duplicate key includes the epoch), and the round can advance again.
         assert_ok!(submit_for_epoch(2));
-        assert_eq!(FlPow::verified_commitments(0).len(), 2);
+        assert_eq!(FlPow::verified_commitments(0).len(), 1);
+        assert_eq!(FlPow::commitments_at(0, 1).len(), 1);
+        assert_eq!(FlPow::commitments_at(0, 2).len(), 1);
         assert_ok!(FlPow::advance_task_epoch(RuntimeOrigin::signed(1), 0));
         assert_eq!(TaskRegistry::tasks(0).expect("task").epoch, 3);
 
@@ -5665,7 +5675,7 @@ fn legacy_selection_buckets_migrate_in_order() {
         StorageVersion::new(0).put::<FlPow>();
         System::set_block_number(20);
         let bucket = |offset: u64| {
-            BoundedVec::<_, ConstU32<64>>::try_from(
+            BoundedVec::<_, ConstU32<80>>::try_from(
                 (0..3u64)
                     .map(|i| queue_selection_entry(offset + i, 19))
                     .collect::<Vec<_>>(),
@@ -5855,6 +5865,11 @@ fn setup_batch_task(workers: &[u64]) -> Vec<(u64, u16)> {
 }
 
 fn setup_batch_cohort(workers: &[u64], per_shard: u32) -> Vec<(u64, u16)> {
+    setup_batch_grid(workers, per_shard, vec![59, 61, 67, 71])
+}
+
+fn setup_batch_grid(workers: &[u64], per_shard: u32, primes: Vec<u64>) -> Vec<(u64, u16)> {
+    TEST_MIN_WORKERS_PER_SHARD.with(|value| value.set(per_shard));
     for &who in workers {
         assert_ok!(TaskRegistry::register_worker(
             RuntimeOrigin::signed(who),
@@ -5872,10 +5887,10 @@ fn setup_batch_cohort(workers: &[u64], per_shard: u32) -> Vec<(u64, u16)> {
             epoch: 1,
             model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
             parameter_count: 7_000_000_000,
-            num_shards: 4,
+            num_shards: primes.len() as u16,
             model_hash: [3u8; 32],
             min_train_steps: 50,
-            crt_primes: BoundedVec::try_from(vec![59u64, 61, 67, 71]).expect("crt primes"),
+            crt_primes: BoundedVec::try_from(primes).expect("crt primes"),
             verification_profile: VerificationProfile::V1Norm,
             sketch_config: None,
             expected_round_cost: 0,
@@ -5883,7 +5898,7 @@ fn setup_batch_cohort(workers: &[u64], per_shard: u32) -> Vec<(u64, u16)> {
         },
         10_000,
     ));
-    TEST_MIN_WORKERS_PER_SHARD.with(|value| value.set(per_shard));
+
     assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
     for &who in workers {
         assert_ok!(FlPow::update_worker_record(
@@ -6495,5 +6510,61 @@ fn bad_last_leaf_reverts_a_full_cross_shard_batch() {
         ));
         assert_eq!(FlPow::verified_commitments(0).len(), 32);
         assert_eq!(FlPow::pending_selections_by_task(0), 32);
+    });
+}
+
+#[test]
+fn full_epochs_rotate_atomically_and_pinned_evidence_cannot_be_overwritten() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(3);
+        let workers: Vec<_> = (1..=80).collect();
+        let rows = setup_batch_grid(
+            &workers,
+            5,
+            vec![
+                59, 61, 67, 71, 73, 79, 83, 89, 97, 101, 103, 107, 109, 113, 127, 131,
+            ],
+        );
+        assert_eq!(rows.len(), 80);
+        let submit = |epoch, chunk: &[(u64, u16)]| {
+            let leaves = chunk
+                .iter()
+                .map(|&(w, s)| sign_leaf(w, batch_commitment(w, s)))
+                .collect();
+            FlPow::submit_commitment_batch(
+                RuntimeOrigin::signed(rows[0].0),
+                0,
+                epoch,
+                batch(leaves),
+            )
+        };
+        for epoch in 1..=4 {
+            for chunk in rows.chunks(32) {
+                assert_ok!(submit(epoch, chunk));
+            }
+            assert_eq!(FlPow::verified_commitments(0).len(), 80);
+            for old in 1..=epoch {
+                assert_eq!(FlPow::commitments_at(0, old).len(), 80);
+            }
+            assert_ok!(FlPow::advance_task_epoch(RuntimeOrigin::signed(42), 0));
+        }
+        assert_noop!(
+            submit(5, &rows[..1]),
+            crate::Error::<Test>::CommitmentHistoryFull
+        );
+        let prune = || FlPow::prune_verified_commitments(RuntimeOrigin::signed(42), 0, 3);
+        assert_ok!(prune());
+        assert_eq!(FlPow::commitments_at(0, 1).len(), 80);
+        // Model the end of delayed selection for epoch 2. Epoch 1 is still
+        // pinned, but pruning must make progress behind that page.
+        for &w in &workers {
+            crate::PendingSelectionsByEpochWorker::<Test>::remove(2, w);
+        }
+        assert_ok!(prune());
+        assert!(FlPow::commitments_at(0, 2).is_empty());
+        assert_eq!(FlPow::commitments_at(0, 1).len(), 80);
+        assert_ok!(submit(5, &rows[..1]));
+        assert_eq!(FlPow::commitments_at(0, 4).len(), 80);
+        assert_eq!(FlPow::commitments_at(0, 5).len(), 1);
     });
 }

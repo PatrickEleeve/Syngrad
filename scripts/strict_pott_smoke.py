@@ -16,7 +16,52 @@ from flchain_fl.runtime_profile import (
 )
 
 
+ALIGNED_TRAINER = "smoke-aligned-demo-v2"
+
+
+def aligned_trainer(*, batch_size: int, max_grad_norm: float):
+    """Positive-path fixture with 128 distinct observations of one signal.
+
+    Five independent two-record PRF minibatches from the unconstrained demo
+    can legitimately trigger MAD. A single-validator dev chain cannot finish
+    the resulting seven-verifier replay. Keep real sampling, clipping, SGD,
+    transcript binding and held-out demo-v2 evaluation, and control only the
+    synthetic training distribution for the successful-finalization test.
+    """
+    from flchain_fl.data_loader import TorchDataLoader
+
+    trainer = build_trainer("demo-v2", batch_size=batch_size, max_grad_norm=max_grad_norm)
+    records = trainer.data_loader.records
+    reference = records[0]
+    trainer.data_loader = TorchDataLoader(
+        [
+            {
+                "input": reference["input"].clone(),
+                "target": reference["target"] + i / 1024.0,
+            }
+            for i in range(len(records))
+        ],
+        batch_size=batch_size,
+        shuffle=True,
+    )
+    return trainer
+
+
+def register_aligned_fixture() -> None:
+    from flchain_fl.model_registry import register_trainer, registered_trainers
+
+    if (os.getenv("FLCHAIN_DEPLOYMENT_MODE") != "local"
+            or os.getenv("FLCHAIN_STRICT_DEV_GENESIS") != "1"
+            or os.getenv("CHAIN_RPC_URL") != "ws://127.0.0.1:9944"):
+        raise RuntimeError("aligned smoke fixture requires local development genesis")
+    if ALIGNED_TRAINER not in registered_trainers():
+        register_trainer(ALIGNED_TRAINER, aligned_trainer)
+
+
 def fingerprint(model: str) -> bytes:
+    if os.getenv("SMOKE_STRICT_DATA") == "aligned":
+        register_aligned_fixture()
+        model = ALIGNED_TRAINER
     profile = build_runtime_profile(
         build_trainer(model, batch_size=2, max_grad_norm=0.0008),
         model_name=model,
@@ -94,8 +139,8 @@ def strict_cohort_ready(chain: SubstrateRPCClient, task_id: int, head: str) -> b
         "TaskRegistry", "TaskAssignments", [task_id], block_hash=head
     )
     assigned = {str(a["worker_id"]) for a in assignments if a["shard_index"] == 0}
-    if len(assigned) != 3:
-        raise RuntimeError("strict smoke requires three assigned workers")
+    if len(assigned) != 5:
+        raise RuntimeError("strict smoke requires five assigned workers")
     seen = set()
     for record in chain.list_commitments(task_id, block_hash=head):
         if record["epoch"] == 1:
@@ -112,3 +157,11 @@ def strict_cohort_ready(chain: SubstrateRPCClient, task_id: int, head: str) -> b
             raise RuntimeError("expected 50 batches of two records")
         seen.add(owner)
     return seen == assigned
+
+
+if __name__ == "__main__":
+    from flchain_fl.worker import main
+
+    register_aligned_fixture()
+    os.environ["WORKER_MODEL"] = ALIGNED_TRAINER
+    raise SystemExit(main())

@@ -3,7 +3,7 @@
 # run_experiment involvement:
 #
 #   node + aggregator          (scripts/local_testnet.sh up)
-#   worker daemon cohorts      three distinct workers per shard commit, upload,
+#   worker daemon cohorts      five distinct workers per shard commit, upload,
 #                              exchange threshold-unmask shares, submit openings
 #   leader daemon              close_commits/finalize_seed/close_openings,
 #                              publishes the round DA objects, proposes
@@ -14,8 +14,8 @@
 #                              MUST have come from committee attestation
 #
 # Success criteria (polled from chain storage, PER SHARD — the default
-# smoke drives one three-worker shard-0 cohort; SMOKE_SHARD_RANGES=1 drives
-# two disjoint three-worker shard cohorts concurrently):
+# smoke drives one five-worker shard-0 cohort; SMOKE_SHARD_RANGES=1 drives
+# two disjoint five-worker shard cohorts concurrently):
 #   1. Aggregation.CanonicalCheckpoint(task, shard) is set for every shard
 #      (a round Finalized — by construction via attest_round, the bridge is
 #      disabled),
@@ -26,7 +26,7 @@
 #      barrier (spec 21/22) actually fired.
 #
 # SMOKE_STRICT_POTT=1 requires the empty epoch to recover and then completes
-# a real, transcript-bound three-worker round with rewards halted.
+# a real, transcript-bound five-worker round with rewards halted.
 # SMOKE_EMPTY_EPOCH=1 replaces the round pipeline with the dedicated
 # spec-46 recovery acceptance: workers are registered and the task is
 # Assigned, but no worker daemon ever runs, so epoch 1 produces zero
@@ -75,25 +75,38 @@ if [[ "$SMOKE_STRICT_POTT" == 1 ]]; then
     exit 1
   fi
   export FLCHAIN_POTT=1
+  # Keep the strict success fixture independent of whether heterogeneous
+  # minibatches request a full committee on this single-validator chain.
+  export SMOKE_STRICT_DATA="${SMOKE_STRICT_DATA:-aligned}"
+  case "$SMOKE_STRICT_DATA" in
+    aligned|diverse) ;;
+    *) echo "SMOKE_STRICT_DATA must be aligned or diverse" >&2; exit 1 ;;
+  esac
+else
+  unset SMOKE_STRICT_DATA
+fi
+WORKER_MODULE=flchain_fl.worker
+if [[ "${SMOKE_STRICT_DATA:-}" == aligned ]]; then
+  WORKER_MODULE=scripts.strict_pott_smoke
 fi
 export WORKER_MODEL="$SMOKE_MODEL"
 export MODEL_HASH="$SMOKE_MODEL"
 RECEIPT_ROOT="$RUN_DIR/receipts"
 PRIVATE_STATE_DIR="$RUN_DIR/private-state"
-# Protocol-6 functional topology: three distinct worker accounts per shard.
-# The shard-range variant uses two disjoint three-worker cohorts; all daemons
+# Protocol-6 functional topology: five distinct worker accounts per shard.
+# The shard-range variant uses two disjoint five-worker cohorts; all daemons
 # still run on one CI host, which proves reachability rather than operator
 # independence.
 NUM_SHARDS="${SMOKE_NUM_SHARDS:-1}"
 SHARD_THRESHOLD="${SMOKE_SHARD_THRESHOLD:-1}"
-WORKERS="${SMOKE_WORKERS:-3}"
-WORKER_SIGNERS=("//Charlie" "//Dave" "//Eve" "//Ferdie" "//One" "//Two")
+WORKERS="${SMOKE_WORKERS:-5}"
+WORKER_SIGNERS=("//Charlie" "//Dave" "//Eve" "//Ferdie" "//One" "//Two" "//Four" "//Five" "//Six" "//Seven")
 if (( WORKERS < 1 || WORKERS > ${#WORKER_SIGNERS[@]} )); then
   echo "SMOKE_WORKERS must be 1..${#WORKER_SIGNERS[@]}" >&2
   exit 1
 fi
-if (( NUM_SHARDS < 1 || WORKERS != NUM_SHARDS * 3 )); then
-  echo "smoke requires exactly three distinct workers per shard" >&2
+if (( NUM_SHARDS < 1 || WORKERS != NUM_SHARDS * 5 )); then
+  echo "smoke requires exactly five distinct workers per shard" >&2
   exit 1
 fi
 
@@ -116,7 +129,7 @@ start_daemon() {
 }
 
 stop_all() {
-  for name in leader verifier operator worker-smoke worker-smoke-1 worker-smoke-2 worker-smoke-3 worker-smoke-4 worker-smoke-5 worker-smoke-6; do
+  for name in leader verifier operator worker-smoke worker-smoke-{1..10}; do
     if [[ -f "$PID_DIR/$name.pid" ]]; then
       kill "$(cat "$PID_DIR/$name.pid")" 2>/dev/null || true
       rm -f "$PID_DIR/$name.pid"
@@ -171,7 +184,7 @@ rm -f "${CHECKPOINT_PATH:-/tmp/flchain_checkpoints}/v2_global_model.json"
 # since spec 21 scopes a chain round's participants to same-shard
 # commitments — the daemons run CONCURRENT per-shard rounds: one leader/
 # verifier/operator instance per shard, with the all-shards epoch barrier
-# gating task.epoch. Capacity-1 workers form disjoint three-account cohorts,
+# gating task.epoch. Capacity-1 workers form disjoint five-account cohorts,
 # so every process resolves exactly one shard.
 SMOKE_SHARDS="0"
 if [[ "${SMOKE_SHARD_RANGES:-0}" == "1" ]]; then
@@ -300,7 +313,7 @@ for signer in signers:
 print("assign_task:", controller.assign_task(task_id))
 
 # Read the assignment from one GRANDPA-finalized snapshot and fail in seconds,
-# not after the daemon poll timeout. Every shard must have exactly three
+# not after the daemon poll timeout. Every shard must have exactly five
 # distinct identities and every capacity-1 worker exactly one placement.
 deadline = time.time() + 60
 while True:
@@ -311,7 +324,7 @@ while True:
     assignments = controller._query_value(
         "TaskRegistry", "TaskAssignments", [task_id], block_hash=finalized
     ) or []
-    if task is not None and len(assignments) == num_shards * 3:
+    if task is not None and len(assignments) == num_shards * 5:
         break
     if time.time() >= deadline:
         raise SystemExit(
@@ -326,9 +339,9 @@ for shard in range(num_shards):
         for record in placements
         if int(record.get("shard_index", -1)) == shard
     }
-    if len(cohort) != 3:
+    if len(cohort) != 5:
         raise SystemExit(
-            f"shard {shard} finalized cohort has {len(cohort)} identities, expected 3"
+            f"shard {shard} finalized cohort has {len(cohort)} identities, expected 5"
         )
 worker_counts = {}
 for record in placements:
@@ -486,7 +499,7 @@ for ((i = 1; i <= WORKERS; i++)); do
     FLCHAIN_PREPARED_PAYLOAD_DIR="$WORKER_STATE_DIR/prepared-payloads" \
     FLCHAIN_STREAMING="$STREAMING" \
     MAX_ROUNDS=0 ROUND_INTERVAL_SECONDS=3 \
-    "$PYTHON_BIN" -m flchain_fl.worker
+    "$PYTHON_BIN" -m "$WORKER_MODULE"
 done
 fi
 
@@ -624,11 +637,18 @@ while time.time() < deadline:
         current = chain._get_finalized_head_hash()
         if strict_cohort_ready(chain, task_id, current):
             bound_head = current
-            print({"strict_transcripts": 3, "epoch": 2, "finalized_head": current}, flush=True)
+            print({"strict_transcripts": 5, "epoch": 2, "finalized_head": current}, flush=True)
     per_shard: dict[int, dict] = {}
     for shard in shards:
         checkpoint = chain.get_canonical_checkpoint(task_id, shard_index=shard)
         state = chain.get_round(task_id, shard_index=shard) or {}
+        if state.get("phase") == "SeedFinalized" and chain.get_round_audit_pending(
+            task_id, shard_index=shard, block_hash=chain._get_finalized_head_hash()
+        ):
+            raise SystemExit(
+                f"shard {shard}: cohort replay required, no audit committee in this "
+                "development fixture. Finalization is blocked and evidence retained."
+            )
         reports = None
         if checkpoint is not None:
             # Spec 21: RoundLossReports is keyed (task, shard, round).

@@ -3,6 +3,24 @@
 FLChain pallet weights are expressed behind a `WeightInfo` trait so they are
 pluggable and benchmark-ready.
 
+## Spec 58 capacity checks
+
+The runtime page charge uses eight tasks, 320 active accounts, 16 shards
+and at most 80 placements per task. The conservative search allowance is
+`8 × (80 + 3) × (320 + 16 + 2)² × 5,000 ps`. With the 20 µs floor,
+682 RocksDB reads and 41 writes including fingerprint filtering, this is
+400.46008 ms per full call. The dispatch test checks the actual normal
+extrinsic limit even for a request of `u32::MAX`. The observer accounts
+for up to two one-task passes separately.
+
+The native scheduler test logs elapsed time under test externalities.
+Re-run `bash scripts/benchmark_weights.sh pallet_task_registry pallet_fl_pow`
+on the target Wasm host. Include a full queue and registry, the first
+signed leaf after 80 commitments, and buffers of 320 audit entries.
+The extra page-copy allowance, audit buffer costs and search coefficient
+are provisional. Spec 57 throughput estimates below cannot be reused as
+spec 58 measurements. Recheck submit, vote, prune and hook costs together.
+
 ## Current state
 
 - The **DPoS pallet** (`chain/pallets/dpos`) has `frame-benchmarking` v2

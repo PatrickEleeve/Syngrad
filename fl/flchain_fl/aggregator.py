@@ -3650,8 +3650,9 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             for record in workers.values()
         ):
             # S6a could not score this cohort (too small or ragged), so the
-            # fold carries no outlier check at all. Policy, not a fault: the
-            # chain's own `MinWorkersPerShard` is below `MinRobustCohort`.
+            # fold has no statistical check. Dropout can leave fewer than
+            # five actual openings even with a full five-worker assignment.
+            # The chain independently requires replay in that case.
             self._ops_report.increment("rounds_folded_unscored_cohort")
         dropped = round_worker_ids - survivors
         round_seed = os.urandom(32)

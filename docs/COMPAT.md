@@ -1,6 +1,48 @@
 # FLChain Interface & Compatibility Inventory
 
-## Current candidate: runtime 57 / FL protocol 14
+## Current candidate — runtime 58 / FL protocol 14
+
+[ADR 0095](adr/0095-five-worker-shard-capacity.md) raises assignment to five
+distinct holders per shard and decouples 320 active workers, 64 queued tasks
+per epoch, eight attempts per crank and 80 placements per task. Python
+supports spec 58 only. No changes to call indices, element encodings,
+wire fields, receipt or signature/proof domains. FL stays at 14. The
+[batch vector](../protocol/batch-leaf-v1.hex) remains authoritative.
+
+* Wider bounds retain the SCALE vector encoding. `ActiveWorkers` grows
+  from 64 to 320, `TaskAssignments` and `VerifiedCommitments` from 64 to
+  80. The latter now holds the most recent submitted epoch. The same
+  80-entry bound also applies to the V2 presence vector, legacy cohort
+  index and delayed-selection bucket. `PendingAudits`, `OpenAuditChallenges`
+  and `AuditResults` grow to 320. Opening cleanup covers 80 entries.
+* New `FlPow.ArchivedCommitmentEpochs(task)` enumerates up to three
+  retained pages. `ArchivedCommitmentPages(task, epoch)` holds one optional
+  vector per listed epoch. Query all maps at one finalized head. The
+  directory can rotate. FlPow appends `CommitmentHistoryFull` and
+  `CommitmentHistoryInconsistent`. Call 5 prunes one eligible page per
+  invocation and call 7 prunes final results. Both retain the signed floor.
+* Below five openings the production cohort enters the evidence gate.
+  A replay does not create a clean statistical result for a small sample.
+
+### Upgrade procedure
+
+1. Stop new submissions and tasks. Drain pending and assigned three-holder
+   tasks on the old runtime, including final openings, attestations,
+   settlement, delayed selections, votes, appeals, collateral and retained
+   obligations. Reconcile journals, retire old threshold state only after
+   finality and preserve evidence. Keep rewards halted.
+2. For disposable development chains reset to fresh genesis if a complete
+   drain cannot be demonstrated. Never widen a live assignment in place.
+   Mixed-epoch old vectors remain readable and prunable. New writes reject
+   mixed history. There is no unbounded scan or live roster conversion.
+3. Upgrade all nodes and clients together. A direct jump from 54 still
+   needs the 55 queue migration, 56 verifier index and 57 FL-14 transition
+   below. Check repeat hooks and compare against a staged rehearsal before
+   live use. Recreate tasks with fresh five-holder contexts and verify
+   finality, page rotation and recovery. After new data is written, rollback
+   requires a pre-upgrade snapshot and coordinated reconciliation.
+
+## Runtime 57 / FL protocol 14
 
 See [ADR 0094](adr/0094-commitment-batches.md). Spec 57 builds on spec 56.
 fl-pow adds `submit_commitment_batch` (call index 21): an assigned worker

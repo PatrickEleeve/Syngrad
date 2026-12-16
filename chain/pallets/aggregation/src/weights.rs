@@ -41,11 +41,11 @@ const OPENING_VERIFY_REF_TIME: u64 = COMPUTE_MARGIN * 16_100_000;
 const OPENING_PRIOR_SUBMITTER_REF_TIME: u64 = COMPUTE_MARGIN * 7 * US;
 
 /// One anomaly-audit request on the `close_openings` path that flags a
-/// participant (not benchmarked: charged at a conservative 24 reads, 12
-/// writes and 400 us of compute per flagged participant).
-const ANOMALY_REQUEST_READS: u64 = 24;
+/// participant (not benchmarked: charged at a conservative 25 reads, 12
+/// writes and 800 us of compute including archived lookup and larger buffers).
+const ANOMALY_REQUEST_READS: u64 = 25;
 const ANOMALY_REQUEST_WRITES: u64 = 12;
-const ANOMALY_REQUEST_REF_TIME: u64 = 400 * US;
+const ANOMALY_REQUEST_REF_TIME: u64 = 800 * US;
 
 pub trait WeightInfo {
     /// `participants` is the configured `MaxOpeningsClear` bound:

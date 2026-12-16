@@ -459,7 +459,7 @@ def test_production_aggregator_requires_receipt_signer(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize(
     ("cohort_size", "share_threshold", "rejected", "accepted"),
-    [(3, 2, 2, 3), (6, 4, 4, 5)],
+    [(3, 2, 2, 3), (5, 3, 3, 4), (6, 4, 4, 5)],
 )
 def test_release_plan_keeps_one_survivor_outage_margin(
     monkeypatch, cohort_size, share_threshold, rejected, accepted
@@ -619,7 +619,7 @@ def test_immutable_threshold_plan_replay_projects_cross_shard_survivor_union(
 
 @pytest.mark.parametrize(
     ("cohort_size", "share_threshold", "insufficient", "sufficient"),
-    [(3, 2, 2, 3), (6, 4, 4, 5)],
+    [(3, 2, 2, 3), (5, 3, 3, 4), (6, 4, 4, 5)],
 )
 def test_seed_freeze_uses_post_plan_outage_margin(
     monkeypatch, cohort_size, share_threshold, insufficient, sufficient

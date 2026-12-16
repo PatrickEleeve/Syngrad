@@ -52,13 +52,17 @@ pub fn verifier_index_refresh_weight<T: frame_system::Config>() -> Weight {
         ))
 }
 
-fn scheduler_probe_bound(max_assignments: u32) -> u64 {
-    let bound = u64::from(max_assignments);
-    // The residual graph has at most one source, `bound` shard nodes,
-    // `bound` worker nodes and one sink. Edmonds-Karp performs at most
-    // `bound` augmentations and the adjacency-matrix BFS probes V^2 edges.
-    let vertices = bound.saturating_mul(2).saturating_add(2);
-    bound.saturating_mul(vertices).saturating_mul(vertices)
+fn active_index_weight<T: crate::Config>() -> Weight {
+    Weight::from_parts(1_000_000, 32).saturating_mul(T::MaxActiveWorkers::get().into())
+}
+
+fn scheduler_probe_bound(assignments: u32, workers: u32, shards: u32) -> u64 {
+    // Include the last unsuccessful search, matrix construction, and
+    // quadratic identity deduplication in addition to successful searches.
+    let vertices = u64::from(workers) + u64::from(shards) + 2;
+    (u64::from(assignments) + 3)
+        .saturating_mul(vertices)
+        .saturating_mul(vertices)
 }
 
 fn scheduler_proof_bound(items: u64) -> u64 {
@@ -89,11 +93,14 @@ pub trait WeightInfo {
 
 pub struct SubstrateWeight<T>(PhantomData<T>);
 
-impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
+impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
     fn register_worker() -> Weight {
         T::DbWeight::get()
             .reads_writes(3, 3)
-            .saturating_add(Weight::from_parts(BASE_REF_TIME, 0))
+            .saturating_add(Weight::from_parts(
+                BASE_REF_TIME + u64::from(T::MaxActiveWorkers::get()) * 1_000_000,
+                4096 + 32 * u64::from(T::MaxActiveWorkers::get()),
+            ))
             .saturating_add(T::DbWeight::get().reads_writes(4, 2))
     }
 
@@ -101,6 +108,7 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
         T::DbWeight::get()
             .reads_writes(2, 2)
             .saturating_add(Weight::from_parts(BASE_REF_TIME, 0))
+            .saturating_add(active_index_weight::<T>())
     }
 
     fn create_task() -> Weight {
@@ -110,16 +118,21 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
     }
 
     fn assign_task(max_assignments: u32) -> Weight {
-        let bound = u64::from(max_assignments);
+        let bound = u64::from(T::MaxActiveWorkers::get());
         T::DbWeight::get()
             // Includes the bounded ActiveWorkers index and one capability
             // lookup for each possible active worker.
-            .reads_writes(bound.saturating_add(4), 3)
+            .reads_writes(bound.saturating_add(6), 4)
             .saturating_add(Weight::from_parts(
                 BASE_REF_TIME.saturating_add(
-                    scheduler_probe_bound(max_assignments).saturating_mul(SCHEDULER_PROBE_REF_TIME),
+                    scheduler_probe_bound(
+                        max_assignments,
+                        T::MaxActiveWorkers::get(),
+                        T::MaxCrtPrimes::get(),
+                    )
+                    .saturating_mul(SCHEDULER_PROBE_REF_TIME),
                 ),
-                scheduler_proof_bound(bound),
+                scheduler_proof_bound(bound.saturating_mul(2)),
             ))
     }
 
@@ -154,21 +167,29 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
     }
 
     fn auto_assign_epoch_tasks(max_tasks: u32, max_assignments: u32) -> Weight {
-        let tasks = u64::from(max_tasks.min(max_assignments).max(1));
-        let bound = u64::from(max_assignments);
-        let probes = tasks.saturating_mul(scheduler_probe_bound(max_assignments));
+        let tasks = u64::from(max_tasks.max(1).min(T::MaxTasksPerAssignmentCall::get()));
+        let bound = u64::from(T::MaxActiveWorkers::get());
+        let probes = tasks.saturating_mul(scheduler_probe_bound(
+            max_assignments,
+            T::MaxActiveWorkers::get(),
+            T::MaxCrtPrimes::get(),
+        ));
         T::DbWeight::get()
             .reads_writes(
                 bound
                     .saturating_add(tasks.saturating_mul(2))
                     .saturating_add(2),
-                tasks.saturating_mul(3).saturating_add(1),
+                tasks.saturating_mul(4).saturating_add(1),
             )
             .saturating_add(Weight::from_parts(
                 probes
                     .saturating_mul(SCHEDULER_PROBE_REF_TIME)
                     .saturating_add(AUTO_ASSIGN_FLOOR_REF_TIME),
-                scheduler_proof_bound(bound.saturating_add(tasks.saturating_mul(3))),
+                scheduler_proof_bound(
+                    bound
+                        .saturating_mul(2)
+                        .saturating_add(tasks.saturating_mul(3)),
+                ),
             ))
     }
 
@@ -176,6 +197,7 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
         // +2 reads: the cross-pallet worker-liability guard.
         T::DbWeight::get()
             .reads_writes(4, 3)
+            .saturating_add(active_index_weight::<T>())
             .saturating_add(Weight::from_parts(BASE_REF_TIME, 0))
             .saturating_add(T::DbWeight::get().reads_writes(1, 1))
     }
@@ -254,7 +276,8 @@ impl WeightInfo for () {
     fn assign_task(max_assignments: u32) -> Weight {
         Weight::from_parts(
             30_000_000u64.saturating_add(
-                scheduler_probe_bound(max_assignments).saturating_mul(SCHEDULER_PROBE_REF_TIME),
+                scheduler_probe_bound(max_assignments, max_assignments, max_assignments)
+                    .saturating_mul(SCHEDULER_PROBE_REF_TIME),
             ),
             scheduler_proof_bound(u64::from(max_assignments)),
         )
@@ -275,7 +298,11 @@ impl WeightInfo for () {
         let tasks = u64::from(max_tasks.min(max_assignments).max(1));
         Weight::from_parts(
             tasks
-                .saturating_mul(scheduler_probe_bound(max_assignments))
+                .saturating_mul(scheduler_probe_bound(
+                    max_assignments,
+                    max_assignments,
+                    max_assignments,
+                ))
                 .saturating_mul(SCHEDULER_PROBE_REF_TIME)
                 .saturating_add(10_000_000),
             scheduler_proof_bound(

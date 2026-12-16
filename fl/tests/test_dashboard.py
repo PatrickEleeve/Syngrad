@@ -39,8 +39,12 @@ class _Substrate:
         }
         return data.get((module, storage_function), _Value(None))
 
-    def query_map(self, *, module, storage_function):
+    def query_map(self, *, module, storage_function, **options):
         data = {
+            ("FlPow", "VerifiedCommitments"): [(_Value(1), _Value([{"epoch": 3}]))],
+            ("FlPow", "ArchivedCommitmentPages"): [
+                ((_Value(1), _Value(2)), _Value([{"epoch": 2}]))
+            ],
             ("TaskRegistry", "WorkerCapabilities"): [
                 (_Value("alice"), _Value({"active": True}))
             ],
@@ -56,6 +60,9 @@ def test_dashboard_splits_claimable_and_pending_reward_balances(monkeypatch):
     substrate = _Substrate()
     status = collect_status(substrate, "127.0.0.1:8080")
 
+    assert [(entry["task_id"], entry["epoch"]) for entry in status["commitments"]] == [
+        (1, 2), (1, 3)
+    ]
     assert status["total_rewards"] == 125
     assert status["total_claimable_rewards"] == 125
     assert status["total_pending_rewards"] == 75

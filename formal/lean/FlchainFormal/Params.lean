@@ -40,8 +40,8 @@ def auditedStepsPerRound : Nat := 5
 fl-pow lib.rs:239). -/
 def uniformAnchors : Nat := 3
 
-/-- `MinWorkersPerShard = ConstU32<3>` (runtime lib.rs:573). -/
-def minWorkersPerShard : Nat := 3
+/-- `MinWorkersPerShard = ConstU32<5>` (ADR 0095). -/
+def minWorkersPerShard : Nat := 5
 
 /-- `MinRobustCohort = ConstU32<5>` (runtime lib.rs:796). -/
 def minRobustCohort : Nat := 5

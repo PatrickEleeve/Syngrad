@@ -159,8 +159,8 @@ the task profile, because it changes what the network promises data owners.
 
 Protocol 4 closes the previously separate transport gap. Before an
 irreversible commitment, `PrepareVectorUpload` freezes the complete
-chain-assigned same-shard DH cohort. Runtime spec 38 makes that cohort
-reachable by assigning three distinct worker identities to every shard; the
+chain-assigned same-shard DH cohort. Runtime spec 58 makes that cohort
+reachable by assigning five distinct worker identities to every shard; the
 commitment path rejects legacy under-replicated assignment state. The worker
 masks once, constructs the
 canonical `FLCHAIN-PAYLOAD-CHUNK-V1` tree over those exact chunks, and fsyncs
@@ -965,9 +965,20 @@ delivery timeout do not imply leader or worker misconduct.
 **Limits.** Sampled coordinates do not bound unseen-coordinate influence.
 Sparse/within-threshold poisoning can pass; majority influence can still cause
 false alarms and denial of service. Audit committees must satisfy their own
-honesty assumptions. Floors remain 3 admitted / 5 statistically scored; smaller
-cohorts retain the existing explicit unscored behavior. Raising these numbers
-would not establish independent identities. The historical S6b exclusion path
+honesty assumptions.
+
+**Spec 58.** Five distinct accounts are assigned per shard. Five valid
+openings are needed for MAD. An undersized cohort remains statistically
+unchecked even after a unanimous replay. It triggers the same full-cohort
+evidence gate and deadline as a flag. A five-member threshold release plan
+requires four survivors, preserving one outage beyond the three shares
+needed for reconstruction. Holding different accounts does not prove
+independent ownership. The two previous epochs remain available alongside
+the current page. An additional historical slot accommodates unresolved
+work. Delayed selections, pending requests, vote deadlines, provisional
+verdicts and open challenges pin evidence through pruning. Full history
+stops new writes until space can be reclaimed.
+ The historical S6b exclusion path
 below is superseded: the data plane now holds/aborts on a nonempty legacy label
 set instead of turning it into a dropout list.
 
@@ -1076,10 +1087,10 @@ surface against the real code; each is stated.
 | **P2a — Transcript plumbing** ✅ | S1/S2 commitments, the recorder, the PRF loader, the dataset commitment | A worker records a verifiable transcript; leaf format frozen (incl. `opt_hash`) so P2b never forces a second reset |
 | **P2b — Make audits real (mechanism)** ✅ | Step selection, DA reveal, single-step re-execution, evidence | A fabricated update is caught in the adversarial functional tests; PASS requires every selected step to be re-executed |
 | **P2c — Fleet ε evidence** ⏳ | Cross-host calibration, frozen candidate, held-out validation, immutable image/profile | Operators run the physical-host campaign and establish the honest false-positive upper bound < 0.1% for every approved environment stratum |
-| **S6a — Exclusion, observe-only** ✅ | Chain-side robust statistic + `RoundExcluded` | Outliers are identified and published; no data-plane behaviour change |
+| **Robust statistic** | Chain-side MAD and `RoundOutliersScored` | An unscored sample or a flag triggers whole-cohort replay |
 | **P4 — Make rewards mean something** ✅ | S5 (leave-one-out alignment); S4 norm anomaly retired in spec 39 | A free-rider submitting a near-zero update loses the independently evaluated performance bonus; no worker-selected norm is used |
 | **P3 — Make cheating unprofitable** ✅ | S8 (bond condition, raised `P_audit`), S3.3 (verdict fraud proofs) | The inequality holds with λ ≥ 3 under production parameters and is CI-asserted |
-| **S6b — Exclusion, enforced** ✅ | Data-plane removal | A flagged worker's vector is masked out of the finalized aggregate; all four unblock conditions resolved |
+| **Evidence gate** | Hold or abort | Statistical labels alone never authorize masking out a worker |
 | **S7 — Tier declared + T1 enforced** ✅ | `PrivacyTier` on the task; reveal budget | Workers see the tier before joining; T2/T3 are REJECTED at creation rather than silently run as T1 |
 | **P6 — T2/T3 verifiers** | Attestation + ZK step verification | A T2 task completes a round with no raw record leaving the silo |
 

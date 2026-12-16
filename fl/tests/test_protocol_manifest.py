@@ -137,18 +137,25 @@ def test_manifest_declares_the_live_runtime_capabilities():
     } <= set(manifest["receipt_domain_separators"])
 
 
-def test_spec57_runtime_and_python_floor_require_protocol_v14():
+def test_spec58_runtime_and_python_floor_require_protocol_v14():
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     assert (
         manifest["runtime_spec_version"],
         manifest["fl_protocol_version"],
         manifest["python_min_supported_runtime_spec"],
         manifest["python_max_supported_runtime_spec"],
-    ) == (57, 14, 57, 57)
+    ) == (58, 14, 58, 58)
     # ADR 0059: the num_samples step budget is the audit reveal record
     # budget — a per-step batch larger than this could never be revealed.
     assert manifest["fl_pow_max_batch_size_per_step"] == 256
-    assert manifest["min_workers_per_shard"] == 3
+    assert manifest["min_workers_per_shard"] == manifest["min_robust_cohort"] == 5
+    assert manifest["max_assignments_per_task"] == 80
+    assert manifest["max_verified_commitments_per_epoch"] == 80
+    assert manifest["max_active_workers"] == 320
+    assert manifest["max_tasks_per_assignment_call"] == 8
+    assert manifest["max_pending_tasks_per_epoch"] == 64
+    assert manifest["max_archived_commitment_epochs"] == 3
+    assert manifest["max_task_audit_entries"] == 320
     # ADR 0050: hardware-class-scoped assignment and committees.
     assert manifest["runtime_fingerprint_limit"] == 8
     assert manifest["set_worker_runtime_fingerprints_call_index"] == 19

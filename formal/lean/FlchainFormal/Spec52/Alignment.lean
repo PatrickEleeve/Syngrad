@@ -1633,31 +1633,12 @@ theorem robust_not_applicable_below_min (sk : List (List Int)) (p : RobustParams
   rw [ha]
   rfl
 
-/-- **Item 4 (unreachability at current constants).** With exactly
-`MinWorkersPerShard = 3` workers in the round and `MinRobustCohort = 5`, the
-MAD path never runs: `is_applicable` is false and nobody can be flagged, for
-every input. This confirms `docs/OPEN_ISSUES_2026-11-12.md` §6 for the
-function, i.e. CONDITIONALLY on the round having fewer than 5 participants.
+/-- The spec 58 assignment target equals the MAD minimum. This numerical
+equality does not imply that all assigned workers open. -/
+theorem assignment_meets_robust_minimum :
+    Params.minWorkersPerShard = Params.minRobustCohort := by decide
 
-That a round has at most 3 participants is NOT proved here. It was read in the
-code at the pinned commit: `TaskAssignments` is written only at
-`chain/pallets/task-registry/src/lib.rs:1332` and `:2728`, both from
-`assign_shards(.., MinWorkersPerShard)` on a `Pending` task; `assign_shards`
-returns `None` unless the max-flow saturates every shard at exactly
-`workers_per_shard` distinct workers
-(`chain/pallets/task-registry/src/scheduler.rs:83-89`, `:125-127`); admission
-requires the `(worker, shard)` pair to be in that assignment
-(`chain/pallets/fl-pow/src/lib.rs:1692-1697`); and no code path returns an
-`Assigned` task to `Pending`. A runtime that raised `MinWorkersPerShard` to 5
-or more would make the path reachable. -/
-theorem robust_never_runs_at_min_workers_per_shard (sk : List (List Int))
-    (h : sk.length = Params.minWorkersPerShard) :
-    isApplicable sk runtimeParams = false ∧ excludedParticipants sk runtimeParams = [] := by
-  apply robust_not_applicable_below_min
-  rw [h]
-  decide
-
-/-- The same for every cohort strictly below `MinRobustCohort`, i.e. sizes 0-4,
+/-- MAD skips every cohort strictly below `MinRobustCohort`, i.e. sizes 0-4,
 and for any other tunables. -/
 theorem robust_never_runs_below_min_robust_cohort (sk : List (List Int)) (p : RobustParams)
     (hp : p.minCohort = Params.minRobustCohort) (h : sk.length < Params.minRobustCohort) :
@@ -2114,9 +2095,8 @@ theorem amplified_mixed_update_never_full_marks_exact (sk : List (List Int)) (ca
 * **Reachability.** Which cohorts can occur on chain (scheduler, admission,
   dropouts, the four-survivor quorum mentioned in
   `docs/MATH_REVIEW_2026-11-12.md`) is not modelled. The §9 instances at
-  cohort size 5 and above are properties of the function. That the scheduler
-  produces cohorts of exactly 3 at the current constants was read in the code
-  (see `robust_never_runs_at_min_workers_per_shard`), not proved.
+  cohort size 5 and above are properties of the function. See
+  `assignment_meets_robust_minimum` for the numerical threshold only.
 * **Sampling.** The opened coordinates are an input. Nothing here models how
   they are derived, how many are opened, or the probability that a poisoned
   coordinate is opened.
@@ -2165,7 +2145,7 @@ General theorems, break theorems, then the Rust-test transcription checks. -/
 #print axioms FlchainFormal.Spec52.Alignment.median5_two_workers_bounded
 #print axioms FlchainFormal.Spec52.Alignment.median4_two_workers_control_upward
 #print axioms FlchainFormal.Spec52.Alignment.robust_not_applicable_below_min
-#print axioms FlchainFormal.Spec52.Alignment.robust_never_runs_at_min_workers_per_shard
+#print axioms FlchainFormal.Spec52.Alignment.assignment_meets_robust_minimum
 #print axioms FlchainFormal.Spec52.Alignment.robust_never_runs_below_min_robust_cohort
 #print axioms FlchainFormal.Spec52.Alignment.robust_runs_at_five
 #print axioms FlchainFormal.Spec52.Alignment.coordVerdict_perm

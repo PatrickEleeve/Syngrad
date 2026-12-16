@@ -226,6 +226,20 @@ def extract_runtime() -> dict[str, Any]:
             RUNTIME_PATH,
         )
     )
+    def capacity(name):
+        return int(_regex_one(
+            rf"^\s*type {name}\s*=\s*ConstU32<(\d+)>;", text, RUNTIME_PATH
+        ))
+
+    robust = capacity("MinRobustCohort")
+    active = capacity("MaxActiveWorkers")
+    page_size = capacity("MaxTasksPerAssignmentCall")
+    archived = capacity("MaxArchivedCommitmentEpochs")
+    audits = capacity("MaxTaskAuditEntries")
+    if min_workers_per_shard < robust or active < min_workers_per_shard:
+        raise ValueError("assignment must admit a full robust cohort")
+    if not page_size or audits < (archived + 1) * max_verified_commitments:
+        raise ValueError("empty scheduler page or insufficient retained audit capacity")
     maximum_cohort_assignments = max_crt_primes * min_workers_per_shard
     if (
         min(max_assignments_per_task, max_verified_commitments)
@@ -291,6 +305,14 @@ def extract_runtime() -> dict[str, Any]:
         "base_audit_committee_size": base_audit_committee_size,
         "min_eligible_audit_verifiers": min_eligible_audit_verifiers,
         "min_workers_per_shard": min_workers_per_shard,
+        "max_assignments_per_task": max_assignments_per_task,
+        "max_verified_commitments_per_epoch": max_verified_commitments,
+        "max_tasks_per_assignment_call": page_size,
+        "max_pending_tasks_per_epoch": capacity("MaxPendingTasksPerEpoch"),
+        "max_active_workers": active,
+        "max_archived_commitment_epochs": archived,
+        "max_task_audit_entries": audits,
+        "min_robust_cohort": robust,
         "audit_commit_phase_blocks": audit_commit_phase_blocks,
         "audit_vote_total_blocks": audit_vote_total_blocks,
         "runtime_pallets": pallets,
@@ -843,7 +865,7 @@ def extract_task_completion_contract() -> dict[str, Any]:
         for marker in (
             "VerifiedV2CommitmentShards::<T>::contains_key",
             "VerifiedV2CommitmentShards::<T>::get",
-            "VerifiedCommitments::<T>::get",
+            "Self::commitments_at(task_id, epoch)",
         )
     ):
         raise ValueError(

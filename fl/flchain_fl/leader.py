@@ -188,6 +188,11 @@ class RoundLeader:
             return self._event("leader_seed_finalized", round_id, attempt, epoch)
 
         if phase == "SeedFinalized":
+            # close_openings can freeze the cohort for replay without
+            # advancing the phase. The operator's permissionless crank
+            # already retries requests and checks the evidence deadline.
+            if self._chain.get_round_audit_pending(self._task_id):
+                return None
             return self._maybe_close_openings(round_id, attempt, epoch)
 
         if phase == "OpeningsVerified":
@@ -263,7 +268,11 @@ class RoundLeader:
         self._openings_deadline.pop(key, None)
         if missing:
             self._ops_report.increment("leader_dropped_openers", len(missing))
-        event = self._event("leader_openings_closed", round_id, attempt, epoch)
+        pending = self._chain.get_round_audit_pending(self._task_id)
+        event = self._event(
+            "leader_waiting_for_replay" if pending else "leader_openings_closed",
+            round_id, attempt, epoch,
+        )
         event["opened"] = len(opened)
         event["dropped"] = sorted(missing)
         return event

@@ -164,7 +164,12 @@ def query_chain_status(
             for _, value in _query_map(substrate, "TaskRegistry", "WorkerCapabilities")
         ]
         verified_commitment_sets = [
-            value for _, value in _query_map(substrate, "FlPow", "VerifiedCommitments")
+            _value_of(value)
+            for storage in ("VerifiedCommitments", "ArchivedCommitmentPages")
+            for _, value in substrate.query_map(
+                module="FlPow", storage_function=storage, block_hash=head,
+                ignore_decoding_errors=False,
+            )
         ]
         claimable_reward_balances = [
             value for _, value in _query_map(substrate, "Rewards", "ClaimableRewards")

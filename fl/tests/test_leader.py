@@ -570,3 +570,26 @@ def test_commit_window_never_closes_on_an_empty_committer_set(tmp_path):
     now[0] += 10_000.0
     assert leader.run_once() is None
     assert client.get_round(0)["phase"] == "Open"
+
+
+def test_leader_yields_to_audit_crank_after_freezing_openings(tmp_path):
+    client, _, _, leader = _setup(tmp_path)
+    epoch = client.get_task_epoch(0)
+    _commit(client, WORKER, epoch)
+    client.crank_round(0)
+    leader.run_once()
+    leader.run_once()
+    submitter = ChainOpeningsSubmitter(client, 0, sketch_dim=SKETCH_DIM)
+    submitter.retain(epoch, _v2_update())
+    assert submitter.poll() is not None
+    calls = []
+
+    def freeze(task_id, *, dropped, shard_index=0):
+        calls.append((task_id, shard_index))
+        client.rounds[(task_id, shard_index)]["audit_pending"] = True
+
+    client.close_openings = freeze
+    assert leader.run_once()["event"] == "leader_waiting_for_replay"
+    assert leader.run_once() is None
+    assert calls == [(0, 0)]
+    assert client.get_round(0)["phase"] == "SeedFinalized"

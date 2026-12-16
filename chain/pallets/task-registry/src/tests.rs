@@ -112,6 +112,9 @@ impl crate::Config for Test {
     type MaxVerifiers = ConstU32<64>;
     type MaxModelNameLen = ConstU32<32>;
     type MaxCrtPrimes = ConstU32<8>;
+    type MaxActiveWorkers = ConstU32<8>;
+    type MaxPendingTasksPerEpoch = ConstU32<8>;
+    type MaxTasksPerAssignmentCall = ConstU32<2>;
     type MaxAssignmentsPerTask = ConstU32<8>;
     type MinWorkersPerShard = ConstU32<1>;
     type MaxActiveTasks = ConstU32<8>;
@@ -160,7 +163,7 @@ fn v2_sketch_config() -> SketchConfig {
     }
 }
 
-fn new_test_ext() -> sp_io::TestExternalities {
+pub(crate) fn new_test_ext() -> sp_io::TestExternalities {
     RewardsActive::set(true);
     COMPLETION_DRAINED.with(|value| *value.borrow_mut() = true);
     COMPLETION_OBSERVER_REJECTS.with(|value| *value.borrow_mut() = false);
@@ -1147,6 +1150,34 @@ fn auto_assign_pending_tasks_assigns_and_records_epoch() {
 }
 
 #[test]
+fn blocked_prefix_rotates_and_assignment_can_resume() {
+    new_test_ext().execute_with(|| {
+        register_single_shard_worker(1);
+        create_two_shard_task();
+        for _ in 0..2 {
+            assert_ok!(TaskRegistry::create_task(
+                RuntimeOrigin::signed(CREATOR),
+                default_task_params(5),
+                BUDGET
+            ));
+        }
+        assert_eq!(TaskRegistry::auto_assign_pending_tasks_bounded(5, 0), 0);
+        assert_eq!(
+            TaskRegistry::pending_tasks_by_epoch(5).as_slice(),
+            &[1, 2, 0]
+        );
+        assert_eq!(
+            TaskRegistry::auto_assign_pending_tasks_bounded(5, u32::MAX),
+            2
+        );
+        assert_eq!(TaskRegistry::pending_tasks_by_epoch(5).as_slice(), &[0]);
+        register_single_shard_worker(2);
+        assert_eq!(TaskRegistry::auto_assign_pending_tasks_bounded(5, 1), 1);
+        assert!(TaskRegistry::pending_tasks_by_epoch(5).is_empty());
+    });
+}
+
+#[test]
 fn auto_assign_skips_already_assigned_tasks() {
     new_test_ext().execute_with(|| {
         assert_ok!(TaskRegistry::register_worker(
@@ -1289,6 +1320,15 @@ fn auto_assign_does_not_wedge_when_epoch_shard_count_exceeds_per_task_cap() {
             3,
             8,
         ));
+        assert_eq!(
+            TaskRegistry::pending_tasks_by_epoch(3).as_slice(),
+            &[2, 3, 4]
+        );
+        assert_eq!(
+            TaskRegistry::auto_assign_pending_tasks_bounded(3, u32::MAX),
+            2
+        );
+        assert_eq!(TaskRegistry::auto_assign_pending_tasks_bounded(3, 0), 1);
         for task_id in 0..5u64 {
             assert_eq!(
                 TaskRegistry::tasks(task_id).expect("task exists").status,

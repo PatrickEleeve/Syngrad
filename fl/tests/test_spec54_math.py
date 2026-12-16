@@ -31,10 +31,10 @@ def test_runtime_and_lean_assumptions():
     manifest = json.loads(read("protocol/current-capabilities.json"))
     # Spec 55 (ADR 0092) changes weights and the audit queue, spec 56
     # (ADR 0093) indexes verifiers for committee draws and spec 57 (ADR 0094)
-    # adds FL 14 batch signatures. Audit economics are unchanged so the spec 54
+    # adds FL 14 batch signatures. Spec 58 raises assignment to five. Audit economics are unchanged so the spec 54
     # assumptions below still hold.
     assert (manifest["runtime_spec_version"], manifest["fl_protocol_version"]) == (
-        57,
+        58,
         14,
     )
     rt = read("chain/runtime/src/lib.rs")

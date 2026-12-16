@@ -2626,11 +2626,15 @@ pub mod pallet {
                 // Retain the false tombstone until the attempt is retired:
                 // data-plane timeouts after a long audit are not leader fault.
                 RoundAuditPending::<T>::insert(task_id, shard_index, false);
-                RoundExcluded::<T>::insert(
-                    task_id,
-                    shard_index,
-                    BoundedVec::<T::AccountId, T::MaxRoundParticipants>::default(),
-                );
+                // A conclusive replay cannot turn a sub-threshold sample
+                // into a statistically checked cohort.
+                if participants.len() >= T::MinRobustCohort::get() as usize {
+                    RoundExcluded::<T>::insert(
+                        task_id,
+                        shard_index,
+                        BoundedVec::<T::AccountId, T::MaxRoundParticipants>::default(),
+                    );
+                }
                 Self::advance_phase(&mut state, RoundPhase::OpeningsVerified);
                 Rounds::<T>::insert(task_id, shard_index, state);
             }
@@ -2783,7 +2787,10 @@ pub mod pallet {
                 excluded: excluded_count,
                 cohort: participants.len() as u32,
             });
+            // A five-holder assignment may still produce only three or
+            // four openings. Require evidence for every surviving worker.
             !flagged.is_empty()
+                || (!applicable && T::MinWorkersPerShard::get() >= T::MinRobustCohort::get())
         }
 
         /// S5: record each participant's leave-one-out alignment for the

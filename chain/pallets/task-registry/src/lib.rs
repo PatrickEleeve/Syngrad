@@ -1,5 +1,8 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 
+#[cfg(feature = "runtime-benchmarks")]
+mod benchmarking;
+
 mod scheduler;
 
 #[cfg(test)]
@@ -232,12 +235,23 @@ pub mod pallet {
         #[pallet::constant]
         type MaxAssignmentsPerTask: Get<u32>;
 
+        /// Independent population bound. All eligible accounts participate in matching.
+        #[pallet::constant]
+        type MaxActiveWorkers: Get<u32>;
+
+        /// Backlog capacity is independent of both placements and page size.
+        #[pallet::constant]
+        type MaxPendingTasksPerEpoch: Get<u32>;
+
+        /// Maximum number of complete matching attempts per permissionless call.
+        #[pallet::constant]
+        type MaxTasksPerAssignmentCall: Get<u32>;
+
         #[pallet::constant]
         type MaxTrainSteps: Get<u32>;
 
         /// Number of distinct worker identities assigned to every model
-        /// shard. The production runtime sets this to three: protocol-6
-        /// threshold unmasking cannot form a valid cohort below that bound.
+        /// shard. The runtime requires five, including for threshold tasks.
         #[pallet::constant]
         type MinWorkersPerShard: Get<u32>;
 
@@ -473,16 +487,16 @@ pub mod pallet {
     #[pallet::storage]
     #[pallet::getter(fn active_workers)]
     pub type ActiveWorkers<T: Config> =
-        StorageValue<_, BoundedVec<T::AccountId, T::MaxAssignmentsPerTask>, ValueQuery>;
+        StorageValue<_, BoundedVec<T::AccountId, T::MaxActiveWorkers>, ValueQuery>;
 
-    /// Bounded task index by target epoch. Epoch hooks read only this prefix.
+    /// Bounded queue by target epoch. Only one page is matched per crank.
     #[pallet::storage]
     #[pallet::getter(fn pending_tasks_by_epoch)]
     pub type PendingTasksByEpoch<T: Config> = StorageMap<
         _,
         Blake2_128Concat,
         u32,
-        BoundedVec<TaskId, T::MaxAssignmentsPerTask>,
+        BoundedVec<TaskId, T::MaxPendingTasksPerEpoch>,
         ValueQuery,
     >;
 
@@ -1604,13 +1618,7 @@ pub mod pallet {
 
         #[pallet::call_index(5)]
         #[pallet::weight({
-            T::WeightInfo::auto_assign_epoch_tasks(
-                *max_tasks,
-                T::MaxAssignmentsPerTask::get(),
-            )
-            .saturating_add(Pallet::<T>::runtime_fingerprint_filter_weight(
-                (*max_tasks).min(T::MaxAssignmentsPerTask::get()).max(1),
-            ))
+            Pallet::<T>::assignment_page_weight(*max_tasks)
         })]
         /// Permissionless bounded assignment crank: anybody may push pending
         /// tasks of `epoch` through the deterministic scheduler.
@@ -2593,7 +2601,7 @@ pub mod pallet {
         pub(crate) fn runtime_fingerprint_filter_weight(tasks: u32) -> Weight {
             let tasks = u64::from(tasks);
             T::DbWeight::get().reads_writes(
-                u64::from(T::MaxAssignmentsPerTask::get()).saturating_add(tasks.saturating_mul(3)),
+                u64::from(T::MaxActiveWorkers::get()).saturating_add(tasks.saturating_mul(3)),
                 tasks,
             )
         }
@@ -2852,7 +2860,22 @@ pub mod pallet {
             }
         }
 
+        fn assignment_page_size(requested: u32) -> u32 {
+            requested.max(1).min(T::MaxTasksPerAssignmentCall::get())
+        }
+
+        pub(crate) fn assignment_page_weight(requested: u32) -> Weight {
+            let tasks = Self::assignment_page_size(requested);
+            T::WeightInfo::auto_assign_epoch_tasks(tasks, T::MaxAssignmentsPerTask::get())
+                .saturating_add(Self::runtime_fingerprint_filter_weight(tasks))
+        }
+
         pub fn auto_assign_pending_tasks_bounded(epoch: u32, max_tasks: u32) -> u32 {
+            let mut queue = PendingTasksByEpoch::<T>::get(epoch).into_inner();
+            let limit = (Self::assignment_page_size(max_tasks) as usize).min(queue.len());
+            if limit == 0 {
+                return 0;
+            }
             let workers = Self::active_worker_capabilities();
 
             if workers.is_empty() {
@@ -2862,12 +2885,16 @@ pub mod pallet {
             // task below filters this in memory.
             let workers = Self::with_runtime_fingerprints(workers);
 
-            let limit = max_tasks.min(T::MaxAssignmentsPerTask::get()).max(1) as usize;
+            // Move this page behind untouched work. Completed or stale IDs
+            // are removed below. Blocked tasks keep their relative FIFO order
+            // and cannot monopolize the prefix on every subsequent crank.
+            let task_ids = queue[..limit].to_vec();
+            queue.rotate_left(limit);
+            PendingTasksByEpoch::<T>::insert(
+                epoch,
+                BoundedVec::<TaskId, T::MaxPendingTasksPerEpoch>::truncate_from(queue),
+            );
             let mut tasks_assigned = 0u32;
-            let task_ids: Vec<TaskId> = PendingTasksByEpoch::<T>::get(epoch)
-                .into_iter()
-                .take(limit)
-                .collect();
 
             for task_id in task_ids {
                 let Some(mut task) = Tasks::<T>::get(task_id) else {
@@ -2963,6 +2990,20 @@ impl<T: pallet::Config> flchain_dpos::EpochObserver for pallet::Pallet<T> {
         // Record the latest observed epoch so permissionless auto-assignment
         // can be gated to the current/past window (LOW-11).
         pallet::CurrentEpoch::<T>::put(epoch);
+        use frame_support::traits::Get;
+        // A session can run one matching pass for this epoch and another
+        // for the preceding backlog. Meter the observer independently of
+        // the DPoS election and the ordinary assignment extrinsic.
+        let current = pallet::PendingTasksByEpoch::<T>::decode_len(epoch).unwrap_or_default();
+        let previous = epoch > 0
+            && pallet::PendingTasksByEpoch::<T>::decode_len(epoch - 1).unwrap_or_default() > 0;
+        let passes = u64::from(current > 0) + u64::from(previous && current <= 1);
+        frame_system::Pallet::<T>::register_extra_weight_unchecked(
+            T::DbWeight::get().reads_writes(5, 1).saturating_add(
+                pallet::Pallet::<T>::assignment_page_weight(1).saturating_mul(passes),
+            ),
+            frame_support::dispatch::DispatchClass::Mandatory,
+        );
         pallet::Pallet::<T>::auto_assign_pending_tasks(epoch);
     }
 }

@@ -818,6 +818,51 @@ def discover_settlement_frontier(
     return cursor
 
 
+class HistoryPruner:
+    """Reclaim at most one old commitment page and one result buffer per tick."""
+
+    def __init__(self, task_id: int):
+        self.task_id = task_id
+        self._last_attempt = None
+
+    def run_once(self, chain):
+        head = chain._get_finalized_head_hash()
+
+        def read(module, storage, params=None):
+            return chain._query_value(module, storage, params, block_hash=head)
+
+        key = [self.task_id]
+        task = read("TaskRegistry", "Tasks", key)
+        if not task:
+            return
+        epoch = EmptyEpochCrank._uint(task["epoch"], "epoch")
+        retention = EmptyEpochCrank._uint(chain._constant(
+            "FlPow", "PruneRetentionEpochs", default=0, required=True, block_hash=head
+        ), "retention")
+        if not retention:
+            raise ConnectionError("missing commitment retention window")
+        before = epoch - retention
+        if before <= 1:
+            return
+        block = EmptyEpochCrank._uint(read("System", "Number"), "block")
+        if self._last_attempt is not None:
+            old_epoch, last_block = self._last_attempt
+            if old_epoch == epoch and block < last_block + 20:
+                return
+        self._last_attempt = epoch, block
+        archived = read("FlPow", "ArchivedCommitmentEpochs", key)
+        eligible = any(int(e) < before for e in archived)
+        if not eligible:
+            # Empty epochs may leave an old page in the hot slot.
+            hot = read("FlPow", "VerifiedCommitments", key)
+            eligible = any(int(row["epoch"]) < before for row in hot)
+        if eligible:
+            chain.prune_verified_commitments(self.task_id, before_epoch=before)
+        results = read("FlPow", "AuditResults", key)
+        if any(int(row["epoch"]) < before for row in results):
+            chain.prune_audit_results(self.task_id, before_epoch=before)
+
+
 class EmptyEpochCrank:
     """Preflight the signed empty-epoch rescue once per task, not per shard."""
 
@@ -876,6 +921,8 @@ class EmptyEpochCrank:
                     return False
         if query("TaskRegistry", "TaskCompletionRequests", [self.task_id]) is not None:
             return False
+        # Only current work blocks rescue. The runtime never archives the
+        # current epoch, and performs the same check again at dispatch.
         commitments = query("FlPow", "VerifiedCommitments", [self.task_id])
         if not isinstance(commitments, list):
             raise ConnectionError("empty-epoch snapshot has invalid commitments")
@@ -1018,6 +1065,7 @@ def main() -> None:
         max_batches=MATURE_BATCHES_PER_TICK,
         max_items=MATURE_ITEMS_PER_BATCH,
     )
+    history = HistoryPruner(TASK_ID)
     empty_epoch_crank = EmptyEpochCrank(
         chain, task_id=TASK_ID, retry_blocks=EMPTY_EPOCH_RETRY_BLOCKS
     )
@@ -1069,23 +1117,12 @@ def main() -> None:
     )
     while True:
         try:
-            # 0. AuditResults is a bounded vec; once it fills, resolve_audit
-            # fails forever and the FL pipeline deadlocks. Reclaim near the cap
-            # via the runtime's signed prune_audit_results (the same path
-            # SettlementDriver.settle uses at settle time) instead of a sudo
-            # kill_storage. Retention-gated on-chain (RetentionNotElapsed) —
-            # tolerate and let a later pass retry. Production relies solely on
-            # the per-epoch settle prune; the ad-hoc emergency prune is
-            # dev-only.
-            results = chain._query_value("FlPow", "AuditResults", [TASK_ID]) or []
-            if len(results) > 32 and DEPLOYMENT_MODE != "production":
-                try:
-                    chain.prune_audit_results(
-                        TASK_ID, before_epoch=chain.get_task_epoch(TASK_ID) + 1
-                    )
-                except Exception as exc:  # noqa: BLE001 - retention window
-                    if "RetentionNotElapsed" not in str(exc):
-                        traceback.print_exc()
+            # Reward settlement can be halted or too recent for pruning.
+            # Maintain the page window independently and yield to audit work.
+            try:
+                history.run_once(chain)
+            except Exception:
+                traceback.print_exc()
 
             try:
                 empty_epoch_crank.run_once()

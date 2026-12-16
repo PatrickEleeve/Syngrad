@@ -1014,8 +1014,13 @@ abandon active aggregation, audit/challenge, reward and prepared threshold
 state; reset the testnet or recreate every affected task. Commitment admission
 fails closed for a legacy under-sized cohort.
 
-A single-host functional deployment may run each three-account cohort as three
-processes on one machine (six processes for a two-shard capacity-1 smoke), but
+For spec 58 follow the [upgrade procedure](COMPAT.md) and use the matching
+Python client. Run the signed history pruner even while rewards are halted.
+Check the page directory and outstanding audit evidence before retrying a
+submission blocked by full history.
+
+A single-host functional deployment may run each five-account cohort as five
+processes on one machine (ten processes for a two-shard capacity-1 smoke), but
 each process needs its own chain key, worker ID, receipt directory, threshold
 state directory, DP state and prepared-payload state. This verifies protocol
 reachability only. It does not establish independent operators, holders or

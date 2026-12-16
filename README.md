@@ -180,7 +180,7 @@ worker-chosen scalar and nothing in production verified it after spec 40.
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
 | Capability | Value |
 |---|---:|
-| Runtime `spec_version` | `57` |
+| Runtime `spec_version` | `58` |
 | FL protocol version | `14` |
 | Consensus | `aura, grandpa` |
 | Validator source | `dpos-session` |
@@ -188,7 +188,11 @@ worker-chosen scalar and nothing in production verified it after spec 40.
 | Audited PoTT steps per round | `5` |
 | Base audit committee size | `7` |
 | Minimum eligible audit verifiers | `7` |
-| Minimum assigned workers per shard | `3` |
+| Minimum assigned workers per shard | `5` |
+| MAD minimum actual openings | `5` |
+| Active workers / tasks per assignment call | `320` / `8` |
+| Assignments / commitments per task epoch | `80` / `80` |
+| Archived epochs / audit entries per task | `3` / `320` |
 | Audit commit phase (blocks) | `100` |
 | Audit vote total window (blocks) | `200` |
 | Audit outcomes | `PASS, FAIL, INCONCLUSIVE` |
@@ -225,7 +229,7 @@ worker-chosen scalar and nothing in production verified it after spec 40.
 | Protobuf package | `flchain.v1` |
 | Protobuf `protocol_version` fields | `18` |
 | Protobuf `protocol_version` read defaults | `0` |
-| Python min supported runtime spec | `57` |
+| Python min supported runtime spec | `58` |
 | PoTT required in production | `True` |
 | Payload root required in production | `True` |
 | Default audit policy configured in production | `True` |
@@ -325,9 +329,9 @@ container logs, and safer RPC defaults.
   kinds for one dealer/plan are rejected. Plan admission reserves one extra
   survivor beyond the reconstruction threshold, and scalar norms use a
   self-mask transcript disjoint from every vector-stream coordinate.
-- Runtime spec 38 schedules three distinct worker accounts per shard with a
+- Runtime spec 58 schedules five distinct worker accounts per shard with a
   deterministic capacity matcher, making that threshold cohort reachable from
-  ordinary task assignment. A single machine may host the three worker
+  ordinary task assignment. A single machine may host the five worker
   processes for functional testing; operator independence still requires a
   real multi-host campaign.
 - The FL-PoW pallet rejects mismatched task epochs, unassigned shard submissions, missing DP attestations, malformed setup parameters, and forged VRF audit proofs.

@@ -183,7 +183,9 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // upgrading from <54 halts rewards until governance explicitly resumes them.
     // 57: FL_PROTOCOL_VERSION 14. FlPow.submit_commitment_batch
     // (call 21, ADR 0094): worker-signed commitments submitted in batches.
-    spec_version: 57,
+    // 58: FL 14 unchanged. Five-worker shards, bounded assignment pages,
+    // and epoch-paged verified commitments (ADR 0095).
+    spec_version: 58,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 2,
@@ -600,11 +602,13 @@ impl pallet_task_registry::Config for Runtime {
     type RewardsActive = compute_governance::RewardsActiveGate;
     type MaxModelNameLen = ConstU32<64>;
     type MaxCrtPrimes = ConstU32<16>;
-    type MaxAssignmentsPerTask = ConstU32<64>;
-    // Protocol 6 threshold unmasking requires a same-shard cohort of at least
-    // three distinct worker identities. 16 shards * 3 replicas = 48, within
-    // MaxAssignmentsPerTask.
-    type MinWorkersPerShard = ConstU32<3>;
+    // The population, a single task, and each scheduler dispatch have
+    // independent ceilings. 64 groups × 5 accounts, 16 shards × 5 slots.
+    type MaxActiveWorkers = ConstU32<320>;
+    type MaxPendingTasksPerEpoch = ConstU32<64>;
+    type MaxTasksPerAssignmentCall = ConstU32<8>;
+    type MaxAssignmentsPerTask = ConstU32<80>;
+    type MinWorkersPerShard = ConstU32<5>;
     // Hard cap on concurrently active tasks; bounds per-task index storage.
     type MaxActiveTasks = ConstU32<10_000>;
     // Seeds task-registry CurrentEpoch from dpos on storage migration.
@@ -889,7 +893,7 @@ impl pallet_aggregation::Config for Runtime {
     type MaxRoundParticipants = ConstU32<64>;
     // crank_round clears RoundOpenings up to this many entries; keep it
     // >= max(MaxRoundParticipants, MaxVerifiedCommitmentsPerTask).
-    type MaxOpeningsClear = ConstU32<64>;
+    type MaxOpeningsClear = ConstU32<80>;
     // One alignment entry per (shard, worker) across up to 16 shards per task
     // (task-registry MaxCrtPrimes) — the per-epoch ledger must not fill up
     // after the first shard's participants (Codex P2).
@@ -967,7 +971,9 @@ impl pallet_fl_pow::Config for Runtime {
     type BatchProtocolVersion = ConstU32<FL_PROTOCOL_VERSION>;
     type LeafSignatureFilter = BatchSignatureFilter;
     type EmptyEpochCleanup = AggregationEmptyEpochCleanup;
-    type MaxVerifiedCommitmentsPerTask = ConstU32<64>;
+    type MaxArchivedCommitmentEpochs = ConstU32<3>;
+    type MaxTaskAuditEntries = ConstU32<320>;
+    type MaxVerifiedCommitmentsPerTask = ConstU32<80>;
     type MinTrainSteps = ConstU32<50>;
     type MaxTrainSteps = ConstU32<500>;
     type BlockTimeMs = ConstU64<3_000>;
@@ -1239,6 +1245,7 @@ mod benches {
     frame_benchmarking::define_benchmarks!(
         [pallet_dpos, Dpos]
         [pallet_fl_pow, FlPow]
+        [pallet_task_registry, TaskRegistry]
         [pallet_aggregation, Aggregation]
     );
 }
@@ -1492,7 +1499,7 @@ mod tests {
             dp_policy: None,
             transcript_meta: None,
         };
-        let list: BoundedVec<GradientCommitmentOf<Runtime>, ConstU32<64>> =
+        let list: BoundedVec<GradientCommitmentOf<Runtime>, ConstU32<80>> =
             BoundedVec::try_from(vec![commitment]).expect("one commitment fits the bound");
         flchain_fl_pow::pallet::VerifiedCommitments::<Runtime>::insert(0, list);
     }
@@ -1502,7 +1509,13 @@ mod tests {
     }
 
     fn register_threshold_cohort(primary: &AccountId) {
-        for worker in [primary.clone(), account(90), account(91)] {
+        for worker in [
+            primary.clone(),
+            account(90),
+            account(91),
+            account(92),
+            account(93),
+        ] {
             fund(&worker, 1_000_000);
             assert_ok!(TaskRegistry::register_worker(
                 RuntimeOrigin::signed(worker),
@@ -1726,14 +1739,14 @@ mod tests {
             assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
 
             let assignments = TaskRegistry::task_assignments(0);
-            assert_eq!(assignments.len(), 3);
+            assert_eq!(assignments.len(), 5);
             assert_eq!(
                 assignments
                     .iter()
                     .map(|assignment| assignment.worker_id.clone())
                     .collect::<std::collections::BTreeSet<_>>()
                     .len(),
-                3,
+                5,
             );
             assert!(TaskRegistry::shard_has_required_cohort(0, 0));
 
@@ -1762,11 +1775,154 @@ mod tests {
     }
 
     #[test]
+    fn capacity_upgrade_hooks_converge_on_drained_legacy_state() {
+        use super::pallet_fl_pow;
+        use frame_support::traits::{Hooks, StorageVersion};
+        use sp_runtime::StateVersion;
+
+        // Simulate the old storage markers, including the pre-55 queue
+        // and the pre-56 verifier index. No live assignment is rewritten.
+        let mut roots = Vec::new();
+        for stepped in [false, true] {
+            new_test_ext().execute_with(|| {
+                StorageVersion::new(0).put::<FlPow>();
+                flchain_task_registry::VerifierFingerprintIndexBuilt::<Runtime>::kill();
+                let worker = account(44);
+                fund(&worker, 1_000_000);
+                assert_ok!(TaskRegistry::register_worker(
+                    RuntimeOrigin::signed(worker.clone()),
+                    48,
+                    2500,
+                    9500,
+                    1
+                ));
+                if stepped {
+                    let _ = <FlPow as Hooks<_>>::on_runtime_upgrade();
+                    let _ = <TaskRegistry as Hooks<_>>::on_runtime_upgrade();
+                }
+                let _ = <FlPow as Hooks<_>>::on_runtime_upgrade();
+                let _ = <TaskRegistry as Hooks<_>>::on_runtime_upgrade();
+                assert_eq!(StorageVersion::get::<FlPow>(), StorageVersion::new(1));
+                assert!(flchain_task_registry::VerifierFingerprintIndexBuilt::<
+                    Runtime,
+                >::get());
+                assert_eq!(TaskRegistry::active_workers().as_slice(), &[worker]);
+                assert!(pallet_fl_pow::ArchivedCommitmentEpochs::<Runtime>::get(0).is_empty());
+                let root = sp_io::storage::root(StateVersion::V1);
+                let _ = <FlPow as Hooks<_>>::on_runtime_upgrade();
+                let _ = <TaskRegistry as Hooks<_>>::on_runtime_upgrade();
+                assert_eq!(root, sp_io::storage::root(StateVersion::V1));
+                roots.push(root);
+            });
+        }
+        assert_eq!(roots[0], roots[1]);
+    }
+
+    #[test]
+    fn full_scheduler_page_fits_eighty_slots_with_320_registered_workers() {
+        new_test_ext().execute_with(|| {
+            fund(&account(9), 1_000_000);
+            for i in 0..=320u32 {
+                let mut id = [0xB1; 32];
+                id[..4].copy_from_slice(&i.to_le_bytes());
+                let worker = AccountId::new(id);
+                fund(&worker, 1_000_000);
+                if i == 320 {
+                    assert_noop!(
+                        TaskRegistry::register_worker(
+                            RuntimeOrigin::signed(worker),
+                            48,
+                            2500,
+                            9500,
+                            1
+                        ),
+                        flchain_task_registry::Error::<Runtime>::TooManyActiveWorkers
+                    );
+                } else {
+                    assert_ok!(TaskRegistry::register_worker(
+                        RuntimeOrigin::signed(worker),
+                        48,
+                        2500,
+                        9500,
+                        1
+                    ));
+                }
+            }
+            for _ in 0..9 {
+                assert_ok!(TaskRegistry::create_task(
+                    RuntimeOrigin::signed(account(9)),
+                    CreateTaskParams {
+                        task_profile: Default::default(),
+                        epoch: 1,
+                        model_name: BoundedVec::try_from(b"cohort-required".to_vec())
+                            .expect("model name"),
+                        parameter_count: 1_000,
+                        num_shards: 16,
+                        model_hash: [2u8; 32],
+                        min_train_steps: 8,
+                        crt_primes: BoundedVec::try_from(vec![
+                            59u64, 61, 67, 71, 73, 79, 83, 89, 97, 101, 103, 107, 109, 113, 127,
+                            131
+                        ])
+                        .expect("crt primes"),
+                        verification_profile: VerificationProfile::V2Sketch,
+                        sketch_config: Some(v2_sketch_config()),
+                        expected_round_cost: 0,
+                        privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
+                    },
+                    10_000,
+                ));
+            }
+            use frame_support::dispatch::GetDispatchInfo;
+            let call = super::RuntimeCall::TaskRegistry(
+                flchain_task_registry::Call::auto_assign_epoch_tasks {
+                    epoch: 1,
+                    max_tasks: u32::MAX,
+                },
+            );
+            std::println!(
+                "full scheduler page charge: {:?}",
+                call.get_dispatch_info().call_weight
+            );
+            let started = std::time::Instant::now();
+            assert_ok!(TaskRegistry::auto_assign_epoch_tasks(
+                RuntimeOrigin::signed(account(9)),
+                1,
+                u32::MAX
+            ));
+            println!(
+                "native test externalities, 320 workers x 8 tasks x 80 placements: {:?}",
+                started.elapsed()
+            );
+            assert_eq!(TaskRegistry::pending_tasks_by_epoch(1).as_slice(), &[8]);
+            assert_ok!(TaskRegistry::auto_assign_epoch_tasks(
+                RuntimeOrigin::signed(account(9)),
+                1,
+                1
+            ));
+            for task in 0..9 {
+                let rows = TaskRegistry::task_assignments(task);
+                assert_eq!(rows.len(), 80);
+                assert_eq!(
+                    rows.iter()
+                        .map(|a| &a.worker_id)
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .len(),
+                    80
+                );
+                for shard in 0..16 {
+                    assert_eq!(rows.iter().filter(|a| a.shard_index == shard).count(), 5);
+                }
+            }
+        });
+    }
+
+    #[test]
     fn runtime_threshold_cohort_assignment_is_atomic_and_retryable() {
         new_test_ext().execute_with(|| {
             let alice = account(1);
             let bob = account(2);
-            for worker in [alice.clone(), bob] {
+            for worker in [alice.clone(), bob, account(4), account(5)] {
                 fund(&worker, 1_000_000);
                 assert_ok!(TaskRegistry::register_worker(
                     RuntimeOrigin::signed(worker),
@@ -1808,7 +1964,7 @@ mod tests {
 
             // The permissionless automatic path also leaves the task Pending
             // and retries it after capacity changes; it never stores a
-            // two-holder partial cohort.
+            // four-holder partial cohort.
             assert_ok!(TaskRegistry::auto_assign_epoch_tasks(
                 RuntimeOrigin::signed(account(9)),
                 1,
@@ -1840,7 +1996,7 @@ mod tests {
                     .status,
                 flchain_task_registry::TaskStatus::Assigned,
             );
-            assert_eq!(TaskRegistry::task_assignments(0).len(), 3);
+            assert_eq!(TaskRegistry::task_assignments(0).len(), 5);
         });
     }
 
@@ -2055,10 +2211,16 @@ mod tests {
             flchain_fl_pow::AuditPolicyCount::<Runtime>::put(1u32);
             flchain_fl_pow::DefaultAuditPolicy::<Runtime>::put(0u32);
 
-            // One shard needs the three-worker cohort; each worker declares
+            // One shard needs the five-worker cohort; each worker declares
             // the policy's runtime fingerprint so assignment can place it
             // (ADR 0050).
-            let workers = [account(70), account(71), account(72)];
+            let workers = [
+                account(70),
+                account(71),
+                account(72),
+                account(73),
+                account(74),
+            ];
             for worker in &workers {
                 fund(worker, 1_000_000);
                 assert_ok!(TaskRegistry::register_worker(
@@ -2187,7 +2349,7 @@ mod tests {
             // Spec 49: the assigned cohort can obtain finalized preparation
             // authority, but zero verified work cannot close commits.
             let assignments = flchain_task_registry::TaskAssignments::<Runtime>::get(0);
-            for cohort in [assignments[..2].to_vec(), vec![assignments[0].clone(); 3]] {
+            for cohort in [assignments[..4].to_vec(), vec![assignments[0].clone(); 5]] {
                 flchain_task_registry::TaskAssignments::<Runtime>::insert(
                     0,
                     BoundedVec::try_from(cohort).unwrap(),
@@ -2551,12 +2713,18 @@ mod weight_budget_tests {
             ("crank_round", AggW::crank_round(clear)),
             (
                 "open_audit_challenge",
-                FlPowW::open_audit_challenge(verifiers, votes),
+                FlPowW::open_audit_challenge(
+                    verifiers,
+                    <Runtime as pallet_fl_pow::Config>::MaxTaskAuditEntries::get(),
+                ),
             ),
             ("close_audit", FlPowW::close_audit(votes)),
             (
                 "close_audit_challenge",
-                FlPowW::close_audit_challenge(votes, votes),
+                FlPowW::close_audit_challenge(
+                    votes,
+                    <Runtime as pallet_fl_pow::Config>::MaxTaskAuditEntries::get(),
+                ),
             ),
             (
                 "retry_audit_committee",
@@ -2754,12 +2922,17 @@ mod weight_budget_tests {
                 "auto_assign_epoch_tasks",
                 RuntimeCall::TaskRegistry(pallet_task_registry::Call::auto_assign_epoch_tasks {
                     epoch: 1,
-                    max_tasks: assignments,
+                    max_tasks: u32::MAX,
                 })
                 .get_dispatch_info()
                 .call_weight,
             ),
-            ("assign_task", TaskW::assign_task(assignments)),
+            (
+                "assign_task",
+                RuntimeCall::TaskRegistry(pallet_task_registry::Call::assign_task { task_id: 0 })
+                    .get_dispatch_info()
+                    .call_weight,
+            ),
             (
                 "request_task_completion",
                 TaskW::request_task_completion(assignments),
@@ -2774,7 +2947,12 @@ mod weight_budget_tests {
                 "prune_verified_commitments",
                 FlPowW::prune_verified_commitments(verified),
             ),
-            ("prune_audit_results", FlPowW::prune_audit_results(verified)),
+            (
+                "prune_audit_results",
+                FlPowW::prune_audit_results(
+                    <Runtime as pallet_fl_pow::Config>::MaxTaskAuditEntries::get(),
+                ),
+            ),
             (
                 "skip_empty_task_epoch",
                 FlPowW::skip_empty_task_epoch(verified).saturating_add(
@@ -2783,11 +2961,17 @@ mod weight_budget_tests {
             ),
             (
                 "open_audit_challenge",
-                FlPowW::open_audit_challenge(verifiers, verified),
+                FlPowW::open_audit_challenge(
+                    verifiers,
+                    <Runtime as pallet_fl_pow::Config>::MaxTaskAuditEntries::get(),
+                ),
             ),
             (
                 "close_audit_challenge",
-                FlPowW::close_audit_challenge(votes, verified),
+                FlPowW::close_audit_challenge(
+                    votes,
+                    <Runtime as pallet_fl_pow::Config>::MaxTaskAuditEntries::get(),
+                ),
             ),
             ("close_audit", FlPowW::close_audit(votes)),
         ];

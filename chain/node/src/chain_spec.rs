@@ -237,6 +237,10 @@ pub fn development_config() -> Result<ChainSpec, String> {
                     endowed_account("One", 1_000_000_000_000_000u128),
                     endowed_account("Two", 1_000_000_000_000_000u128),
                     endowed_account("Three", 1_000_000_000_000_000u128),
+                    endowed_account("Four", 1_000_000_000_000_000u128),
+                    endowed_account("Five", 1_000_000_000_000_000u128),
+                    endowed_account("Six", 1_000_000_000_000_000u128),
+                    endowed_account("Seven", 1_000_000_000_000_000u128),
                 ],
             },
             "dpos": {

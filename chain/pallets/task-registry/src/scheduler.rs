@@ -70,9 +70,9 @@ pub fn assign_shards<Name, Primes, AccountId: Clone + PartialEq>(
     // shard  -> worker    capacity 1 (a distinct identity per shard)
     // worker -> sink      capacity `max_concurrent_shards`
     //
-    // ActiveWorkers and TaskAssignments are both bounded by
-    // MaxAssignmentsPerTask, so the residual matrix and O(flow * V^2) search
-    // remain runtime-bounded. Node order preserves deterministic score-first
+    // MaxActiveWorkers bounds worker nodes, MaxCrtPrimes bounds shard
+    // nodes, and MaxAssignmentsPerTask bounds augmentations. Scan the
+    // entire eligible population. Node order preserves deterministic score-first
     // tie breaking.
     let source = 0usize;
     let shard_base = 1usize;

@@ -733,11 +733,11 @@ cross-shard rewards aggregation + multi-shard smoke, spec 22, LANDED).
 **Implementation status: COMPLETE; current live revalidation: OPEN.** The
 per-shard state machine, DA/checkpoint layout, reward aggregation and epoch
 barrier are landed. The former `SMOKE_SHARD_RANGES=1` result predates the
-mandatory protocol-6 cohort scheduler and cannot by itself validate the current spec 39.
+mandatory protocol-6 cohort scheduler and cannot by itself validate spec 58.
 Closure of the current-revision regression gate requires a green run with at
-least two concurrent shards, three distinct capacity-1 accounts per shard,
+least two concurrent shards, five distinct capacity-1 accounts per shard,
 per-shard attested finalizations/loss reports, and the all-shards epoch barrier.
-Running all six worker processes on one machine validates C1 functionality but
+Running all ten worker processes on one machine validates C1 functionality but
 does not satisfy B2 or prove independent operators/failure domains.
 
 ## D. Explicitly NOT production-required (research / alternatives exist)

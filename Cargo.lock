@@ -2504,6 +2504,7 @@ name = "flchain-task-registry"
 version = "0.1.0"
 dependencies = [
  "flchain-dpos",
+ "frame-benchmarking",
  "frame-support",
  "frame-system",
  "pallet-balances",

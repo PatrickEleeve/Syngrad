@@ -113,7 +113,7 @@ fn selection<T: Config>(worker: &T::AccountId, pre: [u8; 32]) -> AuditSelectionO
 /// The worst case for the pending-audit scan on the resolve path: the task's
 /// audit queue holds 63 other audits.
 fn fill_pending_audits<T: Config>() {
-    let cap = T::MaxVerifiedCommitmentsPerTask::get().saturating_sub(1);
+    let cap = T::MaxTaskAuditEntries::get().saturating_sub(1);
     let entries: Vec<_> = (0..cap)
         .map(|i| AuditRequestOf::<T> {
             worker: account("audited", i, 0),
@@ -523,6 +523,56 @@ mod benchmarks {
         )));
     }
 
+    /// Worst rotation atop the ordinary batch benchmark. Fill the old page,
+    /// change the task epoch and post a real signed leaf for the new epoch.
+    #[benchmark]
+    fn submit_first_leaf_of_next_epoch() {
+        let workers = setup_batch_chain::<T>();
+        let leader = workers[0].clone();
+        let old: Vec<_> = (0..T::MaxVerifiedCommitmentsPerTask::get())
+            .map(|i| {
+                let mut entry = batch_leaf_commitment::<T>(account("old", i, 0));
+                entry.submitted_at = 1;
+                entry
+            })
+            .collect();
+        VerifiedCommitments::<T>::insert(TASK, BoundedVec::try_from(old).expect("page"));
+        flchain_task_registry::Tasks::<T>::mutate(TASK, |task| {
+            task.as_mut().unwrap().epoch = EPOCH + 1
+        });
+        let genesis = frame_system::Pallet::<T>::block_hash(BlockNumberFor::<T>::from(0u32));
+        let mut commitment = batch_leaf_commitment::<T>(leader.clone());
+        commitment.epoch = EPOCH + 1;
+        let message = crate::batch_leaf_message(
+            T::BatchProtocolVersion::get(),
+            genesis.as_ref(),
+            &commitment,
+        );
+        let signature = <T as Config>::BenchmarkHelper::sign(&leader, &message);
+        let leaf = SignedLeafData {
+            commitment,
+            signature,
+        };
+        let leaves = BoundedVec::try_from(sp_std::vec![leaf]).expect("batch");
+        #[block]
+        {
+            Pallet::<T>::submit_commitment_batch(
+                RawOrigin::Signed(leader).into(),
+                TASK,
+                EPOCH + 1,
+                leaves,
+            )
+            .expect("first leaf");
+        }
+        assert_eq!(
+            ArchivedCommitmentPages::<T>::get(TASK, EPOCH)
+                .unwrap()
+                .len(),
+            T::MaxVerifiedCommitmentsPerTask::get() as usize
+        );
+        assert_eq!(VerifiedCommitments::<T>::get(TASK).len(), 1);
+    }
+
     /// Pin the entropy of a height that has queued selections.
     #[benchmark]
     fn audit_queue_pin() {
@@ -583,7 +633,7 @@ mod benchmarks {
         insert_bench_task::<T>();
         bond_bench_verifiers::<T>(v);
         // Leave room for this worker's audit in the per-task queue.
-        let cap = T::MaxVerifiedCommitmentsPerTask::get().saturating_sub(2);
+        let cap = T::MaxTaskAuditEntries::get().saturating_sub(2);
         let entries: Vec<_> = (0..cap)
             .map(|i| AuditRequestOf::<T> {
                 worker: account("audited", i, 0),
@@ -691,7 +741,7 @@ mod benchmarks {
         )
         .expect("worker bond");
         let (key, _) = open_audit_vote::<T>(&worker, m);
-        let cap = T::MaxVerifiedCommitmentsPerTask::get().saturating_sub(1);
+        let cap = T::MaxTaskAuditEntries::get().saturating_sub(1);
         let mut entries: Vec<_> = (0..cap)
             .map(|i| AuditRequestOf::<T> {
                 worker: account("audited", i, 0),

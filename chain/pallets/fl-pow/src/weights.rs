@@ -115,6 +115,20 @@ fn verifier_slash_index<T: crate::Config>(slashes: u64) -> Weight {
     flchain_task_registry::weights::verifier_index_remove_weight::<T>().saturating_mul(slashes)
 }
 
+// ADR 0095. In addition to the spec-57 measurements, charge every
+// submission for the worst first write of an epoch (directory and old
+// page). Until re-benchmarked, allow 0.5 ms and a 64 KiB page for copies.
+fn rotation_weight<T: crate::Config>() -> Weight {
+    T::DbWeight::get()
+        .reads_writes(2, 2)
+        .saturating_add(Weight::from_parts(500_000_000, 64 * 1024))
+}
+
+// Up to four retained epochs of pending requests and final verdicts.
+fn audit_buffer_weight<T: crate::Config>() -> Weight {
+    Weight::from_parts(1_000_000, 256).saturating_mul(T::MaxTaskAuditEntries::get().into())
+}
+
 pub trait WeightInfo {
     fn update_worker_record() -> Weight;
     fn submit_commitment() -> Weight;
@@ -185,6 +199,7 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
         // headroom.
         T::DbWeight::get()
             .reads_writes(41, 32)
+            .saturating_add(rotation_weight::<T>())
             .saturating_add(Weight::from_parts(
                 SUBMIT_VERIFY_REF_TIME,
                 SUBMIT_PROOF_SIZE,
@@ -205,6 +220,7 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
         T::DbWeight::get()
             .reads_writes(9, 10)
             .saturating_add(Weight::from_parts(80_000_000, 8 * 1024))
+            .saturating_add(audit_buffer_weight::<T>())
     }
 
     fn retired_vote_audit() -> Weight {
@@ -258,11 +274,13 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
         // Declared worst case: every member committed and is slashed, and
         // the largest liability set (128) is released. The call refunds to
         // `close_audit_settled` / `close_audit_inconclusive`.
-        close_settled_weight::<T>(votes, votes, votes).max(close_inconclusive_weight::<T>(
-            votes,
-            votes,
-            MAX_AUDIT_LIABLE,
-        ))
+        close_settled_weight::<T>(votes, votes, votes)
+            .max(close_inconclusive_weight::<T>(
+                votes,
+                votes,
+                MAX_AUDIT_LIABLE,
+            ))
+            .saturating_add(audit_buffer_weight::<T>())
     }
 
     fn close_audit_challenge(votes: u32, open_challenges: u32) -> Weight {
@@ -297,6 +315,7 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
             // index: up to `n` challenge non-revealers, then either the
             // challenger or up to `n` base voters.
             .saturating_add(verifier_slash_index::<T>(n.saturating_mul(2)))
+            .saturating_add(audit_buffer_weight::<T>())
     }
 
     fn finalize_settled_audit() -> Weight {
@@ -314,6 +333,7 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
             )
             // Spec 52: settle one commitment collateral record and reserve.
             .saturating_add(T::DbWeight::get().reads_writes(3, 3))
+            .saturating_add(audit_buffer_weight::<T>())
     }
 
     fn commit_audit_challenge_vote() -> Weight {
@@ -361,6 +381,7 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
         T::DbWeight::get()
             .reads_writes(7, 1)
             .saturating_add(Weight::from_parts(35_000_000, 4 * 1024))
+            .saturating_add(audit_buffer_weight::<T>())
     }
 
     fn prune_verified_commitments(entries: u32) -> Weight {
@@ -372,13 +393,12 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
         // represented by the bounded input (worst case: `entries`).
         T::DbWeight::get()
             .reads_writes(
-                2u64.saturating_add(n.saturating_mul(3)),
-                1u64.saturating_add(n.saturating_mul(2)),
+                6u64.saturating_add(n.saturating_mul(4)),
+                3u64.saturating_add(n.saturating_mul(3)),
             )
             .saturating_add(Weight::from_parts(
-                20_000_000u64.saturating_add(n.saturating_mul(150_000)),
-                4u64.saturating_mul(1024)
-                    .saturating_add(n.saturating_mul(320)),
+                500_000_000u64.saturating_add(n.saturating_mul(1_000_000)),
+                128 * 1024 + n * 16 * 1024,
             ))
     }
 
@@ -386,7 +406,8 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
         let n = entries as u64;
         // Retain scans the per-task buffer (up to `entries`) and rewrites it.
         T::DbWeight::get()
-            .reads_writes(1, 1)
+            .reads_writes(2, 1)
+            .saturating_add(audit_buffer_weight::<T>())
             .saturating_add(Weight::from_parts(n.saturating_mul(10_000), 0))
     }
 
@@ -426,6 +447,7 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
         T::DbWeight::get()
             .reads(5)
             .max(T::DbWeight::get().reads_writes(2, 2))
+            .saturating_add(audit_buffer_weight::<T>())
             .saturating_add(Weight::from_parts(AUDIT_QUEUE_STEP_REF_TIME, 4 * 1024))
     }
 
@@ -454,10 +476,12 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
 
     fn close_audit_settled(members: u32, committed: u32, missed: u32) -> Weight {
         close_settled_weight::<T>(members, committed, missed)
+            .saturating_add(audit_buffer_weight::<T>())
     }
 
     fn close_audit_inconclusive(members: u32, committed: u32, liable: u32) -> Weight {
         close_inconclusive_weight::<T>(members, committed, liable)
+            .saturating_add(audit_buffer_weight::<T>())
     }
 
     fn submit_commitment_batch(leaves: u32) -> Weight {
@@ -474,6 +498,7 @@ fn batch_weight<T: crate::Config>(leaves: u32) -> Weight {
             BATCH_BASE_READS + b * BATCH_PER_LEAF_READS,
             BATCH_BASE_WRITES + b * BATCH_PER_LEAF_WRITES,
         )
+        .saturating_add(rotation_weight::<T>())
         .saturating_add(Weight::from_parts(
             BATCH_BASE_REF_TIME.saturating_add(b.saturating_mul(BATCH_PER_LEAF_REF_TIME)),
             SUBMIT_PROOF_SIZE.saturating_add(b.saturating_mul(BATCH_PER_LEAF_PROOF_SIZE)),

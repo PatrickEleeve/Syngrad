@@ -49,7 +49,7 @@ class _FakeSubstrate:
         }
         return data[(module, storage_function)]
 
-    def query_map(self, *, module, storage_function):
+    def query_map(self, *, module, storage_function, **options):
         data = {
             ("TaskRegistry", "Tasks"): [
                 (_FakeValue(0), _FakeValue({"status": "Assigned"})),
@@ -65,7 +65,9 @@ class _FakeSubstrate:
                     _FakeValue(0),
                     _FakeValue([{"worker": "worker-a"}, {"worker": "worker-b"}]),
                 ),
-                (_FakeValue(1), _FakeValue([{"worker": "worker-c"}])),
+            ],
+            ("FlPow", "ArchivedCommitmentPages"): [
+                ((_FakeValue(1), _FakeValue(2)), _FakeValue([{"worker": "worker-c"}])),
             ],
             ("Rewards", "ClaimableRewards"): [
                 (_FakeValue("worker-a"), _FakeValue(100)),

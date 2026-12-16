@@ -6,6 +6,20 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Runtime spec 58 / FL 14 — five-worker shard capacity (ADR 0095)
+
+- Schedule five distinct holders per shard with up to 320 registered active
+  workers, 80 placements per task and eight matching attempts per call.
+  Rotate blocked work and meter the session observer.
+- Keep one 80-entry commitment page per task epoch and at most three
+  archived pages. Protect unresolved evidence and prune independently of
+  reward settlement. Clients read history at a single finalized head.
+- Require conclusive cohort replay for undersized opening sets and keep
+  their MAD status unscored. The existing threshold release policy remains.
+- Upgrade the exact-spec Python client alongside the node. Drain old tasks
+  or reset disposable chains as described in [COMPAT](docs/COMPAT.md).
+  Rewards remain halted. Earlier throughput projections need remeasurement.
+
 ### Runtime spec 57 / FL 14: worker-signed commitment batches (ADR 0094)
 
 - Add `FlPow.submit_commitment_batch` (call 21): a worker assigned to the
