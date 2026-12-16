@@ -442,3 +442,17 @@ pub type GradientCommitment = GradientCommitmentData<Vec<u8>>;
 pub type AuditRequest = AuditRequestData<Vec<u8>>;
 pub type AuditSelection = AuditSelectionData<Vec<u8>>;
 pub type AuditResult = AuditResultData<Vec<u8>>;
+
+/// Spec 57 (ADR 0094): one commitment inside a `submit_commitment_batch`,
+/// signed by its own worker's account key.
+///
+/// The worker signs [`crate::batch_leaf_message`] — the genesis hash and the
+/// whole commitment, with `submitted_at = 0` and an all-zero `vrf_output`
+/// (the batch path carries no VRF proof). Whoever submits the batch cannot
+/// change a single field of a leaf without breaking its signature, and the
+/// genesis hash stops a leaf from being replayed on another chain.
+#[derive(Clone, Eq, PartialEq, Encode, Decode, DecodeWithMemTracking, TypeInfo, RuntimeDebug)]
+pub struct SignedLeafData<AccountId, Signature> {
+    pub commitment: GradientCommitmentData<AccountId>,
+    pub signature: Signature,
+}

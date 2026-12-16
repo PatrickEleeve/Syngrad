@@ -35,11 +35,11 @@ pub use pallet::*;
 pub use types::{
     AuditExecutionPolicyData, AuditRequest, AuditRequestData, AuditResult, AuditResultData,
     AuditSelection, AuditSelectionData, DP_ACCOUNTANT_ID_RDP, DpPolicyData, GradientCommitment,
-    GradientCommitmentData, MAX_WORKER_STD_QUANTIZED, NO_BASELINE_STD_SENTINEL,
+    GradientCommitmentData, MAX_WORKER_STD_QUANTIZED, NO_BASELINE_STD_SENTINEL, SignedLeafData,
     TrainingTranscriptMetaData, V21_QUANTIZATION_VERSION, VectorCommitmentMetaData,
     VerificationContext, VerificationOutcome, VrfOutput, VrfOutputData, WorkerRecord,
 };
-pub use verification::{VerificationError, verify_commitment};
+pub use verification::{VerificationError, verify_commitment, verify_commitment_fields};
 pub use vrf::{
     construct_vrf_input, derive_vrf_output, encode_vrf_proof, evaluate, verify_vrf_proof,
 };
@@ -47,6 +47,15 @@ pub use vrf::{
 /// Machine-readable protocol contract: since spec 44 (ADR 0055) a commitment
 /// carries no VSS integer commitment, range/mod proof or norm scalar.
 pub const VSS_IN_COMMITMENT: bool = false;
+
+/// Spec 57 (ADR 0094): benchmark support for signed batch leaves.
+#[cfg(feature = "runtime-benchmarks")]
+pub trait BatchBenchmarkHelper<AccountId, Signature> {
+    /// A worker account that [`Self::sign`] can sign for.
+    fn worker(index: u32) -> AccountId;
+    /// `who`'s signature over `message`.
+    fn sign(who: &AccountId, message: &[u8]) -> Signature;
+}
 
 /// Atomic cleanup of pre-commit aggregation authority before an empty epoch skip.
 pub trait EmptyEpochCleanup {
@@ -168,6 +177,29 @@ pub(crate) fn audit_submission_context_hash(
         submission_block,
     )
         .encode()
+        .using_encoded(sp_io::hashing::blake2_256)
+}
+
+/// Spec 57 (ADR 0094): the 32-byte digest a worker signs for one batched
+/// commitment. One SCALE tuple binds protocol, genesis and commitment,
+/// covering every field of the commitment.
+///
+/// The digest also stands in for the VRF pre-output when the leaf's delayed
+/// audit selection is drawn. That keeps the draw unpredictable for the same
+/// reason as on the single path: the entropy it is mixed with is pinned
+/// `AuditEntropyDelayBlocks` after the batch is included, so choosing the
+/// commitment's bytes cannot steer the outcome.
+pub fn batch_leaf_message<AccountId: Encode>(
+    protocol_version: u32,
+    genesis_hash: &[u8],
+    commitment: &GradientCommitmentData<AccountId>,
+) -> [u8; 32] {
+    (
+        b"FLCHAIN-BATCH-LEAF-V1".as_slice(),
+        protocol_version,
+        genesis_hash,
+        commitment,
+    )
         .using_encoded(sp_io::hashing::blake2_256)
 }
 
@@ -331,7 +363,7 @@ pub mod pallet {
     use frame_system::pallet_prelude::*;
     use sp_runtime::{
         Perbill,
-        traits::{One, SaturatedConversion, Saturating},
+        traits::{IdentifyAccount, One, SaturatedConversion, Saturating, Verify, Zero},
     };
     use sp_std::vec::Vec;
 
@@ -340,7 +372,7 @@ pub mod pallet {
         AuditSelectionOf, EmptyEpochCleanup, FlPowObserver, GradientCommitmentOf,
         MAX_WORKER_STD_QUANTIZED, NO_BASELINE_STD_SENTINEL, VerificationContext, VerificationError,
         WorkerRecord, audit_submission_context_hash, derive_delayed_audit_output, evaluate,
-        verify_commitment,
+        verify_commitment, verify_commitment_fields,
     };
     use crate::weights::WeightInfo;
 
@@ -615,7 +647,30 @@ pub mod pallet {
         /// the workers' off-chain reaction loop (~one round interval).
         #[pallet::constant]
         type EmptyEpochGraceBlocks: Get<u32>;
+
+        /// Global FL protocol version used by batch signatures.
+        type BatchProtocolVersion: Get<u32>;
+
+        /// Restrict signatures to the benchmarked verification path.
+        type LeafSignatureFilter: frame_support::traits::Contains<Self::LeafSignature>;
+
+        /// Spec 57 (ADR 0094): most commitments one `submit_commitment_batch`
+        /// may carry. Must not exceed `MaxVerifiedCommitmentsPerTask`.
+        #[pallet::constant]
+        type MaxBatchLeaves: Get<u32>;
+
+        /// Spec 57 (ADR 0094): the signature a worker puts on its own batched
+        /// commitment, verified against the worker's account
+        /// (`MultiSignature` in the runtime).
+        type LeafSignature: Verify<Signer: IdentifyAccount<AccountId = Self::AccountId>> + Parameter;
+
+        /// Produces signed batch leaves for the benchmarks.
+        #[cfg(feature = "runtime-benchmarks")]
+        type BenchmarkHelper: crate::BatchBenchmarkHelper<Self::AccountId, Self::LeafSignature>;
     }
+
+    pub type SignedLeafOf<T> =
+        super::SignedLeafData<<T as frame_system::Config>::AccountId, <T as Config>::LeafSignature>;
 
     /// Spec 55 moved delayed audit selections from one bounded vector per
     /// block to an append-only queue (see [`AuditSelectionQueue`]).
@@ -1407,6 +1462,15 @@ pub mod pallet {
             key: [u8; 32],
             amount: flchain_task_registry::BalanceOf<T>,
         },
+        /// Spec 57: `leader` submitted `leaves` worker-signed commitments for
+        /// one task epoch in a single transaction. Each leaf also emits its
+        /// own `CommitmentVerified`.
+        CommitmentBatchSubmitted {
+            task_id: flchain_task_registry::TaskId,
+            epoch: u32,
+            leader: T::AccountId,
+            leaves: u32,
+        },
     }
 
     #[pallet::error]
@@ -1604,6 +1668,17 @@ pub mod pallet {
         /// `MaxAuditSelectionLagBlocks` overdue; retry in a later block.
         /// Appended last so existing error indices stay stable.
         AuditQueueCongested,
+        /// Spec 57: a commitment batch carried no leaves.
+        EmptyCommitmentBatch,
+        /// Spec 57: a batched leaf's signature does not verify against its
+        /// worker's account over `batch_leaf_message`.
+        InvalidLeafSignature,
+        /// Spec 57: a batched leaf names another task or epoch than the
+        /// batch, or carries a submission height or a VRF output (both must
+        /// be zero; the chain fills in the height).
+        BatchLeafMismatch,
+        /// Spec 57: only a worker assigned to the task may submit its batch.
+        BatchLeaderNotAssigned,
     }
 
     #[pallet::genesis_config]
@@ -1673,6 +1748,38 @@ pub mod pallet {
     pub type OpenVerifierLiabilities<T: Config> =
         StorageMap<_, Blake2_128Concat, T::AccountId, u32, ValueQuery>;
 
+    /// Spec 57: the per-transaction context `submit_commitment` and
+    /// `submit_commitment_batch` admit commitments against.
+    pub(crate) struct SubmissionScope<T: Config> {
+        task_id: flchain_task_registry::TaskId,
+        task: flchain_task_registry::TrainingTaskOf<T>,
+        assignments: BoundedVec<
+            flchain_task_registry::ShardAssignmentOf<T>,
+            <T as flchain_task_registry::Config>::MaxAssignmentsPerTask,
+        >,
+        dp_budget_limit: u64,
+        require_transcript: bool,
+        require_payload_root: bool,
+        min_train_steps: u32,
+        submission_block: u64,
+        submission_context_hash: [u8; 32],
+    }
+
+    /// How a commitment's origin is authenticated.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum AdmissionProof {
+        /// The worker signed the extrinsic; its VRF proof is checked.
+        Vrf,
+        /// The caller already verified the worker's batch-leaf signature.
+        LeafSignature,
+    }
+
+    /// What `admit_commitment` decided, for `record_commitment`.
+    pub(crate) struct Admitted {
+        dp_charge: Option<(u64, u64)>,
+        should_audit: bool,
+    }
+
     #[pallet::hooks]
     impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
         fn on_initialize(_n: BlockNumberFor<T>) -> Weight {
@@ -1699,6 +1806,11 @@ pub mod pallet {
                     <T as Config>::WeightInfo::audit_queue_base().saturating_add(worst_item)
                 ),
                 "AuditResolutionBudget must fit one selected audit, or the queue can stall"
+            );
+            assert!(
+                T::MaxBatchLeaves::get() >= 1
+                    && T::MaxBatchLeaves::get() <= T::MaxVerifiedCommitmentsPerTask::get(),
+                "MaxBatchLeaves must be in 1..=MaxVerifiedCommitmentsPerTask"
             );
         }
     }
@@ -1748,284 +1860,102 @@ pub mod pallet {
         ) -> DispatchResult {
             let who = ensure_signed(origin)?;
             ensure!(commitment.worker == who, Error::<T>::WorkerMismatch);
-
-            ensure!(
-                !SubmittedCommitments::<T>::get((
-                    &who,
-                    commitment.task_id,
-                    commitment.epoch,
-                    commitment.shard_index
-                )),
-                Error::<T>::DuplicateCommitment
-            );
-
-            let task = flchain_task_registry::Pallet::<T>::tasks(commitment.task_id)
-                .ok_or(Error::<T>::TaskNotFound)?;
-            ensure!(
-                task.status == TaskStatus::Assigned,
-                Error::<T>::TaskNotAssigned
-            );
-            ensure!(
-                flchain_task_registry::Pallet::<T>::task_accepts_new_work(commitment.task_id),
-                Error::<T>::TaskCompletionPending
-            );
-            let assignments =
-                flchain_task_registry::Pallet::<T>::assignments_for(commitment.task_id);
-            let assigned = assignments.iter().any(|assignment| {
-                assignment.worker_id == who && assignment.shard_index == commitment.shard_index
-            });
-            ensure!(assigned, Error::<T>::WorkerNotAssigned);
-            ensure!(
-                flchain_task_registry::Pallet::<T>::assignments_have_required_cohort(
-                    &assignments,
-                    commitment.shard_index,
-                ),
-                Error::<T>::InsufficientShardCohort
-            );
-            // Assignment membership alone is not enough: task assignments are
-            // computed once and persist for the task's lifetime, while
-            // `deregister_worker` (+ `claim_unbonded_worker` after the
-            // unbonding delay) releases the bond without touching them. A
-            // deregistered account would otherwise keep submitting — and keep
-            // earning — with ZERO stake at risk, which is exactly the
-            // slash-evasion A2 set out to close. Require a live registration.
-            ensure!(
-                flchain_task_registry::WorkerCapabilities::<T>::contains_key(&who),
-                Error::<T>::WorkerNotRegistered
-            );
-            ensure!(
-                flchain_task_registry::Pallet::<T>::worker_bond_is_sufficient(&who),
-                Error::<T>::WorkerBondInsufficient
-            );
-            // A production-style chain enables the on-chain DP budget.  Such
-            // submissions must use the spec-16 policy-bound attestation; if
-            // `None` remained accepted, a worker could omit sample rate, clip
-            // norm and accountant identity while still consuming budget under
-            // a claimed sigma. Dev/local chains keep the zero-budget legacy
-            // compatibility path.
-            let dp_budget_limit = DpBudgetLimit::<T>::get();
-            if dp_budget_limit > 0 {
-                ensure!(commitment.dp_policy.is_some(), Error::<T>::DpPolicyInvalid);
-            }
-
-            // FL-007: `num_samples` is self-reported. Bound it by the only
-            // independent chain fact available at submission time: the worker's
-            // committed dataset size (`n_records`) for the submitted epoch.
-            // A production chain with `RequireTranscript` additionally refuses
-            // contributions with no dataset commitment at all — they would be
-            // unauditable and "unknown" must not become "paid".
-            let dataset_records = flchain_task_registry::Pallet::<T>::dataset_commitment_at(
-                commitment.task_id,
-                &who,
-                commitment.epoch,
-            );
-            if RequireTranscript::<T>::get() {
-                ensure!(
-                    Self::policy_id_for_task(commitment.task_id).is_some(),
-                    Error::<T>::AuditPolicyNotFound
-                );
-                ensure!(
-                    dataset_records.is_some(),
-                    Error::<T>::DatasetCommitmentMissing
-                );
-            }
-            if let Some((_data_root, n_records)) = dataset_records {
-                ensure!(
-                    commitment.num_samples <= n_records,
-                    Error::<T>::NumSamplesExceedsDatasetCommitment
-                );
-            }
-            let worker_record = WorkerRecords::<T>::get(&who);
-            let submission_block =
-                frame_system::Pallet::<T>::block_number().saturated_into::<u64>();
-
+            Self::ensure_not_submitted(&commitment)?;
+            let scope = Self::submission_scope(commitment.task_id)?;
             // Invariant: the VRF proof binds the submission to the parent block
             // hash, so stale proofs fail verification and must be retried.
-            let parent_hash = frame_system::Pallet::<T>::parent_hash();
-            let hash_bytes = parent_hash.as_ref();
-            let submission_context_hash =
-                audit_submission_context_hash(hash_bytes, submission_block);
+            let admitted = Self::admit_commitment(
+                &scope,
+                &commitment,
+                AdmissionProof::Vrf,
+                commitment.vrf_output.pre_output,
+            )?;
+            Self::store_verified_commitments(
+                &scope,
+                commitment.epoch,
+                sp_std::vec![commitment.clone()],
+            )?;
+            Self::record_commitment(&scope, &commitment, admitted);
+            Ok(())
+        }
 
-            let context = VerificationContext {
-                min_train_steps: CurrentDifficultyK::<T>::get().max(T::MinTrainSteps::get()),
-                max_train_steps: <T as Config>::MaxTrainSteps::get(),
-                audit_probability: T::AuditProbability::get(),
-                max_norm_deviation_multiplier: T::MaxNormDeviationMultiplier::get(),
-                min_dp_sigma_quantized: T::MinDpSigmaQuantized::get(),
-                max_dp_sigma_quantized: T::MaxDpSigmaQuantized::get(),
-                max_samples_per_round: T::MaxSamplesPerRound::get(),
-                max_batch_size_per_step: T::MaxBatchSizePerStep::get(),
-                max_vector_len: T::MaxVectorLen::get(),
-                block_hash: submission_context_hash,
-                worker_record,
-                task_id: commitment.task_id,
-                require_transcript: RequireTranscript::<T>::get(),
-                require_payload_root: RequirePayloadRoot::<T>::get(),
-            };
-            let outcome = verify_commitment(&commitment, &task, &context)
-                .map_err(Self::map_verification_error)?;
-
-            // M7: conservative on-chain declared-policy budget per
-            // (worker, task). The projection ignores subsampling amplification,
-            // so it upper-bounds a matching executed Gaussian mechanism for any
-            // declared sample rate. It does not prove that mechanism executed;
-            // the Python accountant maintains a local RDP projection.
-            let mut dp_charge: Option<(u64, u64)> = None;
-            if dp_budget_limit > 0 {
-                let round_epsilon_milli = crate::dp_budget::round_epsilon_milli(
-                    commitment.dp_sigma_quantized,
-                    commitment.num_steps,
-                );
-                // Invariant: reject the u64::MAX sentinel so an unbounded
-                // declared-policy charge cannot pass the budget comparison.
+        /// Spec 57 (ADR 0094): submit up to `MaxBatchLeaves` commitments of
+        /// one task epoch in a single transaction.
+        ///
+        /// Each leaf is signed by its own worker over
+        /// [`crate::batch_leaf_message`] and passes every admission check of
+        /// `submit_commitment` except the VRF proof, which the signature
+        /// replaces: dedup, assignment and cohort, registration and bond, DP
+        /// policy and budget, dataset bound, the full field verification, its
+        /// own audit collateral and its own delayed audit selection. What
+        /// the batch saves is the VRF check and the once-per-transaction work
+        /// (task, policy and context reads, the verified-commitment vector
+        /// rewrite, the submission range). The submitter (`leader`) must be
+        /// a worker assigned to the task; it cannot alter a leaf, and a
+        /// worker it leaves out can still submit on its own.
+        ///
+        /// All-or-nothing: one bad leaf rejects the whole batch.
+        #[pallet::call_index(21)]
+        #[pallet::weight(<T as Config>::WeightInfo::submit_commitment_batch(leaves.len() as u32))]
+        #[frame_support::transactional]
+        pub fn submit_commitment_batch(
+            origin: OriginFor<T>,
+            task_id: flchain_task_registry::TaskId,
+            epoch: u32,
+            leaves: BoundedVec<SignedLeafOf<T>, T::MaxBatchLeaves>,
+        ) -> DispatchResult {
+            let leader = ensure_signed(origin)?;
+            ensure!(!leaves.is_empty(), Error::<T>::EmptyCommitmentBatch);
+            let scope = Self::submission_scope(task_id)?;
+            ensure!(
+                scope
+                    .assignments
+                    .iter()
+                    .any(|assignment| assignment.worker_id == leader),
+                Error::<T>::BatchLeaderNotAssigned
+            );
+            let genesis = frame_system::Pallet::<T>::block_hash(BlockNumberFor::<T>::zero());
+            let count = leaves.len() as u32;
+            let mut verified = Vec::with_capacity(leaves.len());
+            for leaf in leaves.into_iter() {
+                let commitment = leaf.commitment;
                 ensure!(
-                    round_epsilon_milli != u64::MAX,
-                    Error::<T>::DpBudgetExhausted
+                    commitment.task_id == task_id
+                        && commitment.epoch == epoch
+                        && commitment.submitted_at == 0
+                        && commitment.vrf_output == Default::default(),
+                    Error::<T>::BatchLeafMismatch
                 );
-                let spent = DpBudgetSpentMilli::<T>::get(&who, commitment.task_id);
-                let new_spent = spent.saturating_add(round_epsilon_milli);
-                ensure!(new_spent <= dp_budget_limit, Error::<T>::DpBudgetExhausted);
-                dp_charge = Some((round_epsilon_milli, new_spent));
-            }
-
-            // The public norm is untrusted telemetry: its proofs establish
-            // range and commitment consistency, not derivation from training.
-            // Neither it nor the legacy worker-norm fields feed admission or
-            // audit selection in spec 39. Delayed VRF selection is resolved
-            // after submission, so this immediate outcome remains false.
-            if outcome.should_audit {
-                Self::schedule_audit(
-                    commitment.task_id,
-                    &who,
-                    commitment.epoch,
-                    commitment.shard_index,
-                    0,
-                    submission_block,
+                let message = super::batch_leaf_message(
+                    T::BatchProtocolVersion::get(),
+                    genesis.as_ref(),
+                    &commitment,
                 );
-            }
-
-            Self::lock_commitment_collateral(
-                commitment.task_id,
-                &who,
-                commitment.epoch,
-                commitment.shard_index,
-            )?;
-
-            let delay = T::AuditEntropyDelayBlocks::get().max(1) as u64;
-            let resolve_at = submission_block.saturating_add(delay);
-            Self::queue_audit_selection(
-                resolve_at,
-                AuditSelectionOf::<T> {
-                    worker: who.clone(),
-                    task_id: commitment.task_id,
-                    epoch: commitment.epoch,
-                    shard_index: commitment.shard_index,
-                    vrf_pre_output: commitment.vrf_output.pre_output,
-                    submitted_at: submission_block,
-                    // Carried forward so beacon resolution can pin the
-                    // audited steps without re-scanning the task's
-                    // commitment vector. 0 = no PoTT binding.
-                    num_leaves: commitment
-                        .transcript_meta
-                        .map(|meta| meta.num_leaves)
-                        .unwrap_or(0),
-                },
-            )?;
-
-            let mut verified_commitment = commitment.clone();
-            verified_commitment.submitted_at = submission_block;
-            let indexed_v2_shards: Option<BoundedVec<u16, T::MaxVerifiedCommitmentsPerTask>> =
-                VerifiedCommitments::<T>::try_mutate(
-                    commitment.task_id,
-                    |entries| -> Result<
-                        Option<BoundedVec<u16, T::MaxVerifiedCommitmentsPerTask>>,
-                        Error<T>,
-                    > {
-                        entries
-                            .try_push(verified_commitment)
-                            .map_err(|_| Error::<T>::TooManyVerifiedCommitments)?;
-                        if commitment.verification_profile
-                            != flchain_task_registry::VerificationProfile::V2Sketch
-                        {
-                            return Ok(None);
-                        }
-
-                        // Rebuild from the authoritative vector rather than merely
-                        // appending this shard. That lazily incorporates any
-                        // pre-index commitments from the same epoch during an
-                        // upgrade without ever treating a partial index as complete.
-                        let mut shards: BoundedVec<u16, T::MaxVerifiedCommitmentsPerTask> =
-                            Default::default();
-                        for entry in entries.iter().filter(|entry| {
-                            entry.epoch == commitment.epoch
-                                && entry.verification_profile
-                                    == flchain_task_registry::VerificationProfile::V2Sketch
-                        }) {
-                            if !shards.contains(&entry.shard_index) {
-                                shards
-                                    .try_push(entry.shard_index)
-                                    .map_err(|_| Error::<T>::TooManyVerifiedCommitments)?;
-                            }
-                        }
-                        Ok(Some(shards))
-                    },
+                ensure!(
+                    <T::LeafSignatureFilter as frame_support::traits::Contains<_>>::contains(
+                        &leaf.signature
+                    ) && leaf.signature.verify(&message[..], &commitment.worker),
+                    Error::<T>::InvalidLeafSignature
+                );
+                Self::ensure_not_submitted(&commitment)?;
+                let admitted = Self::admit_commitment(
+                    &scope,
+                    &commitment,
+                    AdmissionProof::LeafSignature,
+                    message,
                 )?;
-            if let Some(shards) = indexed_v2_shards {
-                VerifiedV2CommitmentShards::<T>::insert(
-                    commitment.task_id,
-                    commitment.epoch,
-                    shards,
-                );
+                // Record before the next leaf is admitted, so a duplicate or
+                // a second leaf of the same worker inside this batch sees
+                // the dedup flag and the DP charge of this one.
+                Self::record_commitment(&scope, &commitment, admitted);
+                verified.push(commitment);
             }
-
-            SubmittedCommitments::<T>::insert(
-                (
-                    &who,
-                    commitment.task_id,
-                    commitment.epoch,
-                    commitment.shard_index,
-                ),
-                true,
-            );
-
-            if let Some((round_epsilon_milli, total_spent_milli)) = dp_charge {
-                DpBudgetSpentMilli::<T>::insert(&who, commitment.task_id, total_spent_milli);
-                Self::deposit_event(Event::DpBudgetCharged {
-                    task_id: commitment.task_id,
-                    worker: who.clone(),
-                    round_epsilon_milli,
-                    total_spent_milli,
-                });
-            }
-
-            EpochSubmissionRange::<T>::mutate(commitment.task_id, commitment.epoch, |range| {
-                let (min_b, max_b) = range.unwrap_or((submission_block, submission_block));
-                *range = Some((min_b.min(submission_block), max_b.max(submission_block)));
-            });
-
-            // Derive the reward-side contribution directly from this verified
-            // on-chain fact. Uniqueness per (worker, task, epoch, shard) is
-            // guaranteed by the SubmittedCommitments dedup above.
-            T::CommitmentObserver::on_verified_commitment(
-                commitment.task_id,
-                commitment.epoch,
-                &who,
-                commitment.shard_index,
-                commitment.num_samples,
-                commitment.num_steps,
-                matches!(
-                    task.verification_profile,
-                    flchain_task_registry::VerificationProfile::V2Sketch
-                ),
-            );
-
-            Self::deposit_event(Event::CommitmentVerified {
-                task_id: commitment.task_id,
-                worker: who,
-                // Delayed VRF selection is reported when it resolves; spec 39
-                // has no immediate norm-derived audit override.
-                should_audit: outcome.should_audit,
-                audit_score_parts: 0,
+            Self::store_verified_commitments(&scope, epoch, verified)?;
+            Self::deposit_event(Event::CommitmentBatchSubmitted {
+                task_id,
+                epoch,
+                leader,
+                leaves: count,
             });
             Ok(())
         }
@@ -3686,6 +3616,354 @@ pub mod pallet {
                 .using_encoded(sp_io::hashing::blake2_256)
         }
 
+        /// Refuse a commitment whose `(worker, task, epoch, shard)` was
+        /// already accepted.
+        fn ensure_not_submitted(commitment: &GradientCommitmentOf<T>) -> DispatchResult {
+            ensure!(
+                !SubmittedCommitments::<T>::get((
+                    &commitment.worker,
+                    commitment.task_id,
+                    commitment.epoch,
+                    commitment.shard_index
+                )),
+                Error::<T>::DuplicateCommitment
+            );
+            Ok(())
+        }
+
+        /// The per-transaction part of admission: the task, its status and
+        /// assignments, and the chain parameters every commitment of this
+        /// transaction is checked against.
+        fn submission_scope(
+            task_id: flchain_task_registry::TaskId,
+        ) -> Result<SubmissionScope<T>, DispatchError> {
+            let task = flchain_task_registry::Pallet::<T>::tasks(task_id)
+                .ok_or(Error::<T>::TaskNotFound)?;
+            ensure!(
+                task.status == TaskStatus::Assigned,
+                Error::<T>::TaskNotAssigned
+            );
+            ensure!(
+                flchain_task_registry::Pallet::<T>::task_accepts_new_work(task_id),
+                Error::<T>::TaskCompletionPending
+            );
+            let assignments = flchain_task_registry::Pallet::<T>::assignments_for(task_id);
+            let submission_block =
+                frame_system::Pallet::<T>::block_number().saturated_into::<u64>();
+            let parent_hash = frame_system::Pallet::<T>::parent_hash();
+            Ok(SubmissionScope {
+                task_id,
+                task,
+                assignments,
+                dp_budget_limit: DpBudgetLimit::<T>::get(),
+                require_transcript: RequireTranscript::<T>::get(),
+                require_payload_root: RequirePayloadRoot::<T>::get(),
+                min_train_steps: CurrentDifficultyK::<T>::get().max(T::MinTrainSteps::get()),
+                submission_block,
+                submission_context_hash: audit_submission_context_hash(
+                    parent_hash.as_ref(),
+                    submission_block,
+                ),
+            })
+        }
+
+        /// Every per-commitment admission check, then the commitment's audit
+        /// collateral and its delayed audit selection (drawn later from
+        /// `selection_pre_output` and entropy pinned after inclusion).
+        /// `proof` says whether the VRF proof is checked here (single path)
+        /// or the caller already verified the worker's leaf signature.
+        fn admit_commitment(
+            scope: &SubmissionScope<T>,
+            commitment: &GradientCommitmentOf<T>,
+            proof: AdmissionProof,
+            selection_pre_output: [u8; 32],
+        ) -> Result<Admitted, DispatchError> {
+            let who = &commitment.worker;
+            ensure!(
+                commitment.task_id == scope.task_id,
+                Error::<T>::TaskNotFound
+            );
+            Self::ensure_not_submitted(commitment)?;
+            let assigned = scope.assignments.iter().any(|assignment| {
+                &assignment.worker_id == who && assignment.shard_index == commitment.shard_index
+            });
+            ensure!(assigned, Error::<T>::WorkerNotAssigned);
+            ensure!(
+                flchain_task_registry::Pallet::<T>::assignments_have_required_cohort(
+                    &scope.assignments,
+                    commitment.shard_index,
+                ),
+                Error::<T>::InsufficientShardCohort
+            );
+            // Assignment membership alone is not enough: task assignments are
+            // computed once and persist for the task's lifetime, while
+            // `deregister_worker` (+ `claim_unbonded_worker` after the
+            // unbonding delay) releases the bond without touching them. A
+            // deregistered account would otherwise keep submitting — and keep
+            // earning — with ZERO stake at risk, which is exactly the
+            // slash-evasion A2 set out to close. Require a live registration.
+            ensure!(
+                flchain_task_registry::WorkerCapabilities::<T>::contains_key(who),
+                Error::<T>::WorkerNotRegistered
+            );
+            ensure!(
+                flchain_task_registry::Pallet::<T>::worker_bond_is_sufficient(who),
+                Error::<T>::WorkerBondInsufficient
+            );
+            // A production-style chain enables the on-chain DP budget.  Such
+            // submissions must use the spec-16 policy-bound attestation; if
+            // `None` remained accepted, a worker could omit sample rate, clip
+            // norm and accountant identity while still consuming budget under
+            // a claimed sigma. Dev/local chains keep the zero-budget legacy
+            // compatibility path.
+            if scope.dp_budget_limit > 0 {
+                ensure!(commitment.dp_policy.is_some(), Error::<T>::DpPolicyInvalid);
+            }
+
+            // FL-007: `num_samples` is self-reported. Bound it by the only
+            // independent chain fact available at submission time: the worker's
+            // committed dataset size (`n_records`) for the submitted epoch.
+            // A production chain with `RequireTranscript` additionally refuses
+            // contributions with no dataset commitment at all — they would be
+            // unauditable and "unknown" must not become "paid".
+            let dataset_records = flchain_task_registry::Pallet::<T>::dataset_commitment_at(
+                commitment.task_id,
+                who,
+                commitment.epoch,
+            );
+            if scope.require_transcript {
+                ensure!(
+                    Self::policy_id_for_task(commitment.task_id).is_some(),
+                    Error::<T>::AuditPolicyNotFound
+                );
+                ensure!(
+                    dataset_records.is_some(),
+                    Error::<T>::DatasetCommitmentMissing
+                );
+            }
+            if let Some((_data_root, n_records)) = dataset_records {
+                ensure!(
+                    commitment.num_samples <= n_records,
+                    Error::<T>::NumSamplesExceedsDatasetCommitment
+                );
+            }
+
+            let context = VerificationContext {
+                min_train_steps: scope.min_train_steps,
+                max_train_steps: <T as Config>::MaxTrainSteps::get(),
+                audit_probability: T::AuditProbability::get(),
+                max_norm_deviation_multiplier: T::MaxNormDeviationMultiplier::get(),
+                min_dp_sigma_quantized: T::MinDpSigmaQuantized::get(),
+                max_dp_sigma_quantized: T::MaxDpSigmaQuantized::get(),
+                max_samples_per_round: T::MaxSamplesPerRound::get(),
+                max_batch_size_per_step: T::MaxBatchSizePerStep::get(),
+                max_vector_len: T::MaxVectorLen::get(),
+                block_hash: scope.submission_context_hash,
+                worker_record: WorkerRecords::<T>::get(who),
+                task_id: commitment.task_id,
+                require_transcript: scope.require_transcript,
+                require_payload_root: scope.require_payload_root,
+            };
+            let should_audit = match proof {
+                AdmissionProof::Vrf => {
+                    verify_commitment(commitment, &scope.task, &context)
+                        .map_err(Self::map_verification_error)?
+                        .should_audit
+                }
+                AdmissionProof::LeafSignature => {
+                    verify_commitment_fields(commitment, &scope.task, &context)
+                        .map_err(Self::map_verification_error)?;
+                    false
+                }
+            };
+
+            // M7: conservative on-chain declared-policy budget per
+            // (worker, task). The projection ignores subsampling amplification,
+            // so it upper-bounds a matching executed Gaussian mechanism for any
+            // declared sample rate. It does not prove that mechanism executed;
+            // the Python accountant maintains a local RDP projection.
+            let mut dp_charge: Option<(u64, u64)> = None;
+            if scope.dp_budget_limit > 0 {
+                let round_epsilon_milli = crate::dp_budget::round_epsilon_milli(
+                    commitment.dp_sigma_quantized,
+                    commitment.num_steps,
+                );
+                // Invariant: reject the u64::MAX sentinel so an unbounded
+                // declared-policy charge cannot pass the budget comparison.
+                ensure!(
+                    round_epsilon_milli != u64::MAX,
+                    Error::<T>::DpBudgetExhausted
+                );
+                let spent = DpBudgetSpentMilli::<T>::get(who, commitment.task_id);
+                let new_spent = spent.saturating_add(round_epsilon_milli);
+                ensure!(
+                    new_spent <= scope.dp_budget_limit,
+                    Error::<T>::DpBudgetExhausted
+                );
+                dp_charge = Some((round_epsilon_milli, new_spent));
+            }
+
+            // The public norm is untrusted telemetry: its proofs establish
+            // range and commitment consistency, not derivation from training.
+            // Neither it nor the legacy worker-norm fields feed admission or
+            // audit selection in spec 39. Delayed VRF selection is resolved
+            // after submission, so this immediate outcome remains false.
+            if should_audit {
+                Self::schedule_audit(
+                    commitment.task_id,
+                    who,
+                    commitment.epoch,
+                    commitment.shard_index,
+                    0,
+                    scope.submission_block,
+                );
+            }
+
+            Self::lock_commitment_collateral(
+                commitment.task_id,
+                who,
+                commitment.epoch,
+                commitment.shard_index,
+            )?;
+
+            let delay = T::AuditEntropyDelayBlocks::get().max(1) as u64;
+            let resolve_at = scope.submission_block.saturating_add(delay);
+            Self::queue_audit_selection(
+                resolve_at,
+                AuditSelectionOf::<T> {
+                    worker: who.clone(),
+                    task_id: commitment.task_id,
+                    epoch: commitment.epoch,
+                    shard_index: commitment.shard_index,
+                    vrf_pre_output: selection_pre_output,
+                    submitted_at: scope.submission_block,
+                    // Carried forward so beacon resolution can pin the
+                    // audited steps without re-scanning the task's
+                    // commitment vector. 0 = no PoTT binding.
+                    num_leaves: commitment
+                        .transcript_meta
+                        .map(|meta| meta.num_leaves)
+                        .unwrap_or(0),
+                },
+            )?;
+            Ok(Admitted {
+                dp_charge,
+                should_audit,
+            })
+        }
+
+        /// Append admitted commitments of one epoch to the task's verified
+        /// vector (once per transaction), refresh the V2 shard index and the
+        /// epoch's submission range.
+        fn store_verified_commitments(
+            scope: &SubmissionScope<T>,
+            epoch: u32,
+            commitments: Vec<GradientCommitmentOf<T>>,
+        ) -> DispatchResult {
+            let is_v2 = scope.task.verification_profile
+                == flchain_task_registry::VerificationProfile::V2Sketch;
+            let submission_block = scope.submission_block;
+            let indexed_v2_shards: Option<BoundedVec<u16, T::MaxVerifiedCommitmentsPerTask>> =
+                VerifiedCommitments::<T>::try_mutate(
+                    scope.task_id,
+                    |entries| -> Result<
+                        Option<BoundedVec<u16, T::MaxVerifiedCommitmentsPerTask>>,
+                        Error<T>,
+                    > {
+                        for mut verified_commitment in commitments {
+                            verified_commitment.submitted_at = submission_block;
+                            entries
+                                .try_push(verified_commitment)
+                                .map_err(|_| Error::<T>::TooManyVerifiedCommitments)?;
+                        }
+                        if !is_v2 {
+                            return Ok(None);
+                        }
+
+                        // Rebuild from the authoritative vector rather than merely
+                        // appending this shard. That lazily incorporates any
+                        // pre-index commitments from the same epoch during an
+                        // upgrade without ever treating a partial index as complete.
+                        let mut shards: BoundedVec<u16, T::MaxVerifiedCommitmentsPerTask> =
+                            Default::default();
+                        for entry in entries.iter().filter(|entry| {
+                            entry.epoch == epoch
+                                && entry.verification_profile
+                                    == flchain_task_registry::VerificationProfile::V2Sketch
+                        }) {
+                            if !shards.contains(&entry.shard_index) {
+                                shards
+                                    .try_push(entry.shard_index)
+                                    .map_err(|_| Error::<T>::TooManyVerifiedCommitments)?;
+                            }
+                        }
+                        Ok(Some(shards))
+                    },
+                )?;
+            if let Some(shards) = indexed_v2_shards {
+                VerifiedV2CommitmentShards::<T>::insert(scope.task_id, epoch, shards);
+            }
+            EpochSubmissionRange::<T>::mutate(scope.task_id, epoch, |range| {
+                let (min_b, max_b) = range.unwrap_or((submission_block, submission_block));
+                *range = Some((min_b.min(submission_block), max_b.max(submission_block)));
+            });
+            Ok(())
+        }
+
+        /// The per-commitment facts after admission: the dedup flag, the DP
+        /// charge, the reward-side contribution and the events.
+        fn record_commitment(
+            scope: &SubmissionScope<T>,
+            commitment: &GradientCommitmentOf<T>,
+            admitted: Admitted,
+        ) {
+            let who = &commitment.worker;
+            SubmittedCommitments::<T>::insert(
+                (
+                    who,
+                    commitment.task_id,
+                    commitment.epoch,
+                    commitment.shard_index,
+                ),
+                true,
+            );
+
+            if let Some((round_epsilon_milli, total_spent_milli)) = admitted.dp_charge {
+                DpBudgetSpentMilli::<T>::insert(who, commitment.task_id, total_spent_milli);
+                Self::deposit_event(Event::DpBudgetCharged {
+                    task_id: commitment.task_id,
+                    worker: who.clone(),
+                    round_epsilon_milli,
+                    total_spent_milli,
+                });
+            }
+
+            // Derive the reward-side contribution directly from this verified
+            // on-chain fact. Uniqueness per (worker, task, epoch, shard) is
+            // guaranteed by the SubmittedCommitments dedup above.
+            T::CommitmentObserver::on_verified_commitment(
+                commitment.task_id,
+                commitment.epoch,
+                who,
+                commitment.shard_index,
+                commitment.num_samples,
+                commitment.num_steps,
+                matches!(
+                    scope.task.verification_profile,
+                    flchain_task_registry::VerificationProfile::V2Sketch
+                ),
+            );
+
+            Self::deposit_event(Event::CommitmentVerified {
+                task_id: commitment.task_id,
+                worker: who.clone(),
+                // Delayed VRF selection is reported when it resolves; spec 39
+                // has no immediate norm-derived audit override.
+                should_audit: admitted.should_audit,
+                audit_score_parts: 0,
+            });
+        }
+
         pub(crate) fn lock_commitment_collateral(
             task_id: flchain_task_registry::TaskId,
             worker: &T::AccountId,
@@ -4427,6 +4705,9 @@ pub mod pallet {
                     task_id,
                     epoch,
                     shard_index,
+                    // A later anomaly request uses the stored pre-output (zero
+                    // for batches). The derivation also binds account, scope,
+                    // request block and fresh delayed entropy.
                     vrf_pre_output: commitment.vrf_output.pre_output,
                     submitted_at: now,
                     num_leaves,

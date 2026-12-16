@@ -86,6 +86,21 @@ verifier slash charges one `verifier_index_remove`; `bond_verifier`,
 `unbond_verifier`, `claim_unbonded_verifier` and
 `set_verifier_runtime_fingerprints` charge one remove plus one insert.
 
+### Spec 57 measurements (same VM, steps 32, repeat 20)
+
+Spec 57 (ADR 0094) adds `submit_commitment_batch`. The benchmark runs the real
+call for 1 to 32 leaves, each with a real sr25519 signature, the reward escrow
+funded, the DP budget charged, transcript and payload roots required and
+`VerifiedCommitments` prefilled to its bound.
+
+| Call | Measured compute | Reads | Writes |
+|---|---|---:|---:|
+| `submit_commitment_batch(b)` | 206-233 us + 221-239 us x b | 29 + 15 b | 16 + 15 b |
+
+Charged at 250 us + 245 us per leaf (the upper envelope of the low-noise
+points), times three, with one extra base write: a full batch is about
+86.7 ms, about 2.71 ms per leaf against about 6.33 ms for `submit_commitment`.
+
 ## Measured: on-chain VSS verification exceeds the block (2026-09-26, historical)
 
 Spec 44 (ADR 0055) removed VSS from commitments; this section is kept as the

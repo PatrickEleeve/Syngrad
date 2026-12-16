@@ -4985,7 +4985,10 @@ class FLWorker:
         # pallet identity never identify the originating module safely.
         last_error: Exception | None = None
         submission_index = None
-        for _ in range(3):
+        for attempt in range(3):
+            if getattr(self.chain_client, "batch_relay", None) is not None:
+                payload["batch_vrf_public_key"] = bytes(self._vrf_keypair[0])
+                payload["offer_to_batch"] = attempt == 0
             payload["vrf_output"] = _sign_vrf(
                 self._vrf_keypair,
                 self.config.chain.task_id,

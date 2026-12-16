@@ -682,11 +682,36 @@ def extract_task_completion_contract() -> dict[str, Any]:
     accepts_body = _rust_function_body(
         task_registry, "task_accepts_new_work", TASK_REGISTRY_PATH
     )
-    submit_body = _rust_function_body(fl_pow, "submit_commitment", FL_POW_PATH)
+    # Spec 57 (ADR 0094): both submission paths build their scope with
+    # `submission_scope`, which holds the completion check.
+    # The source checks below read the single path together with the shared
+    # helpers it calls, and require the batch path to call the same helpers.
+    submission_helpers = (
+        "ensure_not_submitted",
+        "submission_scope",
+        "admit_commitment",
+        "store_verified_commitments",
+        "record_commitment",
+    )
+    submit_only = _rust_function_body(fl_pow, "submit_commitment", FL_POW_PATH)
+    batch_body = _rust_function_body(fl_pow, "submit_commitment_batch", FL_POW_PATH)
+    scope_body = _rust_function_body(fl_pow, "submission_scope", FL_POW_PATH)
+    if not all(
+        f"Self::{helper}(" in submit_only and f"Self::{helper}(" in batch_body
+        for helper in submission_helpers
+    ):
+        raise ValueError("the single and batch submission paths no longer share their checks")
+    submit_body = "\n".join(
+        [submit_only]
+        + [
+            _rust_function_body(fl_pow, helper, FL_POW_PATH)
+            for helper in submission_helpers
+        ]
+    )
     if (
         "!TaskCompletionRequests::<T>::contains_key(task_id)" not in accepts_body
-        or "task_accepts_new_work" not in submit_body
-        or "TaskCompletionPending" not in submit_body
+        or "task_accepts_new_work" not in scope_body
+        or "TaskCompletionPending" not in scope_body
     ):
         raise ValueError("completion requests no longer reject new commitments")
 

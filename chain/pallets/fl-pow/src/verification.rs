@@ -65,11 +65,16 @@ pub enum VerificationError {
     VrfProofInvalid,
 }
 
-pub fn verify_commitment<AccountId, Name, Primes>(
+/// Every check of `verify_commitment` except the VRF proof: the commitment's
+/// fields against the task and the chain parameters, and a registered worker
+/// record. Spec 57 (ADR 0094): a batched leaf is authenticated by the
+/// worker's account signature instead of a VRF proof, so the batch path runs
+/// exactly these checks.
+pub fn verify_commitment_fields<AccountId, Name, Primes>(
     commitment: &GradientCommitmentData<AccountId>,
     task: &TrainingTaskData<Name, Primes>,
     context: &VerificationContext,
-) -> Result<VerificationOutcome, VerificationError>
+) -> Result<(), VerificationError>
 where
     AccountId: Encode,
 {
@@ -146,6 +151,21 @@ where
         return Err(VerificationError::UnknownShard);
     }
 
+    if context.worker_record.is_none() {
+        return Err(VerificationError::WorkerNotRegistered);
+    }
+    Ok(())
+}
+
+pub fn verify_commitment<AccountId, Name, Primes>(
+    commitment: &GradientCommitmentData<AccountId>,
+    task: &TrainingTaskData<Name, Primes>,
+    context: &VerificationContext,
+) -> Result<VerificationOutcome, VerificationError>
+where
+    AccountId: Encode,
+{
+    verify_commitment_fields(commitment, task, context)?;
     let worker_record = context
         .worker_record
         .as_ref()

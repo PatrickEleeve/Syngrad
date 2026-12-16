@@ -59,6 +59,23 @@ const SUBMIT_VERIFY_REF_TIME: u64 = COMPUTE_MARGIN * (350 * US + 350 * US);
 /// estimate 32,611 B with the reward observer on its live path).
 const SUBMIT_PROOF_SIZE: u64 = 32 * 1024;
 
+/// Spec 57 (ADR 0094) `submit_commitment_batch`, measured in wasm with the
+/// real call (`submit_commitment_batch` benchmark, b = 1..32 leaves, 32 steps
+/// x 20 repeats, each leaf a real sr25519 signature over its digest, reward
+/// escrow funded, DP budget charged, transcript and payload roots required,
+/// `VerifiedCommitments` prefilled to its bound): about 206-233 us + 221-239 us
+/// per leaf, 29 + 15 b reads, 16 + 15 b writes, proof 19.9 KB + 406 B per
+/// leaf. Charged at 250 us + 245 us per leaf (the upper envelope of the
+/// low-noise points) with the x3 margin, one extra base write as headroom,
+/// and the single-submit proof allowance plus 2 KiB per leaf.
+const BATCH_BASE_REF_TIME: u64 = COMPUTE_MARGIN * 250 * US;
+const BATCH_PER_LEAF_REF_TIME: u64 = COMPUTE_MARGIN * 245 * US;
+const BATCH_BASE_READS: u64 = 29;
+const BATCH_BASE_WRITES: u64 = 17;
+const BATCH_PER_LEAF_READS: u64 = 15;
+const BATCH_PER_LEAF_WRITES: u64 = 15;
+const BATCH_PER_LEAF_PROOF_SIZE: u64 = 2 * 1024;
+
 /// Spec 55 audit queue, measured in wasm (ADR 0092), margin applied.
 /// Pin the height's entropy: 17.9 us, 5 reads, 1 write.
 const AUDIT_QUEUE_PIN_REF_TIME: u64 = COMPUTE_MARGIN * 18 * US;
@@ -141,6 +158,9 @@ pub trait WeightInfo {
     /// inconclusive: up to `committed` non-revealers slashed, the worker's
     /// missed reveal priced, `liable` verifier liabilities released.
     fn close_audit_inconclusive(members: u32, committed: u32, liable: u32) -> Weight;
+    /// Spec 57 (ADR 0094): `submit_commitment_batch` carrying `leaves`
+    /// worker-signed commitments.
+    fn submit_commitment_batch(leaves: u32) -> Weight;
 }
 
 /// `DbWeight`-derived conservative weights.
@@ -439,6 +459,25 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
     fn close_audit_inconclusive(members: u32, committed: u32, liable: u32) -> Weight {
         close_inconclusive_weight::<T>(members, committed, liable)
     }
+
+    fn submit_commitment_batch(leaves: u32) -> Weight {
+        batch_weight::<T>(leaves)
+    }
+}
+
+/// Spec 57: one batch of `leaves` leaves (charged at `MaxBatchLeaves` when
+/// the count exceeds it, which the call's bound already rules out).
+fn batch_weight<T: crate::Config>(leaves: u32) -> Weight {
+    let b = u64::from(leaves.min(<T as crate::Config>::MaxBatchLeaves::get()));
+    T::DbWeight::get()
+        .reads_writes(
+            BATCH_BASE_READS + b * BATCH_PER_LEAF_READS,
+            BATCH_BASE_WRITES + b * BATCH_PER_LEAF_WRITES,
+        )
+        .saturating_add(Weight::from_parts(
+            BATCH_BASE_REF_TIME.saturating_add(b.saturating_mul(BATCH_PER_LEAF_REF_TIME)),
+            SUBMIT_PROOF_SIZE.saturating_add(b.saturating_mul(BATCH_PER_LEAF_PROOF_SIZE)),
+        ))
 }
 
 /// Bound of `AuditLiableVerifiers` (spec 50).
@@ -537,6 +576,13 @@ impl WeightInfo for () {
     }
     fn close_audit_inconclusive(_members: u32, _committed: u32, _liable: u32) -> Weight {
         Weight::from_parts(150_000_000, 32 * 1024)
+    }
+    fn submit_commitment_batch(leaves: u32) -> Weight {
+        let b = u64::from(leaves);
+        Weight::from_parts(
+            BATCH_BASE_REF_TIME.saturating_add(b.saturating_mul(BATCH_PER_LEAF_REF_TIME)),
+            SUBMIT_PROOF_SIZE.saturating_add(b.saturating_mul(BATCH_PER_LEAF_PROOF_SIZE)),
+        )
     }
     fn close_audit_challenge(votes: u32, open_challenges: u32) -> Weight {
         Weight::from_parts(

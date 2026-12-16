@@ -1241,3 +1241,16 @@ discard liabilities, or classify the failure as worker misconduct.
 Permissionless polls can resubmit the rejected subset of a frozen anomaly
 cohort until its original deadline. An accepted or inconclusive audit
 cannot be resurrected. Timeout releases no aggregate or training reward.
+
+## Worker-signed batches (spec 57, FL 14)
+
+A relay only transports the worker's sr25519 signature. Bind the full
+canonical commitment, FL version and genesis as defined by ADR 0094.
+Reject nonzero VRF fields or submission height. The leader cannot change the
+signed update, forge a single VRF or authorize payload upload. Reconcile the
+finalized unique key and all signed business fields, excluding the chain's
+height and path-specific VRF only. Missing finality is inconclusive.
+Initial delayed selection mixes the leaf digest with pinned entropy. A later
+anomaly request uses the stored zero pre-output, fresh delayed entropy and
+the worker, task, epoch, shard and request height. All selected steps must
+still be replayed for PASS. The reward freeze remains in force.

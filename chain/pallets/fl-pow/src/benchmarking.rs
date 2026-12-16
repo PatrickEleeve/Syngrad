@@ -10,6 +10,7 @@
 //! the unselected path and on the committee-drawing path.
 
 use super::*;
+use crate::BatchBenchmarkHelper;
 use frame_benchmarking::v2::*;
 use frame_support::{BoundedVec, traits::Get, weights::Weight};
 use frame_system::{RawOrigin, pallet_prelude::BlockNumberFor};
@@ -136,6 +137,131 @@ fn queue_one<T: Config>(height: u64, selected: bool) -> T::AccountId {
     Pallet::<T>::queue_audit_selection(height, selection::<T>(&who, pre)).expect("queue");
     AuditSelectionEntropy::<T>::insert(height, BENCH_ENTROPY);
     who
+}
+
+/// Spec 57 (ADR 0094): a valid V2 commitment of `worker` for the bench task,
+/// as a batch leaf carries it (no VRF output, no submission height).
+fn batch_leaf_commitment<T: Config>(worker: T::AccountId) -> GradientCommitmentOf<T> {
+    GradientCommitmentData {
+        worker,
+        task_id: TASK,
+        shard_index: 0,
+        epoch: EPOCH,
+        num_samples: 65_536,
+        num_steps: 500,
+        dp_sigma_quantized: 1_000_000,
+        dp_noise_commitment: core::array::from_fn(|i| (i as u8).wrapping_mul(31)),
+        vrf_output: VrfOutputData::default(),
+        submitted_at: 0,
+        model_hash: [3u8; 32],
+        verification_profile: flchain_task_registry::VerificationProfile::V2Sketch,
+        update_root: [1u8; 32],
+        masked_payload_hash: [4u8; 32],
+        params_id: [5u8; 32],
+        vector_meta: Some(VectorCommitmentMetaData {
+            vector_len: 201_277_440,
+            chunk_count: 4096,
+            quantization_version: V21_QUANTIZATION_VERSION,
+            payload_root: Some([2u8; 32]),
+        }),
+        dp_policy: Some(DpPolicyData {
+            sample_rate_milli: 10,
+            clip_norm_quantized: 1_000_000,
+            accountant_id: DP_ACCOUNTANT_ID_RDP,
+        }),
+        transcript_meta: Some(TrainingTranscriptMetaData {
+            training_commitment: [14u8; 32],
+            transcript_root: [15u8; 32],
+            num_leaves: 500,
+            scale_log2: 16,
+        }),
+    }
+}
+
+/// A production-shaped chain for the batch benchmark: DP budget on,
+/// transcripts and payload roots required, an audit policy, a funded reward
+/// escrow, and `MaxBatchLeaves` registered, bonded workers assigned to shard
+/// 0, each with a worker record and a dataset commitment. The task already
+/// holds `MaxVerifiedCommitmentsPerTask - MaxBatchLeaves` commitments, so the
+/// vector rewrite is at its largest for a full batch. Returns the workers.
+fn setup_batch_chain<T: Config>() -> Vec<T::AccountId> {
+    use frame_support::traits::NamedReservableCurrency;
+    frame_system::Pallet::<T>::set_block_number(1_000u32.into());
+    insert_bench_task::<T>();
+    fund_task_escrow::<T>();
+    DpBudgetLimit::<T>::put(u64::MAX / 2);
+    RequireTranscript::<T>::put(true);
+    RequirePayloadRoot::<T>::put(true);
+    AuditPolicies::<T>::insert(
+        0,
+        AuditExecutionPolicyData {
+            epsilon_quantized: 8_000_000,
+            epsilon_scale: 6,
+            min_reexecuted_steps: 3,
+            model_runtime_fingerprint: FINGERPRINT,
+            calibration_manifest_hash: [2u8; 32],
+        },
+    );
+    AuditPolicyCount::<T>::put(1);
+    DefaultAuditPolicy::<T>::put(0);
+    let max = T::MaxBatchLeaves::get();
+    let workers: Vec<T::AccountId> = (0..max)
+        .map(<T as Config>::BenchmarkHelper::worker)
+        .collect();
+    let mut assignments = Vec::new();
+    for (i, who) in workers.iter().enumerate() {
+        fund::<T>(who);
+        <T as flchain_task_registry::Config>::Currency::reserve_named(
+            &flchain_task_registry::WORKER_RESERVE_ID,
+            who,
+            <T as flchain_task_registry::Config>::MinWorkerBond::get(),
+        )
+        .expect("worker bond");
+        flchain_task_registry::WorkerCapabilities::<T>::insert(
+            who,
+            flchain_task_registry::WorkerCapabilityData {
+                worker_id: who.clone(),
+                gpu_memory_gb: 24,
+                bandwidth_mbps: 100,
+                reliability_bps: 9_900,
+                max_concurrent_shards: 4,
+                active: true,
+            },
+        );
+        flchain_task_registry::WorkerDatasetCommitments::<T>::insert(
+            TASK,
+            who,
+            flchain_task_registry::DatasetCommitmentData {
+                data_root: [6u8; 32],
+                n_records: 1_000_000,
+                effective_from_epoch: 0,
+                committed_at: 1u32.into(),
+                previous: None,
+            },
+        );
+        Pallet::<T>::update_worker_record(RawOrigin::Root.into(), who.clone(), 1_000, 100)
+            .expect("worker record");
+        assignments.push(flchain_task_registry::ShardAssignmentData {
+            task_id: TASK,
+            worker_id: who.clone(),
+            shard_index: 0,
+            priority: i as u32,
+        });
+    }
+    flchain_task_registry::TaskAssignments::<T>::insert(
+        TASK,
+        BoundedVec::try_from(assignments).expect("assignment bound"),
+    );
+    let room = T::MaxVerifiedCommitmentsPerTask::get().saturating_sub(max);
+    let existing: Vec<_> = (0..room)
+        .map(|i| {
+            let mut c = batch_leaf_commitment::<T>(account("other", i, 0));
+            c.submitted_at = 1;
+            c
+        })
+        .collect();
+    VerifiedCommitments::<T>::insert(TASK, BoundedVec::try_from(existing).expect("fit"));
+    workers
 }
 
 /// `v` bonded verifiers that declare the default policy's fingerprint.
@@ -358,6 +484,45 @@ mod benchmarks {
         }
         assert!(SubmittedCommitments::<T>::get((&who, TASK, EPOCH, 0u16)));
     }
+    /// Spec 57 (ADR 0094): the real `submit_commitment_batch` call with `b`
+    /// worker-signed leaves on a production-shaped chain (see
+    /// `setup_batch_chain`): every leaf's signature is verified and every
+    /// admission step runs, including the reward observer's live path and
+    /// the DP charge.
+    #[benchmark]
+    fn submit_commitment_batch(b: Linear<1, { T::MaxBatchLeaves::get() }>) {
+        let workers = setup_batch_chain::<T>();
+        let genesis = frame_system::Pallet::<T>::block_hash(BlockNumberFor::<T>::from(0u32));
+        let leaves: Vec<SignedLeafOf<T>> = workers
+            .iter()
+            .take(b as usize)
+            .map(|who| {
+                let commitment = batch_leaf_commitment::<T>(who.clone());
+                let message = crate::batch_leaf_message(
+                    T::BatchProtocolVersion::get(),
+                    genesis.as_ref(),
+                    &commitment,
+                );
+                SignedLeafData {
+                    commitment,
+                    signature: <T as Config>::BenchmarkHelper::sign(who, &message),
+                }
+            })
+            .collect();
+        let leaves = BoundedVec::try_from(leaves).expect("batch bound");
+        let leader = workers[0].clone();
+
+        #[extrinsic_call]
+        _(RawOrigin::Signed(leader), TASK, EPOCH, leaves);
+
+        assert!(SubmittedCommitments::<T>::get((
+            &workers[b as usize - 1],
+            TASK,
+            EPOCH,
+            0u16
+        )));
+    }
+
     /// Pin the entropy of a height that has queued selections.
     #[benchmark]
     fn audit_queue_pin() {

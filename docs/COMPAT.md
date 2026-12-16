@@ -1,6 +1,32 @@
 # FLChain Interface & Compatibility Inventory
 
-## Current candidate: runtime 56 / FL protocol 13
+## Current candidate: runtime 57 / FL protocol 14
+
+See [ADR 0094](adr/0094-commitment-batches.md). Spec 57 builds on spec 56.
+fl-pow adds `submit_commitment_batch` (call index 21): an assigned worker
+posts up to `MaxBatchLeaves` (32) commitments, each signed by its own worker
+over `FLCHAIN-BATCH-LEAF-V1`, FL version 14, the genesis hash and the commitment. New
+errors `EmptyCommitmentBatch`, `InvalidLeafSignature`, `BatchLeafMismatch`
+and `BatchLeaderNotAssigned` and the event `CommitmentBatchSubmitted` are
+appended after the existing variants. `submit_commitment` behaves as before.
+No storage item, existing call index, event or error changes.
+
+Python accepts spec 57 only. The new signature domain requires FL 14.
+The sr25519 worker signs Blake2b-256 of a *single* SCALE tuple of the domain
+byte slice, global u32, genesis byte slice and normalized commitment.
+See [the shared V2 vector](../protocol/batch-leaf-v1.hex) for the preimage,
+digest, MultiSignature and one-leaf call arguments in order. The ordinary
+VRF format and receipt subprotocol versions remain unchanged.
+
+Global FL version affects round context and seed derivation. Drain live
+rounds, pending commitments and disputes before upgrading all nodes and
+daemons, or reset the development chain. Invalidate unsigned queues and
+re-sign unresolved leaves only after reconciliation. SelectiveOmissionV3
+still requires global equality and a 6–8 evidence version. That pre-existing
+path is unavailable under both 13 and 14. Keep it disabled pending a
+separate evidence-version mapping review. Do not widen accepted signatures.
+
+## Runtime 56 / FL protocol 13
 
 See [ADR 0093](adr/0093-verifier-fingerprint-index.md). Spec 56 builds on
 spec 55. `pallet-task-registry` adds two storage items,

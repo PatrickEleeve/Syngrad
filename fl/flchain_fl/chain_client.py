@@ -1794,7 +1794,10 @@ class SubstrateRPCClient:
         initial_backoff_seconds: float = 0.25,
         backoff_multiplier: float = 2.0,
         max_backoff_seconds: float = 2.0,
+        batch_relay: Callable[[dict[str, Any]], str | None] | None = None,
     ) -> None:
+        # Optional bounded-time transport. Its reply is never evidence of finality.
+        self.batch_relay = batch_relay
         if signer_uri is None:
             raise RuntimeError(
                 "CHAIN_SIGNER_URI must be passed explicitly for SubstrateRPCClient"
@@ -1916,11 +1919,15 @@ class SubstrateRPCClient:
     #: Spec 56 indexes bonded verifiers by runtime fingerprint so committee
     #: draws read one entry instead of the whole pool (ADR 0093). Same calls,
     #: events and client-read storage; committees are drawn identically.
-    MIN_SUPPORTED_SPEC_VERSION = 56
+    #: Spec 57 adds ``submit_commitment_batch`` (call 21, ADR 0094): a leader
+    #: submits up to 32 worker-signed commitments in one transaction. The
+    #: single ``submit_commitment`` path is unchanged; four errors and one
+    #: event are appended.
+    MIN_SUPPORTED_SPEC_VERSION = 57
     #: Newer runtimes may change DP-policy bounds or commitment semantics.
     #: Refuse unknown versions until this client has been reviewed against
     #: their capability manifest.
-    MAX_SUPPORTED_SPEC_VERSION = 56
+    MAX_SUPPORTED_SPEC_VERSION = 57
 
     def _check_runtime_capability(self) -> None:
         mode = normalize_deployment_mode(os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local"))
@@ -2387,7 +2394,193 @@ class SubstrateRPCClient:
                 continue
         return False
 
+    def _batch_context(self) -> tuple[int, bytes]:
+        version = int(
+            self._substrate.get_constant("Aggregation", "FlProtocolVersion").value
+        )
+        if version != 14:
+            raise RuntimeError("batch signatures require FL protocol 14")
+        return version, self.get_genesis_hash()
+
+    def _batch_digest(
+        self, commitment: dict[str, Any], context: tuple[int, bytes]
+    ) -> bytes:
+        """Hash one SCALE tuple. The single call has only the commitment argument."""
+        version, genesis = context
+        if len(genesis) != 32 or version != 14:
+            raise ValueError("invalid batch signature context")
+        call = self._substrate.compose_call(
+            call_module="FlPow",
+            call_function="submit_commitment",
+            call_params={"commitment": commitment},
+        )
+        # Skip the pallet and call selectors. Both byte slices have SCALE
+        # compact lengths. No outer Vec prefix is part of this new domain.
+        body = bytes(call.data.data)[2:]
+        worker = _account_identity_bytes(commitment["worker"])
+        if len(worker) != 32 or body[:32] != worker:
+            raise ValueError("unexpected AccountId32 encoding")
+        domain = b"FLCHAIN-BATCH-LEAF-V1"
+        preimage = (
+            bytes([len(domain) << 2])
+            + domain
+            + version.to_bytes(4, "little")
+            + bytes([32 << 2])
+            + genesis
+            + body
+        )
+        return hashlib.blake2b(preimage, digest_size=32).digest()
+
+    @staticmethod
+    def _batch_fields(commitment: dict[str, Any]) -> dict[str, Any]:
+        return {
+            **commitment,
+            "submitted_at": 0,
+            "vrf_output": {"pre_output": [0] * 32, "proof": [0] * 64},
+        }
+
+    def sign_commitment_leaf(
+        self, task_id: int, payload: dict[str, Any], *, vrf_public_key: bytes
+    ) -> dict[str, Any]:
+        """Sign a leaf only when this worker also has its own single-submit key."""
+        record = self._query_value(
+            "FlPow",
+            "WorkerRecords",
+            [self.account_id],
+            block_hash=self._get_finalized_head_hash(),
+        )
+        registered = (record or {}).get("vrf_public_key")
+        if (
+            registered is None
+            or len(vrf_public_key) != 32
+            or not any(vrf_public_key)
+            or _strict_hash32_bytes(registered, field="vrf_public_key")
+            != vrf_public_key
+        ):
+            raise ValueError("single-submit VRF key missing or mismatched")
+        commitment = self._batch_fields(self._commitment_payload(task_id, payload))
+        digest = self._batch_digest(commitment, self._batch_context())
+        signature = bytes(self._signer.sign(digest))
+        leaf = {
+            "commitment": commitment,
+            "signature": {"Sr25519": "0x" + signature.hex()},
+        }
+        self._verify_batch_signature(leaf, digest)
+        return leaf
+
+    @staticmethod
+    def _verify_batch_signature(leaf: dict[str, Any], digest: bytes) -> None:
+        import sr25519
+
+        signature = leaf["signature"]
+        if set(signature) != {"Sr25519"}:
+            raise ValueError("batch signatures must use sr25519")
+        raw = bytes.fromhex(signature["Sr25519"].removeprefix("0x"))
+        worker = _account_identity_bytes(leaf["commitment"]["worker"])
+        if len(raw) != 64 or not sr25519.verify(raw, digest, worker):
+            raise ValueError("invalid batch leaf signature")
+
+    def submit_commitment_batch(self, leaves: list[dict[str, Any]]) -> str:
+        """Submit signed leaves as an assigned leader. Workers confirm independently."""
+        if not 1 <= len(leaves) <= 32:
+            raise ValueError("a batch requires 1 to 32 leaves")
+        first = leaves[0]["commitment"]
+        task_id, epoch = int(first["task_id"]), int(first["epoch"])
+        context = self._batch_context()
+        seen = set()
+        for leaf in leaves:
+            item = leaf["commitment"]
+            if (item["task_id"], item["epoch"]) != (
+                task_id,
+                epoch,
+            ) or item != self._batch_fields(item):
+                raise ValueError("noncanonical or mixed-scope batch leaf")
+            key = (_account_identity_bytes(item["worker"]), int(item["shard_index"]))
+            if key in seen:
+                raise ValueError("duplicate batch leaf")
+            seen.add(key)
+            self._verify_batch_signature(leaf, self._batch_digest(item, context))
+        call = self._substrate.compose_call(
+            call_module="FlPow",
+            call_function="submit_commitment_batch",
+            call_params={"task_id": task_id, "epoch": epoch, "leaves": leaves},
+        )
+        return self._submit_call(call, keypair=self._signer)
+
+    def _submit_via_batch(
+        self,
+        task_id: int,
+        payload: dict[str, Any],
+        vrf_public_key: bytes,
+        *,
+        relay: bool,
+    ) -> str:
+        """Reconcile against finalized bytes before fallback or authorizing upload."""
+        original = self._commitment_payload(task_id, payload)
+        context = self._batch_context()
+        expected = self._batch_digest(self._batch_fields(original), context)
+        scope = {
+            "worker_identity": bytes(self._signer.public_key),
+            "epoch": int(original["epoch"]),
+            "shard_index": int(original["shard_index"]),
+        }
+
+        def matches(record: dict[str, Any] | None) -> bool:
+            if record is None:
+                return False
+            if self._batch_digest(self._batch_fields(record), context) != expected:
+                raise RuntimeError("finalized commitment differs from signed intent")
+            return True
+
+        if matches(self.get_vector_commitment(task_id, **scope)):
+            return "recovered-finalized"
+        if relay:
+            leaf = self.sign_commitment_leaf(
+                task_id, payload, vrf_public_key=vrf_public_key
+            )
+            try:
+                outcome = self.batch_relay(leaf)
+            except OSError:
+                outcome = None
+            if outcome:
+                try:
+                    record = self._wait_for_finalized_vector_commitment(
+                        task_id, **scope
+                    )
+                except ConnectionError:
+                    record = None
+                if matches(record):
+                    return "batch-finalized"
+            # A lost response does not imply rejection. An RPC error here
+            # propagates and keeps the durable journal in submitting state.
+            if matches(self.get_vector_commitment(task_id, **scope)):
+                return "recovered-finalized"
+
+        # Only this worker can sign its single submission. A stale VRF is
+        # re-signed by the worker's existing bounded retry loop.
+        call = self._substrate.compose_call(
+            call_module="FlPow",
+            call_function="submit_commitment",
+            call_params={"commitment": original},
+        )
+        try:
+            tx = self._submit_call(call, keypair=self._signer)
+        except ConnectionError:
+            if matches(self.get_vector_commitment(task_id, **scope)):
+                return "recovered-finalized"
+            raise
+        if not matches(self._wait_for_finalized_vector_commitment(task_id, **scope)):
+            raise ConnectionError("missing finalized commitment")
+        return tx
+
     def submit_commitment(self, task_id: int, payload: dict[str, Any]) -> str:
+        if getattr(self, "batch_relay", None) is not None:
+            return self._submit_via_batch(
+                task_id,
+                payload,
+                bytes(payload["batch_vrf_public_key"]),
+                relay=bool(payload.get("offer_to_batch", True)),
+            )
         call = self._substrate.compose_call(
             call_module="FlPow",
             call_function="submit_commitment",

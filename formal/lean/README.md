@@ -36,6 +36,7 @@ The build prints one `#print axioms` line per headline theorem. Only
 | `Alignment.lean` | `alignment_bps` and the robust outlier statistic |
 | `Selection.lean` | Audit selection arithmetic, entropy grinding, committee capture and challenge |
 | `VerifierIndex.lean` | Spec 56 verifier fingerprint index: the entry equals the `VerifierList` scan, committee draws are unchanged, and the per-call refresh keeps the entry equal to the scan |
+| `BatchRoot.lean` | Spec 57 worker-signed commitment batches: no framing, all-or-nothing, one commitment per key across both paths, an omitted worker can submit alone, one draw input per leaf, conditional normal-class work including uncontested finalization; and the standing-bond bound for a follow-up |
 
 The Python checks in `fl/tests/test_spec54_math.py` compare the 13 shared
 constants with runtime sources, exercise all 451 supported step counts,

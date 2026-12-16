@@ -6,6 +6,25 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Runtime spec 57 / FL 14: worker-signed commitment batches (ADR 0094)
+
+- Add `FlPow.submit_commitment_batch` (call 21): a worker assigned to the
+  task posts up to 32 commitments of other workers in one call. Each leaf
+  carries its worker's signature over a domain-separated digest bound to the
+  genesis hash and every field of the commitment; the leaf digest takes the
+  place of the VRF in the delayed audit selection.
+- Every leaf goes through the same admission, dedup, collateral, DP charge,
+  audit queue and reward observer as `submit_commitment`, which now shares
+  those helpers. The call is all or nothing.
+- A full batch is charged about 2.71 ms per commitment against about 6.33 ms
+  for a single submission. With voting and uncontested terminal cleanup the
+  normal-class projection is about 69.7 vs 52.2 per block before overhead.
+- Bind sr25519 batch leaves to FL 14 in one SCALE tuple. Add a shared V2
+  vector and the conditional cost model in `BatchRoot.lean`.
+- The spec 57 client can sign, relay and batch leaves, verify finalized
+  commitment bytes and fall back to single submissions. Relay transport is
+  opt-in. Drain live contexts before upgrading.
+
 ### Runtime spec 56: verifier fingerprint index for committee draws (ADR 0093)
 
 - Add `VerifiersByFingerprint` to `pallet-task-registry`: for each runtime

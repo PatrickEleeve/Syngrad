@@ -181,7 +181,9 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // 54: FL_PROTOCOL_VERSION 13 (unchanged). On-chain reward kill switch (ADR 0088):
     // ComputeGovernance.RewardsHalted, HaltRewards/ResumeRewards actions;
     // upgrading from <54 halts rewards until governance explicitly resumes them.
-    spec_version: 56,
+    // 57: FL_PROTOCOL_VERSION 14. FlPow.submit_commitment_batch
+    // (call 21, ADR 0094): worker-signed commitments submitted in batches.
+    spec_version: 57,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 2,
@@ -242,7 +244,9 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
 /// must refuse each other on the evidence plane.
 /// Protocol 11 adds genesis-bound worker signatures to vector preparation
 /// (ADR 0061). Payload, threshold and receipt subprotocols stay at version 8.
-pub const FL_PROTOCOL_VERSION: u32 = 13;
+/// Protocol 14 introduces a versioned batch-leaf signature domain (ADR 0094).
+/// The existing single-submit VRF and receipt subprotocols are unchanged.
+pub const FL_PROTOCOL_VERSION: u32 = 14;
 
 /// A one-block post-settlement boundary keeps reward settlement and maturity
 /// independently observable. Audit/challenge finality is enforced before
@@ -951,7 +955,17 @@ impl pallet_fl_pow::EmptyEpochCleanup for AggregationEmptyEpochCleanup {
     }
 }
 
+/// Only the signature scheme measured by the batch benchmark is admitted.
+pub struct BatchSignatureFilter;
+impl frame_support::traits::Contains<MultiSignature> for BatchSignatureFilter {
+    fn contains(signature: &MultiSignature) -> bool {
+        matches!(signature, MultiSignature::Sr25519(_))
+    }
+}
+
 impl pallet_fl_pow::Config for Runtime {
+    type BatchProtocolVersion = ConstU32<FL_PROTOCOL_VERSION>;
+    type LeafSignatureFilter = BatchSignatureFilter;
     type EmptyEpochCleanup = AggregationEmptyEpochCleanup;
     type MaxVerifiedCommitmentsPerTask = ConstU32<64>;
     type MinTrainSteps = ConstU32<50>;
@@ -1066,6 +1080,38 @@ impl pallet_fl_pow::Config for Runtime {
     // enough for honest workers to land a first commitment, short enough
     // that a deadlock-rescue crank is not a DoS vector.
     type EmptyEpochGraceBlocks = ConstU32<100>;
+    // Spec 57 (ADR 0094): up to 32 worker-signed commitments per batch
+    // (half the per-task verified-commitment bound), signed with the same
+    // `MultiSignature` the workers' accounts already use for extrinsics.
+    type MaxBatchLeaves = ConstU32<32>;
+    type LeafSignature = Signature;
+    #[cfg(feature = "runtime-benchmarks")]
+    type BenchmarkHelper = BatchLeafBenchmarkHelper;
+}
+
+/// Spec 57 benchmarks: sr25519 worker keys held in the benchmark keystore.
+#[cfg(feature = "runtime-benchmarks")]
+pub struct BatchLeafBenchmarkHelper;
+
+#[cfg(feature = "runtime-benchmarks")]
+const BATCH_BENCH_KEY_TYPE: sp_core::crypto::KeyTypeId = sp_core::crypto::KeyTypeId(*b"flbb");
+
+#[cfg(feature = "runtime-benchmarks")]
+impl pallet_fl_pow::BatchBenchmarkHelper<AccountId, Signature> for BatchLeafBenchmarkHelper {
+    fn worker(index: u32) -> AccountId {
+        let seed = alloc::format!("//fl-pow-batch-bench-{index}");
+        let public = sp_io::crypto::sr25519_generate(BATCH_BENCH_KEY_TYPE, Some(seed.into_bytes()));
+        AccountId::from(public)
+    }
+
+    fn sign(who: &AccountId, message: &[u8]) -> Signature {
+        let raw: &[u8; 32] = who.as_ref();
+        let public = sp_core::sr25519::Public::from_raw(*raw);
+        MultiSignature::Sr25519(
+            sp_io::crypto::sr25519_sign(BATCH_BENCH_KEY_TYPE, &public, message)
+                .expect("benchmark keystore holds the worker key"),
+        )
+    }
 }
 
 /// Settlement gate wiring: V2 contributions for epoch E only settle once the
@@ -2493,6 +2539,12 @@ mod weight_budget_tests {
         let votes = <Runtime as pallet_fl_pow::Config>::MaxAuditVotes::get();
         for (name, weight) in [
             ("submit_commitment", FlPowW::submit_commitment()),
+            (
+                "submit_commitment_batch",
+                FlPowW::submit_commitment_batch(
+                    <Runtime as pallet_fl_pow::Config>::MaxBatchLeaves::get(),
+                ),
+            ),
             ("submit_openings", AggW::submit_openings(opened)),
             ("close_openings", AggW::close_openings()),
             ("propose_aggregate", AggW::propose_aggregate()),
@@ -2529,6 +2581,27 @@ mod weight_budget_tests {
         .expect("normal class has a total limit");
         let per_block = normal.ref_time() / FlPowW::submit_commitment().ref_time();
         assert!(per_block > 64, "only {per_block} commitments fit a block");
+    }
+
+    #[test]
+    fn a_full_commitment_batch_costs_well_under_half_a_single_submit_per_leaf() {
+        // ADR 0094: the batch spreads the task-level reads and writes over
+        // its leaves and replaces the VRF check with one signature check.
+        let leaves = <Runtime as pallet_fl_pow::Config>::MaxBatchLeaves::get();
+        let batch = FlPowW::submit_commitment_batch(leaves);
+        let single = FlPowW::submit_commitment();
+        let per_leaf = batch.ref_time() / u64::from(leaves);
+        assert!(
+            per_leaf.saturating_mul(2) < single.ref_time(),
+            "a full batch charges {} us per leaf against {} us for a single submit",
+            per_leaf / 1_000_000,
+            single.ref_time() / 1_000_000
+        );
+        // Weight grows with the leaves actually sent.
+        assert!(
+            FlPowW::submit_commitment_batch(1).ref_time()
+                < FlPowW::submit_commitment_batch(leaves).ref_time()
+        );
     }
 
     #[test]
