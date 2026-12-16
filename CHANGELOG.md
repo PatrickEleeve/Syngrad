@@ -6,6 +6,30 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Formal models
+
+- Add `formal/lean/FlchainFormal/Bandwidth.lean` and ADR 0091 for members on
+  slow home links: quorum finalization of a group's round (a late member loses
+  only its own reward; releases keep the ADR 0090 stall penalty; an honest
+  quorum cannot be released; rounds land at least as often as under the
+  all-replica rule), error-feedback compression of pseudo-gradients (no
+  accumulated drift, auditable as sites) and bandwidth-tier deadlines.
+  Design only; no runtime, protocol or client change.
+- Add `formal/lean/FlchainFormal/MoE.lean`: machine-checked properties and
+  counterexamples for the proposed distributed path-MoE design (expert-group
+  non-interference, per-group collateral, routing-check margin rule, reward
+  split dust, epoch-barrier liveness, audit traffic and trillion-scale
+  arithmetic), plus corrected rules with proofs: a 2ε-margin routing check,
+  a per-group bond threshold (with when a worker pool can serve a group and
+  how forced release affects honest pay), and an epoch deadline release for
+  the barrier (multi-epoch carry, batched crank, which reading of invariant 3
+  it keeps), and a stall penalty for released rounds (ADR 0090: honest
+  members never lose, stalling and self-paying coalitions lose, each open
+  round's penalty reserved against the bond, attribution
+  stated as an inclusion hypothesis). Replicated groups are covered under
+  order-independent aggregation. Proof-only; no runtime, protocol or client
+  change.
+
 ## [v0.5.0] - 2026-12-12
 
 ### Testnet candidate scope
