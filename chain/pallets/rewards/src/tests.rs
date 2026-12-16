@@ -83,6 +83,8 @@ impl pallet_task_registry::Config for Test {
 }
 
 parameter_types! {
+    pub TestAuditResolutionBudget: frame_support::weights::Weight =
+        frame_support::weights::Weight::from_parts(1_000_000_000_000, u64::MAX);
     pub const AuditProbability: Perbill = Perbill::from_percent(5);
     pub const MaxNormDeviationMultiplier: u128 = 3;
     pub const TestRewardPalletId: PalletId = PalletId(*b"fl/rewar");
@@ -136,6 +138,8 @@ impl pallet_fl_pow::Config for Test {
     type MaxVectorLen = ConstU32<2_000_000_000>;
     type WeightInfo = ();
     type AuditEntropyDelayBlocks = ConstU32<1>;
+    type AuditResolutionBudget = TestAuditResolutionBudget;
+    type MaxAuditSelectionLagBlocks = ConstU32<50>;
     type AuditCommitPhaseBlocks = ConstU32<10>;
     type CommitmentObserver = Rewards;
     type AuditCommittee = TestCommittee;

@@ -243,6 +243,15 @@ impl crate::V2CommitmentProvider<u64> for MockCommitments {
             shards
         })
     }
+
+    #[cfg(feature = "runtime-benchmarks")]
+    fn bench_set_commitments(task_id: u64, epoch: u32, infos: Vec<crate::V2CommitmentInfo<u64>>) {
+        V2_COMMITMENTS.with(|cell| {
+            let mut cell = cell.borrow_mut();
+            cell.retain(|(task, ep, _)| !(*task == task_id && *ep == epoch));
+            cell.extend(infos.into_iter().map(|info| (task_id, epoch, info)));
+        });
+    }
 }
 
 pub struct MockSketchStatus;
@@ -6136,7 +6145,19 @@ fn rejected_anomaly_requests_keep_the_evidence_barrier_until_abort() {
         ));
         assert!(Aggregation::round_audit_pending(task, 0));
         ANOMALY_REQUESTS.with(|requests| assert_eq!(requests.borrow().len(), 6));
+        let deadline = Aggregation::rounds(task, 0).unwrap().phase_deadline;
         assert_ok!(Aggregation::crank_round(RuntimeOrigin::signed(99), task));
+        ANOMALY_REQUESTS.with(|requests| assert_eq!(requests.borrow().len(), 12));
+        ANOMALY_REQUEST_ACCEPTED.with(|accepted| accepted.set(true));
+        ANOMALY_VERDICTS.with(|r| r.borrow_mut().push((1, true)));
+        assert_ok!(Aggregation::crank_round(RuntimeOrigin::signed(99), task));
+        assert_ok!(Aggregation::crank_round(RuntimeOrigin::signed(99), task));
+        ANOMALY_REQUESTS.with(|requests| assert_eq!(requests.borrow().len(), 17));
+        assert!(!crate::AnomalyRequestRetries::<Test>::contains_key(task, 0));
+        assert_eq!(
+            Aggregation::rounds(task, 0).unwrap().phase_deadline,
+            deadline
+        );
         assert_eq!(
             Aggregation::rounds(task, 0).unwrap().phase,
             RoundPhase::SeedFinalized

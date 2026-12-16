@@ -349,7 +349,8 @@ class SettlementDriver:
         return len(workers)
 
     #: Hard cap on settle batches so a stuck chain cannot loop forever.
-    #: 1024 * default 32 recipients covers an epoch far larger than
+    #: 1024 * default 16 recipients (the spec 55 runtime batch bound)
+    #: covers an epoch far larger than
     #: ``MaxActiveTasks`` (10_000) without being derived from one task's
     #: commitment list (Codex P1).
     _MAX_SETTLE_BATCHES = 1024
@@ -359,7 +360,7 @@ class SettlementDriver:
         epoch: int,
         *,
         task_id: int | None = None,
-        max_recipients: int = 32,
+        max_recipients: int = 16,
         max_batches: int | None = None,
         workers: list[str] | None = None,
     ) -> SettlementSnapshot:
@@ -369,7 +370,7 @@ class SettlementDriver:
         ``max_recipients`` workers per call (the pallet removes each settled
         worker's contribution and marks the epoch settled once every entry is
         drained). Drive the WHOLE epoch to completion with a pagination loop
-        instead of settling a single 32-recipient slice. The pallet drains the
+        instead of settling a single 16-recipient slice. The pallet drains the
         global ``EpochContributions[epoch]`` map, so the loop must continue
         until ``SettledEpochs`` is set — not until this task's commitments
         are exhausted (Codex P1).

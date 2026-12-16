@@ -200,7 +200,7 @@ def test_settlement_counts_only_target_epoch_and_prunes_settled():
     assert chain.contributions == []
 
     snapshot = driver.settle(2, task_id=7, workers=["alice"])
-    assert chain.settled == [{"epoch": 2, "max_recipients": 32}]
+    assert chain.settled == [{"epoch": 2, "max_recipients": 16}]
     # Prune keeps the epoch being settled? No: keeps only epochs > settled one.
     assert chain.pruned == [(7, 3)]
     # Settled audit results are pruned too, so the append-only AuditResults

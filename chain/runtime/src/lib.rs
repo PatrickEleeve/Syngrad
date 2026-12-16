@@ -181,7 +181,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // 54: FL_PROTOCOL_VERSION 13 (unchanged). On-chain reward kill switch (ADR 0088):
     // ComputeGovernance.RewardsHalted, HaltRewards/ResumeRewards actions;
     // upgrading from <54 halts rewards until governance explicitly resumes them.
-    spec_version: 54,
+    spec_version: 55,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 2,
@@ -278,6 +278,10 @@ parameter_types! {
     // verification is what lets the audit rate rise, and a 5x rate cuts the
     // bond the safety condition demands by 5x for the same deterrence.
     pub const AuditProbability: Perbill = Perbill::from_percent(25);
+    /// Spec 55: per-block hook budget for the audit-selection queue
+    /// (250 ms of the 1 s block; proof size is unmetered on this solochain).
+    pub const AuditResolutionBudget: frame_support::weights::Weight =
+        frame_support::weights::Weight::from_parts(250_000_000_000, u64::MAX / 4);
     // Legacy compatibility metadata; norm deviation is inert since spec 39.
     pub const MaxNormDeviationMultiplier: u128 = 3;
     pub const MinCandidateStake: u128 = 1_000;
@@ -338,6 +342,11 @@ impl frame_system::Config for Runtime {
     type Block = Block;
     type Version = Version;
     type AccountData = pallet_balances::AccountData<Balance>;
+    // Spec 55 (ADR 0092): price storage access. The solochain default `()`
+    // charged every read and write as free, so declared weights covered
+    // compute only. Substrate's RocksDB reference costs: 25 us per read,
+    // 100 us per write.
+    type DbWeight = frame_support::weights::constants::RocksDbWeight;
 }
 
 #[derive_impl(pallet_balances::config_preludes::TestDefaultConfig)]
@@ -696,6 +705,72 @@ impl pallet_aggregation::V2CommitmentProvider<AccountId> for FlPowV2Commitments 
     ) -> Vec<u16> {
         FlPow::v2_commitment_shards(task_id, epoch)
     }
+
+    #[cfg(feature = "runtime-benchmarks")]
+    fn bench_set_commitments(
+        task_id: pallet_task_registry::TaskId,
+        epoch: u32,
+        infos: Vec<pallet_aggregation::V2CommitmentInfo<AccountId>>,
+    ) {
+        // Realistic, fully populated records (every optional field Some), so
+        // decode/encode cost matches a production commitment.
+        let mut shards: Vec<u16> = Vec::new();
+        let records: Vec<_> = infos
+            .into_iter()
+            .map(|info| {
+                if !shards.contains(&info.shard_index) {
+                    shards.push(info.shard_index);
+                }
+                pallet_fl_pow::GradientCommitmentData {
+                    worker: info.worker,
+                    task_id,
+                    shard_index: info.shard_index,
+                    epoch,
+                    num_samples: 65_536,
+                    num_steps: 500,
+                    dp_sigma_quantized: 1_000_000,
+                    dp_noise_commitment: [11u8; 32],
+                    vrf_output: pallet_fl_pow::VrfOutputData {
+                        pre_output: [12u8; 32],
+                        proof: [13u8; 64],
+                    },
+                    submitted_at: 1,
+                    model_hash: [3u8; 32],
+                    verification_profile: pallet_task_registry::VerificationProfile::V2Sketch,
+                    update_root: info.update_root,
+                    masked_payload_hash: info.masked_payload_hash,
+                    params_id: [5u8; 32],
+                    vector_meta: info.vector_len.map(|vector_len| {
+                        pallet_fl_pow::VectorCommitmentMetaData {
+                            vector_len,
+                            chunk_count: 4096,
+                            quantization_version: pallet_fl_pow::V21_QUANTIZATION_VERSION,
+                            payload_root: info.payload_root,
+                        }
+                    }),
+                    dp_policy: Some(pallet_fl_pow::DpPolicyData {
+                        sample_rate_milli: 10,
+                        clip_norm_quantized: 1_000_000,
+                        accountant_id: pallet_fl_pow::DP_ACCOUNTANT_ID_RDP,
+                    }),
+                    transcript_meta: Some(pallet_fl_pow::TrainingTranscriptMetaData {
+                        training_commitment: [14u8; 32],
+                        transcript_root: [15u8; 32],
+                        num_leaves: 500,
+                        scale_log2: 16,
+                    }),
+                }
+            })
+            .collect();
+        let records: frame_support::BoundedVec<_, _> = records
+            .try_into()
+            .expect("bench commitments fit the per-task bound");
+        pallet_fl_pow::VerifiedCommitments::<Runtime>::insert(task_id, records);
+        let shards: frame_support::BoundedVec<_, _> = shards
+            .try_into()
+            .expect("bench shards fit the per-task bound");
+        pallet_fl_pow::VerifiedV2CommitmentShards::<Runtime>::insert(task_id, epoch, shards);
+    }
 }
 
 /// M3 adapter: on-chain-verified V2.1 sketch outcomes feed the rewards
@@ -915,6 +990,13 @@ impl pallet_fl_pow::Config for Runtime {
     type WeightInfo = pallet_fl_pow::weights::SubstrateWeight<Runtime>;
     // Resolve audits 5 blocks after submission, folding several block hashes.
     type AuditEntropyDelayBlocks = ConstU32<5>;
+    // Spec 55 (ADR 0092): the hook may spend up to a quarter of the 1 s block
+    // on queued audit selections; `on_idle` drains more with unused weight.
+    // Normal-class extrinsics keep their full 750 ms.
+    type AuditResolutionBudget = AuditResolutionBudget;
+    // Refuse new selections while the oldest queued one is > 50 blocks
+    // (2.5 min) overdue: well inside the 200-block audit vote window.
+    type MaxAuditSelectionLagBlocks = ConstU32<50>;
     // Verified commitments and audit verdicts feed the rewards pallet
     // directly; Root contribution injection no longer exists.
     type CommitmentObserver = Rewards;
@@ -1062,7 +1144,10 @@ parameter_types! {
 
 impl pallet_rewards::Config for Runtime {
     type RewardsActive = compute_governance::RewardsActiveGate;
-    type MaxRewardRecipients = ConstU32<32>;
+    // Spec 55 (ADR 0092): with storage priced, one recipient declares about
+    // 29 ms, so 32 per batch (~937 ms) would exceed a normal extrinsic. 16
+    // (~470 ms) fits; larger `max_recipients` arguments are clamped to it.
+    type MaxRewardRecipients = ConstU32<16>;
     type MaxSlashHistory = ConstU32<16>;
     type Currency = Balances;
     type RewardPalletId = RewardPotPalletId;
@@ -2363,5 +2448,270 @@ mod anomaly_settlement_tests {
             assert!(!AggregationRoundFinalized::is_finalized(7, 1));
             assert!(AggregationRoundFinalized::is_terminal_failure(7, 1));
         });
+    }
+}
+
+/// Spec 55 (ADR 0092): with storage priced and weights set from benchmarks,
+/// every hot-path call and the audit-queue hook must still fit the block
+/// limits at their configured bounds.
+#[cfg(test)]
+mod weight_budget_tests {
+    use super::*;
+    use frame_support::{dispatch::DispatchClass, traits::Get, weights::Weight};
+    use pallet_aggregation::WeightInfo as AggregationWeights;
+    use pallet_fl_pow::WeightInfo as FlPowWeights;
+
+    type FlPowW = pallet_fl_pow::weights::SubstrateWeight<Runtime>;
+    type AggW = pallet_aggregation::weights::SubstrateWeight<Runtime>;
+
+    fn max_extrinsic() -> Weight {
+        <<Runtime as frame_system::Config>::BlockWeights as Get<
+            frame_system::limits::BlockWeights,
+        >>::get()
+        .get(DispatchClass::Normal)
+        .max_extrinsic
+        .expect("normal class has a per-extrinsic limit")
+    }
+
+    fn ms(weight: Weight) -> u64 {
+        weight.ref_time() / 1_000_000_000
+    }
+
+    #[test]
+    fn storage_access_is_priced() {
+        let db = <Runtime as frame_system::Config>::DbWeight::get();
+        assert_eq!(db.read, 25_000_000);
+        assert_eq!(db.write, 100_000_000);
+    }
+
+    #[test]
+    fn hot_path_calls_fit_a_normal_extrinsic() {
+        let limit = max_extrinsic();
+        let opened = <Runtime as pallet_aggregation::Config>::MaxOpenedCoords::get();
+        let clear = <Runtime as pallet_aggregation::Config>::MaxOpeningsClear::get();
+        let verifiers = <Runtime as pallet_task_registry::Config>::MaxVerifiers::get();
+        let votes = <Runtime as pallet_fl_pow::Config>::MaxAuditVotes::get();
+        for (name, weight) in [
+            ("submit_commitment", FlPowW::submit_commitment()),
+            ("submit_openings", AggW::submit_openings(opened)),
+            ("close_openings", AggW::close_openings()),
+            ("propose_aggregate", AggW::propose_aggregate()),
+            ("crank_round", AggW::crank_round(clear)),
+            (
+                "open_audit_challenge",
+                FlPowW::open_audit_challenge(verifiers, votes),
+            ),
+            ("close_audit", FlPowW::close_audit(votes)),
+            (
+                "close_audit_challenge",
+                FlPowW::close_audit_challenge(votes, votes),
+            ),
+            (
+                "retry_audit_committee",
+                FlPowW::retry_audit_committee(verifiers),
+            ),
+            ("finalize_settled_audit", FlPowW::finalize_settled_audit()),
+        ] {
+            assert!(
+                weight.all_lte(limit),
+                "{name} declares {} ms, over the {} ms normal-extrinsic limit",
+                ms(weight),
+                ms(limit)
+            );
+        }
+        // A commitment is cheap enough that a block holds well over the
+        // former hard cap of 64 commitments.
+        let normal = <<Runtime as frame_system::Config>::BlockWeights as Get<
+            frame_system::limits::BlockWeights,
+        >>::get()
+        .get(DispatchClass::Normal)
+        .max_total
+        .expect("normal class has a total limit");
+        let per_block = normal.ref_time() / FlPowW::submit_commitment().ref_time();
+        assert!(per_block > 64, "only {per_block} commitments fit a block");
+    }
+
+    #[test]
+    fn audit_queue_budget_resolves_committee_draws_and_leaves_normal_room() {
+        let budget = AuditResolutionBudget::get();
+        let committee = FlPowW::audit_queue_base()
+            .saturating_add(FlPowW::audit_queue_pin())
+            .saturating_add(FlPowW::audit_queue_step())
+            .saturating_add(FlPowW::resolve_audit_selection(true))
+            .saturating_add(FlPowW::bootstrap_committee());
+        assert!(committee.all_lte(budget));
+        // At least ten committee draws per block from the hook alone.
+        assert!(budget.ref_time() / committee.ref_time() >= 10);
+        // A full hook (pin + budget) shares the 1 s block with the normal
+        // class: what is left must still hold >= 99 % of the normal class's
+        // 750 ms, so the queue cannot crowd out ordinary extrinsics.
+        let weights = <<Runtime as frame_system::Config>::BlockWeights as Get<
+            frame_system::limits::BlockWeights,
+        >>::get();
+        let normal = weights
+            .get(DispatchClass::Normal)
+            .max_total
+            .expect("normal total");
+        let hook = budget.saturating_add(FlPowW::audit_queue_pin());
+        let left = weights
+            .max_block
+            .ref_time()
+            .saturating_sub(weights.base_block.ref_time())
+            .saturating_sub(hook.ref_time());
+        assert!(
+            left.saturating_mul(100) >= normal.ref_time().saturating_mul(99),
+            "a full hook leaves {} ms of the {} ms normal class",
+            left / 1_000_000_000,
+            ms(normal)
+        );
+    }
+
+    #[test]
+    fn closing_an_audit_refunds_to_the_committee_it_had() {
+        let votes = <Runtime as pallet_fl_pow::Config>::MaxAuditVotes::get();
+        let committee = <Runtime as pallet_fl_pow::Config>::MaxAuditCommittee::get();
+        let declared = FlPowW::close_audit(votes);
+        let settled = FlPowW::close_audit_settled(committee, committee, 0);
+        // The most members that can withhold a reveal and still leave a 2/3
+        // quorum, each slashed on the settled path.
+        let settled_missed =
+            FlPowW::close_audit_settled(votes, votes, votes - (2 * votes).div_ceil(3));
+        let inconclusive = FlPowW::close_audit_inconclusive(committee, committee, committee);
+        // The declared weight is the worst case and still fits an extrinsic.
+        assert!(declared.all_lte(max_extrinsic()));
+        assert!(settled.all_lte(declared) && inconclusive.all_lte(declared));
+        assert!(settled_missed.all_lte(declared));
+        // A normal seven-member close is refunded to a small fraction of it.
+        assert!(
+            settled.ref_time().saturating_mul(5) < declared.ref_time(),
+            "settled close {} ms vs declared {} ms",
+            ms(settled),
+            ms(declared)
+        );
+        // A whole settled audit: the reveal of the audited commitment, one
+        // commit and one reveal per member, and the refunded close, each with
+        // the per-extrinsic base. This is the audit-vote traffic the round
+        // estimate in ADR 0092 counts.
+        let base = <<Runtime as frame_system::Config>::BlockWeights as Get<
+            frame_system::limits::BlockWeights,
+        >>::get()
+        .get(DispatchClass::Normal)
+        .base_extrinsic;
+        let per_member = FlPowW::commit_audit_vote()
+            .saturating_add(FlPowW::reveal_audit_vote())
+            .saturating_add(base.saturating_mul(2));
+        let audit = FlPowW::commit_audit_reveal()
+            .saturating_add(base)
+            .saturating_add(per_member.saturating_mul(u64::from(committee)))
+            .saturating_add(settled)
+            .saturating_add(base);
+        assert!(
+            audit.ref_time() < 15_000_000_000,
+            "settled audit {} ms",
+            ms(audit)
+        );
+        std::println!(
+            "close_audit declared {} ms, settled({committee}) {} ms, inconclusive({committee}) {} ms, whole settled audit {} us",
+            ms(declared),
+            ms(settled),
+            ms(inconclusive),
+            audit.ref_time() / 1_000_000
+        );
+    }
+
+    #[test]
+    fn participant_bound_matches_the_aggregation_weights() {
+        assert!(
+            u64::from(
+                <<Runtime as pallet_aggregation::Config>::MaxRoundParticipants as Get<u32>>::get()
+            ) <= pallet_aggregation::weights::MAX_PARTICIPANTS
+        );
+    }
+
+    /// Every call whose declared weight grows with a bound must still fit one
+    /// normal extrinsic at the bound the runtime configures, now that storage
+    /// access is priced. Calls are measured through their dispatch info with
+    /// the largest argument they accept.
+    #[test]
+    fn bounded_calls_fit_a_normal_extrinsic_at_their_bounds() {
+        use frame_support::dispatch::GetDispatchInfo;
+        use pallet_dpos::weights::WeightInfo as DposWeights;
+        use pallet_task_registry::WeightInfo as TaskWeights;
+        type DposW = pallet_dpos::weights::SubstrateWeight<Runtime>;
+        type TaskW = pallet_task_registry::weights::SubstrateWeight<Runtime>;
+        let limit = max_extrinsic();
+        let assignments = <Runtime as pallet_task_registry::Config>::MaxAssignmentsPerTask::get();
+        let verified = <Runtime as pallet_fl_pow::Config>::MaxVerifiedCommitmentsPerTask::get();
+        let verifiers = <Runtime as pallet_task_registry::Config>::MaxVerifiers::get();
+        let votes = <Runtime as pallet_fl_pow::Config>::MaxAuditVotes::get();
+        let candidates = <Runtime as pallet_dpos::Config>::MaxCandidates::get();
+        let cleanup = <Runtime as pallet_dpos::Config>::MaxDelegationsPerCleanup::get();
+        let calls: [(&str, Weight); 14] = [
+            (
+                "settle_epoch_rewards_batch",
+                RuntimeCall::Rewards(pallet_rewards::Call::settle_epoch_rewards_batch {
+                    epoch: 1,
+                    max_recipients: u32::MAX,
+                })
+                .get_dispatch_info()
+                .call_weight,
+            ),
+            (
+                "mature_rewards",
+                RuntimeCall::Rewards(pallet_rewards::Call::mature_rewards {
+                    max_items: u32::MAX,
+                })
+                .get_dispatch_info()
+                .call_weight,
+            ),
+            (
+                "auto_assign_epoch_tasks",
+                RuntimeCall::TaskRegistry(pallet_task_registry::Call::auto_assign_epoch_tasks {
+                    epoch: 1,
+                    max_tasks: assignments,
+                })
+                .get_dispatch_info()
+                .call_weight,
+            ),
+            ("assign_task", TaskW::assign_task(assignments)),
+            (
+                "request_task_completion",
+                TaskW::request_task_completion(assignments),
+            ),
+            ("complete_task", TaskW::complete_task(assignments)),
+            ("run_election", DposW::run_election(candidates)),
+            (
+                "crank_delegation_cleanup",
+                DposW::crank_delegation_cleanup(cleanup),
+            ),
+            (
+                "prune_verified_commitments",
+                FlPowW::prune_verified_commitments(verified),
+            ),
+            ("prune_audit_results", FlPowW::prune_audit_results(verified)),
+            (
+                "skip_empty_task_epoch",
+                FlPowW::skip_empty_task_epoch(verified).saturating_add(
+                    <AggregationEmptyEpochCleanup as pallet_fl_pow::EmptyEpochCleanup>::weight(),
+                ),
+            ),
+            (
+                "open_audit_challenge",
+                FlPowW::open_audit_challenge(verifiers, verified),
+            ),
+            (
+                "close_audit_challenge",
+                FlPowW::close_audit_challenge(votes, verified),
+            ),
+            ("close_audit", FlPowW::close_audit(votes)),
+        ];
+        let mut over = Vec::new();
+        for (name, weight) in calls {
+            std::println!("{name}: {} ms", ms(weight));
+            if !weight.all_lte(limit) {
+                over.push((name, ms(weight)));
+            }
+        }
+        assert!(over.is_empty(), "over the {} ms limit: {over:?}", ms(limit));
     }
 }

@@ -1909,11 +1909,15 @@ class SubstrateRPCClient:
     #: Spec 53 hardens admission, collateral retries and reward quality (ADR 0087).
     #: Spec 54 adds the on-chain governance reward kill switch (ADR 0088). Unknown
     #: reward-switch state must never authorize a reward-bearing task.
-    MIN_SUPPORTED_SPEC_VERSION = 54
+    #: Spec 55 prices storage access, sets weights from benchmarks and
+    #: replaces the 64-per-block audit-selection bucket with a metered queue
+    #: (ADR 0092). No call, event-field or client-read storage change; a new
+    #: ``AuditQueueCongested`` error is appended.
+    MIN_SUPPORTED_SPEC_VERSION = 55
     #: Newer runtimes may change DP-policy bounds or commitment semantics.
     #: Refuse unknown versions until this client has been reviewed against
     #: their capability manifest.
-    MAX_SUPPORTED_SPEC_VERSION = 54
+    MAX_SUPPORTED_SPEC_VERSION = 55
 
     def _check_runtime_capability(self) -> None:
         mode = normalize_deployment_mode(os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local"))
@@ -4504,7 +4508,7 @@ class SubstrateRPCClient:
     # exists any more.
 
     def settle_epoch_rewards_batch(
-        self, *, epoch: int, max_recipients: int = 32
+        self, *, epoch: int, max_recipients: int = 16
     ) -> str:
         """Settle an epoch: rewards, reputation, and slashes.
 

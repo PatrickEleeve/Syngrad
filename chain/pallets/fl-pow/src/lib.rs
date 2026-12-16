@@ -9,6 +9,7 @@
 
 mod difficulty;
 mod dp_budget;
+pub mod migrations;
 
 #[cfg(feature = "runtime-benchmarks")]
 mod benchmarking;
@@ -444,6 +445,22 @@ pub mod pallet {
         #[pallet::constant]
         type AuditEntropyDelayBlocks: Get<u32>;
 
+        /// Spec 55: weight the `on_initialize` hook may spend each block
+        /// resolving queued audit selections (oldest first). Work that does
+        /// not fit stays queued for the next block, and `on_idle` drains more
+        /// with whatever weight the block leaves unused. The integrity test
+        /// requires it to cover at least one worst-case (selected) entry, so
+        /// the queue always makes progress.
+        #[pallet::constant]
+        type AuditResolutionBudget: Get<Weight>;
+
+        /// Spec 55: back-pressure instead of a fixed per-block cap. A new
+        /// audit selection is refused (`AuditQueueCongested`) while the oldest
+        /// unresolved selection is more than this many blocks overdue, which
+        /// bounds how late any audit can be drawn relative to its submission.
+        #[pallet::constant]
+        type MaxAuditSelectionLagBlocks: Get<u32>;
+
         /// Downstream observer of verified commitments and audit verdicts
         /// (wired to the rewards pallet in the runtime). Contributions are
         /// derived from these on-chain facts; no Root injection path exists.
@@ -600,7 +617,12 @@ pub mod pallet {
         type EmptyEpochGraceBlocks: Get<u32>;
     }
 
+    /// Spec 55 moved delayed audit selections from one bounded vector per
+    /// block to an append-only queue (see [`AuditSelectionQueue`]).
+    pub const STORAGE_VERSION: StorageVersion = StorageVersion::new(1);
+
     #[pallet::pallet]
+    #[pallet::storage_version(STORAGE_VERSION)]
     pub struct Pallet<T>(_);
 
     #[pallet::storage]
@@ -676,8 +698,11 @@ pub mod pallet {
         ValueQuery,
     >;
 
+    /// Legacy (spec <= 54) per-block selection buckets, capped at
+    /// `MaxVerifiedCommitmentsPerTask` entries per block for the whole
+    /// network. Never written since spec 55; the storage-version-1 migration
+    /// moves any remaining entries into [`AuditSelectionQueue`].
     #[pallet::storage]
-    #[pallet::getter(fn pending_audit_selections)]
     pub type PendingAuditSelections<T: Config> = StorageMap<
         _,
         Blake2_128Concat,
@@ -685,6 +710,35 @@ pub mod pallet {
         BoundedVec<AuditSelectionOf<T>, T::MaxVerifiedCommitmentsPerTask>,
         ValueQuery,
     >;
+
+    /// Spec 55: delayed audit selections keyed by `(resolve height, index)`.
+    ///
+    /// Appending is O(1) (one length read, one entry write, one length
+    /// write), so there is no per-block ceiling on submissions: the block
+    /// weight limit is the only limit. Entries are resolved strictly in
+    /// `(height, index)` order by a weight-metered drain, using the entropy
+    /// pinned for their height ([`AuditSelectionEntropy`]), so WHEN an entry
+    /// is processed never changes WHETHER it is selected.
+    #[pallet::storage]
+    pub type AuditSelectionQueue<T: Config> =
+        StorageDoubleMap<_, Twox64Concat, u64, Twox64Concat, u32, AuditSelectionOf<T>, OptionQuery>;
+
+    /// Spec 55: number of entries ever appended at a resolve height.
+    #[pallet::storage]
+    pub type AuditSelectionQueueLen<T: Config> = StorageMap<_, Twox64Concat, u64, u32, ValueQuery>;
+
+    /// Spec 55: audit entropy pinned in `on_initialize` of the resolve
+    /// height itself (the same hashes the spec-54 hook folded), kept until
+    /// every entry of that height is resolved. A block author who defers
+    /// resolution by filling blocks therefore cannot re-roll the draw.
+    #[pallet::storage]
+    pub type AuditSelectionEntropy<T: Config> =
+        StorageMap<_, Twox64Concat, u64, [u8; 32], OptionQuery>;
+
+    /// Spec 55: next `(height, index)` to resolve. Every entry before it is
+    /// resolved; `None` means the queue has never been used.
+    #[pallet::storage]
+    pub type AuditSelectionCursor<T: Config> = StorageValue<_, (u64, u32), OptionQuery>;
 
     /// Number of delayed audit selections that have not reached their
     /// entropy-resolution block, keyed by task.
@@ -1546,6 +1600,10 @@ pub mod pallet {
         /// The worker's free balance cannot earmark this commitment's audit
         /// collateral, or the task's collateral is unknown or overflows.
         InsufficientCommitmentCollateral,
+        /// Spec 55: the oldest queued audit selection is more than
+        /// `MaxAuditSelectionLagBlocks` overdue; retry in a later block.
+        /// Appended last so existing error indices stay stable.
+        AuditQueueCongested,
     }
 
     #[pallet::genesis_config]
@@ -1618,10 +1676,30 @@ pub mod pallet {
     #[pallet::hooks]
     impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
         fn on_initialize(_n: BlockNumberFor<T>) -> Weight {
-            let resolve_at = frame_system::Pallet::<T>::block_number().saturated_into::<u64>();
-            let count = PendingAuditSelections::<T>::decode_len(resolve_at).unwrap_or(0) as u32;
-            Self::resolve_audit_selections(resolve_at);
-            <T as Config>::WeightInfo::on_initialize(count)
+            let now = frame_system::Pallet::<T>::block_number().saturated_into::<u64>();
+            let pinned = Self::pin_audit_selection_entropy(now);
+            let budget = T::AuditResolutionBudget::get();
+            pinned.saturating_add(Self::drain_audit_selections(now, budget))
+        }
+
+        fn on_idle(_n: BlockNumberFor<T>, remaining_weight: Weight) -> Weight {
+            let now = frame_system::Pallet::<T>::block_number().saturated_into::<u64>();
+            Self::drain_audit_selections(now, remaining_weight)
+        }
+
+        fn on_runtime_upgrade() -> Weight {
+            crate::migrations::v1::migrate::<T>()
+        }
+
+        fn integrity_test() {
+            let worst_item = <T as Config>::WeightInfo::audit_queue_step()
+                .saturating_add(<T as Config>::WeightInfo::resolve_audit_selection(true));
+            assert!(
+                T::AuditResolutionBudget::get().all_gte(
+                    <T as Config>::WeightInfo::audit_queue_base().saturating_add(worst_item)
+                ),
+                "AuditResolutionBudget must fit one selected audit, or the queue can stall"
+            );
         }
     }
 
@@ -2664,7 +2742,7 @@ pub mod pallet {
             worker: T::AccountId,
             epoch: u32,
             shard_index: u16,
-        ) -> DispatchResult {
+        ) -> DispatchResultWithPostInfo {
             ensure_signed(origin)?;
             let key = super::audit_key(task_id, &worker, epoch, shard_index);
             let deadline = AuditVoteDeadlines::<T>::get(key).ok_or(Error::<T>::AuditNotFound)?;
@@ -2677,10 +2755,17 @@ pub mod pallet {
             let committee = AuditCommittees::<T>::get(key)
                 .filter(|members| !members.is_empty())
                 .ok_or(Error::<T>::AuditNotFound)?;
+            // Spec 55 (ADR 0092): the declared weight covers the worst case
+            // (`MaxAuditVotes` members, every committed member slashed, a
+            // full liability set released). Refund to what this close did.
+            let mut committed = 0u32;
+            let mut missed = 0u32;
             // Slash commit-but-never-reveal.
             for (voter, commitment) in AuditVoteCommits::<T>::iter_prefix(key) {
                 let _ = commitment;
+                committed = committed.saturating_add(1);
                 if !reveals.iter().any(|(revealed, _, _)| revealed == &voter) {
+                    missed = missed.saturating_add(1);
                     flchain_task_registry::Pallet::<T>::slash_verifier_bond(
                         &voter,
                         T::MissedRevealSlashBps::get(),
@@ -2775,9 +2860,15 @@ pub mod pallet {
                         passed: final_passed,
                         audit_score_bps,
                     });
-                    Ok(())
+                    Ok(Some(<T as Config>::WeightInfo::close_audit_settled(
+                        committee.len() as u32,
+                        committed,
+                        missed,
+                    ))
+                    .into())
                 }
                 None => {
+                    let liable = AuditLiableVerifiers::<T>::decode_len(key).unwrap_or(0) as u32;
                     // No challengeable verdict exists. Determinate verdicts
                     // retain these two bindings until prune/adjudication so a
                     // second committee can re-execute the exact same steps
@@ -2826,7 +2917,12 @@ pub mod pallet {
                         shard_index,
                         revealed,
                     });
-                    Ok(())
+                    Ok(Some(<T as Config>::WeightInfo::close_audit_inconclusive(
+                        committee.len() as u32,
+                        committed,
+                        liable,
+                    ))
+                    .into())
                 }
             }
         }
@@ -3653,11 +3749,25 @@ pub mod pallet {
             let task_id = selection.task_id;
             let epoch = selection.epoch;
             let worker = selection.worker.clone();
-            PendingAuditSelections::<T>::try_mutate(resolve_at, |entries| {
-                entries
-                    .try_push(selection)
-                    .map_err(|_| Error::<T>::TooManyPendingAudits)
-            })?;
+            let now = frame_system::Pallet::<T>::block_number().saturated_into::<u64>();
+            // Every caller queues strictly in the future, so an entry can
+            // never land behind the drain cursor (which is at most `now + 1`).
+            debug_assert!(
+                resolve_at > now,
+                "audit selections resolve in a later block"
+            );
+            if let Some((oldest, _)) = AuditSelectionCursor::<T>::get() {
+                ensure!(
+                    now.saturating_sub(oldest) <= u64::from(T::MaxAuditSelectionLagBlocks::get()),
+                    Error::<T>::AuditQueueCongested
+                );
+            }
+            let index = AuditSelectionQueueLen::<T>::get(resolve_at);
+            let next = index
+                .checked_add(1)
+                .ok_or(Error::<T>::TooManyPendingAudits)?;
+            AuditSelectionQueue::<T>::insert(resolve_at, index, selection);
+            AuditSelectionQueueLen::<T>::insert(resolve_at, next);
             PendingSelectionsByTask::<T>::mutate(task_id, |count| {
                 *count = count.saturating_add(1);
             });
@@ -3725,79 +3835,189 @@ pub mod pallet {
                 || PendingAudits::<T>::decode_len(task_id).unwrap_or_default() > 0
         }
 
-        fn resolve_audit_selections(resolve_at: u64) {
-            let selections = PendingAuditSelections::<T>::take(resolve_at);
-            if selections.is_empty() {
-                return;
+        /// Pin the resolution entropy for `height` in its own
+        /// `on_initialize`, exactly where spec 54 computed it, if any
+        /// selection is queued there.
+        pub(crate) fn pin_audit_selection_entropy(height: u64) -> Weight {
+            let weights = <T as Config>::WeightInfo::audit_queue_pin();
+            if AuditSelectionQueueLen::<T>::get(height) > 0
+                && !AuditSelectionEntropy::<T>::contains_key(height)
+            {
+                AuditSelectionEntropy::<T>::insert(height, Self::audit_entropy());
             }
+            weights
+        }
 
-            let entropy = Self::audit_entropy();
+        /// Draw `(output, score, selected)` for one queued selection.
+        pub(crate) fn audit_selection_draw(
+            selection: &AuditSelectionOf<T>,
+            entropy: &[u8; 32],
+        ) -> ([u8; 32], Perbill, bool) {
+            let audit_output = derive_delayed_audit_output(selection, entropy);
+            let audit_score = evaluate(&audit_output);
+            (
+                audit_output,
+                audit_score,
+                audit_score <= T::AuditProbability::get(),
+            )
+        }
 
-            for selection in selections {
-                let audit_output = derive_delayed_audit_output(&selection, &entropy);
-                let audit_score = evaluate(&audit_output);
-                let selected = audit_score <= T::AuditProbability::get();
-                if selected
-                    && !Self::schedule_audit(
-                        selection.task_id,
-                        &selection.worker,
-                        selection.epoch,
-                        selection.shard_index,
-                        audit_score.deconstruct(),
-                        selection.submitted_at,
-                    )
-                {
-                    // Selected but no audit slot: the commitment escaped its
-                    // audit, so it must not earn the unaudited reward either.
-                    T::CommitmentObserver::on_audit_inconclusive(
-                        selection.task_id,
-                        selection.epoch,
-                        &selection.worker,
-                    );
+        /// Resolve queued selections oldest-first until `budget` would be
+        /// exceeded. Returns the weight actually consumed (never more than
+        /// `budget`). Each entry is charged its own path, selected or not,
+        /// because the draw is known before the expensive work starts.
+        pub(crate) fn drain_audit_selections(now: u64, budget: Weight) -> Weight {
+            let base = <T as Config>::WeightInfo::audit_queue_base();
+            let step = <T as Config>::WeightInfo::audit_queue_step();
+            if !budget.all_gte(base.saturating_add(step)) {
+                return Weight::zero();
+            }
+            let Some((mut height, mut index)) = AuditSelectionCursor::<T>::get().or(Some((now, 0)))
+            else {
+                return Weight::zero();
+            };
+            let start = (height, index);
+            let mut used = base;
+            let mut cached: Option<(u64, u32, Option<[u8; 32]>)> = None;
+            while height <= now {
+                if !budget.all_gte(used.saturating_add(step)) {
+                    break;
                 }
-                // Every pending audit for this submission gets a pinned beacon
-                // and a committee in the same resolution pass.
-                let pending = PendingAudits::<T>::get(selection.task_id)
-                    .iter()
-                    .any(|entry| {
-                        entry.worker == selection.worker
-                            && entry.epoch == selection.epoch
-                            && entry.shard_index == selection.shard_index
-                    });
-                if pending {
-                    let key = super::audit_key(
-                        selection.task_id,
-                        &selection.worker,
-                        selection.epoch,
-                        selection.shard_index,
-                    );
-                    // A prior scheduling attempt may already have pinned its
-                    // entropy; once pinned it is immutable for this audit.
-                    if !AuditBeacons::<T>::contains_key(key) {
-                        AuditBeacons::<T>::insert(key, (audit_output, selection.num_leaves));
+                let (len, entropy) = match cached {
+                    Some((h, len, entropy)) if h == height => (len, entropy),
+                    _ => {
+                        let len = AuditSelectionQueueLen::<T>::get(height);
+                        let entropy = AuditSelectionEntropy::<T>::get(height);
+                        cached = Some((height, len, entropy));
+                        (len, entropy)
                     }
-                    Self::draw_audit_committee(
+                };
+                if index >= len {
+                    used = used.saturating_add(step);
+                    if len > 0 {
+                        AuditSelectionQueueLen::<T>::remove(height);
+                        AuditSelectionEntropy::<T>::remove(height);
+                    }
+                    height = height.saturating_add(1);
+                    index = 0;
+                    continue;
+                }
+                let Some(selection) = AuditSelectionQueue::<T>::get(height, index) else {
+                    // Preserve the FIFO position and its outstanding liabilities.
+                    sp_runtime::print("fl-pow: missing queued selection, drain halted");
+                    used = used.saturating_add(step);
+                    break;
+                };
+                let Some(entropy) = entropy else {
+                    // A later block's entropy would change an already committed draw.
+                    sp_runtime::print("fl-pow: missing pinned entropy, drain halted");
+                    used = used.saturating_add(step);
+                    break;
+                };
+                let (audit_output, audit_score, selected) =
+                    Self::audit_selection_draw(&selection, &entropy);
+                // A selection that is not drawn can still meet an audit that
+                // was requested earlier (anomaly audits): that path also
+                // draws a committee, so it is charged like a selected one.
+                let draws_committee = selected || Self::selection_has_pending_audit(&selection);
+                let mut cost = step.saturating_add(
+                    <T as Config>::WeightInfo::resolve_audit_selection(draws_committee),
+                );
+                if draws_committee && !DelegateFallbackClosed::<T>::get() {
+                    cost = cost.saturating_add(<T as Config>::WeightInfo::bootstrap_committee());
+                }
+                if !budget.all_gte(used.saturating_add(cost)) {
+                    // The peek reads were already charged by `step`.
+                    used = used.saturating_add(step);
+                    break;
+                }
+                used = used.saturating_add(cost);
+                AuditSelectionQueue::<T>::remove(height, index);
+                Self::resolve_audit_selection(selection, audit_output, audit_score, selected);
+                index = index.saturating_add(1);
+            }
+            if (height, index) != start || AuditSelectionCursor::<T>::get().is_none() {
+                AuditSelectionCursor::<T>::put((height, index));
+            }
+            used.min(budget)
+        }
+
+        /// Unresolved selections queued for `height`, in resolution order.
+        pub fn queued_audit_selections(height: u64) -> Vec<AuditSelectionOf<T>> {
+            (0..AuditSelectionQueueLen::<T>::get(height))
+                .filter_map(|index| AuditSelectionQueue::<T>::get(height, index))
+                .collect()
+        }
+
+        fn selection_has_pending_audit(selection: &AuditSelectionOf<T>) -> bool {
+            PendingAudits::<T>::get(selection.task_id)
+                .iter()
+                .any(|entry| {
+                    entry.worker == selection.worker
+                        && entry.epoch == selection.epoch
+                        && entry.shard_index == selection.shard_index
+                })
+        }
+
+        fn resolve_audit_selection(
+            selection: AuditSelectionOf<T>,
+            audit_output: [u8; 32],
+            audit_score: Perbill,
+            selected: bool,
+        ) {
+            if selected
+                && !Self::schedule_audit(
+                    selection.task_id,
+                    &selection.worker,
+                    selection.epoch,
+                    selection.shard_index,
+                    audit_score.deconstruct(),
+                    selection.submitted_at,
+                )
+            {
+                // Selected but no audit slot: the commitment escaped its
+                // audit, so it must not earn the unaudited reward either.
+                T::CommitmentObserver::on_audit_inconclusive(
+                    selection.task_id,
+                    selection.epoch,
+                    &selection.worker,
+                );
+            }
+            // Every pending audit for this submission gets a pinned beacon
+            // and a committee in the same resolution pass.
+            if Self::selection_has_pending_audit(&selection) {
+                let key = super::audit_key(
+                    selection.task_id,
+                    &selection.worker,
+                    selection.epoch,
+                    selection.shard_index,
+                );
+                // A prior scheduling attempt may already have pinned its
+                // entropy; once pinned it is immutable for this audit.
+                if !AuditBeacons::<T>::contains_key(key) {
+                    AuditBeacons::<T>::insert(key, (audit_output, selection.num_leaves));
+                }
+                Self::draw_audit_committee(
+                    selection.task_id,
+                    &selection.worker,
+                    selection.epoch,
+                    selection.shard_index,
+                );
+            } else {
+                Self::settle_commitment_collateral(
+                    super::audit_key(
                         selection.task_id,
                         &selection.worker,
                         selection.epoch,
                         selection.shard_index,
-                    );
-                } else {
-                    Self::settle_commitment_collateral(
-                        super::audit_key(
-                            selection.task_id,
-                            &selection.worker,
-                            selection.epoch,
-                            selection.shard_index,
-                        ),
-                        false,
-                    );
-                }
-                // The delayed decision is now known. A selected audit has its
-                // own independent unresolved counter; a non-selected
-                // commitment becomes eligible for settlement here.
-                Self::finish_audit_selection(selection.task_id, selection.epoch, &selection.worker);
+                    ),
+                    false,
+                );
             }
+            // The delayed decision is now known. A selected audit has its
+            // own independent unresolved counter; a non-selected
+            // commitment becomes eligible for settlement here.
+            Self::finish_audit_selection(selection.task_id, selection.epoch, &selection.worker);
         }
 
         /// Drain legacy cohort telemetry for one finished training epoch.

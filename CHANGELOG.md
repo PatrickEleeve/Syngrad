@@ -6,6 +6,38 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Runtime spec 55: measured weights and no per-block commitment cap (ADR 0092)
+
+- Meter bootstrap liability registration and bounded retries for rejected
+  anomaly requests. Halt on missing FIFO data or pinned entropy.
+- Price storage access: `DbWeight` is now `RocksDbWeight` (25 us per read,
+  100 us per write) instead of `()`, which charged every read and write as
+  free.
+- Set the hot-path weights of `pallet-fl-pow` and `pallet-aggregation` from
+  `frame-omni-bencher` runs of the runtime WASM, with a 3x compute margin.
+  `submit_commitment` drops from 20 ms to about 6.3 ms including storage
+  (measured with the reward observer on its live path);
+  `submit_openings`, `close_openings` and `propose_aggregate` drop 3-4x;
+  `crank_round`, `close_commits` and `finalize_seed` were under-charged and
+  rise. New benchmarks cover these calls and the audit queue.
+- Replace the 64-per-block audit-selection bucket with an append-only queue
+  that `on_initialize` drains within a 250 ms budget and `on_idle` continues.
+  Entropy is pinned per resolve height, so late resolution cannot re-roll a
+  draw. New selections fail with `AuditQueueCongested` (appended error)
+  while the oldest is over 50 blocks overdue. Storage migration v0 to v1
+  moves legacy buckets.
+- Benchmark the audit vote. `commit_audit_vote` and `reveal_audit_vote` take
+  measured weights; `close_audit_vote` declares its worst case (about 44 ms)
+  and refunds to the committee, slashed non-revealers and liabilities it
+  actually closed (about 3 ms settled, about 10 ms inconclusive for 7
+  members).
+- Lower rewards `MaxRewardRecipients` from 32 to 16: with storage priced a
+  32-recipient settlement batch declared about 937 ms, over the per-extrinsic
+  limit. The Python settlement driver defaults to 16. A runtime test checks
+  every bounded call at its configured bound.
+- The Python client requires spec 55. No call, event field or client-read
+  storage changed.
+
 ## [v0.5.0] - 2026-12-12
 
 ### Testnet candidate scope
