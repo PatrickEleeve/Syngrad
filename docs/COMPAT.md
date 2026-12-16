@@ -1,6 +1,24 @@
 # FLChain Interface & Compatibility Inventory
 
-## Current candidate: runtime 55 / FL protocol 13
+## Current candidate: runtime 56 / FL protocol 13
+
+See [ADR 0093](adr/0093-verifier-fingerprint-index.md). Spec 56 builds on
+spec 55. `pallet-task-registry` adds two storage items,
+`VerifiersByFingerprint` (fingerprint to eligible verifiers in
+`VerifierList` order) and `VerifierFingerprintIndexBuilt`; the upgrade fills
+the index once from the registry. fl-pow committee draws read the index and
+pick exactly the committees the old scan picked. Weights change: the
+committee draw, `open_audit_challenge` and `retry_audit_committee` cost less;
+verifier bond calls and slashing paths cost a little more. No call index,
+event, error or SCALE layout of an existing item changes.
+
+A saturated inconsistent index rejects the mutation with the existing
+`TooManyVerifiers` error. Reconcile against the registry and rebuild.
+
+Python accepts spec 56 only. FL protocol stays 13. Upgrade node and daemons
+together.
+
+## Runtime 55 / FL protocol 13
 
 See [ADR 0092](adr/0092-measured-weights-and-metered-audit-queue.md).
 `DbWeight` is now `RocksDbWeight`, and the fl-pow and aggregation hot-path

@@ -69,6 +69,23 @@ pluggable and benchmark-ready.
 `v` the verifier pool. Runs on the same VM varied by up to ~30 %; the weights
 use the higher run.
 
+### Spec 56 measurements (same VM, steps 20, repeat 10)
+
+Spec 56 (ADR 0093) draws committees from the verifier fingerprint index, so
+`v` now counts the verifiers in one index entry and costs no reads.
+
+| Call | Measured compute | Reads | Writes |
+|---|---|---:|---:|
+| `audit_queue_resolve_committee(v)` | 173.1 us + 0.2 us x v | 24 | 23 |
+| `verifier_index_remove` (all 8 entries full) | 68.3 us | 9 | 8 |
+| `verifier_index_insert` (end of all 8 full entries) | 173.5 us | 13 | 8 |
+
+The committee draw is charged 174 us + 1 us per verifier at the 64-verifier
+bound, times three, about 3.6 ms with storage (13.5 ms before). Each
+verifier slash charges one `verifier_index_remove`; `bond_verifier`,
+`unbond_verifier`, `claim_unbonded_verifier` and
+`set_verifier_runtime_fingerprints` charge one remove plus one insert.
+
 ## Measured: on-chain VSS verification exceeds the block (2026-09-26, historical)
 
 Spec 44 (ADR 0055) removed VSS from commitments; this section is kept as the

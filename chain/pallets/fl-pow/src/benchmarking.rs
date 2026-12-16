@@ -165,6 +165,29 @@ fn bond_bench_verifiers<T: Config>(v: u32) {
     }
 }
 
+/// Spec 56 (ADR 0093): `MaxVerifiers - 1` bonded verifiers, each declaring
+/// the same `MAX_RUNTIME_FINGERPRINTS` fingerprints, so every index entry is
+/// as large as it can get. Returns those fingerprints.
+fn fill_verifier_index<T: Config>() -> flchain_task_registry::RuntimeFingerprints {
+    let keys: Vec<[u8; 32]> = (0..flchain_task_registry::MAX_RUNTIME_FINGERPRINTS)
+        .map(|i| [0x40u8.saturating_add(i as u8); 32])
+        .collect();
+    let keys = BoundedVec::try_from(keys).expect("fingerprint bound");
+    let pool = <T as flchain_task_registry::Config>::MaxVerifiers::get();
+    for i in 0..pool.saturating_sub(1) {
+        let who: T::AccountId = account("indexed", i, 0);
+        fund::<T>(&who);
+        flchain_task_registry::Pallet::<T>::bond_verifier(RawOrigin::Signed(who.clone()).into())
+            .expect("bond");
+        flchain_task_registry::Pallet::<T>::set_verifier_runtime_fingerprints(
+            RawOrigin::Signed(who).into(),
+            keys.clone(),
+        )
+        .expect("fingerprint");
+    }
+    keys
+}
+
 /// An audit of `worker` in its vote window: `m` bonded committee members,
 /// every one of whom committed a vote, the reveal deadline already past.
 fn open_audit_vote<T: Config>(worker: &T::AccountId, m: u32) -> ([u8; 32], Vec<T::AccountId>) {
@@ -597,6 +620,48 @@ mod benchmarks {
         );
 
         assert_eq!(AuditVoteReveals::<T>::get(key).len() as u32, m);
+    }
+
+    /// Spec 56 (ADR 0093): take one verifier out of the index, as a slash
+    /// below the minimum bond does. A full pool where every verifier
+    /// declared the maximum fingerprints, so all eight entries are full.
+    #[benchmark]
+    fn verifier_index_remove() {
+        let keys = fill_verifier_index::<T>();
+        let who: T::AccountId = account("indexed", 0, 0);
+
+        #[block]
+        {
+            flchain_task_registry::Pallet::<T>::remove_from_verifier_fingerprint_index(&who);
+        }
+
+        assert!(!flchain_task_registry::Pallet::<T>::eligible_verifiers(&keys[0]).contains(&who));
+    }
+
+    /// Spec 56 (ADR 0093): put the last verifier in `VerifierList` into all
+    /// eight full entries, which searches each entry to its end for the
+    /// insertion point. The worst case of the refresh a bond or a
+    /// fingerprint declaration runs.
+    #[benchmark]
+    fn verifier_index_insert() {
+        let keys = fill_verifier_index::<T>();
+        let who: T::AccountId = account("indexed-last", 0, 0);
+        fund::<T>(&who);
+        flchain_task_registry::Pallet::<T>::bond_verifier(RawOrigin::Signed(who.clone()).into())
+            .expect("bond");
+        flchain_task_registry::VerifierRuntimeFingerprints::<T>::insert(&who, keys.clone());
+        let previous = flchain_task_registry::RuntimeFingerprints::default();
+
+        #[block]
+        {
+            flchain_task_registry::Pallet::<T>::refresh_verifier_fingerprint_index(&who, &previous)
+                .expect("benchmark registry fits its configured bound");
+        }
+
+        assert_eq!(
+            flchain_task_registry::Pallet::<T>::eligible_verifiers(&keys[0]).last(),
+            Some(&who)
+        );
     }
 
     impl_benchmark_test_suite!(Pallet, crate::tests::new_test_ext(), crate::tests::Test);

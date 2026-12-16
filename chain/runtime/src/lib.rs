@@ -181,7 +181,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // 54: FL_PROTOCOL_VERSION 13 (unchanged). On-chain reward kill switch (ADR 0088):
     // ComputeGovernance.RewardsHalted, HaltRewards/ResumeRewards actions;
     // upgrading from <54 halts rewards until governance explicitly resumes them.
-    spec_version: 55,
+    spec_version: 56,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 2,
@@ -2609,6 +2609,19 @@ mod weight_budget_tests {
             audit.ref_time() < 15_000_000_000,
             "settled audit {} ms",
             ms(audit)
+        );
+        // Spec 56 (ADR 0093): the committee draw that opens the audit reads
+        // one verifier-index entry; before the index it scanned the pool.
+        let draw = FlPowW::resolve_audit_selection(true);
+        assert!(
+            draw.ref_time() < 5_000_000_000,
+            "committee draw {} ms",
+            ms(draw)
+        );
+        std::println!(
+            "committee draw {} us, unselected {} us",
+            draw.ref_time() / 1_000_000,
+            FlPowW::resolve_audit_selection(false).ref_time() / 1_000_000
         );
         std::println!(
             "close_audit declared {} ms, settled({committee}) {} ms, inconclusive({committee}) {} ms, whole settled audit {} us",

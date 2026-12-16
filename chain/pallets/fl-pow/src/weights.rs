@@ -69,25 +69,33 @@ const AUDIT_QUEUE_BASE_REF_TIME: u64 = COMPUTE_MARGIN * 7 * US;
 const AUDIT_QUEUE_STEP_REF_TIME: u64 = COMPUTE_MARGIN * 10 * US;
 /// Unselected path, whole one-entry drain: 85.6 us, 11 reads, 10 writes.
 const RESOLVE_UNSELECTED_REF_TIME: u64 = COMPUTE_MARGIN * 86 * US;
-/// Committee path, whole one-entry drain: 203 us + 17.5 us per verifier in
-/// the pool, 24 + 4 per verifier reads, 23 writes.
-const RESOLVE_COMMITTEE_BASE_REF_TIME: u64 = COMPUTE_MARGIN * 204 * US;
-const RESOLVE_COMMITTEE_PER_VERIFIER_REF_TIME: u64 = COMPUTE_MARGIN * 18 * US;
+/// Committee path, whole one-entry drain, spec 56 (ADR 0093): 173.1 us +
+/// 0.2 us per matching verifier, 24 reads (one of them the fingerprint index
+/// entry), 23 writes. Before the index it was 203 us + 17.5 us per verifier
+/// in the pool and 24 + 4 per verifier reads.
+const RESOLVE_COMMITTEE_BASE_REF_TIME: u64 = COMPUTE_MARGIN * 174 * US;
+const RESOLVE_COMMITTEE_PER_VERIFIER_REF_TIME: u64 = COMPUTE_MARGIN * US;
 
 /// The committee path of one resolved selection: schedule the audit, pin its
-/// beacon, snapshot the policy, scan the whole bounded verifier pool for
-/// bonded verifiers that declared the policy's runtime fingerprint (4 reads
-/// each), then record the committee, vote deadlines and verifier
-/// liabilities. Charged at the pool bound, not its current size.
+/// beacon, snapshot the policy, read the policy fingerprint's entry of the
+/// verifier index (one read, at most `MaxVerifiers` accounts), then record
+/// the committee, vote deadlines and verifier liabilities. Charged at the
+/// pool bound, not its current size.
 fn resolve_committee_weight<T: crate::Config>() -> Weight {
     let verifiers = u64::from(<T as flchain_task_registry::Config>::MaxVerifiers::get());
     T::DbWeight::get()
-        .reads_writes(24u64.saturating_add(verifiers.saturating_mul(4)), 23)
+        .reads_writes(24, 23)
         .saturating_add(Weight::from_parts(
             RESOLVE_COMMITTEE_BASE_REF_TIME
                 .saturating_add(verifiers.saturating_mul(RESOLVE_COMMITTEE_PER_VERIFIER_REF_TIME)),
-            16 * 1024 + verifiers.saturating_mul(4096),
+            20 * 1024,
         ))
+}
+
+/// Spec 56 (ADR 0093): a verifier slash that drops the bond below the
+/// minimum also takes the verifier out of the fingerprint index.
+fn verifier_slash_index<T: crate::Config>(slashes: u64) -> Weight {
+    flchain_task_registry::weights::verifier_index_remove_weight::<T>().saturating_mul(slashes)
 }
 
 pub trait WeightInfo {
@@ -205,21 +213,24 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
     fn open_audit_challenge(verifiers: u32, open_challenges: u32) -> Weight {
         let n = verifiers as u64;
         let q = open_challenges as u64;
-        // Reads the retained verdict/committee/beacon and the full verifier
-        // list, filters it, then writes committee/deadline/open-work,
-        // challenge and the bounded attempt counter.
+        // Reads the retained verdict/committee/beacon and the policy
+        // fingerprint's verifier-index entry (spec 56, ADR 0093; it replaced
+        // four reads per pooled verifier), filters it, then writes
+        // committee/deadline/open-work, challenge and the bounded attempt
+        // counter.
         T::DbWeight::get()
-            .reads_writes(12, 9)
+            .reads_writes(13, 9)
             .saturating_add(Weight::from_parts(
                 50_000_000u64.saturating_add(n.saturating_add(q).saturating_mul(250_000)),
                 8u64.saturating_mul(1024)
-                    .saturating_add(n.saturating_add(q).saturating_mul(64)),
+                    .saturating_add(n.saturating_add(q).saturating_mul(64))
+                    .saturating_add(4_573),
             ))
             // Spec 50: reserve eligibility and bounded verifier liability accounting.
             .saturating_add(
                 T::DbWeight::get()
-                    .reads_writes(257 + 4 * n, 129)
-                    .saturating_add(Weight::from_parts(50_000_000, 128 * 4096 + n * 4096)),
+                    .reads_writes(257, 129)
+                    .saturating_add(Weight::from_parts(50_000_000, 128 * 4096)),
             )
     }
 
@@ -262,6 +273,10 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
             )
             // Spec 52: settle one commitment collateral record and reserve.
             .saturating_add(T::DbWeight::get().reads_writes(3, 3))
+            // Spec 56: each slash may take a verifier out of the fingerprint
+            // index: up to `n` challenge non-revealers, then either the
+            // challenger or up to `n` base voters.
+            .saturating_add(verifier_slash_index::<T>(n.saturating_mul(2)))
     }
 
     fn finalize_settled_audit() -> Weight {
@@ -309,11 +324,13 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
                 8u64.saturating_mul(1024)
                     .saturating_add(n.saturating_mul(64)),
             ))
-            // Spec 50: reserve eligibility and bounded verifier liability accounting.
+            // Spec 50: reserve eligibility and bounded verifier liability
+            // accounting. Spec 56 (ADR 0093): the draw reads one
+            // verifier-index entry instead of four items per pooled verifier.
             .saturating_add(
                 T::DbWeight::get()
-                    .reads_writes(257 + 4 * n, 129)
-                    .saturating_add(Weight::from_parts(50_000_000, 128 * 4096 + n * 4096)),
+                    .reads_writes(258, 129)
+                    .saturating_add(Weight::from_parts(50_000_000, 128 * 4096 + 4_573)),
             )
     }
 
@@ -447,6 +464,7 @@ fn close_settled_weight<T: crate::Config>(members: u32, committed: u32, missed: 
                 .saturating_add(s * CLOSE_MISSED_REVEAL_REF_TIME),
             4_634 + m * 2_603 + s * 2_716,
         ))
+        .saturating_add(verifier_slash_index::<T>(s))
 }
 
 fn close_inconclusive_weight<T: crate::Config>(
@@ -469,6 +487,7 @@ fn close_inconclusive_weight<T: crate::Config>(
                 .saturating_add(l * CLOSE_PER_LIABILITY_REF_TIME),
             8_149 + m * 2_716 + l * 2_527,
         ))
+        .saturating_add(verifier_slash_index::<T>(m))
 }
 
 /// Unit weights for mocks/tests (fixed, non-zero).

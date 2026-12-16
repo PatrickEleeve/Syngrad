@@ -4147,26 +4147,21 @@ pub mod pallet {
                 return false;
             };
 
-            let pool = flchain_task_registry::VerifierList::<T>::get();
-            let mut candidates: Vec<T::AccountId> = pool
-                .into_inner()
-                .into_iter()
-                // The second opinion is disjoint from the complete base
-                // committee and from both interested parties. In particular,
-                // the challenger cannot vote on whether its own challenge was
-                // justified.
-                .filter(|account| {
-                    account != worker && account != challenger && !original.contains(account)
-                })
-                // ADR 0050: the second opinion must replay on the same
-                // runtime fingerprint as the first.
-                .filter(|account| {
-                    flchain_task_registry::Pallet::<T>::verifier_declares_fingerprint(
-                        account,
-                        &fingerprint,
-                    )
-                })
-                .collect();
+            // ADR 0050: the second opinion must replay on the same runtime
+            // fingerprint as the first. Spec 56 (ADR 0093): the eligible
+            // verifiers come from the fingerprint index, which equals the old
+            // scan of `VerifierList` in the same order.
+            let mut candidates: Vec<T::AccountId> =
+                flchain_task_registry::Pallet::<T>::eligible_verifiers(&fingerprint)
+                    .into_iter()
+                    // The second opinion is disjoint from the complete base
+                    // committee and from both interested parties. In
+                    // particular, the challenger cannot vote on whether its
+                    // own challenge was justified.
+                    .filter(|account| {
+                        account != worker && account != challenger && !original.contains(account)
+                    })
+                    .collect();
 
             // The second opinion must be STRICTLY larger than the first.
             // Base the target on the recorded original committee size, not
@@ -4272,7 +4267,6 @@ pub mod pallet {
                 });
                 return false;
             };
-            let pool = flchain_task_registry::VerifierList::<T>::get();
             let target = T::MaxAuditCommittee::get().max(1) as usize;
             let minimum = T::MinAuditCommitteeSize::get().max(1);
 
@@ -4287,17 +4281,16 @@ pub mod pallet {
             // abstains and makes the 7/7 vote INCONCLUSIVE. The latch below
             // also counts matching verifiers only, so a large pool on one
             // platform cannot close the bootstrap for another.
-            let mut candidates: Vec<T::AccountId> = pool
-                .into_inner()
-                .into_iter()
-                .filter(|account| account != worker)
-                .filter(|account| {
-                    flchain_task_registry::Pallet::<T>::verifier_declares_fingerprint(
-                        account,
-                        &fingerprint,
-                    )
-                })
-                .collect();
+            //
+            // Spec 56 (ADR 0093): the matching verifiers are read from the
+            // fingerprint index in one access. It equals the old scan of
+            // `VerifierList` in the same order, so the draw below picks the
+            // same members.
+            let mut candidates: Vec<T::AccountId> =
+                flchain_task_registry::Pallet::<T>::eligible_verifiers(&fingerprint)
+                    .into_iter()
+                    .filter(|account| account != worker)
+                    .collect();
 
             // Latch: the moment the pool is big enough, the fallback is gone.
             if candidates.len() as u32 >= minimum {

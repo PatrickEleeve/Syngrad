@@ -35,6 +35,7 @@ The build prints one `#print axioms` line per headline theorem. Only
 | `Lifecycle.lean` | Audit and collateral state machine; mirrors the TLA+ invariants in `docs/evidence/2026-11-12/` |
 | `Alignment.lean` | `alignment_bps` and the robust outlier statistic |
 | `Selection.lean` | Audit selection arithmetic, entropy grinding, committee capture and challenge |
+| `VerifierIndex.lean` | Spec 56 verifier fingerprint index: the entry equals the `VerifierList` scan, committee draws are unchanged, and the per-call refresh keeps the entry equal to the scan |
 
 The Python checks in `fl/tests/test_spec54_math.py` compare the 13 shared
 constants with runtime sources, exercise all 451 supported step counts,

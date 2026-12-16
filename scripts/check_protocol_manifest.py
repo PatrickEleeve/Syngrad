@@ -1312,10 +1312,27 @@ def extract_runtime_fingerprint_contract() -> dict[str, Any]:
         body = _rust_function_body(task_registry, function_name, TASK_REGISTRY_PATH)
         if "workers_for_task" not in body:
             raise ValueError(f"{function_name} no longer filters workers by fingerprint")
+    # Spec 56 (ADR 0093): draws read the fingerprint index, which caches
+    # exactly the verifiers `verifier_declares_fingerprint` accepts.
     for function_name in ("draw_audit_committee", "draw_challenge_committee"):
         body = _rust_function_body(fl_pow, function_name, FL_POW_PATH)
-        if "verifier_declares_fingerprint" not in body:
+        if "eligible_verifiers(&fingerprint)" not in body:
             raise ValueError(f"{function_name} no longer filters verifiers by fingerprint")
+    scan = _rust_function_body(task_registry, "scan_eligible_verifiers", TASK_REGISTRY_PATH)
+    if "verifier_declares_fingerprint" not in scan:
+        raise ValueError("the verifier index reference scan no longer checks the fingerprint")
+    for function_name in (
+        "set_verifier_runtime_fingerprints",
+        "bond_verifier",
+        "unbond_verifier",
+        "claim_unbonded_verifier",
+    ):
+        body = _rust_function_body(task_registry, function_name, TASK_REGISTRY_PATH)
+        if "refresh_verifier_fingerprint_index" not in body:
+            raise ValueError(f"{function_name} no longer refreshes the verifier index")
+    slash = _rust_function_body(task_registry, "slash_verifier_bond", TASK_REGISTRY_PATH)
+    if "remove_from_verifier_fingerprint_index" not in slash:
+        raise ValueError("slash_verifier_bond no longer updates the verifier index")
     return {
         "runtime_fingerprint_limit": limit,
         "set_worker_runtime_fingerprints_call_index": _pallet_call_index(

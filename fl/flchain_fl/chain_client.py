@@ -1913,11 +1913,14 @@ class SubstrateRPCClient:
     #: replaces the 64-per-block audit-selection bucket with a metered queue
     #: (ADR 0092). No call, event-field or client-read storage change; a new
     #: ``AuditQueueCongested`` error is appended.
-    MIN_SUPPORTED_SPEC_VERSION = 55
+    #: Spec 56 indexes bonded verifiers by runtime fingerprint so committee
+    #: draws read one entry instead of the whole pool (ADR 0093). Same calls,
+    #: events and client-read storage; committees are drawn identically.
+    MIN_SUPPORTED_SPEC_VERSION = 56
     #: Newer runtimes may change DP-policy bounds or commitment semantics.
     #: Refuse unknown versions until this client has been reviewed against
     #: their capability manifest.
-    MAX_SUPPORTED_SPEC_VERSION = 55
+    MAX_SUPPORTED_SPEC_VERSION = 56
 
     def _check_runtime_capability(self) -> None:
         mode = normalize_deployment_mode(os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local"))

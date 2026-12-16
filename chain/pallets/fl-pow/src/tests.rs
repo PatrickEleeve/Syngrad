@@ -5671,6 +5671,158 @@ fn legacy_selection_buckets_migrate_in_order() {
     });
 }
 
+/// Spec 56 (ADR 0093): the pre-index committee draw, written out against the
+/// `VerifierList` scan. The live draw must pick exactly these members.
+fn reference_draw(
+    candidates: Vec<u64>,
+    domain: &[u8],
+    key: [u8; 32],
+    entropy: [u8; 32],
+    attempt: Option<u32>,
+    target: usize,
+) -> Vec<u64> {
+    let mut candidates = candidates;
+    let mut members = Vec::new();
+    let mut cursor = 0u32;
+    while members.len() < target && !candidates.is_empty() {
+        let draw = match attempt {
+            Some(attempt) => (domain, key, entropy, attempt, cursor).encode(),
+            None => (domain, key, entropy, cursor).encode(),
+        };
+        // The live draw hashes the SCALE encoding of the encoded tuple.
+        let draw = draw.using_encoded(sp_io::hashing::blake2_256);
+        let pick =
+            (u32::from_be_bytes([draw[0], draw[1], draw[2], draw[3]]) as usize) % candidates.len();
+        members.push(candidates.remove(pick));
+        cursor += 1;
+    }
+    members
+}
+
+/// Spec 56 (ADR 0093): a pool where verifiers joined, declared, were slashed,
+/// unbonded and re-bonded in mixed order. The fingerprint index must equal
+/// the scan for both fingerprints.
+fn churned_verifier_pool() -> Vec<u64> {
+    let verifiers = bond_verifiers(26);
+    // Some declare only the other platform, some both, and one joins the
+    // matching set late from the middle of the list.
+    for who in [verifiers[2], verifiers[9], verifiers[17]] {
+        declare_other_verifier_fingerprint(who);
+    }
+    for who in [verifiers[4], verifiers[11]] {
+        assert_ok!(TaskRegistry::set_verifier_runtime_fingerprints(
+            RuntimeOrigin::signed(who),
+            BoundedVec::try_from(vec![OTHER_FINGERPRINT, [1u8; 32]]).expect("fingerprint bound"),
+        ));
+    }
+    declare_verifier_fingerprint(verifiers[9]);
+    // Slashed below the minimum bond, then one of them tops up again.
+    TaskRegistry::slash_verifier_bond(&verifiers[5], 1_000);
+    TaskRegistry::slash_verifier_bond(&verifiers[13], 1_000);
+    assert_ok!(TaskRegistry::bond_verifier(RuntimeOrigin::signed(
+        verifiers[13]
+    )));
+    // Unbonding leaves the pool; one re-bonds and re-declares at the end.
+    assert_ok!(TaskRegistry::unbond_verifier(RuntimeOrigin::signed(
+        verifiers[7]
+    )));
+    assert_ok!(TaskRegistry::unbond_verifier(RuntimeOrigin::signed(
+        verifiers[20]
+    )));
+    assert_ok!(TaskRegistry::bond_verifier(RuntimeOrigin::signed(
+        verifiers[7]
+    )));
+    declare_verifier_fingerprint(verifiers[7]);
+    for key in [[1u8; 32], OTHER_FINGERPRINT] {
+        assert_eq!(
+            TaskRegistry::eligible_verifiers(&key),
+            TaskRegistry::scan_eligible_verifiers(&key)
+        );
+    }
+    verifiers
+}
+
+/// Spec 56 (ADR 0093): base committees drawn from the fingerprint index are
+/// the committees the old `VerifierList` scan drew, for many beacons.
+#[test]
+fn base_committee_from_the_index_matches_the_old_scan() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        churned_verifier_pool();
+        for (epoch, worker) in (1u32..=12).zip(40u64..) {
+            let key = crate::audit_key(0, &worker, epoch, 0);
+            let entropy = [epoch as u8 ^ 0x5A; 32];
+            assert!(FlPow::schedule_audit(0, &worker, epoch, 0, 0, 1));
+            crate::AuditBeacons::<Test>::insert(key, (entropy, 50));
+            let expected = reference_draw(
+                TaskRegistry::scan_eligible_verifiers(&[1u8; 32])
+                    .into_iter()
+                    .filter(|account| *account != worker)
+                    .collect(),
+                b"FLCHAIN-AUDIT-COMMITTEE-V1",
+                key,
+                entropy,
+                None,
+                7,
+            );
+            assert!(FlPow::draw_audit_committee(0, &worker, epoch, 0));
+            assert_eq!(
+                FlPow::audit_committee_members(key)
+                    .expect("committee")
+                    .into_inner(),
+                expected
+            );
+        }
+    });
+}
+
+/// Spec 56 (ADR 0093): the challenge committee drawn from the index is the
+/// one the old scan drew, with the worker, the challenger and the whole base
+/// committee excluded.
+#[test]
+fn challenge_committee_from_the_index_matches_the_old_scan() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        const WORKER: u64 = 41;
+        let verifiers = churned_verifier_pool();
+        let base = [verifiers[10], verifiers[12], verifiers[14]];
+        let key = settle_verdict(
+            WORKER,
+            true,
+            &[(base[0], true), (base[1], true), (base[2], true)],
+        );
+        let challenge = crate::challenge_key(&key);
+        let challenger = verifiers[0];
+        let (entropy, _) = crate::AuditBeacons::<Test>::get(key).expect("beacon");
+        let expected = reference_draw(
+            TaskRegistry::scan_eligible_verifiers(&[1u8; 32])
+                .into_iter()
+                .filter(|account| {
+                    *account != WORKER && *account != challenger && !base.contains(account)
+                })
+                .collect(),
+            b"FLCHAIN-AUDIT-CHALLENGE-COMMITTEE-V1",
+            challenge,
+            entropy,
+            Some(1),
+            base.len() * 2,
+        );
+        assert_ok!(FlPow::challenge_audit_verdict(
+            RuntimeOrigin::signed(challenger),
+            0,
+            WORKER,
+            1,
+            0
+        ));
+        assert_eq!(
+            FlPow::audit_committee_members(challenge)
+                .expect("challenge committee")
+                .into_inner(),
+            expected
+        );
+    });
+}
+
 #[test]
 fn bootstrap_draw_reserves_the_whole_snapshot_before_touching_liabilities() {
     for seats in [0u32, 7, 21] {

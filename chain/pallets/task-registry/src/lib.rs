@@ -413,7 +413,15 @@ pub mod pallet {
     #[pallet::hooks]
     impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
         fn on_runtime_upgrade() -> Weight {
-            Self::migrate_active_task_count_batch()
+            let mut weight = Self::migrate_active_task_count_batch();
+            // Spec 56 (ADR 0093): build the verifier fingerprint index once.
+            // Bounded by `MaxVerifiers` verifiers and
+            // `MAX_RUNTIME_FINGERPRINTS` fingerprints each.
+            weight = weight.saturating_add(T::DbWeight::get().reads(1));
+            if !VerifierFingerprintIndexBuilt::<T>::get() {
+                weight = weight.saturating_add(Self::rebuild_verifier_fingerprint_index());
+            }
+            weight
         }
 
         fn on_initialize(_n: BlockNumberFor<T>) -> Weight {
@@ -596,6 +604,27 @@ pub mod pallet {
     pub type PendingVerifierUnbonds<T: Config> =
         StorageMap<_, Blake2_128Concat, T::AccountId, BlockNumberFor<T>>;
 
+    /// Spec 56 (ADR 0093): for each runtime fingerprint, the verifiers that
+    /// could replay an audit pinned to it, in [`VerifierList`] order. Exactly
+    /// `VerifierList` filtered by [`Pallet::verifier_declares_fingerprint`],
+    /// kept current by every call that changes one of its inputs (bond,
+    /// unbond request, unbond claim, slash, fingerprint declaration). fl-pow
+    /// draws base and challenge committees from this entry instead of
+    /// reading four items for every verifier in the pool.
+    ///
+    /// Keys are chosen by verifiers, so they are hashed with
+    /// `Blake2_128Concat`.
+    #[pallet::storage]
+    #[pallet::getter(fn verifiers_by_fingerprint)]
+    pub type VerifiersByFingerprint<T: Config> =
+        StorageMap<_, Blake2_128Concat, [u8; 32], BoundedVec<T::AccountId, T::MaxVerifiers>>;
+
+    /// Spec 56 (ADR 0093): whether [`VerifiersByFingerprint`] has been built
+    /// from the registry. Genesis starts with an empty, consistent index; a
+    /// live chain builds it in `on_runtime_upgrade`.
+    #[pallet::storage]
+    pub type VerifierFingerprintIndexBuilt<T: Config> = StorageValue<_, bool, ValueQuery>;
+
     /// Block at which each evicted aggregator was removed from the
     /// leader-election registry (spec 23).
     ///
@@ -659,6 +688,8 @@ pub mod pallet {
         fn build(&self) {
             UnbondingDelay::<T>::put(self.unbonding_delay_blocks);
             AllowUnpriced::<T>::put(self.allow_unpriced_tasks);
+            // The registry is empty at genesis, so the empty index is exact.
+            VerifierFingerprintIndexBuilt::<T>::put(true);
         }
     }
 
@@ -1394,7 +1425,8 @@ pub mod pallet {
         /// abstains when it replays, so it cannot move a verdict.
         #[pallet::call_index(20)]
         #[pallet::weight(Weight::from_parts(25_000_000, 0)
-            .saturating_add(T::DbWeight::get().reads_writes(1, 1)))]
+            .saturating_add(T::DbWeight::get().reads_writes(1, 1))
+            .saturating_add(crate::weights::verifier_index_refresh_weight::<T>()))]
         pub fn set_verifier_runtime_fingerprints(
             origin: OriginFor<T>,
             fingerprints: crate::RuntimeFingerprints,
@@ -1406,11 +1438,13 @@ pub mod pallet {
             );
             Self::validate_runtime_fingerprints(&fingerprints)?;
             let count = fingerprints.len() as u32;
+            let previous = VerifierRuntimeFingerprints::<T>::get(&who);
             if fingerprints.is_empty() {
                 VerifierRuntimeFingerprints::<T>::remove(&who);
             } else {
                 VerifierRuntimeFingerprints::<T>::insert(&who, fingerprints);
             }
+            Self::refresh_verifier_fingerprint_index(&who, &previous)?;
             Self::deposit_event(Event::VerifierRuntimeFingerprintsSet {
                 account: who,
                 count,
@@ -1798,6 +1832,10 @@ pub mod pallet {
                 Ok(())
             })?;
             VerifierBonds::<T>::insert(&who, bond);
+            // A re-bond that tops up a slashed bond, or cancels a pending
+            // unbond, can make a declared verifier eligible again.
+            let declared = VerifierRuntimeFingerprints::<T>::get(&who);
+            Self::refresh_verifier_fingerprint_index(&who, &declared)?;
             Self::deposit_event(Event::VerifierBonded {
                 account: who,
                 amount: bond,
@@ -1832,10 +1870,11 @@ pub mod pallet {
             });
             // ADR 0050: a verifier leaving the pool leaves the matching sets;
             // a re-bond must re-declare.
-            VerifierRuntimeFingerprints::<T>::remove(&who);
+            let previous = VerifierRuntimeFingerprints::<T>::take(&who);
             let release_at = frame_system::Pallet::<T>::block_number()
                 .saturating_add(UnbondingDelay::<T>::get());
             PendingVerifierUnbonds::<T>::insert(&who, release_at);
+            Self::refresh_verifier_fingerprint_index(&who, &previous)?;
             Self::deposit_event(Event::VerifierUnbonding {
                 account: who,
                 release_at,
@@ -1860,7 +1899,8 @@ pub mod pallet {
             );
             PendingVerifierUnbonds::<T>::remove(&who);
             VerifierBonds::<T>::remove(&who);
-            VerifierRuntimeFingerprints::<T>::remove(&who);
+            let previous = VerifierRuntimeFingerprints::<T>::take(&who);
+            Self::refresh_verifier_fingerprint_index(&who, &previous)?;
             let reserved = <T::Currency as frame_support::traits::NamedReservableCurrency<
                 T::AccountId,
             >>::reserved_balance_named(&VERIFIER_RESERVE_ID, &who);
@@ -2389,6 +2429,11 @@ pub mod pallet {
                     amount,
                 );
             VerifierBonds::<T>::insert(who, reserved.saturating_sub(amount));
+            // Spec 56 (ADR 0093): a slash can only take a verifier out of
+            // the index, never put one in.
+            if !Self::verifier_bond_is_sufficient(who) {
+                Self::remove_from_verifier_fingerprint_index(who);
+            }
             Self::deposit_event(Event::VerifierSlashed {
                 account: who.clone(),
                 amount,
@@ -2559,6 +2604,133 @@ pub mod pallet {
             Self::verifier_bond_is_sufficient(who)
                 && !PendingVerifierUnbonds::<T>::contains_key(who)
                 && VerifierRuntimeFingerprints::<T>::get(who).contains(fingerprint)
+        }
+
+        /// Spec 56 (ADR 0093): verifiers eligible to replay under
+        /// `fingerprint`, in [`VerifierList`] order. Equal to
+        /// [`Self::scan_eligible_verifiers`], read in one storage access.
+        pub fn eligible_verifiers(fingerprint: &[u8; 32]) -> Vec<T::AccountId> {
+            VerifiersByFingerprint::<T>::get(fingerprint)
+                .map(BoundedVec::into_inner)
+                .unwrap_or_default()
+        }
+
+        /// The definition [`VerifiersByFingerprint`] caches: every verifier in
+        /// [`VerifierList`] order that [`Self::verifier_declares_fingerprint`].
+        /// Reads four items per pooled verifier; kept as the reference the
+        /// index is tested against.
+        pub fn scan_eligible_verifiers(fingerprint: &[u8; 32]) -> Vec<T::AccountId> {
+            VerifierList::<T>::get()
+                .into_inner()
+                .into_iter()
+                .filter(|account| Self::verifier_declares_fingerprint(account, fingerprint))
+                .collect()
+        }
+
+        /// Recompute where `who` belongs in the index after any change to its
+        /// list membership, bond, pending unbond or declared fingerprints.
+        /// `previous` is the fingerprint set `who` declared before the
+        /// change, so entries it has to leave are found without a scan.
+        pub fn refresh_verifier_fingerprint_index(
+            who: &T::AccountId,
+            previous: &super::RuntimeFingerprints,
+        ) -> DispatchResult {
+            let current = VerifierRuntimeFingerprints::<T>::get(who);
+            let list = VerifierList::<T>::get();
+            let rank = list.iter().position(|entry| entry == who);
+            let eligible = rank.is_some()
+                && Self::verifier_bond_is_sufficient(who)
+                && !PendingVerifierUnbonds::<T>::contains_key(who);
+            let mut keys: Vec<[u8; 32]> = previous.iter().chain(current.iter()).copied().collect();
+            keys.sort_unstable();
+            keys.dedup();
+            for key in keys {
+                let belongs = eligible && current.contains(&key);
+                let mut members = VerifiersByFingerprint::<T>::get(key).unwrap_or_default();
+                let present = members.iter().position(|entry| entry == who);
+                if present.is_some() == belongs {
+                    continue;
+                }
+                if let Some(index) = present {
+                    members.remove(index);
+                } else if let Some(rank) = rank {
+                    // Keep `VerifierList` order. Every member is in the list,
+                    // so the entry never outgrows it.
+                    let at = members
+                        .iter()
+                        .position(|entry| {
+                            list.iter()
+                                .position(|listed| listed == entry)
+                                .is_none_or(|other| other > rank)
+                        })
+                        .unwrap_or(members.len());
+                    // An impossible overflow signals a stale or inconsistent
+                    // entry. Abort the entire dispatch, including prior keys,
+                    // instead of silently publishing a partial declaration.
+                    members
+                        .try_insert(at, who.clone())
+                        .map_err(|_| Error::<T>::TooManyVerifiers)?;
+                }
+                if members.is_empty() {
+                    VerifiersByFingerprint::<T>::remove(key);
+                } else {
+                    VerifiersByFingerprint::<T>::insert(key, members);
+                }
+            }
+            Ok(())
+        }
+
+        /// Take `who` out of every entry it declared. Used by
+        /// [`Self::slash_verifier_bond`] once the bond falls below the
+        /// minimum; reads one entry per declared fingerprint.
+        pub fn remove_from_verifier_fingerprint_index(who: &T::AccountId) {
+            for key in VerifierRuntimeFingerprints::<T>::get(who) {
+                VerifiersByFingerprint::<T>::mutate_exists(key, |entry| {
+                    if let Some(members) = entry {
+                        members.retain(|member| member != who);
+                        if members.is_empty() {
+                            *entry = None;
+                        }
+                    }
+                });
+            }
+        }
+
+        /// Build [`VerifiersByFingerprint`] from the registry, replacing any
+        /// existing entries. Runs once at the spec 56 upgrade; a later
+        /// upgrade that changes `MinVerifierBond` must clear
+        /// [`VerifierFingerprintIndexBuilt`] so it runs again.
+        pub fn rebuild_verifier_fingerprint_index() -> Weight {
+            let cleared = VerifiersByFingerprint::<T>::clear(u32::MAX, None);
+            let list = VerifierList::<T>::get();
+            let mut entries: sp_std::collections::btree_map::BTreeMap<[u8; 32], Vec<T::AccountId>> =
+                Default::default();
+            for who in list.iter() {
+                if !Self::verifier_bond_is_sufficient(who)
+                    || PendingVerifierUnbonds::<T>::contains_key(who)
+                {
+                    continue;
+                }
+                for key in VerifierRuntimeFingerprints::<T>::get(who) {
+                    let members = entries.entry(key).or_default();
+                    if !members.contains(who) {
+                        members.push(who.clone());
+                    }
+                }
+            }
+            let written = entries.len() as u64;
+            for (key, members) in entries {
+                VerifiersByFingerprint::<T>::insert(key, BoundedVec::truncate_from(members));
+            }
+            VerifierFingerprintIndexBuilt::<T>::put(true);
+            let verifiers = list.len() as u64;
+            T::DbWeight::get().reads_writes(
+                1u64.saturating_add(verifiers.saturating_mul(4))
+                    .saturating_add(u64::from(cleared.loops)),
+                written
+                    .saturating_add(u64::from(cleared.unique))
+                    .saturating_add(1),
+            )
         }
 
         pub fn worker_bond_is_sufficient(who: &T::AccountId) -> bool {

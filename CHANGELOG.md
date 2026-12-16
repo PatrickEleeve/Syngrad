@@ -6,6 +6,28 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Runtime spec 56: verifier fingerprint index for committee draws (ADR 0093)
+
+- Add `VerifiersByFingerprint` to `pallet-task-registry`: for each runtime
+  fingerprint, the verifiers that could replay an audit pinned to it, in
+  `VerifierList` order. Bond, unbond, unbond claim, slash and fingerprint
+  declaration refresh it; the spec 56 upgrade builds it once from the
+  registry (`VerifierFingerprintIndexBuilt`).
+- fl-pow draws base and challenge committees from that entry instead of
+  reading four items for every pooled verifier. The candidate list, its
+  order and therefore every committee are the same as before; tests compare
+  live draws with a draw written against the old scan.
+- The committee draw drops from about 13.5 ms to about 3.6 ms declared, and
+  `open_audit_challenge` and `retry_audit_committee` lose 4 reads per
+  pooled verifier. A verifier slash now also pays for leaving the index, so
+  the worst-case declared `close_audit_vote` rises from about 44 ms to about
+  83 ms (still refunded) and `close_audit_challenge` from about 58 ms to
+  about 137 ms. Bootstrap draws keep their additional allowance. An index
+  overflow rolls back the dispatch instead of dropping a member.
+- New Lean file `formal/lean/FlchainFormal/VerifierIndex.lean`.
+- The Python client requires spec 56. No call, event or client-read storage
+  changed.
+
 ### Runtime spec 55: measured weights and no per-block commitment cap (ADR 0092)
 
 - Meter bootstrap liability registration and bounded retries for rejected

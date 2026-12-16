@@ -3308,3 +3308,227 @@ fn reward_only_cheating_is_rejected_and_overflow_fails_closed() {
         );
     });
 }
+
+/// Spec 56 (ADR 0093): the index holds exactly what the old scan returned,
+/// in the same order, for every fingerprint.
+fn assert_index_matches_scan(keys: &[[u8; 32]]) {
+    for key in keys {
+        assert_eq!(
+            TaskRegistry::eligible_verifiers(key),
+            TaskRegistry::scan_eligible_verifiers(key),
+            "fingerprint index diverged from the VerifierList scan"
+        );
+    }
+}
+
+const INDEX_KEYS: [[u8; 32]; 4] = [[0xA1; 32], [0xB2; 32], [0xC3; 32], [0xD4; 32]];
+
+/// Spec 56 (ADR 0093): a long pseudo-random sequence of bond, unbond,
+/// claim, slash and fingerprint changes never lets the index drift from the
+/// scan. Slashes are made both while bonded and while the unbond is pending.
+#[test]
+fn verifier_fingerprint_index_matches_the_scan_after_every_change() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        let mut state: u64 = 0x5EED_1DEA;
+        let mut next = |bound: u64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) % bound
+        };
+        for _ in 0..3_000 {
+            let who = 20 + next(14);
+            match next(7) {
+                0 | 1 => {
+                    let _ = TaskRegistry::bond_verifier(RuntimeOrigin::signed(who));
+                }
+                2 => {
+                    let mask = next(16);
+                    let chosen: Vec<[u8; 32]> = INDEX_KEYS
+                        .iter()
+                        .enumerate()
+                        .filter(|(bit, _)| mask & (1 << bit) != 0)
+                        .map(|(_, key)| *key)
+                        .collect();
+                    let _ = TaskRegistry::set_verifier_runtime_fingerprints(
+                        RuntimeOrigin::signed(who),
+                        fingerprints(&chosen),
+                    );
+                }
+                3 => {
+                    let _ = TaskRegistry::unbond_verifier(RuntimeOrigin::signed(who));
+                }
+                4 => {
+                    let _ = TaskRegistry::claim_unbonded_verifier(RuntimeOrigin::signed(who));
+                }
+                5 => {
+                    let bps = [0u32, 1, 500, 10_000][next(4) as usize];
+                    let _ = TaskRegistry::slash_verifier_bond(&who, bps);
+                }
+                _ => {
+                    let _ = TaskRegistry::set_verifier_runtime_fingerprints(
+                        RuntimeOrigin::signed(who),
+                        fingerprints(&[]),
+                    );
+                }
+            }
+            assert_index_matches_scan(&INDEX_KEYS);
+        }
+        // The walk actually exercised a populated index.
+        assert!(
+            INDEX_KEYS
+                .iter()
+                .any(|key| !TaskRegistry::eligible_verifiers(key).is_empty())
+        );
+    });
+}
+
+/// Spec 56 (ADR 0093): a verifier that declares a fingerprint late is put
+/// where it stands in `VerifierList`, not at the end, so committee draws see
+/// the same candidate order as before.
+#[test]
+fn verifier_fingerprint_index_keeps_verifier_list_order() {
+    new_test_ext().execute_with(|| {
+        for who in [31u64, 32, 33] {
+            assert_ok!(TaskRegistry::bond_verifier(RuntimeOrigin::signed(who)));
+        }
+        for who in [33u64, 31, 32] {
+            assert_ok!(TaskRegistry::set_verifier_runtime_fingerprints(
+                RuntimeOrigin::signed(who),
+                fingerprints(&[FINGERPRINT_A]),
+            ));
+        }
+        assert_eq!(
+            TaskRegistry::eligible_verifiers(&FINGERPRINT_A),
+            vec![31, 32, 33]
+        );
+
+        // A slash below the minimum bond removes the verifier; topping the
+        // bond back up returns it to its old place.
+        TaskRegistry::slash_verifier_bond(&32, 100);
+        assert_eq!(
+            TaskRegistry::eligible_verifiers(&FINGERPRINT_A),
+            vec![31, 33]
+        );
+        assert_ok!(TaskRegistry::bond_verifier(RuntimeOrigin::signed(32)));
+        assert_eq!(
+            TaskRegistry::eligible_verifiers(&FINGERPRINT_A),
+            vec![31, 32, 33]
+        );
+
+        // Unbonding leaves every entry; the empty entry is deleted.
+        for who in [31u64, 32, 33] {
+            assert_ok!(TaskRegistry::unbond_verifier(RuntimeOrigin::signed(who)));
+        }
+        assert!(crate::VerifiersByFingerprint::<Test>::get(FINGERPRINT_A).is_none());
+        assert_index_matches_scan(&[FINGERPRINT_A]);
+    });
+}
+
+/// Spec 56 (ADR 0093): the upgrade builds the index from a registry that
+/// predates it, once, and the result equals the scan in order.
+#[test]
+fn verifier_fingerprint_index_is_built_once_on_upgrade() {
+    use frame_support::traits::Hooks;
+    new_test_ext().execute_with(|| {
+        for who in 20u64..30 {
+            assert_ok!(TaskRegistry::bond_verifier(RuntimeOrigin::signed(who)));
+            let declared: Vec<[u8; 32]> = INDEX_KEYS
+                .iter()
+                .enumerate()
+                .filter(|(bit, _)| !(who as usize + bit).is_multiple_of(3))
+                .map(|(_, key)| *key)
+                .collect();
+            assert_ok!(TaskRegistry::set_verifier_runtime_fingerprints(
+                RuntimeOrigin::signed(who),
+                fingerprints(&declared),
+            ));
+        }
+        TaskRegistry::slash_verifier_bond(&23, 100);
+        assert_ok!(TaskRegistry::unbond_verifier(RuntimeOrigin::signed(25)));
+        let built: Vec<_> = INDEX_KEYS
+            .iter()
+            .map(TaskRegistry::eligible_verifiers)
+            .collect();
+
+        // Simulate a chain from before spec 56: no index, no marker.
+        let _ = crate::VerifiersByFingerprint::<Test>::clear(u32::MAX, None);
+        crate::VerifierFingerprintIndexBuilt::<Test>::kill();
+        assert!(
+            INDEX_KEYS
+                .iter()
+                .all(|key| TaskRegistry::eligible_verifiers(key).is_empty())
+        );
+
+        let weight = TaskRegistry::on_runtime_upgrade();
+        assert!(weight.ref_time() > 0);
+        assert!(crate::VerifierFingerprintIndexBuilt::<Test>::get());
+        let rebuilt: Vec<_> = INDEX_KEYS
+            .iter()
+            .map(TaskRegistry::eligible_verifiers)
+            .collect();
+        assert_eq!(rebuilt, built);
+        assert_index_matches_scan(&INDEX_KEYS);
+
+        // A second upgrade leaves a built index alone.
+        crate::VerifiersByFingerprint::<Test>::remove(INDEX_KEYS[0]);
+        TaskRegistry::on_runtime_upgrade();
+        assert!(crate::VerifiersByFingerprint::<Test>::get(INDEX_KEYS[0]).is_none());
+    });
+}
+
+#[test]
+fn full_fingerprint_pool_replacement_top_up_and_rebuild_match_scan() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        let keys: Vec<_> = (1u8..=16).map(|i| [i; 32]).collect();
+        for who in 20u64..84 {
+            assert_ok!(TaskRegistry::bond_verifier(RuntimeOrigin::signed(who)));
+            assert_ok!(TaskRegistry::set_verifier_runtime_fingerprints(
+                RuntimeOrigin::signed(who),
+                fingerprints(&keys[..8]),
+            ));
+        }
+        assert_eq!(TaskRegistry::eligible_verifiers(&keys[0]).len(), 64);
+        assert_index_matches_scan(&keys);
+        for who in (20u64..84).rev() {
+            assert_ok!(TaskRegistry::set_verifier_runtime_fingerprints(
+                RuntimeOrigin::signed(who),
+                fingerprints(&keys[8..]),
+            ));
+        }
+        assert_index_matches_scan(&keys);
+        TaskRegistry::slash_verifier_bond(&45, 100);
+        assert_index_matches_scan(&keys);
+        assert_ok!(TaskRegistry::bond_verifier(RuntimeOrigin::signed(45)));
+        assert_index_matches_scan(&keys);
+        let _ = TaskRegistry::rebuild_verifier_fingerprint_index();
+        assert_index_matches_scan(&keys);
+        assert_eq!(TaskRegistry::eligible_verifiers(&keys[15]).len(), 64);
+    });
+}
+
+#[test]
+fn impossible_index_overflow_rolls_back_the_whole_declaration() {
+    new_test_ext().execute_with(|| {
+        let who = 20u64;
+        assert_ok!(TaskRegistry::bond_verifier(RuntimeOrigin::signed(who)));
+        let full = frame_support::BoundedVec::<u64, ConstU32<64>>::try_from(
+            (21u64..85).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        crate::VerifiersByFingerprint::<Test>::insert(INDEX_KEYS[1], full);
+        assert_noop!(
+            TaskRegistry::set_verifier_runtime_fingerprints(
+                RuntimeOrigin::signed(who),
+                fingerprints(&INDEX_KEYS[..2]),
+            ),
+            crate::Error::<Test>::TooManyVerifiers
+        );
+        assert!(TaskRegistry::eligible_verifiers(&INDEX_KEYS[0]).is_empty());
+        assert!(crate::VerifierRuntimeFingerprints::<Test>::get(who).is_empty());
+        let _ = TaskRegistry::rebuild_verifier_fingerprint_index();
+        assert_index_matches_scan(&INDEX_KEYS);
+    });
+}

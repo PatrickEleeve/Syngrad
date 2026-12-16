@@ -16,6 +16,42 @@ const SCHEDULER_PROBE_REF_TIME: u64 = 5_000;
 const AUTO_ASSIGN_FLOOR_REF_TIME: u64 = 20_000_000;
 const SCHEDULER_PROOF_BYTES_PER_ITEM: u64 = 4 * 1024;
 
+/// One microsecond of `ref_time` (ps).
+const US: u64 = 1_000_000;
+
+/// Spec 56 (ADR 0093): fingerprint-index maintenance, measured in the runtime
+/// wasm by fl-pow's `verifier_index_remove` and `verifier_index_insert`
+/// benchmarks with a full pool where every verifier declared the maximum
+/// fingerprints (every entry full), x3 margin. Remove: 68.3 us, 9 reads,
+/// 8 writes. Insert at the end of eight entries: 173.5 us, 13 reads,
+/// 8 writes. Each entry's storage proof is at most 4573 bytes.
+const VERIFIER_INDEX_REMOVE_REF_TIME: u64 = 3 * 69 * US;
+const VERIFIER_INDEX_INSERT_REF_TIME: u64 = 3 * 174 * US;
+const VERIFIER_INDEX_ENTRY_PROOF: u64 = 4_573;
+
+/// Take one verifier out of every index entry it declared (a slash below the
+/// minimum bond).
+pub fn verifier_index_remove_weight<T: frame_system::Config>() -> Weight {
+    T::DbWeight::get()
+        .reads_writes(9, 8)
+        .saturating_add(Weight::from_parts(
+            VERIFIER_INDEX_REMOVE_REF_TIME,
+            2_780 + 8 * VERIFIER_INDEX_ENTRY_PROOF,
+        ))
+}
+
+/// Recompute one verifier's place in the index after a bond, unbond, claim
+/// or fingerprint declaration: leave up to eight old entries, join up to
+/// eight new ones.
+pub fn verifier_index_refresh_weight<T: frame_system::Config>() -> Weight {
+    T::DbWeight::get()
+        .reads_writes(13 + 8, 16)
+        .saturating_add(Weight::from_parts(
+            VERIFIER_INDEX_INSERT_REF_TIME.saturating_add(VERIFIER_INDEX_REMOVE_REF_TIME),
+            16_000 + 16 * VERIFIER_INDEX_ENTRY_PROOF,
+        ))
+}
+
 fn scheduler_probe_bound(max_assignments: u32) -> u64 {
     let bound = u64::from(max_assignments);
     // The residual graph has at most one source, `bound` shard nodes,
@@ -168,12 +204,14 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
             .reads_writes(2, 2)
             .saturating_add(Weight::from_parts(BASE_REF_TIME, 0))
             .saturating_add(T::DbWeight::get().reads_writes(3, 3))
+            .saturating_add(verifier_index_refresh_weight::<T>())
     }
 
     fn unbond_verifier() -> Weight {
         T::DbWeight::get()
             .reads_writes(1, 1)
             .saturating_add(Weight::from_parts(BASE_REF_TIME, 0))
+            .saturating_add(verifier_index_refresh_weight::<T>())
     }
 
     fn claim_unbonded_verifier() -> Weight {
@@ -181,6 +219,7 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
             .reads_writes(2, 2)
             .saturating_add(Weight::from_parts(BASE_REF_TIME, 0))
             .saturating_add(T::DbWeight::get().reads_writes(1, 0))
+            .saturating_add(verifier_index_refresh_weight::<T>())
     }
 
     fn commit_task_dataset() -> Weight {
