@@ -6,7 +6,18 @@ import FlchainFormal.Params
 Slice of the FL-PoW audit-economics formalisation. Everything is transcribed
 from the repository at commit `22d75cffca3e59922edfa3c8cf82b55a0dc6c469`
 (branch `fix/math-audit-findings`, runtime spec 52). "Spec 51" refers to
-`04cfd3c` (origin/main at review time).
+`04cfd3c` (origin/main at review time). Line numbers in §0-§8 refer to that
+commit unless a section says otherwise.
+
+Rechecked against runtime spec 54 / FL protocol 13 at `91bc0ea` (the chain
+sources are unchanged since `b4a5dee`). `apply_slash`, `slash_worker_bond`,
+`slash_account_for_reason`, `recent_slash_offences`, `quality_factor_bps`,
+`live_audit_failed_tasks`, `mark_known_failed_tasks_slashed` and
+`settle_commitment_collateral` are byte-identical to `22d75cf`, and no
+runtime constant used here changed, so §1-§7 hold for spec 54 as stated.
+Spec 53 changed how `on_audit_resolved` books a verdict (live-contribution
+tally and the overflow presence bit). §7a models that change and proves the
+slashes are the same as in spec 52.
 
 Contents
 
@@ -23,6 +34,9 @@ Contents
 * §5  expectation over independent audits and the shared-bond break.
 * §6  what the Rust reward formula does to the "merged" figure of the docs.
 * §7  residual risk: slash reasons that deter only through the bond.
+* §7a spec 53/54 audit-failure accounting: same slashes as spec 52, the
+      overflow presence bit is necessary, unfunded failures no longer lower
+      the pass-rate factor.
 * §8  what this file does not model.
 
 All money amounts are `Nat` (Rust `u128`), all rates are basis points.
@@ -1160,7 +1174,14 @@ tallies are per `(epoch, worker)` across all tasks
 audit of that `(epoch, worker)` (`lib.rs:1988-1989`). A full fabricator with
 `s` failed audits and no passes therefore has its clean commitments paid at
 `1 / (1 + s)` of the base reward at most. The same factor existed in
-spec 51. -/
+spec 51.
+
+Spec 53+ tallies a verdict only when the task has a recorded contribution
+(§7a, `tally54_failures`). Every paid commitment has one when the worker's
+16-task index has not overflowed, so for a fabricator whose `n` commitments
+are all funded the bound below is unchanged. An overflowed worker epoch is
+withheld in full (`rewards/src/lib.rs:2065-2091` at `91bc0ea`), which pays
+less still. -/
 
 /-- `quality_factor_bps` (`chain/pallets/rewards/src/contribution.rs:227-249`)
 as a function of the audit tallies, the reliability term
@@ -1445,6 +1466,267 @@ theorem break_gain_above_holdings_undeterred {B W G : Nat} (h : B + W < G)
     (es : List SlashEvent) : bondLost B es + ledgerLost W es < G := by
   have := total_loss_le_holdings es B W; omega
 
+/-! ## §7a. Spec 53/54 audit-failure accounting for one `(epoch, worker)`
+
+Spec 53 changed how `on_audit_resolved` (`rewards/src/lib.rs:2546-2611` at
+`91bc0ea`) books a verdict, and spec 54 kept it:
+
+* the pass/fail tally `EpochAuditStats` now counts a verdict only when the
+  worker's epoch is live AND the task has a recorded per-task contribution
+  (`lib.rs:2561-2571`); spec 52 counted every verdict of an unsettled task;
+* a failure on a task that was never indexed because the worker's 16-task
+  index overflowed sets the new bit `EpochAuditFailureOverflowPresent`
+  (`lib.rs:2581-2589`), and the overflow settlement path reads that bit next
+  to the tally (`lib.rs:2065-2088`).
+
+The reason for the bit is that a never-indexed task has no
+`EpochTaskContributions` entry (`record_contribution_internal`,
+`lib.rs:1805-1846`), so under the spec 53 tally rule its failure would no
+longer reach the tally that spec 52 used to trigger the overflow slash.
+
+The model follows ONE `(training-epoch, worker)` bucket through a list of
+verdicts that all arrive before the task's epoch settles
+(`task_settled = false`) and then through one settlement pass. It assumes
+the worker's epoch is live (`EpochContributions` present) whenever the
+bucket is settled, no unresolved audits, no pending V2 round and no legacy
+corrupt INCONCLUSIVE marker (those branches skip or withhold without an
+`AuditFailure` slash, `lib.rs:2052-2100`). The failed-task list
+`EpochAuditFailedTasks` holds only indexed tasks, and both lists are bounded
+by 16 (`lib.rs:623`, `:770`), so the failed-task overflow path is not
+reachable before settlement and is not modelled. `u32` saturation of the
+tallies is not modelled.
+
+Results:
+
+* `settlement_slashes_unchanged`, `immediate_slashes_unchanged`: for every
+  verdict list, spec 54 issues exactly the same `AuditFailure` slashes as
+  spec 52, at settlement and inside the observer;
+* `settlement_slashes_eq`: at most one settlement slash, and one exactly when
+  some failure fell on an indexed task, or on any task once the index
+  overflowed (the "merged" rule of §5 on both paths);
+* `break_live_tally_without_presence_bit`: the presence bit is necessary;
+  with the spec 53 tally rule and no bit, an overflow-path failure is never
+  slashed;
+* `tally54_failures`, `break_spec52_unfunded_failure_lowers_payout`: the
+  spec 54 tally counts only verdicts on tasks with a recorded contribution,
+  so a failure on an unfunded commitment no longer lowers the pass-rate
+  factor of the worker's paid work. Spec 52 lowered it. -/
+
+/-- One verdict reaching `on_audit_resolved` before its task's epoch settles. -/
+structure Verdict where
+  /-- `passed`. -/
+  passed : Bool
+  /-- The task is in `EpochWorkerTasks(epoch, worker)`. -/
+  tracked : Bool
+  /-- `EpochTaskContributions((task, epoch, worker))` exists. -/
+  contributed : Bool
+  /-- `audit_failure_already_penalized(task, epoch, worker)`. -/
+  penalized : Bool
+  deriving DecidableEq, Repr
+
+/-- The storage of one `(epoch, worker)` that the verdicts touch. -/
+structure Bucket where
+  /-- `EpochContributions(epoch, worker)` exists. -/
+  live : Bool
+  /-- `EpochWorkerTasksOverflow(epoch, worker)`. -/
+  indexOverflow : Bool
+  /-- `EpochAuditStats(epoch, worker)`. -/
+  passes : Nat
+  failures : Nat
+  /-- Failures booked into `EpochAuditFailedTasks` / `EpochAuditFailures`. -/
+  failedTracked : Nat
+  /-- `EpochAuditFailureOverflowPresent(epoch, worker)` (spec 53+). -/
+  overflowPresent : Bool
+  /-- `AuditFailure` slashes applied inside the observer (`lib.rs:2592-2611`). -/
+  immediate : Nat
+  deriving DecidableEq, Repr
+
+/-- The bucket before any verdict. -/
+def Bucket.start (live indexOverflow : Bool) : Bucket :=
+  ⟨live, indexOverflow, 0, 0, 0, false, 0⟩
+
+/-- Which observer is meant. `spec53NoBit` is hypothetical: the spec 53
+tally rule with the spec 52 overflow branch. It is used only to show that
+the presence bit is needed. -/
+inductive Rule where
+  | spec52
+  | spec54
+  | spec53NoBit
+  deriving DecidableEq, Repr
+
+/-- Whether the verdict reaches `EpochAuditStats`. Spec 52: whenever the task
+is unsettled (`22d75cf`, `rewards/src/lib.rs` `on_audit_resolved`). Spec 53+:
+only for a live epoch with a recorded task contribution (`lib.rs:2560-2563`). -/
+def countsInTally : Rule → Bucket → Verdict → Bool
+  | .spec52, _, _ => true
+  | _, b, v => b.live && v.contributed
+
+/-- The tally update. -/
+def tally (r : Rule) (b : Bucket) (v : Verdict) : Bucket :=
+  if countsInTally r b v then
+    if v.passed then { b with passes := b.passes + 1 } else { b with failures := b.failures + 1 }
+  else b
+
+/-- `on_audit_resolved` for an unsettled task. -/
+def observe (r : Rule) (b : Bucket) (v : Verdict) : Bucket :=
+  let b := tally r b v
+  if v.passed then b
+  else if b.live && v.tracked then { b with failedTracked := b.failedTracked + 1 }
+  else if b.live && b.indexOverflow then
+    match r with
+    | .spec54 => { b with overflowPresent := true }
+    | _ => b
+  else if v.penalized then b
+  else { b with immediate := b.immediate + 1 }
+
+/-- All verdicts of the epoch, in arrival order. -/
+def runBucket (r : Rule) (b : Bucket) (vs : List Verdict) : Bucket := vs.foldl (observe r) b
+
+/-- `AuditFailure` slashes issued by `settle_epoch_rewards_batch` for a live
+bucket (`lib.rs:2065-2088` overflow path, `:2131-2139` indexed path). -/
+def settleSlashes (r : Rule) (b : Bucket) : Nat :=
+  if b.indexOverflow then
+    if 0 < b.failedTracked ∨ 0 < b.failures ∨ (r = .spec54 ∧ b.overflowPresent = true) then 1 else 0
+  else if 0 < b.failedTracked then 1 else 0
+
+/-- A failure that settlement answers: on an indexed task, or on any task
+once the index has overflowed. -/
+def settledFailure (ov : Bool) (v : Verdict) : Bool := !v.passed && (v.tracked || ov)
+
+/-- A failure that the observer slashes at once. -/
+def immediateFailure (ov : Bool) (v : Verdict) : Bool :=
+  !v.passed && !v.tracked && !ov && !v.penalized
+
+theorem observe_live (r : Rule) (b : Bucket) (v : Verdict) :
+    (observe r b v).live = b.live ∧ (observe r b v).indexOverflow = b.indexOverflow := by
+  obtain ⟨p, t, c, pen⟩ := v
+  obtain ⟨l, o, ps, fs, ft, op, im⟩ := b
+  cases r <;> cases p <;> cases t <;> cases c <;> cases pen <;> cases l <;> cases o <;>
+    simp [observe, tally, countsInTally]
+
+/-- Invariant of a live bucket under spec 52 or spec 54. -/
+def Inv (r : Rule) (ov : Bool) (b : Bucket) (vs : List Verdict) : Prop :=
+  b.live = true ∧ b.indexOverflow = ov ∧
+  (0 < b.failedTracked ↔ vs.any (fun v => !v.passed && v.tracked) = true) ∧
+  b.immediate = (vs.filter (immediateFailure ov)).length ∧
+  (ov = true →
+    ((0 < b.failedTracked ∨ 0 < b.failures ∨ (r = .spec54 ∧ b.overflowPresent = true)) ↔
+      vs.any (fun v => !v.passed) = true)) ∧
+  (r = .spec52 → b.overflowPresent = false)
+
+theorem inv_start (r : Rule) (ov : Bool) : Inv r ov (Bucket.start true ov) [] := by
+  simp [Inv, Bucket.start]
+
+theorem inv_step (r : Rule) (hr : r = .spec52 ∨ r = .spec54) (ov : Bool) (b : Bucket)
+    (vs : List Verdict) (v : Verdict) (h : Inv r ov b vs) :
+    Inv r ov (observe r b v) (vs ++ [v]) := by
+  obtain ⟨hl, ho, hf, hi, hov, h52⟩ := h
+  obtain ⟨p, t, c, pen⟩ := v
+  obtain ⟨l, o, ps, fs, ft, op, im⟩ := b
+  simp only at hl ho
+  subst hl ho
+  rcases hr with rfl | rfl <;> cases p <;> cases t <;> cases c <;> cases pen <;> cases o <;>
+    simp_all [Inv, observe, tally, countsInTally, immediateFailure, List.any_append,
+      List.filter_append] <;> omega
+
+theorem inv_fold (r : Rule) (hr : r = .spec52 ∨ r = .spec54) (ov : Bool) :
+    ∀ (vs : List Verdict) (b : Bucket) (ws : List Verdict), Inv r ov b ws →
+      Inv r ov (vs.foldl (observe r) b) (ws ++ vs)
+  | [], b, ws, h => by simpa using h
+  | v :: vs, b, ws, h => by
+    have := inv_fold r hr ov vs (observe r b v) (ws ++ [v]) (inv_step r hr ov b ws v h)
+    simpa [List.foldl_cons] using this
+
+theorem inv_run (r : Rule) (hr : r = .spec52 ∨ r = .spec54) (ov : Bool) (vs : List Verdict) :
+    Inv r ov (runBucket r (Bucket.start true ov) vs) vs := by
+  simpa [runBucket] using inv_fold r hr ov vs (Bucket.start true ov) [] (inv_start r ov)
+
+/-- At settlement a live bucket is slashed once exactly when some failure
+reached the merged rule, under spec 52 and spec 54 alike. -/
+theorem settlement_slashes_eq (r : Rule) (hr : r = .spec52 ∨ r = .spec54) (ov : Bool)
+    (vs : List Verdict) :
+    settleSlashes r (runBucket r (Bucket.start true ov) vs) =
+      if vs.any (settledFailure ov) then 1 else 0 := by
+  obtain ⟨-, ho, hf, -, hov, -⟩ := inv_run r hr ov vs
+  generalize runBucket r (Bucket.start true ov) vs = b at ho hf hov ⊢
+  unfold settleSlashes
+  rw [ho]
+  cases ov
+  · have key : 0 < b.failedTracked ↔ vs.any (settledFailure false) = true := by
+      rw [hf]; simp [settledFailure]
+    by_cases h : vs.any (settledFailure false) = true
+    · simp [h, key.mpr h]
+    · simp [h, show ¬ 0 < b.failedTracked from fun hh => h (key.mp hh)]
+  · have key : (0 < b.failedTracked ∨ 0 < b.failures ∨ (r = .spec54 ∧ b.overflowPresent = true)) ↔
+        vs.any (settledFailure true) = true := by
+      rw [hov rfl]; simp [settledFailure]
+    by_cases h : vs.any (settledFailure true) = true
+    · simp [h, key.mpr h]
+    · simp only [h, show ¬ (0 < b.failedTracked ∨ 0 < b.failures ∨
+          (r = .spec54 ∧ b.overflowPresent = true)) from fun hh => h (key.mp hh)]
+      simp
+
+/-- At most one settlement slash per bucket. -/
+theorem settlement_slashes_le_one (r : Rule) (b : Bucket) : settleSlashes r b ≤ 1 := by
+  unfold settleSlashes; split <;> (try split) <;> omega
+
+/-- Spec 54 settles with exactly the `AuditFailure` slashes of spec 52. -/
+theorem settlement_slashes_unchanged (ov : Bool) (vs : List Verdict) :
+    settleSlashes .spec54 (runBucket .spec54 (Bucket.start true ov) vs) =
+      settleSlashes .spec52 (runBucket .spec52 (Bucket.start true ov) vs) := by
+  rw [settlement_slashes_eq _ (Or.inr rfl), settlement_slashes_eq _ (Or.inl rfl)]
+
+/-- The observer's own slashes are unchanged as well. -/
+theorem immediate_slashes_unchanged (ov : Bool) (vs : List Verdict) :
+    (runBucket .spec54 (Bucket.start true ov) vs).immediate =
+      (runBucket .spec52 (Bucket.start true ov) vs).immediate := by
+  rw [(inv_run .spec54 (Or.inr rfl) ov vs).2.2.2.1, (inv_run .spec52 (Or.inl rfl) ov vs).2.2.2.1]
+
+/-- BREAK (hypothetical spec 53 rule without the presence bit): a worker whose
+task index overflowed fails the audit of a never-indexed task. The failure
+reaches neither the tally nor the failed-task list, so nothing is slashed. -/
+theorem break_live_tally_without_presence_bit :
+    let vs := [Verdict.mk false false false false]
+    let b := runBucket .spec53NoBit (Bucket.start true true) vs
+    settleSlashes .spec53NoBit b = 0 ∧ b.immediate = 0 ∧
+      settleSlashes .spec54 (runBucket .spec54 (Bucket.start true true) vs) = 1 := by
+  decide
+
+/-- Spec 54 tallies only verdicts on tasks with a recorded contribution. -/
+theorem tally54_failures (b : Bucket) (hl : b.live = true) (vs : List Verdict) :
+    (runBucket .spec54 b vs).failures =
+        b.failures + (vs.filter (fun v => v.contributed && !v.passed)).length ∧
+      (runBucket .spec54 b vs).passes =
+        b.passes + (vs.filter (fun v => v.contributed && v.passed)).length := by
+  induction vs generalizing b with
+  | nil => simp [runBucket]
+  | cons v vs ih =>
+    have hl' : (observe .spec54 b v).live = true := by rw [(observe_live _ b v).1, hl]
+    obtain ⟨h1, h2⟩ := ih (observe .spec54 b v) hl'
+    unfold runBucket at *
+    simp only [List.foldl_cons]
+    rw [h1, h2]
+    obtain ⟨p, t, c, pen⟩ := v
+    obtain ⟨l, o, ps, fs, ft, op, im⟩ := b
+    simp only at hl
+    subst hl
+    cases p <;> cases t <;> cases c <;> cases pen <;> cases o <;>
+      simp [observe, tally, countsInTally] <;> omega
+
+/-- BREAK (spec 52, fixed in spec 53): a worker with one paid commitment that
+passed its audit also has a commitment of another task that was never funded
+(no contribution recorded, so it earns nothing) and fails its audit. Spec 52
+tallies that failure, which halves the pass-rate factor of the paid work.
+Spec 54 does not. Reliability and performance are at their maxima. -/
+theorem break_spec52_unfunded_failure_lowers_payout :
+    let vs := [Verdict.mk true true true false, Verdict.mk false false false false]
+    let b52 := runBucket .spec52 (Bucket.start true false) vs
+    let b54 := runBucket .spec54 (Bucket.start true false) vs
+    epochPayout Params.baseRewardPerCommitment 1 (qualityFactorBps b52.passes b52.failures 10000 10000)
+      < epochPayout Params.baseRewardPerCommitment 1 (qualityFactorBps b54.passes b54.failures 10000 10000) ∧
+    b52.immediate = 1 ∧ b54.immediate = 1 := by
+  decide
+
 /-! ## §8. What this file does not model
 
 * Detection. A selected fabricated commitment is assumed to fail with
@@ -1466,6 +1748,10 @@ theorem break_gain_above_holdings_undeterred {B W G : Nat} (h : B + W < G)
   and claimable rewards (`rewards/src/lib.rs:1673-1678`); §7 bounds it by the
   balance `W` but §5 does not subtract it from the cheater's gain.
 * Reputation penalties are transcribed but have no monetary model here.
+* §7a follows one `(epoch, worker)` bucket. Verdicts that arrive after the
+  task's epoch settled, the failed-task list overflow, legacy INCONCLUSIVE
+  markers, V2 sketch failures (other slash reasons) and `u32` saturation of
+  the tallies are outside it.
 * Spec 52 per-commitment collateral is not modelled in this file; §5 is
   about the spec 51 design and §7 about the reasons collateral never backs.
 * `Perbill` multiplication is transcribed from `sp-arithmetic 28.0.1`, which
@@ -1625,4 +1911,11 @@ example : bondLost Params.minWorkerBond (consecutive .ByzantineGradient 11) < 15
 #print axioms total_loss_le_holdings
 #print axioms break_gain_above_bond_undeterred
 
+#print axioms settlement_slashes_eq
+#print axioms settlement_slashes_le_one
+#print axioms settlement_slashes_unchanged
+#print axioms immediate_slashes_unchanged
+#print axioms break_live_tally_without_presence_bit
+#print axioms tally54_failures
+#print axioms break_spec52_unfunded_failure_lowers_payout
 end FlchainFormal.Slashing
