@@ -1,4 +1,4 @@
-"""Rehearse committee independence on a fresh, private spec-58 development node.
+"""Rehearse committee independence on a fresh, private spec-59 development node.
 
 The only keys are isolated development accounts. Require a signed rejection
 at 21 matching verifiers, then a successful 7 + 14 replay with a distinct

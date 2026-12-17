@@ -1,7 +1,7 @@
 # Signed commitment and audit measurements
 
 The main matrix covers admission, delayed selection and **unchallenged**
-audit settlement on spec 58 / FL 14. Two separate exercises cover a
+audit settlement on spec 59 / FL 14. Two separate exercises cover a
 contested verdict and a controlled stream of overlapping tasks.
 These tests do not train a distributed expert,
 establish a WAN capacity target, or settle a training reward. For the
@@ -72,24 +72,30 @@ across them or serve as calibration.
   privacy ledgers are unchanged. The relay callback is in-process. Network
   transport, malicious relays and public-chain reorg behavior need separate
   tests.
-* **Scheduling**. After registration, enqueue 64 additional zero-budget
-  tasks for the same target epoch. Each has 16 shards. Each signed call
-  requests 64 attempts. Require the queue to shrink by eight, 80 distinct
-  accounts per task and five per shard. Count unique accounts across the
-  64 tasks, peak tasks per account and assignments above 16. Check the
-  empty reward index and false overflow flag on this halted development
-  chain. Per-task distinctness gives no cross-task hardware reservation.
-  A high count of assigned tasks signals potential overbooking. No reward
-  or penalty follows from an assignment alone.
+* **Scheduling**. Start with 320 registered accounts declaring one slot
+  each and no existing task. Enqueue 64 zero-budget tasks in one epoch,
+  each with 16 shards. Ask for 64 attempts eight times. The bounded
+  scheduler inspects eight per call. Only four tasks fit, using 320
+  distinct accounts with five per shard. Check the exact rotation of the
+  remaining 60 tasks, each account's reservation and the empty reward
+  index and overflow flags. Request completion of the first task, crank
+  again and verify all 320 positions remain occupied. Wait the actual
+  1,400-block cooldown (about 70 minutes). Have a different signer
+  complete the task. Require exactly 240 occupied positions and no
+  changes to the three retained tasks. A final crank must admit just
+  the head task, fill the 80 freed slots and leave 59 queued. Compare
+  finalized rosters against the occupancy map at every checkpoint.
+  Assignment alone creates no reward or penalty. Multiple accounts
+  may still share a physical device.
 * **Capacity**. Use 5, 80, 160 or 320 workers. Size 0 uses worker-signed
   single calls with fresh VRF proofs. Sizes 1, 5, 20 and 32 use worker-signed
   leaves and an assigned sender. The five-worker fixture accepts 0, 1 or 5.
   Batches stay inside one task and training epoch. A page of 80 with size 32
   produces 32, 32 and 16. All cohorts run the same small demo model with 50
   local steps. Hardware calibration requires its own workload. Cohorts are registered
-  in groups of at most 80. Later groups have a higher bandwidth score to
-  ensure the next placement uses the new accounts. The harness rejects
-  overlap here. Use the scheduling case to test uncontrolled reuse.
+  in groups of at most 80. Keep the same bandwidth ordering used for
+  the spec 58 comparison. Check account disjointness independently of
+  score. The scheduling case exercises exhaustion and slot reuse.
 * Every selection requires seven signed vote commits, seven reveals, a
   close and a separate finalization after the challenge deadline. Each
   vote must have replayed every selected step. An inconclusive outcome

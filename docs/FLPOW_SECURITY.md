@@ -978,6 +978,19 @@ Sparse/within-threshold poisoning can pass; majority influence can still cause
 false alarms and denial of service. Audit committees must satisfy their own
 honesty assumptions.
 
+**Spec 59.** Global capacity counts each retained shard position for an
+account across all tasks, including drains and previous task epochs.
+A failed flow rolls back any tentative audit policy pin. No task can
+consume the same slot again through re-registration. After migration
+old overcommit remains visible and cannot receive new assignments until
+the account has headroom. Successful task completion releases exactly
+the recorded positions inside the refund transaction. Audit and reward
+obligations, unbond guards, pending openings and the contribution loop
+retain their existing rules. The distinct-task reward index has its own
+limit, which sequential scheduling can still reach. Keep rewards halted.
+Account counts do not prove GPU or operator independence. See
+[ADR 0096](adr/0096-global-shard-capacity.md).
+
 **Spec 58.** Five distinct accounts are assigned per shard. Five valid
 openings are needed for MAD. An undersized cohort remains statistically
 unchecked even after a unanimous replay. It triggers the same full-cohort

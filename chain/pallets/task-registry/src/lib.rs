@@ -3,6 +3,7 @@
 #[cfg(feature = "runtime-benchmarks")]
 mod benchmarking;
 
+mod capacity;
 mod scheduler;
 
 #[cfg(test)]
@@ -217,8 +218,9 @@ pub mod pallet {
         AGGREGATOR_RESERVE_ID, CreateTaskParams, CrtPrimesOf, ModelNameOf, ModelSpecData,
         ShardAssignmentOf, SketchConfig, TASK_RESERVE_ID, TaskEpochObserver, TaskId, TaskStatus,
         TrainingTaskOf, VERIFIER_RESERVE_ID, VerificationProfile, WORKER_RESERVE_ID,
-        WorkerCapabilityOf, assign_shards,
+        WorkerCapabilityOf,
     };
+    use crate::capacity::{AssignmentPool, migrate_occupancy, release_assignments};
     use sp_runtime::traits::{SaturatedConversion, Saturating, Zero};
 
     const EPOCH_OBSERVER_TASK_LIMIT: u32 = 1;
@@ -409,7 +411,9 @@ pub mod pallet {
     /// HIGH-2 (Codex P2): `ActiveTaskCount` is a new `ValueQuery` counter. On
     /// upgrade it must be seeded from existing non-completed tasks or the
     /// creation gate would permit `MaxActiveTasks` extra tasks on a live chain.
-    pub(crate) const STORAGE_VERSION: StorageVersion = StorageVersion::new(1);
+    const ACTIVE_COUNT_VERSION: StorageVersion = StorageVersion::new(1);
+    /// Version 2 counts every retained assignment across all tasks.
+    pub(crate) const STORAGE_VERSION: StorageVersion = StorageVersion::new(2);
 
     /// Tasks visited per block while seeding `ActiveTaskCount`. Tests use a
     /// tighter bound so the cursor path is exercised (Codex P1).
@@ -427,7 +431,7 @@ pub mod pallet {
     #[pallet::hooks]
     impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
         fn on_runtime_upgrade() -> Weight {
-            let mut weight = Self::migrate_active_task_count_batch();
+            let mut weight = Self::migrate_indices();
             // Spec 56 (ADR 0093): build the verifier fingerprint index once.
             // Bounded by `MaxVerifiers` verifiers and
             // `MAX_RUNTIME_FINGERPRINTS` fingerprints each.
@@ -439,7 +443,7 @@ pub mod pallet {
         }
 
         fn on_initialize(_n: BlockNumberFor<T>) -> Weight {
-            Self::migrate_active_task_count_batch()
+            Self::migrate_indices()
         }
     }
 
@@ -509,6 +513,22 @@ pub mod pallet {
         BoundedVec<ShardAssignmentOf<T>, T::MaxAssignmentsPerTask>,
         ValueQuery,
     >;
+
+    /// Number of live (task, shard) placements per account, including
+    /// draining tasks and workers who left the active index. A missing key
+    /// means zero only once the storage version has reached 2.
+    #[pallet::storage]
+    #[pallet::getter(fn worker_assigned_shards)]
+    pub type WorkerAssignedShards<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, u32, ValueQuery>;
+
+    /// Last successfully accounted key in raw TaskAssignments order.
+    #[pallet::storage]
+    pub type AssignmentMigrateCursor<T: Config> = StorageValue<_, TaskId, OptionQuery>;
+
+    /// An inconsistent legacy page requires explicit repair before resuming.
+    #[pallet::storage]
+    pub type AssignmentMigrationBlocked<T: Config> = StorageValue<_, bool, ValueQuery>;
 
     /// Aggregators that have reserved the [`AGGREGATOR_RESERVE_ID`] bond and
     /// may therefore post round records. Value is the reserved amount.
@@ -949,6 +969,8 @@ pub mod pallet {
             amount: super::BalanceOf<T>,
             remaining: super::BalanceOf<T>,
         },
+        /// The entire failing page was rolled back. The version gate stays closed.
+        AssignmentMigrationBlocked,
     }
 
     #[pallet::error]
@@ -1076,6 +1098,8 @@ pub mod pallet {
         WorkerLiabilityOutstanding,
         VerifierLiabilityOutstanding,
         RewardBearingTasksHalted,
+        /// A retained assignment or the account occupancy index is inconsistent.
+        AssignmentCapacityInvariant,
     }
 
     #[pallet::call]
@@ -1354,55 +1378,15 @@ pub mod pallet {
             .saturating_add(Pallet::<T>::runtime_fingerprint_filter_weight(1)))]
         pub fn assign_task(origin: OriginFor<T>, task_id: TaskId) -> DispatchResult {
             Self::ensure_root_or_task_creator(origin, task_id)?;
-
-            let mut task = Tasks::<T>::get(task_id).ok_or(Error::<T>::TaskNotFound)?;
-            // HIGH-1: only a Pending task may be assigned. An Assigned or
-            // Completed task must not be re-assigned (which would overwrite
-            // its live `TaskAssignments` with a fresh schedule).
+            Self::ensure_storage_migrated()?;
+            let task = Tasks::<T>::get(task_id).ok_or(Error::<T>::TaskNotFound)?;
             ensure!(
                 task.status == TaskStatus::Pending,
                 Error::<T>::TaskNotAssignable
             );
-
-            let workers = Self::active_worker_capabilities();
-            ensure!(!workers.is_empty(), Error::<T>::NoWorkersRegistered);
-            // ADR 0050: only workers that declared the task policy's runtime
-            // fingerprint. The full-schedule check below runs on the filtered
-            // set, so too few matching workers is `NotEnoughWorkers`, never a
-            // partial schedule.
-            let workers = Self::workers_for_task(task_id, Self::with_runtime_fingerprints(workers))
-                .ok_or(Error::<T>::NotEnoughWorkers)?;
-
-            let expected_assignments = u32::from(task.model.num_shards)
-                .checked_mul(T::MinWorkersPerShard::get())
-                .ok_or(Error::<T>::TooManyAssignments)?;
-            let assignments = assign_shards(&task, &workers, T::MinWorkersPerShard::get())
-                .ok_or(Error::<T>::NotEnoughWorkers)?;
-            // Codex P2: never commit a PARTIAL schedule. If the shards that
-            // could not be placed are still marked Assigned, the task runs
-            // with shards no worker can ever commit or aggregate.
-            ensure!(
-                assignments.len() as u32 == expected_assignments,
-                Error::<T>::NotEnoughWorkers
-            );
-            let assignments =
-                BoundedVec::<ShardAssignmentOf<T>, T::MaxAssignmentsPerTask>::try_from(assignments)
-                    .map_err(|_| Error::<T>::TooManyAssignments)?;
-
-            task.status = TaskStatus::Assigned;
-            let task_epoch = task.epoch;
-            Tasks::<T>::insert(task_id, task);
-            // spec 46: the first training epoch's grace window starts at
-            // assignment — the moment workers can act on it.
-            TaskEpochStartedAt::<T>::insert(task_id, frame_system::Pallet::<T>::block_number());
-            let num_assignments = assignments.len() as u32;
-            TaskAssignments::<T>::insert(task_id, assignments);
-            Self::remove_pending_task(task_epoch, task_id);
-            Self::deposit_event(Event::TaskAssigned {
-                task_id,
-                num_assignments,
-            });
-            Ok(())
+            let mut pool = AssignmentPool::<T>::load()?;
+            ensure!(!pool.is_empty(), Error::<T>::NoWorkersRegistered);
+            Self::assign_pending(task_id, task, &mut pool)
         }
 
         /// ADR 0050: replace the runtime fingerprints this active worker can
@@ -1516,9 +1500,8 @@ pub mod pallet {
             if ensure_root(origin.clone()).is_err() {
                 ensure_signed(origin)?;
             }
-            let status = Tasks::<T>::get(task_id)
-                .ok_or(Error::<T>::TaskNotFound)?
-                .status;
+            let task = Tasks::<T>::get(task_id).ok_or(Error::<T>::TaskNotFound)?;
+            let status = task.status;
             ensure!(
                 status != TaskStatus::Completed,
                 Error::<T>::TaskAlreadyCompleted
@@ -1567,7 +1550,7 @@ pub mod pallet {
             // best-effort. If the named reserve and per-task ledger ever drift,
             // roll the task status and every cleanup write back instead of
             // deleting the only metadata that can recover the stranded funds.
-            TaskAssignments::<T>::remove(task_id);
+            release_assignments::<T>(task_id, task.model.num_shards)?;
             // spec 46: terminal state has no current epoch; reclaim the
             // epoch-start stamp alongside the other per-task index storage.
             TaskEpochStartedAt::<T>::remove(task_id);
@@ -1627,6 +1610,7 @@ pub mod pallet {
             epoch: u32,
             max_tasks: u32,
         ) -> DispatchResult {
+            Self::ensure_storage_migrated()?;
             if ensure_root(origin.clone()).is_ok() {
                 Self::auto_assign_pending_tasks_bounded(epoch, max_tasks);
                 return Ok(());
@@ -2101,25 +2085,32 @@ pub mod pallet {
 
     impl<T: Config> Pallet<T> {
         fn ensure_storage_migrated() -> DispatchResult {
-            // Cursor present ⇔ a multi-block walk is in flight. A missing
-            // cursor is either "never started" (fresh chain) or "finished"
-            // (version already current); both may create/complete.
+            // Also closes the gap between the two walks and the first
+            // page on a direct upgrade. Genesis installs the current version.
             ensure!(
-                ActiveTaskMigrateCursor::<T>::get().is_none(),
+                StorageVersion::get::<Pallet<T>>() == STORAGE_VERSION,
                 Error::<T>::StorageMigrationInProgress
             );
             Ok(())
+        }
+
+        fn migrate_indices() -> Weight {
+            let version = StorageVersion::get::<Pallet<T>>();
+            let read = crate::weights::migration_probe::<T>();
+            if version < ACTIVE_COUNT_VERSION {
+                read.saturating_add(Self::migrate_active_task_count_batch())
+            } else if version == ACTIVE_COUNT_VERSION {
+                read.saturating_add(migrate_occupancy::<T>())
+            } else {
+                read
+            }
         }
 
         /// Walk at most [`ACTIVE_TASK_MIGRATE_LIMIT`] `Tasks` keys per block
         /// and count non-completed ones. The upgrade block only starts the
         /// walk; `on_initialize` continues it so a large completed-task
         /// history cannot blow the block weight (Codex P1).
-        pub(crate) fn migrate_active_task_count_batch() -> Weight {
-            if StorageVersion::get::<Pallet<T>>() >= STORAGE_VERSION {
-                return Weight::zero();
-            }
-
+        fn migrate_active_task_count_batch() -> Weight {
             let prefix = Tasks::<T>::final_prefix();
             let starting = ActiveTaskMigrateCursor::<T>::get().is_none();
             let mut previous: Vec<u8> = ActiveTaskMigrateCursor::<T>::get()
@@ -2127,7 +2118,7 @@ pub mod pallet {
                 .unwrap_or_else(|| prefix.to_vec());
             let mut tally = ActiveTaskMigrateCount::<T>::get();
             let mut visited = 0u32;
-            let mut reads = 2u64;
+            let mut reads = 3u64;
             let mut writes = 0u64;
             let mut finished = false;
 
@@ -2164,7 +2155,7 @@ pub mod pallet {
                 ActiveTaskCount::<T>::put(tally);
                 ActiveTaskMigrateCursor::<T>::kill();
                 ActiveTaskMigrateCount::<T>::kill();
-                STORAGE_VERSION.put::<Pallet<T>>();
+                ACTIVE_COUNT_VERSION.put::<Pallet<T>>();
                 writes = writes.saturating_add(4);
             } else if let Ok(cursor) = BoundedVec::<u8, ConstU32<512>>::try_from(previous) {
                 ActiveTaskMigrateCursor::<T>::put(cursor);
@@ -2549,49 +2540,44 @@ pub mod pallet {
             }
         }
 
-        fn active_worker_capabilities() -> Vec<WorkerCapabilityOf<T>> {
-            ActiveWorkers::<T>::get()
-                .into_iter()
-                .filter_map(|worker_id| {
-                    WorkerCapabilities::<T>::get(&worker_id).filter(|worker| worker.active)
-                })
-                .collect()
-        }
-
-        /// ADR 0050: pair each worker with its declared runtime fingerprints.
-        fn with_runtime_fingerprints(
-            workers: Vec<WorkerCapabilityOf<T>>,
-        ) -> Vec<(WorkerCapabilityOf<T>, super::RuntimeFingerprints)> {
-            workers
-                .into_iter()
-                .map(|worker| {
-                    let declared = WorkerRuntimeFingerprints::<T>::get(&worker.worker_id);
-                    (worker, declared)
-                })
-                .collect()
-        }
-
-        /// ADR 0050: the workers `task_id` may be scheduled on. Pins the
-        /// task's audit policy as a side effect (see
-        /// [`super::TaskRuntimeFingerprint`]). `None` means the task's policy
-        /// cannot be read and the task must stay Pending.
-        fn workers_for_task(
+        /// Pin the policy and reserve the complete schedule atomically.
+        /// A capacity or fingerprint miss must leave the task retryable.
+        #[frame_support::transactional]
+        fn assign_pending(
             task_id: TaskId,
-            workers: Vec<(WorkerCapabilityOf<T>, super::RuntimeFingerprints)>,
-        ) -> Option<Vec<WorkerCapabilityOf<T>>> {
-            match <T::TaskRuntimeFingerprint as super::TaskRuntimeFingerprint>::pin_task_runtime_fingerprint(task_id) {
-                super::TaskRuntimeRequirement::Unrestricted => {
-                    Some(workers.into_iter().map(|(worker, _)| worker).collect())
-                }
-                super::TaskRuntimeRequirement::Fingerprint(fingerprint) => Some(
-                    workers
-                        .into_iter()
-                        .filter(|(_, declared)| declared.contains(&fingerprint))
-                        .map(|(worker, _)| worker)
-                        .collect(),
-                ),
-                super::TaskRuntimeRequirement::Unresolvable => None,
-            }
+            mut task: TrainingTaskOf<T>,
+            pool: &mut AssignmentPool<T>,
+        ) -> DispatchResult {
+            ensure!(
+                task.id == task_id
+                    && task.status == TaskStatus::Pending
+                    && !TaskAssignments::<T>::contains_key(task_id),
+                Error::<T>::AssignmentCapacityInvariant
+            );
+            let expected = u32::from(task.model.num_shards)
+                .checked_mul(T::MinWorkersPerShard::get())
+                .filter(|n| *n <= T::MaxAssignmentsPerTask::get())
+                .ok_or(Error::<T>::TooManyAssignments)?;
+            let workers = pool.eligible(task_id)?;
+            let rows = super::assign_shards(&task, &workers, T::MinWorkersPerShard::get())
+                .ok_or(Error::<T>::NotEnoughWorkers)?;
+            ensure!(rows.len() as u32 == expected, Error::<T>::NotEnoughWorkers);
+            let rows = BoundedVec::<ShardAssignmentOf<T>, T::MaxAssignmentsPerTask>::try_from(rows)
+                .map_err(|_| Error::<T>::TooManyAssignments)?;
+
+            // No fallible operations after this point: storage transactions
+            // cannot undo changes to the in-memory page.
+            pool.reserve(task_id, task.model.num_shards, &rows)?;
+            task.status = TaskStatus::Assigned;
+            Self::remove_pending_task(task.epoch, task_id);
+            Tasks::<T>::insert(task_id, task);
+            TaskEpochStartedAt::<T>::insert(task_id, frame_system::Pallet::<T>::block_number());
+            TaskAssignments::<T>::insert(task_id, rows);
+            Self::deposit_event(Event::TaskAssigned {
+                task_id,
+                num_assignments: expected,
+            });
+            Ok(())
         }
 
         /// ADR 0050: extra weight of the fingerprint filter on top of the
@@ -2871,19 +2857,20 @@ pub mod pallet {
         }
 
         pub fn auto_assign_pending_tasks_bounded(epoch: u32, max_tasks: u32) -> u32 {
+            if Self::ensure_storage_migrated().is_err() {
+                return 0;
+            }
             let mut queue = PendingTasksByEpoch::<T>::get(epoch).into_inner();
             let limit = (Self::assignment_page_size(max_tasks) as usize).min(queue.len());
             if limit == 0 {
                 return 0;
             }
-            let workers = Self::active_worker_capabilities();
-
-            if workers.is_empty() {
+            let Ok(mut pool) = AssignmentPool::<T>::load() else {
+                return 0;
+            };
+            if pool.is_empty() {
                 return 0;
             }
-            // ADR 0050: read every worker's declared fingerprints once; each
-            // task below filters this in memory.
-            let workers = Self::with_runtime_fingerprints(workers);
 
             // Move this page behind untouched work. Completed or stale IDs
             // are removed below. Blocked tasks keep their relative FIFO order
@@ -2897,72 +2884,25 @@ pub mod pallet {
             let mut tasks_assigned = 0u32;
 
             for task_id in task_ids {
-                let Some(mut task) = Tasks::<T>::get(task_id) else {
+                let Some(task) = Tasks::<T>::get(task_id) else {
                     Self::remove_pending_task(epoch, task_id);
                     continue;
                 };
-                if task.status != TaskStatus::Pending {
+                if task.status != TaskStatus::Pending || task.epoch != epoch {
                     Self::remove_pending_task(epoch, task_id);
                     continue;
                 }
 
-                let Some(expected_assignments) =
-                    u32::from(task.model.num_shards).checked_mul(T::MinWorkersPerShard::get())
-                else {
-                    Self::remove_pending_task(epoch, task_id);
-                    Self::deposit_event(Event::TaskAssignmentFailed { task_id });
-                    continue;
-                };
-                let Some(eligible) = Self::workers_for_task(task_id, workers.clone()) else {
-                    // Policy unreadable: leave the task Pending.
-                    continue;
-                };
-                let Some(assignments) =
-                    assign_shards(&task, &eligible, T::MinWorkersPerShard::get())
-                else {
-                    // No complete distinct-worker matching exists. Leave the
-                    // task Pending so a later capacity/worker change can make
-                    // it schedulable; never store a partial cohort.
-                    continue;
-                };
-                if assignments.len() as u32 != expected_assignments {
-                    // Codex P2: not every model shard could be placed (every
-                    // remaining worker is at its concurrency cap). Leave the
-                    // task Pending so it can be retried once capacity frees up
-                    // rather than running with shards that can never commit.
-                    continue;
+                match Self::assign_pending(task_id, task, &mut pool) {
+                    Ok(()) => tasks_assigned = tasks_assigned.saturating_add(1),
+                    Err(error) if error == Error::<T>::TooManyAssignments.into() => {
+                        Self::remove_pending_task(epoch, task_id);
+                        Self::deposit_event(Event::TaskAssignmentFailed { task_id });
+                    }
+                    // Keep the rotated entry for a later page. Failed attempts
+                    // neither pin policy nor consume another task's capacity.
+                    Err(_) => continue,
                 }
-
-                let bounded =
-                    match BoundedVec::<ShardAssignmentOf<T>, T::MaxAssignmentsPerTask>::try_from(
-                        assignments,
-                    ) {
-                        Ok(bounded) => bounded,
-                        Err(_) => {
-                            // Cannot happen while `num_shards *
-                            // MinWorkersPerShard <= MaxAssignmentsPerTask`, but
-                            // if it does, drop the task from the index so it is
-                            // not retried forever (LOW-10).
-                            Self::remove_pending_task(epoch, task_id);
-                            Self::deposit_event(Event::TaskAssignmentFailed { task_id });
-                            continue;
-                        }
-                    };
-
-                task.status = TaskStatus::Assigned;
-                Tasks::<T>::insert(task_id, task);
-                // spec 46: the first training epoch's grace window starts
-                // at assignment — the moment workers can act on it.
-                TaskEpochStartedAt::<T>::insert(task_id, frame_system::Pallet::<T>::block_number());
-                let num_assignments = bounded.len() as u32;
-                TaskAssignments::<T>::insert(task_id, bounded);
-                Self::remove_pending_task(epoch, task_id);
-                tasks_assigned = tasks_assigned.saturating_add(1);
-
-                Self::deposit_event(Event::TaskAssigned {
-                    task_id,
-                    num_assignments,
-                });
             }
 
             Self::deposit_event(Event::EpochTasksAutoAssigned {
@@ -2999,7 +2939,7 @@ impl<T: pallet::Config> flchain_dpos::EpochObserver for pallet::Pallet<T> {
             && pallet::PendingTasksByEpoch::<T>::decode_len(epoch - 1).unwrap_or_default() > 0;
         let passes = u64::from(current > 0) + u64::from(previous && current <= 1);
         frame_system::Pallet::<T>::register_extra_weight_unchecked(
-            T::DbWeight::get().reads_writes(5, 1).saturating_add(
+            T::DbWeight::get().reads_writes(7, 1).saturating_add(
                 pallet::Pallet::<T>::assignment_page_weight(1).saturating_mul(passes),
             ),
             frame_support::dispatch::DispatchClass::Mandatory,

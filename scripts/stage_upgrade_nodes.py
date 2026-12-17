@@ -19,7 +19,23 @@ REVISIONS = {
     56: "0cf8ada5beb53ecba7680946f2dd7cf81a427f27",
     57: "3d0e680506064db73e37ef186c8ddde682b68b6b",
     58: "398a6feed77cd5fdf222a013ca0163d0c97d7548",
+    59: None,  # The candidate must be built from this checkout.
 }
+
+
+def expected_commit(spec):
+    pinned = REVISIONS[spec]
+    if pinned is not None:
+        return pinned
+    commit = subprocess.check_output(
+        ["git", "rev-parse", "--verify", "HEAD"],
+        cwd=Path(__file__).resolve().parents[1],
+        text=True,
+        timeout=10,
+    ).strip()
+    if not re.fullmatch("[a-f0-9]{40}", commit):
+        raise ValueError("cannot establish candidate revision")
+    return commit
 
 
 def run_ids(raw: str) -> dict[int, str]:
@@ -29,7 +45,7 @@ def run_ids(raw: str) -> dict[int, str]:
         or len(set(parts)) != len(parts)
         or any(not re.fullmatch("[1-9][0-9]{0,19}", part) for part in parts)
     ):
-        raise ValueError("provide five distinct numeric run IDs separated by commas")
+        raise ValueError("provide six distinct numeric run IDs separated by commas")
     return dict(zip(REVISIONS, parts, strict=True))
 
 
@@ -39,7 +55,7 @@ def verify_origin(spec, info):
         and info.get("event") in {"workflow_dispatch", "schedule"}
         and info.get("repository", {}).get("full_name") == REPO
         and info.get("head_repository", {}).get("full_name") == REPO
-        and info.get("head_sha") == REVISIONS[spec]
+        and info.get("head_sha") == expected_commit(spec)
     ):
         raise ValueError(f"expected the reviewed spec {spec} Linux smoke build")
 
@@ -79,7 +95,7 @@ def stage(raw, dest):
             shutil.copyfile(source, binary)
         binary.chmod(0o700)
         manifest[spec] = dict(
-            commit=REVISIONS[spec],
+            commit=expected_commit(spec),
             run_id=run_id,
             sha256=sha256(binary.read_bytes()).hexdigest(),
         )

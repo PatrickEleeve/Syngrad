@@ -1,4 +1,4 @@
-"""Exercise Syngrad's spec 54 to 58 cutover on private, disposable dev nodes.
+"""Exercise Syngrad's spec 54 to 59 cutover on private, disposable dev nodes.
 
 Only the runtime code installation uses the development upgrade authority.
 Every fixture and post-upgrade operation is a normal signed transaction.
@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKERS = ("Charlie", "Dave", "Eve", "Ferdie", "One")
 VOTERS = ("Two", "Three")
 DECLARED = (bytes([1]) * 32, bytes([2]) * 32)
-STAGED = (55, 56, 57, 58)
+STAGED = (55, 56, 57, 58, 59)
 CODE = "0x3a636f6465"
 
 
@@ -350,6 +350,179 @@ def keys_under(chain, head, pallet, name, count=1):
     return rows
 
 
+def occupancy_state(chain, head):
+    marker = chain.get_storage_by_key(
+        head, prefix("TaskRegistry", ":__STORAGE_VERSION__:")
+    )
+    cursor = storage(chain, head, "TaskRegistry", "AssignmentMigrateCursor")
+    blocked = storage(chain, head, "TaskRegistry", "AssignmentMigrationBlocked")
+    require(
+        marker in {"0x0100", "0x0200"} and blocked is False,
+        "unknown or blocked worker occupancy migration",
+    )
+    ready = marker == "0x0200"
+    require(
+        (cursor is None if ready else type(cursor) is int and cursor >= 0),
+        "occupancy cursor does not match the version",
+    )
+    return {"marker": marker, "cursor": cursor, "ready": ready}
+
+
+def checked_occupancy(chain, head, workers, expected):
+    require(occupancy_state(chain, head)["ready"], "missing occupancy migration")
+    counters = {
+        who: storage(chain, head, "TaskRegistry", "WorkerAssignedShards", who)
+        for who in workers
+    }
+    require(
+        counters
+        and all(type(used) is int and used == expected for used in counters.values())
+        and len(
+            keys_under(
+                chain, head, "TaskRegistry", "WorkerAssignedShards", len(counters) + 1
+            )
+        )
+        == len(counters),
+        "occupancy differs from retained legacy assignments",
+    )
+    return counters
+
+
+def legacy_task():
+    """Frozen zero-reward spec-58 SCALE arguments for a single dev shard."""
+    return {
+        "params": {
+            "epoch": 1,
+            "model_name": [list(b"legacy")],
+            "parameter_count": 1024,
+            "num_shards": 1,
+            "model_hash": list(DECLARED[0]),
+            "min_train_steps": 50,
+            "crt_primes": [[59]],
+            "verification_profile": "V2Sketch",
+            "sketch_config": {
+                "quantization_bits": 24,
+                "max_l2_norm_quantized": 10 << 24,
+                "sketch_dim": 128,
+                "opened_coords_per_round": 128,
+                "params_id": list(DECLARED[1]),
+                "min_worker_stake": 1000,
+            },
+            "task_profile": "HorizontalAdapterFL",
+            "expected_round_cost": 0,
+            "privacy_tier": "SpotCheck",
+        },
+        "reward_budget": 0,
+    }
+
+
+def rehearse_occupied(binaries, specs, code, hashes, output, work):
+    """Upgrade a separate spec-58 database with nine retained tasks per worker."""
+    genesis = work / "occupied.json"
+    genesis.write_text(json.dumps(specs[58]))
+    db = work / "occupied"
+    crank = [("Bob", "auto_assign_epoch_tasks", {"epoch": 1, "max_tasks": 8})]
+    with node(binaries[58], genesis, db, output / "occupied-source.log") as (
+        chain,
+        url,
+    ):
+        finalized(chain)
+        start = populate(chain)
+        verify_version(chain, start, 58, hashes[58])
+        verify_client_refusal(url, 58)
+        state = registry(chain, start)
+        workers = state["workers"]
+        for _ in range(9):
+            submit_group(chain, [("Bob", "create_task", legacy_task())])
+        submit_group(chain, crank)
+        initial = submit_group(chain, crank)
+        rows = [
+            storage(chain, initial, "TaskRegistry", "TaskAssignments", i)
+            for i in range(9)
+        ]
+        require(
+            all(
+                len(task) == len(workers) == 5
+                and {r["worker_id"] for r in task} == set(workers)
+                and all(r["task_id"] == i and r["shard_index"] == 0 for r in task)
+                for i, task in enumerate(rows)
+            ),
+            "legacy overcommit was not reproduced",
+        )
+        source = snapshot_witness(chain, initial)
+        require(
+            chain.get_storage_by_key(
+                initial, prefix("TaskRegistry", ":__STORAGE_VERSION__:")
+            )
+            == "0x0100",
+            "unexpected spec-58 registry marker",
+        )
+    with node(binaries[59], genesis, db, output / "occupied-upgrade.log") as (
+        chain,
+        url,
+    ):
+        finalized(chain, source["block"])
+        require(snapshot_witness(chain, initial) == source, "legacy snapshot changed")
+        _, changed = install(chain, code)
+        history = []
+        for height in range(changed + 1, changed + 9):
+            finalized(chain, height)
+            head = chain.get_block_hash(height)
+            page = occupancy_state(chain, head)
+            counts = [
+                storage(chain, head, "TaskRegistry", "WorkerAssignedShards", who)
+                for who in workers
+            ]
+            previous = history[-1]["used"] if history else 0
+            require(
+                all(type(n) is int for n in counts)
+                and len(set(counts)) == 1
+                and previous < counts[0] <= min(9, previous + (4 if not history else 2))
+                and page["ready"] == (counts[0] == 9),
+                "migration skipped, duplicated or overran a bounded page",
+            )
+            history.append(dict(block=height, head=head, used=counts[0], **page))
+            if page["ready"]:
+                break
+        require(history[-1]["ready"] and len(history) >= 4, "missing migration pages")
+        verify_version(chain, head, 59, hashes[59])
+        checked_occupancy(chain, head, workers, 9)
+        submit_group(chain, [("Bob", "create_task", legacy_task())])
+        confirmed = submit_group(chain, crank)
+        require(
+            storage(chain, confirmed, "TaskRegistry", "PendingTasksByEpoch", 1) == [9]
+            and storage(chain, confirmed, "TaskRegistry", "TaskAssignments", 9) == []
+            and storage(chain, confirmed, "FlPow", "TaskAuditPolicies", 9) is None,
+            "overloaded workers received new work or a failed attempt pinned policy",
+        )
+        last = chain.get_block_number(confirmed)
+    with node(binaries[59], genesis, db, output / "occupied-restart.log") as (chain, _):
+        head = finalized(chain, last + 1)
+        verify_version(chain, head, 59, hashes[59])
+        require(
+            chain.get_block_hash(last) == confirmed
+            and registry(chain, head) == state
+            and [
+                storage(chain, head, "TaskRegistry", "TaskAssignments", i)
+                for i in range(9)
+            ]
+            == rows
+            and storage(chain, head, "TaskRegistry", "PendingTasksByEpoch", 1) == [9],
+            "retained assignments or pending queue changed on restart",
+        )
+        counts = checked_occupancy(chain, head, workers, 9)
+    return {
+        "source": source,
+        "installed_at": changed,
+        "pages": history,
+        "assignments": rows,
+        "pending": [9],
+        "attempted": confirmed,
+        "restarted_at": head,
+        "occupancy": counts,
+    }
+
+
 def verify_drain(chain, head, spec):
     # This deliberately tests a fresh, empty workload plus nonempty registries.
     # No scan or migration of arbitrary production tasks is implied.
@@ -366,7 +539,10 @@ def verify_drain(chain, head, spec):
             cursor == (chain.get_block_number(head) + 1, 0),
             "empty queue failed to advance",
         )
-    if spec == 58:
+    if spec >= 59:
+        require(occupancy_state(chain, head)["ready"], "incomplete occupancy index")
+        maps.append(("TaskRegistry", "WorkerAssignedShards"))
+    if spec >= 58:
         maps += [
             ("FlPow", item)
             for item in ("ArchivedCommitmentEpochs", "ArchivedCommitmentPages")
@@ -474,12 +650,12 @@ def verify_client_refusal(url: str, spec: int):
         )
     except ConnectionError as exc:
         require(
-            f"spec_version {spec} is older than the minimum supported 58" in str(exc),
+            f"spec_version {spec} is older than the minimum supported 59" in str(exc),
             f"unrelated failure during old client check: {exc}",
         )
     else:
         client._substrate.close()
-        raise RuntimeError(f"spec 58 Python client accepted runtime {spec}")
+        raise RuntimeError(f"spec 59 Python client accepted runtime {spec}")
 
 
 def fingerprint(obj):
@@ -531,9 +707,11 @@ def exercise_new_task(chain, url, expected_workers):
         storage(chain, head, "TaskRegistry", "PendingTasksByEpoch", 1) == [],
         "work left queued",
     )
+    occupancy = checked_occupancy(chain, head, expected_workers, 1)
     return {
         "head": head,
         "block": chain.get_block_number(head),
+        "occupancy": occupancy,
         "create": created,
         "assign": assigned,
         "roster": rows,
@@ -547,11 +725,13 @@ def checkpoints(chain, url, head, spec, hashes, initial=None):
     if initial is not None:
         require(state == initial, f"registry, fingerprint or bond drift at spec {spec}")
     record["registry_sha256"] = fingerprint(state)
+    if spec >= 59:
+        record["task_registry_marker"] = occupancy_state(chain, head)["marker"]
     if spec >= 55:
         record["cursor"] = storage(chain, head, "FlPow", "AuditSelectionCursor")
     if spec >= 56:
         record["index_sha256"] = fingerprint(verify_index(chain, head, state))
-    if spec < 58:
+    if spec < 59:
         verify_client_refusal(url, spec)
         record["candidate_client_refused"] = True
     else:
@@ -590,7 +770,7 @@ def rehearse(nodes: Path, output: Path, work: Path) -> dict:
     specs = {v: development_spec(binary) for v, binary in binaries.items()}
     codes = {v: spec["genesis"]["runtimeGenesis"]["code"] for v, spec in specs.items()}
     hashes = {v: digest(code) for v, code in codes.items()}
-    require(len(set(hashes.values())) == 5, "five distinct runtime images required")
+    require(len(set(hashes.values())) == 6, "six distinct runtime images required")
     report = {
         "node_sha256": {
             v: sha256(binary.read_bytes()).hexdigest() for v, binary in binaries.items()
@@ -608,11 +788,11 @@ def rehearse(nodes: Path, output: Path, work: Path) -> dict:
         report["snapshot"] = snapshot_witness(chain, start)
     # The source database is closed before either copy. Run the forks
     # sequentially, with the same final node host and isolated networking.
-    for label, route in (("direct", (58,)), ("staged", STAGED)):
+    for label, route in (("direct", (59,)), ("staged", STAGED)):
         db = work / label
         shutil.copytree(snapshot, db)
         rows = []
-        with node(binaries[58], genesis, db, output / f"{label}.log") as (chain, url):
+        with node(binaries[59], genesis, db, output / f"{label}.log") as (chain, url):
             require(
                 snapshot_witness(chain, start) == report["snapshot"],
                 "different source snapshot",
@@ -625,13 +805,13 @@ def rehearse(nodes: Path, output: Path, work: Path) -> dict:
                 record["installed_at"] = changed
                 rows.append(record)
             assigned = exercise_new_task(chain, url, state["workers"])
-        with node(binaries[58], genesis, db, output / f"{label}-restart.log") as (
+        with node(binaries[59], genesis, db, output / f"{label}-restart.log") as (
             chain,
             url,
         ):
             height = assigned["block"]
             head = finalized(chain, height + 1)
-            verify_version(chain, head, 58, hashes[58])
+            verify_version(chain, head, 59, hashes[59])
             require(
                 chain.get_block_hash(height) == assigned["head"],
                 "finalized block lost after restart",
@@ -642,6 +822,7 @@ def rehearse(nodes: Path, output: Path, work: Path) -> dict:
                 "placement changed on restart",
             )
             verify_index(chain, head, state)
+            checked_occupancy(chain, head, state["workers"], 1)
         report["routes"][label] = {
             "upgrades": rows,
             "assignment": assigned,
@@ -651,6 +832,7 @@ def rehearse(nodes: Path, output: Path, work: Path) -> dict:
     staged = report["routes"]["staged"]
     for field in (
         "storage_marker",
+        "task_registry_marker",
         "registry_sha256",
         "index_sha256",
         "code_sha256",
@@ -668,14 +850,14 @@ def rehearse(nodes: Path, output: Path, work: Path) -> dict:
     # As a control, compare a fresh genesis with the same signed registry
     # fixture. Independent transaction ordering can affect vector order.
     fresh = work / "fresh.json"
-    fresh.write_text(json.dumps(specs[58]))
-    with node(binaries[58], fresh, work / "fresh", output / "fresh.log") as (
+    fresh.write_text(json.dumps(specs[59]))
+    with node(binaries[59], fresh, work / "fresh", output / "fresh.log") as (
         chain,
         url,
     ):
         finalized(chain)
         head = populate(chain)
-        clean, report["fresh"] = checkpoints(chain, url, head, 58, hashes)
+        clean, report["fresh"] = checkpoints(chain, url, head, 59, hashes)
         for field in ("workers", "voters"):
             clean[field] = sorted(clean[field])
         require(
@@ -688,6 +870,9 @@ def rehearse(nodes: Path, output: Path, work: Path) -> dict:
             "upgraded and fresh registry differ",
         )
         report["fresh"]["assignment"] = exercise_new_task(chain, url, clean["workers"])
+    report["occupied"] = rehearse_occupied(
+        binaries, specs, codes[59], hashes, output, work
+    )
     return report
 
 
@@ -697,7 +882,7 @@ def main():
         "--nodes",
         required=True,
         type=Path,
-        help="trusted Linux binaries named node-54 through node-58",
+        help="trusted Linux binaries named node-54 through node-59",
     )
     parser.add_argument(
         "--output", required=True, type=Path, help="new evidence directory"

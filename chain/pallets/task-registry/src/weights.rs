@@ -19,6 +19,27 @@ const SCHEDULER_PROOF_BYTES_PER_ITEM: u64 = 4 * 1024;
 /// One microsecond of `ref_time` (ps).
 const US: u64 = 1_000_000;
 
+// ADR 0096. Charge every potential account, even when the same account
+// occurs on several shards or tasks and the backend coalesces writes.
+const POOL_ENTRY: u64 = 16 * US;
+const PLACEMENT: u64 = 32 * US;
+
+/// The storage-version check still reads one key after backfill completes.
+/// The blocked flag is an independent probe while the walk is in progress.
+pub(crate) fn migration_probe<T: frame_system::Config>() -> Weight {
+    T::DbWeight::get()
+        .reads(1)
+        .saturating_add(Weight::from_parts(US, SCHEDULER_PROOF_BYTES_PER_ITEM))
+}
+
+fn migration_work(tasks: u32, max_assignments: u32) -> Weight {
+    let rows = u64::from(tasks).saturating_mul(u64::from(max_assignments));
+    Weight::from_parts(
+        (500 * US).saturating_add(PLACEMENT.saturating_mul(rows)),
+        scheduler_proof_bound(rows.saturating_add(8 * u64::from(tasks)).saturating_add(8)),
+    )
+}
+
 /// Spec 56 (ADR 0093): fingerprint-index maintenance, measured in the runtime
 /// wasm by fl-pow's `verifier_index_remove` and `verifier_index_insert`
 /// benchmarks with a full pool where every verifier declared the maximum
@@ -77,7 +98,8 @@ pub trait WeightInfo {
     fn create_task() -> Weight;
     fn assign_task(max_assignments: u32) -> Weight;
     fn request_task_completion(max_shards: u32) -> Weight;
-    fn complete_task(max_shards: u32) -> Weight;
+    fn complete_task(max_assignments: u32) -> Weight;
+    fn migrate_assignments(tasks: u32, max_assignments: u32) -> Weight;
     fn auto_assign_epoch_tasks(max_tasks: u32, max_assignments: u32) -> Weight;
     fn deregister_worker() -> Weight;
     fn claim_unbonded_worker() -> Weight;
@@ -120,19 +142,22 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
     fn assign_task(max_assignments: u32) -> Weight {
         let bound = u64::from(T::MaxActiveWorkers::get());
         T::DbWeight::get()
-            // Includes the bounded ActiveWorkers index and one capability
-            // lookup for each possible active worker.
-            .reads_writes(bound.saturating_add(6), 4)
+            // Capabilities and occupancy. The dispatch annotation adds
+            // per-worker fingerprint reads and the task policy pin.
+            .reads_writes(2 * bound + 8, 4 + u64::from(max_assignments))
             .saturating_add(Weight::from_parts(
-                BASE_REF_TIME.saturating_add(
-                    scheduler_probe_bound(
-                        max_assignments,
-                        T::MaxActiveWorkers::get(),
-                        T::MaxCrtPrimes::get(),
-                    )
-                    .saturating_mul(SCHEDULER_PROBE_REF_TIME),
-                ),
-                scheduler_proof_bound(bound.saturating_mul(2)),
+                BASE_REF_TIME
+                    .saturating_add(POOL_ENTRY.saturating_mul(bound))
+                    .saturating_add(PLACEMENT.saturating_mul(max_assignments.into()))
+                    .saturating_add(
+                        scheduler_probe_bound(
+                            max_assignments,
+                            T::MaxActiveWorkers::get(),
+                            T::MaxCrtPrimes::get(),
+                        )
+                        .saturating_mul(SCHEDULER_PROBE_REF_TIME),
+                    ),
+                scheduler_proof_bound(3 * bound + 16),
             ))
     }
 
@@ -152,18 +177,27 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
             ))
     }
 
-    fn complete_task(max_shards: u32) -> Weight {
-        let shards = u64::from(max_shards);
+    fn complete_task(max_assignments: u32) -> Weight {
+        let rows = u64::from(max_assignments);
         T::DbWeight::get()
-            // Includes task/creator/escrow reads, the named-reserve refund and
-            // its account/reserve writes, transactional status/index cleanup,
-            // and the active-task counter. Keep explicit headroom until this
-            // path has target-hardware benchmark output.
-            .reads_writes(13u64.saturating_add(shards), 13)
+            // Include the guard, aggregation cleanup, escrow and refund,
+            // retained schedule and one occupancy read/write per placement.
+            .reads_writes(32 + 2 * rows, 24 + rows)
             .saturating_add(Weight::from_parts(
-                BASE_REF_TIME.saturating_mul(3),
-                64 * 1024,
+                (500 * US).saturating_add(PLACEMENT.saturating_mul(rows)),
+                scheduler_proof_bound(32 + 2 * rows),
             ))
+    }
+
+    fn migrate_assignments(tasks: u32, max_assignments: u32) -> Weight {
+        let n = u64::from(tasks);
+        let rows = n.saturating_mul(max_assignments.into());
+        // Prefix probes, cursor, next_key + task + rows, account updates,
+        // page checkpoint, final version, and failure marker. Hook adds the
+        // version and blocked-state reads even when no page is processed.
+        T::DbWeight::get()
+            .reads_writes(rows.saturating_add(6 + 3 * n), rows.saturating_add(n + 3))
+            .saturating_add(migration_work(tasks, max_assignments))
     }
 
     fn auto_assign_epoch_tasks(max_tasks: u32, max_assignments: u32) -> Weight {
@@ -174,22 +208,19 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
             T::MaxActiveWorkers::get(),
             T::MaxCrtPrimes::get(),
         ));
+        let rows = tasks.saturating_mul(max_assignments.into());
         T::DbWeight::get()
             .reads_writes(
-                bound
-                    .saturating_add(tasks.saturating_mul(2))
-                    .saturating_add(2),
-                tasks.saturating_mul(4).saturating_add(1),
+                2 * bound + 3 * tasks + 5,
+                rows.saturating_add(4 * tasks + 1),
             )
             .saturating_add(Weight::from_parts(
                 probes
                     .saturating_mul(SCHEDULER_PROBE_REF_TIME)
-                    .saturating_add(AUTO_ASSIGN_FLOOR_REF_TIME),
-                scheduler_proof_bound(
-                    bound
-                        .saturating_mul(2)
-                        .saturating_add(tasks.saturating_mul(3)),
-                ),
+                    .saturating_add(AUTO_ASSIGN_FLOOR_REF_TIME)
+                    .saturating_add(POOL_ENTRY.saturating_mul(bound))
+                    .saturating_add(PLACEMENT.saturating_mul(rows)),
+                scheduler_proof_bound(3 * bound + 8 * tasks + 12),
             ))
     }
 
@@ -288,11 +319,11 @@ impl WeightInfo for () {
             128 * 1024,
         )
     }
-    fn complete_task(max_shards: u32) -> Weight {
-        Weight::from_parts(
-            150_000_000u64.saturating_add(u64::from(max_shards).saturating_mul(1_000_000)),
-            64 * 1024,
-        )
+    fn complete_task(max_assignments: u32) -> Weight {
+        migration_work(1, max_assignments)
+    }
+    fn migrate_assignments(tasks: u32, max_assignments: u32) -> Weight {
+        migration_work(tasks, max_assignments)
     }
     fn auto_assign_epoch_tasks(max_tasks: u32, max_assignments: u32) -> Weight {
         let tasks = u64::from(max_tasks.min(max_assignments).max(1));

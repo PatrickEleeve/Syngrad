@@ -180,7 +180,7 @@ worker-chosen scalar and nothing in production verified it after spec 40.
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
 | Capability | Value |
 |---|---:|
-| Runtime `spec_version` | `58` |
+| Runtime `spec_version` | `59` |
 | FL protocol version | `14` |
 | Consensus | `aura, grandpa` |
 | Validator source | `dpos-session` |
@@ -191,6 +191,7 @@ worker-chosen scalar and nothing in production verified it after spec 40.
 | Minimum assigned workers per shard | `5` |
 | MAD minimum actual openings | `5` |
 | Active workers / tasks per assignment call | `320` / `8` |
+| Worker capacity scope / counter | `all_retained_task_assignments` / `TaskRegistry.WorkerAssignedShards` |
 | Assignments / commitments per task epoch | `80` / `80` |
 | Archived epochs / audit entries per task | `3` / `320` |
 | Audit commit phase (blocks) | `100` |
@@ -229,7 +230,7 @@ worker-chosen scalar and nothing in production verified it after spec 40.
 | Protobuf package | `flchain.v1` |
 | Protobuf `protocol_version` fields | `18` |
 | Protobuf `protocol_version` read defaults | `0` |
-| Python min supported runtime spec | `58` |
+| Python min supported runtime spec | `59` |
 | PoTT required in production | `True` |
 | Payload root required in production | `True` |
 | Default audit policy configured in production | `True` |
@@ -329,11 +330,11 @@ container logs, and safer RPC defaults.
   kinds for one dealer/plan are rejected. Plan admission reserves one extra
   survivor beyond the reconstruction threshold, and scalar norms use a
   self-mask transcript disjoint from every vector-stream coordinate.
-- Runtime spec 58 schedules five distinct worker accounts per shard with a
-  deterministic capacity matcher, making that threshold cohort reachable from
-  ordinary task assignment. A single machine may host the five worker
-  processes for functional testing; operator independence still requires a
-  real multi-host campaign.
+- Runtime spec 59 schedules five distinct worker accounts per shard.
+  [Global capacity](docs/adr/0096-global-shard-capacity.md) follows each
+  account across tasks and epochs until successful task completion. A
+  single machine can host five workers for functional testing. Operator
+  independence still requires a multi-host campaign.
 - The FL-PoW pallet rejects mismatched task epochs, unassigned shard submissions, missing DP attestations, malformed setup parameters, and forged VRF audit proofs.
 - VRF-selected commitments enter an on-chain pending-audit queue; audit resolutions are stored on-chain for later slashing/reputation workflows.
 - Protocol-5 audit reveals are finite, resource-bounded,

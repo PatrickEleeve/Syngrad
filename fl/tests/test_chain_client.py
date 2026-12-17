@@ -1790,9 +1790,9 @@ def test_rpc_audit_reveal_digest_read_is_finalized_and_commit_shape_is_strict():
         client.commit_audit_reveal_digest(7, "5Worker", 9, 2, b"short")
 
 
-def test_chain_client_requires_runtime_spec_58():
-    assert SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION == 58
-    assert SubstrateRPCClient.MAX_SUPPORTED_SPEC_VERSION == 58
+def test_chain_client_requires_runtime_spec_59():
+    assert SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION == 59
+    assert SubstrateRPCClient.MAX_SUPPORTED_SPEC_VERSION == 59
 
 
 @pytest.mark.parametrize("value", [True, None, 0, 1, "false", "true", {}, []])
@@ -1905,9 +1905,9 @@ def test_in_memory_skip_empty_task_epoch_gates_on_current_epoch_commitments():
 @pytest.mark.parametrize(
     ("spec_version", "error"),
     [
-        (57, "older than"),
-        (58, None),
-        (59, "newer than"),
+        (58, "older than"),
+        (59, None),
+        (60, "newer than"),
     ],
 )
 def test_runtime_capability_enforces_exact_supported_window(

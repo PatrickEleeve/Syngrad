@@ -6,6 +6,20 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Runtime spec 59 / FL 14 — global worker capacity (ADR 0096)
+
+* Account for all retained shard positions across tasks. Manual and
+  automatic scheduling share one capacity check. A blocked task stays
+  eligible for later queue rotation. Preserve reservations through epoch
+  changes, exit, re-registration and draining.
+* Release actual placements once on guarded completion, including the
+  escrow rollback path. Backfill legacy counts in bounded pages before
+  admitting work. Check the [migration procedure](docs/COMPAT.md).
+* Charge for occupancy reads, reservation, release and migration. Add
+  runtime, Wasm and signed development-chain tests. Keep rewards halted.
+  The Python client requires spec 59. Recompute the execution fingerprint.
+  All existing signature domains and SCALE call formats are unchanged.
+
 ### Runtime spec 58 / FL 14 — five-worker shard capacity (ADR 0095)
 
 * Include the verifier loop in the FL wheel and source distribution.

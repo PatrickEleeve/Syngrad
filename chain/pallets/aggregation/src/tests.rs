@@ -394,6 +394,7 @@ pub(crate) fn new_test_ext() -> sp_io::TestExternalities {
     .assimilate_storage(&mut storage)
     .expect("aggregation genesis");
     let mut ext: sp_io::TestExternalities = storage.into();
+    ext.execute_with(<TaskRegistry as frame_support::traits::OnGenesis>::on_genesis);
     ext.execute_with(|| System::set_block_number(1));
     ext
 }

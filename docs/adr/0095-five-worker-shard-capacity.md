@@ -2,6 +2,10 @@
 
 Proposed for runtime spec 58, FL protocol 14, on top of [ADR 0094](0094-commitment-batches.md).
 
+[ADR 0096](0096-global-shard-capacity.md) supersedes the per-task
+concurrency limit from spec 59. The cohort, retention and page bounds
+below still apply.
+
 ## Invariants and failure modes
 
 Each of 16 shards needs five distinct holders for the median/MAD detector

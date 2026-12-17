@@ -9,7 +9,7 @@ training step. This document specifies both tracks and their interaction.
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
 | Capability | Value |
 |---|---:|
-| Runtime `spec_version` | `58` |
+| Runtime `spec_version` | `59` |
 | FL protocol version | `14` |
 | Consensus | `aura, grandpa` |
 | Validator source | `dpos-session` |
@@ -20,6 +20,7 @@ training step. This document specifies both tracks and their interaction.
 | Minimum assigned workers per shard | `5` |
 | MAD minimum actual openings | `5` |
 | Active workers / tasks per assignment call | `320` / `8` |
+| Worker capacity scope / counter | `all_retained_task_assignments` / `TaskRegistry.WorkerAssignedShards` |
 | Assignments / commitments per task epoch | `80` / `80` |
 | Archived epochs / audit entries per task | `3` / `320` |
 | Audit commit phase (blocks) | `100` |
@@ -58,7 +59,7 @@ training step. This document specifies both tracks and their interaction.
 | Protobuf package | `flchain.v1` |
 | Protobuf `protocol_version` fields | `18` |
 | Protobuf `protocol_version` read defaults | `0` |
-| Python min supported runtime spec | `58` |
+| Python min supported runtime spec | `59` |
 | PoTT required in production | `True` |
 | Payload root required in production | `True` |
 | Default audit policy configured in production | `True` |

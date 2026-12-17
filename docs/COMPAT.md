@@ -1,11 +1,69 @@
 # FLChain Interface & Compatibility Inventory
 
-## Current candidate — runtime 58 / FL protocol 14
+## Current candidate — runtime 59 / FL protocol 14
+
+[ADR 0096](adr/0096-global-shard-capacity.md) makes concurrency a limit
+across all retained tasks. TaskRegistry storage changes from version 1
+to 2. The Python client accepts spec 59 only. Calls, existing SCALE
+records, signatures, proofs, receipts, wire fields, transaction version
+and the global FL version are unchanged. Rebuild the client and verify
+the actual worker and verifier fingerprints before assigning work. The
+worker code and supported runtime range are both fingerprint inputs.
+
+| Added TaskRegistry interface | Meaning |
+| --- | --- |
+| `WorkerAssignedShards(AccountId)` | Blake2_128Concat map to `u32`, zero by default. Each retained shard position counts once, including while draining or inactive. |
+| `AssignmentMigrateCursor` | Optional `u64` task ID at the last committed raw key. This is hash order, independent of the numerical IDs. |
+| `AssignmentMigrationBlocked` | Boolean storage flag, absent normally. An event of the same name reports a rolled-back migration page requiring investigation. |
+| `AssignmentCapacityInvariant` | Appended error for inconsistent rows, counters or arithmetic. Existing event and error indices retain their meaning. |
+
+A failed or capacity-blocked attempt leaves no new pin or partial
+schedule. A successful queue crank can return zero assignments. Query
+`TaskAssignments`, the account limit and occupancy at **one finalized
+head** after migration. Reducing a declaration below existing occupancy
+or leaving the registry never erases it. Existing overcommit can exceed
+the declared maximum. Remaining capacity floors at zero.
+
+### Upgrading to spec 59
+
+1. Keep rewards halted and stop provisioning. For chains older than 58,
+   follow the drain and signature cutovers below first. A direct Wasm
+   upgrade from a drained spec 54 still runs the intervening migrations.
+   Do not convert old threshold groups in place. Archive a finalized
+   snapshot, the exact clients and outstanding evidence.
+2. For a 58 source, enumerate retained schedules and verify assignment
+   status, matching task IDs, shard bounds and unique holders per shard.
+   Reconcile pending and active tasks. Preserve all existing placements,
+   including repeated accounts, inactive owners and jobs draining across
+   epochs. Existing audit policies and unfinished journals still require
+   their pinned replay context. A counter migration cannot convert their
+   clients or recalibrate a policy.
+3. The v0 active-task walk, if needed, finishes at v1. While below v2,
+   creation, assignment, completion requests and completion are gated by
+   `StorageMigrationInProgress`. The epoch observer makes no assignments.
+   The v1 walk processes at most two retained tasks per hook, with up to
+   two calls on the upgrade block. After the last row the walk must see
+   the end of the prefix. An exact final page needs a further probe.
+4. Check the raw registry version `0x0200`, absent cursor, clear blocked
+   flag and per-account counts against all retained rows at finality.
+   Test restart. On any discrepancy keep admission closed and preserve
+   the snapshot. A malformed page needs a reviewed repair upgrade with
+   the previous cursor and counts intact. Never assume an absent cursor
+   alone means success. A disposable development chain can reset to new
+   genesis. After new assignments or releases, reverting Wasm alone
+   would invalidate the index. Restore a coordinated snapshot and
+   reconcile off-chain state before any rollback.
+
+See the [upgrade exercise](testing/runtime-upgrade.md) and
+[capacity exercise](testing/signed-capacity.md). Neither authorizes
+reward activation or an automatic migration of a live operator's state.
+
+## Runtime 58 / FL protocol 14
 
 [ADR 0095](adr/0095-five-worker-shard-capacity.md) raises assignment to five
 distinct holders per shard and decouples 320 active workers, 64 queued tasks
-per epoch, eight attempts per crank and 80 placements per task. Python
-supports spec 58 only. No changes to call indices, element encodings,
+per epoch, eight attempts per crank and 80 placements per task. The
+spec 58 client supports that runtime only. No changes to call indices, element encodings,
 wire fields, receipt or signature/proof domains. FL stays at 14. The
 [batch vector](../protocol/batch-leaf-v1.hex) remains authoritative.
 Python supplies the signed leaf list as the single member of the

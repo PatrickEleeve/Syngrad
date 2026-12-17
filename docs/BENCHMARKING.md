@@ -3,23 +3,64 @@
 FLChain pallet weights are expressed behind a `WeightInfo` trait so they are
 pluggable and benchmark-ready.
 
-## Spec 58 capacity checks
+## Spec 59 global capacity checks
 
-The runtime page charge uses eight tasks, 320 active accounts, 16 shards
-and at most 80 placements per task. The conservative search allowance is
-`8 × (80 + 3) × (320 + 16 + 2)² × 5,000 ps`. With the 20 µs floor,
-682 RocksDB reads and 41 writes including fingerprint filtering, this is
-400.46008 ms per full call. The dispatch test checks the actual normal
-extrinsic limit even for a request of `u32::MAX`. The observer accounts
-for up to two one-task passes separately.
+[ADR 0096](adr/0096-global-shard-capacity.md) charges scheduling against
+320 active workers and a page of one to eight attempts. The graph allows
+16 shards and 80 placements per task. It receives each worker's free
+slots across all retained schedules. A failed search or a fully blocked
+page can still read the entire active pool. Use the requested page size
+clamped to those bounds even when no assignment succeeds.
 
-The native scheduler test logs elapsed time under test externalities.
-Re-run `bash scripts/benchmark_weights.sh pallet_task_registry pallet_fl_pow`
-on the target Wasm host. Include a full queue and registry, the first
-signed leaf after 80 commitments, and buffers of 320 audit entries.
-The extra page-copy allowance, audit buffer costs and search coefficient
-are provisional. Spec 57 throughput estimates below cannot be reused as
-spec 58 measurements. Recheck submit, vote, prune and hook costs together.
+| Operation at runtime bounds | Reads | Writes | Declared ms | Estimated proof bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Direct assignment | 971 | 85 | 87.91626 | 4,014,080 |
+| One queue attempt | 971 | 86 | 87.98626 | 4,030,464 |
+| Eight queue attempts | 1,013 | 681 | 498.33508 | 4,259,840 |
+| Complete and release up to 80 positions | 192 | 104 | 18.26000 | 802,816 |
+| One two-task migration hook, including marker probes | 174 | 165 | 26.47200 | 778,240 |
+
+These are dispatch and hook budgets. They exclude extrinsic overhead,
+fees and other pallets' hooks. The scheduler includes fingerprint reads
+and policy resolution. At 25 µs per read and 100 µs per write, add
+database time once to these compute allowances:
+
+- Each task gets `(80 + 3) × (320 + 16 + 2)² × 5,000 ps` for search.
+  Account loading gets 16 µs per active account once per page. Allow
+  32 µs per potential placement even if multiple slots share one owner.
+  The base is 20 µs per queue call and 50 µs for a direct assignment.
+- Completion and backfill each get 500 µs plus 32 µs per possible row.
+  A version check and a separate blocked-state check each add one read,
+  1 µs and 4,096 proof bytes. Only the version check persists after
+  backfill. The upgrade and initialization hooks can run two pages in
+  the first block. A final probe can consume an entire page budget.
+- The epoch observer reserves up to two one-task passes and its separate
+  queue checks. Unit tests inspect the actual dispatch info, including
+  requests of zero and `u32::MAX`, and exercise the two hooks on 320
+  retained rows. Proof figures are allowances, not measured state proofs.
+
+Enable `occupancy_benchmarks` in **Live smoke** on the exact candidate,
+or on hosted Linux run:
+
+```bash
+STEPS=12 REPEAT=6 OUT_DIR=target/capacity-measurements \
+  bash scripts/benchmark_weights.sh pallet_task_registry
+```
+
+Review `occupancy-wasm-measurements` for the commit, lockfile and Wasm
+hashes, machine and generated estimates. The fixtures cover direct
+assignment, a full 64-task queue with two slots per worker, a blocked
+page with one per worker, completion with an escrow refund and backfill
+of two 80-row tasks. The standalone setup initializes the registry version
+before timing. Compare **three times** fitted compute plus measured
+database cost **once** to the dispatch charge. Also compare proof sizes
+and read/write counts separately. Recheck on representative validators
+before release. The benchmark never overwrites production constants.
+
+Spec 58 charged 400.46008 ms for eight tasks with no global occupancy
+index. Keep that result separate. Rerun admission, voting, settlement,
+pruning and hook benchmarks when assessing total capacity. The spec 57
+throughput estimates below apply only to their original fixtures.
 
 ## Current state
 

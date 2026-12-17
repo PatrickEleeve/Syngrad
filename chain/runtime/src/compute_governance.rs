@@ -566,7 +566,11 @@ mod tests {
                 .assimilate_storage(&mut storage)
                 .unwrap();
         }
-        storage.into()
+        // This partial genesis omits RuntimeGenesisConfig::build, which
+        // normally initializes pallet storage versions.
+        let mut ext: sp_io::TestExternalities = storage.into();
+        ext.execute_with(<crate::TaskRegistry as frame_support::traits::OnGenesis>::on_genesis);
+        ext
     }
     #[test]
     fn defaults_do_not_adopt_governance_or_supply() {

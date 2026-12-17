@@ -247,7 +247,7 @@ def test_batch_with_runtime_metadata(worker, tmp_path):
     client, payload = worker
     with node(binary, spec, tmp_path / "db", tmp_path / "node.log") as (chain, _):
         head = finalized(chain)
-        assert chain.get_block_runtime_version(head)["specVersion"] == 58
+        assert chain.get_block_runtime_version(head)["specVersion"] == 59
         client._substrate = chain
         check_cross_language_vector(worker)
         for size in (1, 5, 20, 32):

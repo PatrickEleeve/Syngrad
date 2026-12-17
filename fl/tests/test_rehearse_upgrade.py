@@ -14,15 +14,22 @@ from scripts import stage_upgrade_nodes as builds
 
 
 @pytest.mark.parametrize(
-    "raw", ["1,2,3,4", "1,2,3,4,4", "1,2,3,4,--help", "1,2,3,4,0", "1,2,3,4,5,6"]
+    "raw", ["1,2,3,4", "1,2,3,4,5,5", "1,2,3,4,5,--help", "1,2,3,4,5,0", "1,2,3,4,5"]
 )
-def test_only_five_distinct_build_ids_are_accepted(raw):
+def test_only_six_distinct_build_ids_are_accepted(raw):
     with pytest.raises(ValueError):
         builds.run_ids(raw)
 
 
-def test_builds_must_be_from_exact_smoke_revisions():
-    assert builds.run_ids("1,2,3,4,5") == {54: "1", 55: "2", 56: "3", 57: "4", 58: "5"}
+def test_builds_must_be_from_exact_smoke_revisions(monkeypatch):
+    assert builds.run_ids("1,2,3,4,5,6") == {
+        54: "1",
+        55: "2",
+        56: "3",
+        57: "4",
+        58: "5",
+        59: "6",
+    }
     info = dict(
         repository={"full_name": builds.REPO},
         head_repository={"full_name": builds.REPO},
@@ -31,6 +38,13 @@ def test_builds_must_be_from_exact_smoke_revisions():
         head_sha=builds.REVISIONS[54],
     )
     builds.verify_origin(54, info)
+    monkeypatch.setattr(builds.subprocess, "check_output", lambda *a, **kw: "a" * 40)
+    builds.verify_origin(59, {**info, "head_sha": "a" * 40})
+    with pytest.raises(ValueError):
+        builds.verify_origin(59, info)
+    monkeypatch.setattr(builds.subprocess, "check_output", lambda *a, **kw: "")
+    with pytest.raises(ValueError):
+        builds.verify_origin(59, {**info, "head_sha": ""})
     for wrong in [
         dict(repository={}),
         dict(head_repository={"full_name": "fork/Syngrad"}),
@@ -165,3 +179,46 @@ def test_accepted_dispatch_without_code_updated_is_not_an_upgrade(monkeypatch):
     )
     with pytest.raises(RuntimeError, match="failed upgrade"):
         up.install(chain, "0x01")
+
+
+@pytest.mark.parametrize(
+    "marker,cursor,blocked,ready",
+    [
+        ("0x0100", 0, False, False),
+        ("0x0200", None, False, True),
+        ("0x0100", None, False, None),
+        ("0x0200", 4, False, None),
+        ("0x0100", 1, True, None),
+        ("0x0200", None, None, None),
+        (None, None, False, None),
+    ],
+)
+def test_only_completed_occupancy_marker_opens_gate(marker, cursor, blocked, ready):
+    chain = SimpleNamespace(
+        get_storage_by_key=lambda head, key: marker,
+        query=lambda module, item, params, block_hash: {
+            "AssignmentMigrateCursor": cursor,
+            "AssignmentMigrationBlocked": blocked,
+        }[item],
+    )
+    if ready is None:
+        with pytest.raises(RuntimeError):
+            up.occupancy_state(chain, "final")
+    else:
+        assert up.occupancy_state(chain, "final")["ready"] is ready
+
+
+def test_overcommit_migration_requires_actual_counts_and_exact_key_set(monkeypatch):
+    monkeypatch.setattr(up, "occupancy_state", lambda *_: {"ready": True})
+    counts = {"alice": 9, "bob": 9}
+    monkeypatch.setattr(up, "storage", lambda *args: counts[args[-1]])
+    monkeypatch.setattr(up, "keys_under", lambda *_: list(counts))
+    workers = list(counts)
+    assert up.checked_occupancy(None, "final", workers, 9) == counts
+    for count in (None, 0, 1, 8, 10, True):
+        counts["bob"] = count
+        with pytest.raises(RuntimeError):
+            up.checked_occupancy(None, "final", workers, 9)
+    counts.update(bob=9, orphan=1)
+    with pytest.raises(RuntimeError):
+        up.checked_occupancy(None, "final", workers, 9)

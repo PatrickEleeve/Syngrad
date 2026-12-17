@@ -375,7 +375,7 @@ def test_provenance_observes_runtime_threads_without_changing_them(
     binary = tmp_path / "node"
     binary.write_bytes(b"test-only")
     chain = Mock()
-    chain.rpc_request.return_value = {"result": {"specVersion": 58}}
+    chain.rpc_request.return_value = {"result": {"specVersion": 59}}
     base = Mock(_substrate=chain)
     base._batch_context.return_value = (14, bytes(32))
     fp = b"p" * 32
@@ -493,3 +493,57 @@ def test_process_loss_exports_only_public_reports(monkeypatch, tmp_path):
     with pytest.raises(FileExistsError):
         trial.main()
     assert len(private) == 3
+
+
+def test_capacity_snapshot_rejects_cross_task_reuse_and_dropped_or_stale_counters(
+    monkeypatch,
+):
+    registry = {str(i) for i in range(161)}
+    rows = {
+        task: [
+            {"task_id": task, "shard_index": i // 5, "worker_id": str(i + 80 * task)}
+            for i in range(80)
+        ]
+        for task in (0, 1)
+    }
+    rows[2] = []
+    used = {who: int(who != "160") for who in registry}
+
+    def fetch(chain, head, pallet, item, index):
+        assert (pallet, head) == ("TaskRegistry", "final")
+        return {"TaskAssignments": rows, "WorkerAssignedShards": used}[item][index]
+
+    monkeypatch.setattr(cap, "storage", fetch)
+    keys = list(range(160))
+    state = {"ready": True}
+    monkeypatch.setattr(cap, "keys_under", lambda *_: keys)
+    monkeypatch.setattr(cap, "occupancy_state", lambda *_: state)
+    chain = Mock()
+    chain.get_block_number.return_value = 4
+
+    def check():
+        return cap.placement_snapshot(chain, "final", registry, [0, 1, 2], [0, 1])
+
+    assert check()["occupancy"] == used
+    keys.append(160)
+    with pytest.raises(RuntimeError, match="key count"):
+        check()
+    keys.pop()
+    state["ready"] = False
+    with pytest.raises(RuntimeError, match="incomplete migration"):
+        check()
+    state["ready"] = True
+    rows[1][0]["worker_id"] = "0"
+    with pytest.raises(RuntimeError, match="global single-slot"):
+        check()
+    rows[1][0]["worker_id"] = "80"
+    for invalid in (None, True, 0, 2):
+        used["0"] = invalid
+        with pytest.raises(RuntimeError, match="occupancy"):
+            check()
+    used["0"] = used["160"] = 1
+    with pytest.raises(RuntimeError, match="occupancy"):
+        check()
+    rows[2] = rows[0]
+    with pytest.raises(RuntimeError, match="unexpected retained"):
+        check()

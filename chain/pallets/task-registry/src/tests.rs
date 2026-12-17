@@ -1,3 +1,5 @@
+mod capacity;
+
 use crate as flchain_task_registry;
 
 use std::cell::RefCell;
@@ -92,6 +94,8 @@ construct_runtime!(
 #[derive_impl(frame_system::config_preludes::TestDefaultConfig)]
 impl frame_system::Config for Test {
     type Block = Block;
+    // Charge reads and writes even on an upgrade with no occupancy rows.
+    type DbWeight = frame_support::weights::constants::RocksDbWeight;
     type AccountId = u64;
     type AccountData = pallet_balances::AccountData<u128>;
 }
@@ -181,7 +185,9 @@ pub(crate) fn new_test_ext() -> sp_io::TestExternalities {
     }
     .assimilate_storage(&mut storage)
     .expect("balances genesis");
-    storage.into()
+    let mut ext: sp_io::TestExternalities = storage.into();
+    ext.execute_with(<TaskRegistry as frame_support::traits::OnGenesis>::on_genesis);
+    ext
 }
 
 fn request_and_complete_task(origin: RuntimeOrigin, task_id: crate::TaskId) {
@@ -920,7 +926,7 @@ fn complete_task_cannot_consume_a_sibling_tasks_reserve_after_ledger_drift() {
             16,
             1_000,
             9_900,
-            1,
+            2, // The two concurrent tasks each retain one slot.
         ));
         assert_ok!(TaskRegistry::create_task(
             RuntimeOrigin::signed(CREATOR),
@@ -974,6 +980,7 @@ fn complete_task_cannot_consume_a_sibling_tasks_reserve_after_ledger_drift() {
             BUDGET * 2
         );
         assert_eq!(TaskRegistry::active_task_count(), 2);
+        assert_eq!(TaskRegistry::worker_assigned_shards(1), 2);
         assert_eq!(
             pallet_balances::Pallet::<Test>::free_balance(CREATOR),
             free_before
@@ -1166,12 +1173,16 @@ fn blocked_prefix_rotates_and_assignment_can_resume() {
             TaskRegistry::pending_tasks_by_epoch(5).as_slice(),
             &[1, 2, 0]
         );
+        // The smaller tasks need two independent slots on this page.
+        register_single_shard_worker(2);
         assert_eq!(
             TaskRegistry::auto_assign_pending_tasks_bounded(5, u32::MAX),
             2
         );
         assert_eq!(TaskRegistry::pending_tasks_by_epoch(5).as_slice(), &[0]);
-        register_single_shard_worker(2);
+        assert_eq!(TaskRegistry::auto_assign_pending_tasks_bounded(5, 1), 0);
+        request_and_complete_task(RuntimeOrigin::signed(CREATOR), 1);
+        request_and_complete_task(RuntimeOrigin::signed(CREATOR), 2);
         assert_eq!(TaskRegistry::auto_assign_pending_tasks_bounded(5, 1), 1);
         assert!(TaskRegistry::pending_tasks_by_epoch(5).is_empty());
     });
@@ -1348,7 +1359,7 @@ fn epoch_observer_processes_only_one_indexed_task() {
             48,
             2_000,
             9_500,
-            2,
+            3,
         ));
 
         for name in [
@@ -1949,10 +1960,29 @@ fn active_task_count_migration_is_batched_across_blocks() {
             StorageVersion::new(1)
         );
         assert_eq!(TaskRegistry::active_task_count(), 5);
-        assert_eq!(
-            <TaskRegistry as Hooks<u64>>::on_initialize(3),
-            Weight::zero()
+        assert_noop!(
+            TaskRegistry::create_task(
+                RuntimeOrigin::signed(CREATOR),
+                default_task_params(1),
+                BUDGET
+            ),
+            crate::Error::<Test>::StorageMigrationInProgress
         );
+        assert!(<TaskRegistry as Hooks<u64>>::on_initialize(3).ref_time() > 0);
+        assert_eq!(
+            StorageVersion::get::<TaskRegistry>(),
+            StorageVersion::new(2)
+        );
+        // The idle hook pays one RocksDB read (25 µs), one µs for
+        // the marker check and its proof. There is no further backfill.
+        for block in 4..=5 {
+            assert_eq!(
+                <TaskRegistry as Hooks<u64>>::on_initialize(block),
+                Weight::from_parts(26_000_000, 4_096)
+            );
+            assert_eq!(TaskRegistry::active_task_count(), 5);
+            assert!(!crate::AssignmentMigrateCursor::<Test>::exists());
+        }
     });
 }
 
@@ -3511,9 +3541,10 @@ fn verifier_fingerprint_index_is_built_once_on_upgrade() {
         assert_eq!(rebuilt, built);
         assert_index_matches_scan(&INDEX_KEYS);
 
-        // A second upgrade leaves a built index alone.
+        // A second upgrade only probes the markers. No index work is charged.
         crate::VerifiersByFingerprint::<Test>::remove(INDEX_KEYS[0]);
-        TaskRegistry::on_runtime_upgrade();
+        let repeated = TaskRegistry::on_runtime_upgrade();
+        assert!(weight.ref_time() > repeated.ref_time());
         assert!(crate::VerifiersByFingerprint::<Test>::get(INDEX_KEYS[0]).is_none());
     });
 }

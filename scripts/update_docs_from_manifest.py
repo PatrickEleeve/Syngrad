@@ -65,6 +65,7 @@ def table(manifest: dict) -> str:
         "| Minimum assigned workers per shard | `{min_workers_per_shard}` |\n"
         "| MAD minimum actual openings | `{min_robust_cohort}` |\n"
         "| Active workers / tasks per assignment call | `{max_active_workers}` / `{max_tasks_per_assignment_call}` |\n"
+        "| Worker capacity scope / counter | `{worker_capacity_scope}` / `{worker_occupancy_storage}` |\n"
         "| Assignments / commitments per task epoch | `{max_assignments_per_task}` / `{max_verified_commitments_per_epoch}` |\n"
         "| Archived epochs / audit entries per task | `{max_archived_commitment_epochs}` / `{max_task_audit_entries}` |\n"
         "| Audit commit phase (blocks) | `{audit_commit_phase_blocks}` |\n"

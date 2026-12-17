@@ -310,6 +310,8 @@ def extract_runtime() -> dict[str, Any]:
         "max_tasks_per_assignment_call": page_size,
         "max_pending_tasks_per_epoch": capacity("MaxPendingTasksPerEpoch"),
         "max_active_workers": active,
+        "worker_capacity_scope": "all_retained_task_assignments",
+        "worker_occupancy_storage": "TaskRegistry.WorkerAssignedShards",
         "max_archived_commitment_epochs": archived,
         "max_task_audit_entries": audits,
         "min_robust_cohort": robust,
@@ -1357,8 +1359,27 @@ def extract_runtime_fingerprint_contract() -> dict[str, Any]:
         raise ValueError("runtime no longer wires fl-pow as the task fingerprint source")
     for function_name in ("assign_task", "auto_assign_pending_tasks_bounded"):
         body = _rust_function_body(task_registry, function_name, TASK_REGISTRY_PATH)
-        if "workers_for_task" not in body:
-            raise ValueError(f"{function_name} no longer filters workers by fingerprint")
+        if "Self::assign_pending(" not in body or "AssignmentPool::<T>::load()" not in body:
+            raise ValueError(f"{function_name} bypasses the shared assignment pool")
+    capacity_path = TASK_REGISTRY_PATH.with_name("capacity.rs")
+    capacity = capacity_path.read_text(encoding="utf-8")
+    for name, markers in {
+        "assign_pending": ("pool.eligible(", "pool.reserve(", "TaskAssignments::<T>::insert"),
+        "complete_task": ("release_assignments::<T>(",),
+        "migrate_indices": ("migrate_occupancy::<T>(",),
+    }.items():
+        body = _rust_function_body(task_registry, name, TASK_REGISTRY_PATH)
+        if any(marker not in body for marker in markers):
+            raise ValueError(f"{name} bypasses global capacity accounting")
+    for name, markers in {
+        "eligible": ("pin_task_runtime_fingerprint", "declared.contains", "saturating_sub(slot.used)"),
+        "reserve": ("checked_add", "WorkerAssignedShards::<T>::insert"),
+        "release_assignments": ("checked_sub", "WorkerAssignedShards::<T>::remove"),
+        "migrate_page": ("TaskAssignments::<T>::final_prefix", "WorkerAssignedShards::<T>::insert"),
+    }.items():
+        body = _rust_function_body(capacity, name, capacity_path)
+        if any(marker not in body for marker in markers):
+            raise ValueError(f"{name} no longer enforces global capacity or fingerprint eligibility")
     # Spec 56 (ADR 0093): draws read the fingerprint index, which caches
     # exactly the verifiers `verifier_declares_fingerprint` accepts.
     for function_name in ("draw_audit_committee", "draw_challenge_committee"):
@@ -1441,8 +1462,7 @@ def extract_epoch_lifecycle_contract() -> dict[str, Any]:
         )
 
     for function_name in (
-        "assign_task",
-        "auto_assign_pending_tasks_bounded",
+        "assign_pending",
         "advance_task_epoch_unchecked",
     ):
         body = _rust_function_body(

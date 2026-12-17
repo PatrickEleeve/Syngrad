@@ -1,4 +1,4 @@
-"""Exercise signed admission and audit settlement on an isolated spec 58 node.
+"""Exercise signed admission and audit settlement on an isolated spec 59 node.
 
 This fixture owns a fresh loopback-only development node. It never accepts
 an RPC endpoint, imports live identities, or turns rewards on. A transaction
@@ -25,7 +25,9 @@ from scripts.rehearse_upgrade import (
     development_spec,
     finalized,
     key,
+    keys_under,
     node,
+    occupancy_state,
     require,
     storage,
 )
@@ -789,7 +791,7 @@ def audit(base, wave, members, selected, head):
     )
 
 
-def enroll(binary, root, count):
+def enroll(binary, root, count, *, pool_only=False):
     environment(root)
     fp = fingerprint(MODEL)
     spec = root / "dev.json"
@@ -806,6 +808,21 @@ def enroll(binary, root, count):
             committee(base, wave, fp)
             ready = 0
             pages = list(groups(workers(count), 80))
+            if pool_only:
+                # Scheduling starts from 320 free slots. Other scenarios
+                # retain their original four disjoint assigned cohorts.
+                for task, names in enumerate(pages):
+                    head = register(base, wave, names, fp, task)
+                require(
+                    storage(chain, head, "TaskRegistry", "NextTaskId") == 0,
+                    "expected a fresh worker pool",
+                )
+                (root / "enroll.json").write_text(
+                    json.dumps(
+                        {"head": head, "transactions": wave.rows, "blocks": wave.blocks}
+                    )
+                )
+                return
             parameters = sum(p.numel() for p in trainer().model.parameters())
             for task, names in enumerate(pages):
                 register(base, wave, names, fp, task)
@@ -848,7 +865,9 @@ def enroll(binary, root, count):
                 "enrolled", workers=count, head=head, block=chain.get_block_number(head)
             )
             (root / "enroll.json").write_text(
-                json.dumps(dict(head=head, transactions=wave.rows, blocks=wave.blocks))
+                json.dumps(
+                    {"head": head, "transactions": wave.rows, "blocks": wave.blocks}
+                )
             )
         finally:
             base._substrate.close()
@@ -889,7 +908,7 @@ def provenance(binary, base):
     check_gates(base, head)
     version = base._substrate.rpc_request("state_getRuntimeVersion", [head])["result"]
     fl, genesis = base._batch_context()
-    require(version["specVersion"] == 58 and fl == 14, "expected spec 58 / FL 14")
+    require(version["specVersion"] == 59 and fl == 14, "expected spec 59 / FL 14")
     policy_id = storage(base._substrate, head, "FlPow", "DefaultAuditPolicy")
     policy = storage(base._substrate, head, "FlPow", "AuditPolicies", policy_id)
     profile = fingerprint(MODEL)
@@ -1231,8 +1250,58 @@ def handoff(binary, root):
             base._substrate.close()
 
 
+def placement_snapshot(chain, head, registry, tasks, live):
+    """Compare finalized rows to the occupancy index, including empty accounts."""
+    expected = set(live)
+    assignments = {}
+    used = Counter()
+    for task in tasks:
+        rows = storage(chain, head, "TaskRegistry", "TaskAssignments", task)
+        if task not in expected:
+            require(rows == [], f"unexpected retained rows for task {task}")
+            continue
+        ids = {row["worker_id"] for row in rows}
+        require(
+            len(rows) == len(ids) == 80
+            and ids <= registry
+            and all(row["task_id"] == task for row in rows)
+            and Counter(row["shard_index"] for row in rows)
+            == {i: 5 for i in range(16)},
+            "incomplete or duplicate placement",
+        )
+        used.update(ids)
+        assignments[str(task)] = [
+            [row["shard_index"], row["worker_id"]] for row in rows
+        ]
+    require(max(used.values(), default=0) <= 1, "global single-slot capacity exceeded")
+    counters = {
+        who: storage(chain, head, "TaskRegistry", "WorkerAssignedShards", who)
+        for who in sorted(registry)
+    }
+    require(
+        all(type(n) is int and n == used[who] for who, n in counters.items()),
+        "retained rows do not match per-account occupancy",
+    )
+    require(
+        occupancy_state(chain, head)["ready"]
+        and len(
+            keys_under(
+                chain, head, "TaskRegistry", "WorkerAssignedShards", len(registry) + 1
+            )
+        )
+        == len(used),
+        "unexpected occupancy key count or incomplete migration",
+    )
+    return {
+        "head": head,
+        "block": chain.get_block_number(head),
+        "placements": assignments,
+        "occupancy": counters,
+    }
+
+
 def scheduling(binary, root):
-    """Check 64 pending tasks in eight calls and observe cross-task reuse."""
+    """Fill 320 slots, rotate 60 blocked tasks, drain one and admit one."""
     environment(root)
     with node(binary, root / "dev.json", root / "db", root / "scheduling.log") as (
         _,
@@ -1258,7 +1327,7 @@ def scheduling(binary, root):
             )
             wave = Wave(chain)
             owner = actor(base, "Bob", wave)
-            tasks = list(range(4, 68))
+            tasks = list(range(64))
             count = sum(p.numel() for p in trainer().model.parameters())
 
             # The signed create call has no task ID. Stage the same model
@@ -1291,32 +1360,34 @@ def scheduling(binary, root):
                 return storage(chain, h, "TaskRegistry", "PendingTasksByEpoch", 1)
 
             require(pending(head) == tasks, "unexpected pre-crank queue")
-            use = Counter()
             progress = []
-            for n in range(8):
+            queues = []
+            snapshots = {}
+            queue = tasks[:]
+
+            def crank():
                 call = chain.compose_call(
                     call_module="TaskRegistry",
                     call_function="auto_assign_epoch_tasks",
                     call_params={"epoch": 1, "max_tasks": 64},
                 )
                 wave.send(call, keypair=owner._signer)
-                head = wave.flush("schedule")
-                suffix = pending(head)
-                require(suffix == tasks[(n + 1) * 8 :], "wrong eight-task continuation")
-                progress.append(len(suffix))
-                for task in tasks[n * 8 : (n + 1) * 8]:
-                    r = storage(chain, head, "TaskRegistry", "TaskAssignments", task)
-                    ids = {x["worker_id"] for x in r}
-                    require(
-                        len(r) == len(ids) == 80
-                        and ids <= registry
-                        and Counter(x["shard_index"] for x in r)
-                        == {i: 5 for i in range(16)},
-                        "partial or repeated placement inside task",
+                return wave.flush("schedule")
+
+            # First page consumes the four complete tasks that fit. The
+            # remaining entries must keep rotating even at zero headroom.
+            for n in range(8):
+                head = crank()
+                queue = queue[8:] + queue[4 if n == 0 else 0 : 8]
+                require(pending(head) == queue, "wrong eight-task continuation")
+                progress.append(len(queue))
+                queues.append(queue)
+                if n == 0:
+                    snapshots["full"] = placement_snapshot(
+                        chain, head, registry, tasks, range(4)
                     )
-                    use.update(ids)
             check_gates(base, head)
-            for account in use:
+            for account in registry:
                 require(
                     storage(chain, head, "Rewards", "EpochWorkerTasks", 1, account)
                     == []
@@ -1326,17 +1397,76 @@ def scheduling(binary, root):
                     is False,
                     "assignment must not create rewards or task overflow",
                 )
+            actor(base, "Bob", wave).request_task_completion(0)
+            head = wave.flush("request-drain")
+            request = storage(chain, head, "TaskRegistry", "TaskCompletionRequests", 0)
+            require(
+                request["requested_at"] == chain.get_block_number(head)
+                and request["complete_after"] - request["requested_at"] == 1400,
+                "unexpected completion cooldown",
+            )
+            head = crank()
+            during_drain = pending(head)
+            require(
+                during_drain == queue[8:] + queue[:8],
+                "draining slots were reused or queue rotation stalled",
+            )
+            snapshots["draining"] = placement_snapshot(
+                chain, head, registry, tasks, range(4)
+            )
+            require(
+                snapshots["draining"]["placements"] == snapshots["full"]["placements"],
+                "completion request reshuffled retained rows",
+            )
+            wait_until(chain, request["complete_after"])
+            actor(base, VOTERS[0], wave).complete_task(0)
+            head = wave.flush("complete")
+            queue = pending(head)
+            require(
+                sorted(queue) == tasks[4:]
+                and storage(chain, head, "TaskRegistry", "Tasks", 0)["status"]
+                == "Completed",
+                "unexpected task state after cooldown",
+            )
+            snapshots["released"] = placement_snapshot(
+                chain, head, registry, tasks, range(1, 4)
+            )
+            head = crank()
+            successor = queue[0]
+            require(
+                pending(head) == queue[8:] + queue[1:8],
+                "one successful completion must admit exactly one replacement",
+            )
+            snapshots["resumed"] = placement_snapshot(
+                chain, head, registry, tasks, [1, 2, 3, successor]
+            )
+            for task in ("1", "2", "3"):
+                require(
+                    snapshots["full"]["placements"][task]
+                    == snapshots["released"]["placements"][task]
+                    == snapshots["resumed"]["placements"][task],
+                    "unchanged task lost its workers",
+                )
+            check_gates(base, head)
             report = dict(
                 environment=source,
                 head=head,
                 reward_index_empty=True,
                 active=len(registry),
                 tasks=len(tasks),
-                total_placements=sum(use.values()),
-                unique_assignees=len(use),
-                max_tasks_per_assignee=max(use.values()),
-                holders_above_sixteen=sum(v > 16 for v in use.values()),
+                total_placements=sum(snapshots["full"]["occupancy"].values()),
+                unique_assignees=sum(
+                    v > 0 for v in snapshots["full"]["occupancy"].values()
+                ),
+                max_tasks_per_assignee=max(snapshots["full"]["occupancy"].values()),
                 pending_after_each_call=progress,
+                queues=queues,
+                pending_during_drain=during_drain,
+                pending_after_release=queue,
+                completion=request,
+                successor=successor,
+                pending_after_resume=pending(head),
+                snapshots=snapshots,
                 transactions=wave.rows,
                 blocks=wave.blocks,
                 stages=stages(wave.rows),
@@ -1344,9 +1474,10 @@ def scheduling(binary, root):
             (root / "evidence.json").write_text(json.dumps(report, indent=2) + "\n")
             emit(
                 "scheduling-complete",
-                unique=len(use),
-                max_tasks=max(use.values()),
+                unique=report["unique_assignees"],
+                max_tasks=report["max_tasks_per_assignee"],
                 remaining=progress,
+                successor=successor,
             )
             return report
         finally:
@@ -1359,7 +1490,7 @@ def main():
         "--node",
         type=Path,
         required=True,
-        help="Trusted local Linux release node for spec 58",
+        help="Trusted local Linux release node for spec 59",
     )
     parser.add_argument("--workers", type=int, choices=(5, 80, 160, 320), required=True)
     parser.add_argument(
@@ -1392,7 +1523,10 @@ def main():
     args.output.mkdir(parents=True, mode=0o700, exist_ok=False)
     with TemporaryDirectory(prefix="syngrad-signed-capacity-") as tmp:
         root = Path(tmp)
-        enroll(binary, root, args.workers)
+        if args.case == "scheduling":
+            enroll(binary, root, args.workers, pool_only=True)
+        else:
+            enroll(binary, root, args.workers)
         if args.case == "handoff":
             handoff(binary, root)
         elif args.case == "scheduling":

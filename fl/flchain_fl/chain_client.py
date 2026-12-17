@@ -1930,11 +1930,12 @@ class SubstrateRPCClient:
     #: single ``submit_commitment`` path is unchanged; four errors and one
     #: event are appended.
     #: Spec 58 retains epoch pages under an archive directory (ADR 0095).
-    MIN_SUPPORTED_SPEC_VERSION = 58
+    #: Spec 59 enforces global worker occupancy and gates its backfill.
+    MIN_SUPPORTED_SPEC_VERSION = 59
     #: Newer runtimes may change DP-policy bounds or commitment semantics.
     #: Refuse unknown versions until this client has been reviewed against
     #: their capability manifest.
-    MAX_SUPPORTED_SPEC_VERSION = 58
+    MAX_SUPPORTED_SPEC_VERSION = 59
 
     def _check_runtime_capability(self) -> None:
         mode = normalize_deployment_mode(os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local"))
@@ -2192,7 +2193,7 @@ class SubstrateRPCClient:
             "TaskRegistry", "MaxPendingTasksPerEpoch", default=0, required=True
         )
         if (page_size, capacity) != (8, 64):
-            raise ConnectionError("invalid spec 58 assignment limits")
+            raise ConnectionError("invalid spec 59 assignment limits")
         # One bounded pass. A hash confirms crank inclusion only. The target
         # may remain pending until more compatible workers register.
         last_hash = None
