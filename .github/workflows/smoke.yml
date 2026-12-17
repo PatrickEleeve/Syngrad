@@ -28,6 +28,11 @@ on:
   schedule:
     - cron: "17 3 * * *" # nightly, off the :00 rush
   workflow_dispatch:
+    inputs:
+      committee_replay:
+        description: "Also run long, signed seven-voter development rehearsals"
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -165,7 +170,9 @@ jobs:
     name: Three-daemon smoke (${{ matrix.variant }})
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    steps:
+    env:
+      SMOKE_TIMEOUT_SECONDS: "750"
+    steps: &live-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -204,7 +211,6 @@ jobs:
           # Leave FLCHAIN_PYTHON unset to exercise project virtualenv selection.
           FLCHAIN_BUILD_FROM_SOURCE=1 \
           FLCHAIN_NODE_BIN="$GITHUB_WORKSPACE/smoke-build/flchain-node" \
-          SMOKE_TIMEOUT_SECONDS=750 \
           bash scripts/three_daemon_smoke.sh
 
       - name: Tear down
@@ -218,3 +224,27 @@ jobs:
           name: smoke-logs-${{ matrix.variant }}
           path: .run/flchain/logs/
           if-no-files-found: ignore
+
+  committee-replay:
+    if: github.event_name == 'workflow_dispatch' && inputs.committee_replay
+    needs: build
+    name: Committee replay (${{ matrix.variant }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 115
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [honest, four, invalid, offline, unavailable]
+        strict_pott: ["1"]
+        streaming: ["0"]
+        shard_ranges: ["0"]
+        num_shards: ["1"]
+        workers: ["5"]
+        empty_epoch: ["0"]
+    env:
+      SMOKE_STRICT_DATA: replay
+      SMOKE_REPLAY_CASE: ${{ matrix.variant }}
+      SMOKE_TIMEOUT_SECONDS: "5400"
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+    steps: *live-steps

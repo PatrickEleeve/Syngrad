@@ -755,6 +755,11 @@ class AuditCommitteeVoter:
             # Only vote on committees we were actually sampled onto.
             committee = self._chain.audit_committee(key) or []
             if not committee:
+                # A provisional base verdict retires the voting committee but
+                # retains the audit during the challenge window. No votes are
+                # due in this state. Never infer finality or drop the journal.
+                if not is_challenge and self._base_vote_closed(base_key):
+                    continue
                 events.append(
                     {
                         "event": "audit_vote_abstained",
@@ -881,18 +886,10 @@ class AuditCommitteeVoter:
                     events.append(self._reveal(key_hex, pending))
                 continue
 
-            if now >= window.reveal_deadline:
-                continue
             if now >= window.commit_deadline:
-                events.append(
-                    {
-                        "event": "audit_vote_abstained",
-                        "audit_key": key_hex,
-                        "challenge": is_challenge,
-                        "worker": worker,
-                        "reason": "commit_phase_missed",
-                    }
-                )
+                # Nothing locally pending can also mean that this voter
+                # already revealed and retired its journal. No new commit
+                # is possible. Never infer an abstention from absent state.
                 continue
 
             reveal = self._peek_reveal(worker, task_id, epoch, shard_index)
@@ -966,6 +963,19 @@ class AuditCommitteeVoter:
                 )
             )
         return events
+
+    def _base_vote_closed(self, key: bytes) -> bool:
+        reader = getattr(self._chain, "settled_audit_vote", None)
+        if not callable(reader):
+            return False
+        try:
+            record = reader(key)
+        except Exception:
+            return False
+        if not isinstance(record, dict) or not isinstance(record.get("verdict"), bool):
+            return False
+        deadline = record.get("challenge_deadline")
+        return type(deadline) is int and deadline > 0
 
     def _vote_window(self, key: bytes) -> tuple[AuditVoteWindow | None, str]:
         """Read both spec-33 phase deadlines without a fail-open fallback."""
@@ -1151,13 +1161,21 @@ class AuditCommitteeVoter:
                     "challenge": vote.challenge,
                     "reason": "on_chain_commit_missing",
                 }
-            # Deterministic rejections mean the vote is already recorded or
-            # the window is gone; either way retrying every pass is pointless.
+            # These deterministic rejections end the retry loop. None of
+            # them certifies inclusion of this particular reveal.
             if not any(
                 marker in message
                 for marker in ("duplicateauditvote", "auditvoteclosed", "auditnotfound")
             ):
                 raise
+            self._pending.pop(key_hex, None)
+            self._save_state()
+            return {
+                "event": "audit_vote_dropped",
+                "reason": "reveal_unconfirmed",
+                "audit_key": key_hex,
+                "challenge": vote.challenge,
+            }
         self._pending.pop(key_hex, None)
         self._save_state()
         return {

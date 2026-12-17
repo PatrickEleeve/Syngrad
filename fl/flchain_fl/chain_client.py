@@ -1985,9 +1985,23 @@ class SubstrateRPCClient:
         return bytes(self._signer.public_key)
 
     def audit_worker_identity(self, worker_id: str | None = None) -> str:
-        """Signer SS58 identity stored in on-chain audit requests."""
+        """Use the same SS58 representation as decoded PendingAudits.
+
+        The keypair defaults to prefix 42, while the metadata can specify
+        another prefix (including zero). The exact worker string keys the
+        durable reveal, signed envelope, and shared mailbox. Pick it before
+        training and never re-sign an existing envelope under an alias.
+        """
+        from flchain_fl._substrate.utils.ss58 import ss58_encode
+
         del worker_id
-        return self.account_id
+        # Each client pins one signer and one exact runtime version.
+        if not hasattr(self, "_audit_signer_address"):
+            prefix = self._constant("System", "SS58Prefix", default=0, required=True)
+            self._audit_signer_address = ss58_encode(
+                self.proof_worker_bytes(), ss58_format=prefix
+            )
+        return self._audit_signer_address
 
     def get_genesis_hash(self) -> bytes:
         """Return the chain genesis hash as exactly 32 raw bytes."""
@@ -4439,12 +4453,9 @@ class SubstrateRPCClient:
             if len(values) < 3:
                 raise ValueError("SettledAuditVotes returned a malformed tuple")
             verdict, deadline = values[0], values[2]
-        if verdict is None or deadline is None:
-            raise ValueError("SettledAuditVotes is missing verdict/deadline")
-        return {
-            "verdict": bool(verdict),
-            "challenge_deadline": int(deadline),
-        }
+        if not isinstance(verdict, bool) or type(deadline) is not int or deadline <= 0:
+            raise ValueError("SettledAuditVotes returned an invalid verdict/deadline")
+        return {"verdict": verdict, "challenge_deadline": deadline}
 
     def audit_challenge_open(self, key: bytes) -> bool:
         """Whether a second committee still needs the original reveal."""
@@ -4890,6 +4901,19 @@ class SubstrateRPCClient:
         head = self._substrate.get_chain_head()
         block = self._substrate.get_block_number(head)
         return int(block or 0)
+
+    def get_block_number_at(self, block_hash: str) -> int:
+        """Resolve an exact header without falling back to the best chain."""
+        if not isinstance(block_hash, str):
+            raise ValueError("expected a block hash")
+        head = "0x" + _strict_hash32_bytes(block_hash, field="block hash").hex()
+        number = self._retry_rpc(
+            "get pinned block number",
+            lambda: self._substrate.get_block_number(head),
+        )
+        if type(number) is not int or not 0 <= number < 2**64:
+            raise ConnectionError("invalid pinned block number")
+        return number
 
     def get_finalized_block_number(self) -> int:
         """Latest GRANDPA-finalized block number (soak-test collector)."""

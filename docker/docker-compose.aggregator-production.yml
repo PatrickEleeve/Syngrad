@@ -14,6 +14,8 @@ services:
       # development default (0) cannot reach a production aggregator.
       AGGREGATOR_ENFORCE_EXCLUSION: "1"
       AGGREGATOR_RECEIPT_CONTEXT: "1"
+      AGGREGATOR_ROUND_ABORT_SECONDS: ${AGGREGATOR_ROUND_ABORT_SECONDS:-600}
+      AGGREGATOR_REPLAY_ABORT_SECONDS: ${AGGREGATOR_REPLAY_ABORT_SECONDS:-5400}
       FLCHAIN_UNMASK_RELAY_STATE_FILE: ${FLCHAIN_UNMASK_RELAY_STATE_FILE:?set the absolute private relay-state file path}
       FLCHAIN_AGGREGATOR_ROUND_STATE_FILE: ${FLCHAIN_AGGREGATOR_ROUND_STATE_FILE:?set the absolute private active-round SQLite file path}
       TLS_CERT_PATH: /run/flchain-secrets/aggregator.crt

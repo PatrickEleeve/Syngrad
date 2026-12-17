@@ -23,6 +23,28 @@ from flchain_fl.chain_client import (
 from flchain_fl.pott import derive_audit_steps
 
 
+def test_pinned_block_height_never_substitutes_current_head():
+    seen = []
+    client = object.__new__(SubstrateRPCClient)
+    client._retry_rpc = lambda _description, read: read()
+    client._substrate = SimpleNamespace(get_block_number=lambda head: seen.append(head) or 97)
+    assert client.get_block_number_at("0x" + "42" * 32) == 97
+    assert seen == ["0x" + "42" * 32]
+    for malformed in [None, "", 32, "0x1234", "0x" + "gg" * 32]:
+        with pytest.raises(ValueError):
+            client.get_block_number_at(malformed)
+    assert len(seen) == 1
+
+
+@pytest.mark.parametrize("invalid", [True, False, None, -1, 2**64, "123", 1.0])
+def test_pinned_block_height_rejects_missing_or_noncanonical_reply(invalid):
+    client = object.__new__(SubstrateRPCClient)
+    client._retry_rpc = lambda _description, read: read()
+    client._substrate = SimpleNamespace(get_block_number=lambda head: invalid)
+    with pytest.raises(ConnectionError, match="invalid pinned block number"):
+        client.get_block_number_at("0x" + "52" * 32)
+
+
 def test_spec33_resolve_audit_never_falls_back_to_plaintext_vote():
     client = object.__new__(SubstrateRPCClient)
     client._audit_key = lambda *args: b"k" * 32

@@ -24,6 +24,26 @@ wire fields, receipt or signature/proof domains. FL stays at 14. The
 * Below five openings the production cohort enters the evidence gate.
   A replay does not create a clean statistical result for a small sample.
 
+* The worker derives its signed audit mailbox label from the account's
+  public key and the runtime's `System.SS58Prefix`. The development chain
+  decodes prefix zero while a fresh signer normally displays prefix 42.
+  Different strings would select different journal and object keys. Neither
+  the schema nor the signature domain changes. Drain existing work and retain
+  its original journals before the cutover. Do not rename, discard or sign
+  another envelope for an already anchored digest. Recompute the runtime
+  fingerprint with the upgraded client before provisioning fresh tasks.
+* A client with a V5 context reader now waits for the finalized beacon even
+  in development. Configure the durable spool and raw write-once store.
+  Protocol-3 test mailboxes must explicitly omit the V5 context reader.
+* The worker can continue polling the current upload during a finalized
+  replay hold. A confirmed hold on the same attempt renews its ordinary
+  watchdog, bounded by one 5,400-second seed wait. After release, the same
+  attempt can poll in windows of at most 30 seconds without rearming the
+  watchdog. Another window needs finalized progress below the original
+  phase deadline. The worker rechecks the release at seed receipt. The
+  wire format and completion requirements stay unchanged. Recompute
+  the runtime profile fingerprint before replay.
+
 ### Upgrade procedure
 
 1. Stop new submissions and tasks. Drain pending and assigned three-holder

@@ -48,6 +48,7 @@ def service_for(account):
     service._receipt_context = {}
     service._round_exclusion = {}
     service._round_exclusion_unscored = set()
+    service._replay_pending = {}
     service._receipt_context_tasks = set()
     service._receipt_bootstrap_seen = {}
     service._prepared_vector_cohorts = {}
@@ -186,9 +187,12 @@ def test_expired_poll_interest_drops_cache_and_rejects_late_response(monkeypatch
     service._receipt_bootstrap_seen[1] = 1.0
     service._receipt_context[(1, 0)] = (3, 0, 1)
     service._round_exclusion[(1, 0)] = (True, {"w"})
+    service._replay_pending[(1, 1)] = (3, 0, 1)  # authority lost during a hold
+    service._round_exclusion[(1, 1)] = (False, set())
     monkeypatch.setattr("flchain_fl.aggregator.time.monotonic", lambda: 302.0)
     assert service.receipt_context_tasks() == set()
     assert service._receipt_context == {}
     assert service._round_exclusion == {}
+    assert service._replay_pending == {}
     assert service.set_receipt_context(1, 3, 0, task_epoch=1, require_tracked=True) is False
     assert service._receipt_context == {}

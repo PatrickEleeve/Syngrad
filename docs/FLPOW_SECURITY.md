@@ -83,13 +83,11 @@ What that does and does not buy, precisely:
   deployed fleet. The harness now enforces cross-host calibration, frozen
   candidate and disjoint held-out validation with per-stratum confidence
   bounds, but operators must still run that campaign before rollout.
-* **Byzantine updates are excluded; fail-closed in production.** S6b removes
-  flagged workers from the aggregate by treating them as DROPPED (pairwise
-  masks cancel only over the exact survivor set, so exclusion has to be a
-  drop). In production mode enforcement is mandatory and a round whose
-  verdict is late is held and, at the hard abort cap, abandoned rather than
-  folded unvetted. Outside production it stays opt-in and degrades to
-  observe-only if the verdict does not arrive in time.
+* **Suspect cohorts require evidence.** Any flagged coordinate budget or
+  insufficient sample size holds the entire cohort for review. Statistical
+  labels confer no authority to drop workers or reconstruct masks. Only
+  complete, conclusive final verdicts can release a held cohort. A failed
+  replay or elapsed evidence deadline closes the attempt without an aggregate.
 * **Data authenticity remains unprovable.** S2 shows the records predate
   audit selection; nothing shows they are real rather than plausible
   synthetic. That is a permanent limit of FL, not a roadmap item.
@@ -151,7 +149,7 @@ the task profile, because it changes what the network promises data owners.
 | **`num_steps` training steps were performed** | **Partly** — P2a/P2b | The transcript binds the whole trajectory and an audit re-executes `m` of `k` steps. Not a proof of *all* `k`: skipping a fraction `j/k` evades all probes with probability `((k−j)/k)^m` |
 | **`num_samples` is bounded by committed work** | **Yes, spec 48** — admission | `num_samples <= num_leaves × MaxBatchSizePerStep` (256) whenever the commitment carries the PoTT binding, alongside `MaxSamplesPerRound` and `n_records`. A conservative cap, not a recount: audited steps are re-executed, sample counts are not — a worker can still under-train WITHIN the budget |
 | **The update came from the worker's real data** | **Partly** — S2 | `data_root` is pre-committed and audits resolve it from the chain, so records provably predate selection. Cannot show the data is *authentic* rather than plausible synthetic — a permanent limit, see S2 |
-| **The update is not adversarial** | **Yes** — S6a+S6b (mandatory in production) | The chain runs a robust statistic on the opened projection and publishes who it flags; the aggregator drops them from the fold. Production holds and then abandons a round whose verdict is late; dev (`AGGREGATOR_ENFORCE_EXCLUSION`, opt-in) degrades to observe-only |
+| **Resistance to adversarial updates** | Partial | MAD over opened coordinates can require cohort replay. Sparse poisoning can pass and honest heterogeneity can trigger review. The evidence gate applies to the full cohort. |
 | **The audit verdict reflects re-execution** | **Yes** — P2b | `TranscriptAuditor` re-executes beacon-selected steps; the committee votes that result and commits an evidence hash. Verdicts are challengeable (S3.3) |
 | **The verdict-makers are accountable** | **Yes** — P1 + S3.3 | After seven eligible bonded verifiers remain once the audited worker is excluded and the bootstrap latch closes, 7/7 committees are sampled from that bonded pool rather than block producers; before then active DPoS delegates are the fallback. Votes use commit–reveal and a wrong verdict is slashable via the enumerable second-opinion challenge path. This is role separation, not proof that operators are statistically independent. |
 | **The reward's α-term reflects individual work** | **Yes** — S5 | Leave-one-out alignment scales the round loss delta per worker, so a near-zero update forfeits the performance bonus |
@@ -509,6 +507,11 @@ tagged `flchain-dp-audit-reveal-v3` envelope. The worker sr25519-signs canonical
 bytes under `FLCHAIN-AUDIT-REVEAL-ENVELOPE-V2`; those bytes bind the chain
 genesis, raw worker account, audit key, stored beacon/leaf count, selected
 steps, exact integer audit policy and every commitment root needed for replay.
+Anomaly selection can populate `PendingAudits` before the delayed beacon
+is final. A V5 worker waits for the complete finalized context even on a
+development chain. It cannot consume the journal by posting an unbound
+opening to a legacy mailbox while it waits. A missing durable spool or
+raw write-once interface stops publication.
 Before any network write the worker fsyncs that one encoded envelope and its
 SHA-256 digest. FlPow call 19 accepts a first digest only from the audited
 worker, only for a fully bound pending audit before
@@ -947,8 +950,8 @@ Run robust statistics on that projection:
 
 ```
 for each opened coordinate c:  med_c = median over participants
-outlier_i = #{ c : |open_i[c] − med_c| > τ · MAD_c }
-exclude i from the vector aggregation if outlier_i > OutlierCoordBudget
+outlier_i = #{ c : MAD_eff_c > 0 and |open_i[c] − med_c| > τ · MAD_eff_c }
+request cohort-wide replay when any outlier_i > OutlierCoordBudget
 ```
 
 **Spec 52 / FL13 evidence gate.** A MAD flag requests PoTT audits of every
@@ -978,44 +981,27 @@ the current page. An additional historical slot accommodates unresolved
 work. Delayed selections, pending requests, vote deadlines, provisional
 verdicts and open challenges pin evidence through pruning. Full history
 stops new writes until space can be reclaimed.
- The historical S6b exclusion path
-below is superseded: the data plane now holds/aborts on a nonempty legacy label
-set instead of turning it into a dropout list.
 
-**Historical S6 split (the data-plane half subsequently shipped).** Review found a genuine
-three-way deadlock in enforcing exclusion on the live data plane: the
-worker's post-opening drain blocks in `_submit_v2_data_plane`, which must
-return before `chain_openings.poll()` can submit the on-chain openings that
-`close_openings` needs to compute the exclusion that the aggregator is
-waiting on to fold, to make the anchor ready that the drain is waiting on.
-That is a redesign, not a patch.
+**Data plane.** Workers continue pumping both chain openings and selected
+audit reveals while waiting for the aggregate. Only a finalized hold for
+the same live epoch, shard, round, attempt and leader extends the seed
+wait. The worker rechecks the gate at the authority's finalized head
+before renewing the watchdog. After this hold, a finalized transition
+to `OpeningsVerified` with the gate explicitly false allows seed polling
+in windows of at most 30 seconds within the existing wait limit. Further
+windows require strictly advancing finality below the unchanged phase
+deadline. Pin the phase, gate and height to one finalized hash per check.
+Release never renews the watchdog. A seed after any hold requires a fresh
+check of the original live authority and release before an opening.
+A hold never authorizes an opening, completion or vote. The leader waits
+for commit quiescence before fixing the seed. The aggregator refreshes the finalized
+round and evidence status per shard outside the service lock. A nonempty
+legacy label set cannot become a list of dropout authorizations. Keep the
+mask plan bound to the same frozen attempt. A check that was never applicable
+stays unscored even after successful replay.
 
-* **S6a (ships):** the chain-side statistic, the `RoundExcluded` set, and the
-  reporting — **observe-only**, no data-plane change. It makes exclusion
-  visible and gives S5 a partition to score against.
-* **S6b (SHIPPED):** actually removing excluded workers from the aggregate.
-  All four unblock conditions were resolved as stated:
-
-  1. The seed wait now drives `chain_openings.poll()` on every idle
-     iteration, so a worker parked on the aggregator keeps submitting the
-     on-chain openings the exclusion is computed from.
-  2. `RoundLeader._propose` gained the anchor-readiness gate; the
-     `Open`-phase gate became a commit-QUIESCENCE gate (close once the
-     committer set stops growing, with a hard cap). Moving the anchor check
-     also removed a latent bug: `_propose` used to fall back to a ZERO
-     transcript hash when the anchor was unready.
-  3. Exclusion state is cached per `(task, shard)` with an all-shards
-     barrier, written by the existing chain refresher OUTSIDE the service
-     lock — an RPC under that lock serialises the whole data plane.
-  4. The drain stays inside its armed watchdog window; the pump adds no
-     time to the round budget.
-
-  **The key realisation that made it tractable**: exclusion in a masked
-  aggregate is not a filter. Pairwise masks cancel only over the exact
-  survivor set, so dropping a term leaves the excluded worker's masks in the
-  total and corrupts every coordinate. Exclusion therefore had to be a
-  RETROACTIVE DROP — reusing the dropout reveal protocol wholesale — which
-  is also why the verdict must land before the seed is fixed, not after.
+For committee rehearsals and local time budgets see
+[the signed replay procedure](testing/committee-replay.md).
 
 ### S7 — Privacy tiers, chosen per task *(structures G7)*
 
@@ -1103,12 +1089,9 @@ P2b's blockers for free: in the earlier design a forced audit could be resolved
 before the beacon delay elapsed, but once a vote requires a drawn committee, no
 committee ⇒ no vote ⇒ no premature resolution.
 
-**Why S6a precedes P4.** P4 scores every member of the frozen participant
-set; S6a is what partitions that set into included and excluded. If P4 lands
-first, an excluded worker simply has no alignment entry, which settlement
-reads as *neutral* — the same multiplier an honest worker gets. Landing S6a
-first lets P4 score excluded workers explicitly, which gives S6 a reward
-consequence without needing a slash.
+**Alignment and evidence.** Alignment is computed for the opened cohort.
+A statistical flag can delay settlement. It carries no individual reward
+or penalty verdict.
 
 **One `spec_version` bump (23 → 24) for the whole train.** Every slice here
 is storage-layout-breaking (`ContributionScore` gains a trailing field;

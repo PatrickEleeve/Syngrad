@@ -40,7 +40,16 @@ def _worker_with_state(monkeypatch, tmp_path, chain, config=None):
     return FLWorker(config or FLConfig(), chain), state
 
 
-class _IncludedThenResponseLost(InMemoryChainClient):
+class _LocalMailboxChain(InMemoryChainClient):
+    """Local mailbox without a chain-bound context API.
+
+    A V5 reader returning None models an unfinished audit, not this protocol.
+    """
+
+    get_audit_reveal_context = None
+
+
+class _IncludedThenResponseLost(_LocalMailboxChain):
     def __init__(self):
         super().__init__()
         self.submit_calls = 0
@@ -109,7 +118,7 @@ def _pending_reveal_material():
 
 def _selected_disclosure_worker(monkeypatch, tmp_path):
     monkeypatch.setenv("FLCHAIN_DP_STATE_FILE", str(tmp_path / "dp" / "state.json"))
-    chain = InMemoryChainClient()
+    chain = _LocalMailboxChain()
     config = FLConfig()
     config.privacy.dp_target_epsilon = 1_000.0
     worker, _state = _worker_with_state(monkeypatch, tmp_path, chain, config)
@@ -218,6 +227,54 @@ def _selected_v5_worker(monkeypatch, tmp_path, *, finalize_commit_immediately):
     return worker, chain, state
 
 
+def test_v5_deferred_beacon_never_marks_a_legacy_opening(monkeypatch, tmp_path):
+    worker, chain, _state = _selected_v5_worker(
+        monkeypatch, tmp_path, finalize_commit_immediately=True
+    )
+    key = ("worker-1", 1, 1, 0)
+    mailbox = AuditRevealStore(tmp_path / "v5-delayed-beacon")
+    with monkeypatch.context() as pending:
+        pending.setattr(chain, "get_audit_reveal_context", lambda *_: None)
+        pending.setattr(
+            worker,
+            "_pott_audit_reveal",
+            lambda *_: pytest.fail("must wait for a finalized context to open steps"),
+        )
+        assert worker.publish_selected_audit_reveals(mailbox) == 0
+    assert chain.sign_calls == 0
+    assert chain.committed_digest is None
+    assert mailbox.peek_encoded(*key) is None
+    journal = worker.audit_reveals[key]
+    assert not journal.get(OPENING_PUBLISHED_FIELD)
+    assert not journal.get(DISCLOSURE_CHARGED_FIELD)
+    assert PREPARED_ENVELOPE_DIGEST_FIELD not in journal
+
+    resumed = FLWorker(worker.config, chain)
+    assert resumed.publish_selected_audit_reveals(mailbox) == 1
+    assert resumed.publish_selected_audit_reveals(mailbox) == 0
+    assert hashlib.sha256(mailbox.peek_encoded(*key)).digest() == chain.finalized_digest
+    assert chain.sign_calls == 1
+
+
+@pytest.mark.parametrize("missing", ["spool", "encoded_store"])
+def test_v5_missing_durable_transport_cannot_publish_legacy_opening(
+    monkeypatch, tmp_path, missing
+):
+    worker, chain, _state = _selected_v5_worker(
+        monkeypatch, tmp_path, finalize_commit_immediately=True
+    )
+    mailbox = AuditRevealStore(tmp_path / "v5-missing-transport")
+    if missing == "spool":
+        monkeypatch.setattr(worker, "_prepared_audit_reveal_store", None)
+    else:
+        monkeypatch.setattr(mailbox, "publish_encoded", None)
+    with pytest.raises(RuntimeError, match="durable spool"):
+        worker.publish_selected_audit_reveals(mailbox)
+    assert chain.sign_calls == 0
+    assert chain.committed_digest is None
+    assert mailbox.peek_encoded("worker-1", 1, 1, 0) is None
+
+
 def test_v5_worker_persists_commits_and_publishes_one_exact_envelope(
     monkeypatch, tmp_path
 ):
@@ -319,7 +376,7 @@ def test_local_worker_withholds_reveal_when_commitment_claims_transcript(
 ):
     """The legacy mailbox path makes the same choice: a commitment that
     advertised ``transcript_meta`` gets no DP-only fallback envelope."""
-    chain = InMemoryChainClient()
+    chain = _LocalMailboxChain()
     worker, _state = _worker_with_state(monkeypatch, tmp_path, chain)
     worker.process_round(
         gradient_norm=1.2,
@@ -350,7 +407,7 @@ def test_local_worker_still_publishes_dp_only_reveal_when_unbound(
 ):
     """A commitment that claimed no transcript is not PoTT-bound: the
     DP-only reveal remains publishable (positive control)."""
-    chain = InMemoryChainClient()
+    chain = _LocalMailboxChain()
     worker, _state = _worker_with_state(monkeypatch, tmp_path, chain)
     worker.process_round(
         gradient_norm=1.2,
@@ -573,7 +630,7 @@ def test_commitment_build_failure_does_not_prepare_or_charge_round(monkeypatch, 
 def test_preselection_reveal_survives_restart_and_prunes_after_epoch_advance(
     monkeypatch, tmp_path
 ):
-    chain = InMemoryChainClient()
+    chain = _LocalMailboxChain()
     worker, state = _worker_with_state(monkeypatch, tmp_path, chain)
     worker.process_round(
         gradient_norm=1.2,
@@ -613,7 +670,7 @@ def test_preselection_reveal_survives_restart_and_prunes_after_epoch_advance(
 def test_best_head_audit_is_not_published_or_pruned_before_finality(
     monkeypatch, tmp_path
 ):
-    class _FinalityLag(InMemoryChainClient):
+    class _FinalityLag(_LocalMailboxChain):
         def __init__(self):
             super().__init__()
             self.finalized_epoch = 1
@@ -720,7 +777,7 @@ def test_finalized_snapshot_failure_neither_publishes_nor_prunes(monkeypatch, tm
 
 
 def test_failed_selected_publish_remains_durable_for_restart(monkeypatch, tmp_path):
-    chain = InMemoryChainClient()
+    chain = _LocalMailboxChain()
     worker, _state = _worker_with_state(monkeypatch, tmp_path, chain)
     worker.process_round(
         gradient_norm=1.2,

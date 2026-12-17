@@ -1116,17 +1116,19 @@ def main() -> int:
                     "production aggregator role requires "
                     "AGGREGATOR_RECEIPT_CONTEXT=1 for S6b exclusion verdicts"
                 )
-            try:
-                abort_seconds = float(
-                    env.get("AGGREGATOR_ROUND_ABORT_SECONDS", "").strip() or "600"
-                )
-            except ValueError:
-                abort_seconds = -1.0
-            if not math.isfinite(abort_seconds) or abort_seconds <= 0:
-                findings.append(
-                    "production aggregator role requires a positive, finite "
-                    "AGGREGATOR_ROUND_ABORT_SECONDS for fail-closed exclusion"
-                )
+            for timeout_key, default in (
+                ("AGGREGATOR_ROUND_ABORT_SECONDS", "600"),
+                ("AGGREGATOR_REPLAY_ABORT_SECONDS", "5400"),
+            ):
+                try:
+                    abort_seconds = float(env.get(timeout_key, "").strip() or default)
+                except ValueError:
+                    abort_seconds = -1.0
+                if not math.isfinite(abort_seconds) or abort_seconds <= 0:
+                    findings.append(
+                        "production aggregator role requires a positive, finite "
+                        f"{timeout_key} for fail-closed exclusion"
+                    )
             for key in (
                 "FLCHAIN_AGGREGATOR_TLS_CERT_HOST_PATH",
                 "FLCHAIN_AGGREGATOR_TLS_KEY_HOST_PATH",

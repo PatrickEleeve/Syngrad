@@ -20,6 +20,25 @@ Version tags use the `vX.Y.Z` format.
   or reset disposable chains as described in [COMPAT](docs/COMPAT.md).
   Rewards remain halted. Earlier throughput projections need remeasurement.
 
+- Match signed audit mailbox labels to the runtime's SS58 prefix.
+  Wait for a finalized audit beacon before signing an opening, including
+  on development chains. Give an observed finalized replay hold a separate
+  bounded wait. Exercise seven-voter replay on a strict dev node and
+  distinguish missing local vote state from a confirmed abstention.
+  Avoid sending repeated round cranks while finalized replay evidence is pending.
+  Register the unscored cohort and statistical abort counters so reporting
+  cannot interrupt those paths. Recognize retired base committees during
+  the challenge window without inferring a final verdict.
+  Keep the existing vector upload while the same finalized attempt is
+  held for replay. After release, require finalized progress within the
+  same phase to keep polling without rearming the watchdog. Revalidate
+  the original live attempt before using the seed. Check uninterrupted
+  delivery and one signed receipt per chunk in the rehearsal.
+  Serialize the aggregator's admission and receipt reads on its shared
+  Substrate client so concurrent requests cannot race runtime initialization
+  or consume each other's WebSocket responses.
+  See [committee replay](docs/testing/committee-replay.md).
+
 ### Runtime spec 57 / FL 14: worker-signed commitment batches (ADR 0094)
 
 - Add `FlPow.submit_commitment_batch` (call 21): a worker assigned to the

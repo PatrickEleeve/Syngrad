@@ -419,6 +419,77 @@ class PendingCommitmentRecoveryError(RuntimeError):
         self.submission_state = str(submission_state)
 
 
+# A replay can outlast the ordinary sketch timeout by many blocks. Bound
+# the whole wait from the first accepted upload, including stalled chains.
+_MAX_REPLAY_SEED_WAIT = 5_400.0
+
+
+@dataclass(frozen=True)
+class _SeedRelease:
+    height: int
+    deadline: int
+
+
+def _live_seed_context(chain, task_id, shard_index, epoch, *, check_gate=False):
+    """Read the live identity and, when requested, its finalized release."""
+    reader = getattr(chain, "get_finalized_receipt_authority", None)
+    if shard_index is None or not callable(reader):
+        return None
+    try:
+        state = reader(task_id, shard_index=shard_index)
+        if not isinstance(state, dict) or state.get("authority_source") != "live":
+            return None
+        head = state.get("finalized_head")
+        leader = state.get("leader")
+        round_id = state.get("round_id")
+        attempt = state.get("attempt")
+        if (
+            type(state.get("task_epoch")) is not int
+            or state["task_epoch"] != epoch
+            or type(state.get("shard_index")) is not int
+            or state["shard_index"] != shard_index
+            or type(round_id) is not int
+            or not 0 <= round_id < 2**32
+            or type(attempt) is not int
+            or not 1 <= attempt < 2**32
+            or not isinstance(leader, str)
+            or not leader
+            or not isinstance(head, str)
+            or not head
+        ):
+            return None
+        phase = state.get("phase")
+        if check_gate:
+            if phase not in {"SeedFinalized", "OpeningsVerified"}:
+                return None
+            pending = chain.get_round_audit_pending(
+                task_id, shard_index=shard_index, block_hash=head
+            )
+            # Both transitions are atomic in the pallet. A missing value,
+            # an integer or a contradictory phase cannot extend a wait.
+            expected_pending = phase == "SeedFinalized"
+            if pending is not expected_pending:
+                return None
+        elif phase not in {"Open", "CommitClosed", "SeedFinalized"}:
+            return None
+        release = None
+        if check_gate and phase == "OpeningsVerified":
+            # Bind the phase deadline and the audit bit to exactly the same
+            # finalized header. Never use the best height or a fresh head.
+            deadline = state.get("phase_deadline")
+            height = chain.get_block_number_at(head)
+            if (
+                type(height) is not int
+                or type(deadline) is not int
+                or not 0 < height < deadline < 2**64
+            ):
+                return None
+            release = _SeedRelease(height, deadline)
+        return (round_id, attempt, leader), release
+    except Exception:  # noqa: BLE001 - unknown state retains the ordinary timeout
+        return None
+
+
 class AggregatorClient:
     _RETRYABLE_GRPC_CODES = (
         frozenset(
@@ -2675,6 +2746,8 @@ class AggregatorClient:
         timeout: float = 30.0,
         interval: float = 0.2,
         on_wait: Any = None,
+        shard_index: int | None = None,
+        round_watchdog: RoundWatchdog | None = None,
     ) -> tuple[bytes, list[str]]:
         """Poll for the shared sketch seed plus the round's dropped workers.
 
@@ -2690,24 +2763,126 @@ class AggregatorClient:
         worker to upload waits on a set that only it can complete. Driving
         ``chain_openings.poll()`` from here breaks it. Exceptions from the
         callback are swallowed: a failed opening submission is retried on the
-        next pass and must never abort the round leg."""
-        deadline = time.monotonic() + timeout
+        next pass and must never abort the round leg.
+
+        The daemon supplies the uploaded shard. Keep polling the existing
+        upload during a confirmed on-chain replay, rechecking the attempt
+        and gate at each ordinary timeout without resetting the hard cap.
+        A released round still needs an actual seed from the aggregator.
+        Recheck it at least every 30 s, without rearming the watchdog.
+        """
+        started = time.monotonic()
+        deadline = started + timeout
+        replay_limit = started + _MAX_REPLAY_SEED_WAIT
+        chain = getattr(self, "_chain_client", None)
+        initial = _live_seed_context(chain, task_id, shard_index, epoch)
+        context = initial[0] if initial else None
+        extended = False
+        release: _SeedRelease | None = None
+
+        def gate():
+            current = _live_seed_context(chain, task_id, shard_index, epoch, check_gate=True)
+            if current is None or current[0] != context:
+                raise SeedNotReadyTimeout("replay authority unavailable or changed")
+            witness = current[1]
+            if release is not None and (
+                witness is None
+                or witness.deadline != release.deadline
+                or witness.height < release.height
+            ):
+                raise SeedNotReadyTimeout("replay release changed or expired")
+            return witness
+
+        def report(event, witness):
+            print(
+                json.dumps(
+                    {
+                        "event": event,
+                        "task_id": task_id,
+                        "shard_index": shard_index,
+                        "epoch": epoch,
+                        "round_id": context[0],
+                        "attempt": context[1],
+                        "height": witness.height,
+                        "phase_deadline": witness.deadline,
+                        "monotonic_ms": int(time.monotonic() * 1000),
+                    }
+                ),
+                flush=True,
+            )
+
         while True:
+            if extended and time.monotonic() >= replay_limit:
+                raise SeedNotReadyTimeout("absolute replay wait expired")
             response = self.get_round_sketch_seed(
                 worker_id=worker_id, task_id=task_id, epoch=epoch
             )
             if response.ready:
+                if extended:
+                    confirmed = gate()
+                    now = time.monotonic()
+                    if confirmed is None or now >= replay_limit:
+                        raise SeedNotReadyTimeout("seed outside the confirmed replay release")
+                    # An RPC can straddle a poll boundary. Even a ready seed
+                    # needs fresh progress if the last release check expired.
+                    if release is not None and now > deadline and confirmed.height <= release.height:
+                        raise SeedNotReadyTimeout("finality stalled after replay release")
+                    report("worker_replay_seed_received", confirmed)
                 return bytes(response.sketch_seed), [
                     str(worker) for worker in response.dropped_worker_ids
                 ]
-            if time.monotonic() >= deadline:
-                raise SeedNotReadyTimeout("timed out waiting for the round sketch seed")
+            now = time.monotonic()
+            if now >= deadline:
+                if context is None or timeout <= 0 or now >= replay_limit:
+                    raise SeedNotReadyTimeout("timed out waiting for the round sketch seed")
+                current = gate()
+                if time.monotonic() >= replay_limit:
+                    raise SeedNotReadyTimeout("absolute replay wait expired")
+                if current is not None and not extended:
+                    raise SeedNotReadyTimeout("no confirmed replay before seed delay")
+                if not extended:
+                    print(
+                        json.dumps(
+                            {
+                                "event": "worker_waiting_for_replay",
+                                "task_id": task_id,
+                                "shard_index": shard_index,
+                                "epoch": epoch,
+                                "round_id": context[0],
+                                "attempt": context[1],
+                            }
+                        ),
+                        flush=True,
+                    )
+                    extended = True
+                if current is not None:
+                    # An upload is acknowledged. The same release can cover
+                    # another read-only poll window only if finality advanced
+                    # within the original on-chain phase. No watchdog renewal.
+                    if release is not None and current.height <= release.height:
+                        raise SeedNotReadyTimeout("finality stalled after replay release")
+                    event = "worker_waiting_for_released_seed" if release is None else (
+                        "worker_awaiting_seed_progress"
+                    )
+                    release = current
+                    deadline = min(now + min(timeout, 30.0), replay_limit)
+                    report(event, release)
+                else:
+                    if round_watchdog is not None:
+                        round_watchdog.arm(epoch=epoch)
+                    deadline = min(now + timeout, replay_limit)
+                # Replay progress is block-paced. Keep the disclosure and
+                # opening pumps running without a five-Hz RPC loop.
+                interval = max(interval, 1.0)
             if on_wait is not None:
                 try:
                     on_wait()
                 except Exception:  # noqa: BLE001 - retried next iteration
                     pass
-            time.sleep(interval)
+            if extended:
+                time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
+            else:
+                time.sleep(interval)
 
     def submit_sketch_opening(
         self,
@@ -4344,80 +4519,34 @@ class FLWorker:
                 continue
             if self._audit_opening_published(reveal):
                 continue
-            # P2b: attach the transcript opening for the steps the CHAIN
-            # selected. When that opening cannot be built the caller must
-            # NOT fall back to a DP-only envelope for a PoTT-bound audit:
-            # the verifier scores a bound-but-transcript-less reveal as
-            # MALFORMED — a hard finding that votes FAIL and slashes —
-            # while an absent reveal stays INCONCLUSIVE with committee
-            # abstention. Withholding the whole reveal is the strictly
-            # dominated-safe outcome for an honest worker here.
-            transcript = self._pott_audit_reveal(key[2], key[3])
-            reveal = self.audit_reveals[key]
-            material = self._audit_reveal_material(reveal)
-            if transcript is not None:
-                material["transcript"] = transcript
-
             context_reader = getattr(
                 self.chain_client, "get_audit_reveal_context", None
             )
-            v5 = (
-                callable(context_reader)
-                and self._prepared_audit_reveal_store is not None
-                and callable(getattr(store, "publish_encoded", None))
-            )
-            if v5:
+            context = None
+            if callable(context_reader):
+                if self._prepared_audit_reveal_store is None or not callable(
+                    getattr(store, "publish_encoded", None)
+                ):
+                    raise RuntimeError(
+                        "on-chain audit reveal publication requires a durable "
+                        "spool and raw write-once store"
+                    )
                 context = context_reader(task_id, worker, key[2], key[3])
                 if context is None:
-                    # Missing finalized beacon/policy/commitment state is
-                    # unknown, never permission to publish unbound bytes.
-                    if getattr(self, "_deployment_mode", "local") == "production":
-                        continue
-                    # Explicitly permissive dev/in-memory clients retain the
-                    # historical mailbox path until their fixture models the
-                    # full spec-36 context. This fallback is unreachable in
-                    # production and is not advertised as remotely anchored.
-                    v5 = False
-                else:
-                    if transcript is None and self._audit_is_pott_bound(
-                        key, context=context
-                    ):
-                        # A PoTT-bound audit answered without its transcript
-                        # is malformed evidence, not an inconclusive one.
-                        # Nothing may commit a digest and nothing may be
-                        # published; the audit resolves INCONCLUSIVE.
-                        print(
-                            json.dumps(
-                                {
-                                    "event": "pott_audit_reveal_withheld",
-                                    "epoch": key[2],
-                                    "shard_index": key[3],
-                                    "reason": "transcript_unavailable_for_bound_audit",
-                                }
-                            ),
-                            flush=True,
-                        )
-                        continue
-                    if self._publish_chain_anchored_audit_reveal(
-                        store, key, material, context
-                    ):
-                        published += 1
+                    # An anomaly can queue a new audit before the delayed
+                    # beacon is final. A legacy write here would tombstone the
+                    # journal and prevent the later chain-bound publication.
                     continue
-
-            if getattr(self, "_deployment_mode", "local") == "production":
+            elif getattr(self, "_deployment_mode", "local") == "production":
                 raise RuntimeError(
                     "production audit reveal publication requires protocol-V5 "
                     "finalized context, durable spool and raw write-once store"
                 )
 
-            # Legacy/local protocol-3 mailbox path. Production spec 36 always
-            # has the V5 chain/spool/raw-store interfaces above; retaining the
-            # old path keeps dependency-light unit and development clients
-            # usable without pretending their reveal is remotely anchored.
-            if transcript is None and self._audit_is_pott_bound(key):
-                # Same strictly-dominated outcome as the v5 branch: the
-                # commitment advertised a transcript, so a reveal without it
-                # is MALFORMED evidence rather than an abstention.
+            # A PoTT-bound opening with no transcript is malformed evidence.
+            # Withhold it so that the committee can abstain on absent data.
+            transcript = self._pott_audit_reveal(key[2], key[3])
+            if transcript is None and self._audit_is_pott_bound(key, context=context):
                 print(
                     json.dumps(
                         {
@@ -4430,6 +4559,17 @@ class FLWorker:
                     flush=True,
                 )
                 continue
+            if context is not None:
+                material = self._audit_reveal_material(self.audit_reveals[key])
+                if transcript is not None:
+                    material["transcript"] = transcript
+                if self._publish_chain_anchored_audit_reveal(
+                    store, key, material, context
+                ):
+                    published += 1
+                continue
+
+            # Protocol-3 local mailboxes have no chain context API.
             self._prepare_audit_disclosure(key, transcript)
             # Preparing the disclosure journal replaces the in-memory mapping,
             # so build the public material from the refreshed entry.
@@ -6655,6 +6795,7 @@ def _submit_v2_data_plane(
     sketch_dim: int,
     seed_timeout: float = 60.0,
     on_wait: Any = None,
+    round_watchdog: RoundWatchdog | None = None,
 ) -> Any:
     """Complete the aggregator-side V2 vector data plane for one round.
 
@@ -6684,6 +6825,8 @@ def _submit_v2_data_plane(
         task_id=task_id,
         epoch=epoch,
         timeout=seed_timeout,
+        shard_index=shard_index,
+        round_watchdog=round_watchdog,
         on_wait=on_wait,
     )
     opening = build_sketch_opening(
@@ -8361,6 +8504,7 @@ def main() -> int:
                             v2_update=result.v2_update,
                             sketch_dim=config.verification.sketch_dim,
                             on_wait=_pump_chain_openings,
+                            round_watchdog=round_watchdog,
                         )
                 if result.v2_update is not None and completion_response is not None:
                     # The terminal marker is part of delivery: a failed fsync

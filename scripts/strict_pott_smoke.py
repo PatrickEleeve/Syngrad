@@ -62,6 +62,10 @@ def fingerprint(model: str) -> bytes:
     if os.getenv("SMOKE_STRICT_DATA") == "aligned":
         register_aligned_fixture()
         model = ALIGNED_TRAINER
+    elif os.getenv("SMOKE_STRICT_DATA") == "replay":
+        from scripts.replay_smoke import register_fixture
+
+        model = register_fixture()
     profile = build_runtime_profile(
         build_trainer(model, batch_size=2, max_grad_norm=0.0008),
         model_name=model,
@@ -141,6 +145,13 @@ def strict_cohort_ready(chain: SubstrateRPCClient, task_id: int, head: str) -> b
     assigned = {str(a["worker_id"]) for a in assignments if a["shard_index"] == 0}
     if len(assigned) != 5:
         raise RuntimeError("strict smoke requires five assigned workers")
+    if os.getenv("SMOKE_STRICT_DATA") == "replay" and os.getenv("SMOKE_REPLAY_CASE") == "four":
+        from flchain_fl._substrate import Keypair
+
+        fifth = Keypair.create_from_uri("//One").public_key
+        assigned = {a for a in assigned if chain.account_pubkey(a) != fifth}
+        if len(assigned) != 4:
+            raise RuntimeError("expected exactly one offline assigned worker")
     seen = set()
     for record in chain.list_commitments(task_id, block_hash=head):
         if record["epoch"] == 1:

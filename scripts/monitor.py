@@ -650,6 +650,18 @@ _M8_COUNTER_FIELDS: tuple[tuple[str, str], ...] = (
     # since a persistently missing verdict means S6b is doing nothing).
     ("flchain_workers_excluded_total", "workers_excluded"),
     (
+        "flchain_rounds_folded_unscored_cohort_total",
+        "rounds_folded_unscored_cohort",
+    ),
+    (
+        "flchain_rounds_abandoned_statistical_anomaly_total",
+        "rounds_abandoned_statistical_anomaly",
+    ),
+    (
+        "flchain_rounds_abandoned_below_quorum_total",
+        "rounds_abandoned_below_quorum",
+    ),
+    (
         "flchain_exclusion_verdict_missing_total",
         "exclusion_verdict_missing",
     ),

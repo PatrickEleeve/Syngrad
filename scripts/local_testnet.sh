@@ -336,7 +336,7 @@ start_node() {
     # operator chain path or modify a production spec for this fixture.
     chain_spec="$RUN_DIR/strict-dev.json"
     "$FLCHAIN_NODE_BIN" build-spec --chain dev --disable-default-bootnode > "$chain_spec"
-    PYTHONPATH="$ROOT_DIR/scripts:$ROOT_DIR/fl" "$PYTHON_BIN" - "$chain_spec" "$ROOT_DIR/chain/specs/production-genesis-patch.json" <<'PY'
+    PYTHONPATH="$ROOT_DIR:$ROOT_DIR/scripts:$ROOT_DIR/fl" "$PYTHON_BIN" - "$chain_spec" "$ROOT_DIR/chain/specs/production-genesis-patch.json" <<'PY'
 import json
 import os
 import sys
@@ -356,6 +356,9 @@ spec["genesis"]["runtimeGenesis"]["patch"]["flPow"].update(
     requireTranscript=True, requirePayloadRoot=True, defaultAuditPolicy=seed
 )
 spec["genesis"]["runtimeGenesis"]["patch"]["computeGovernance"]["rewardsHalted"] = True
+if os.getenv("SMOKE_STRICT_DATA") == "replay":
+    from scripts.replay_smoke import fund_dev_committee
+    fund_dev_committee(spec)
 path.write_text(json.dumps(spec))
 PY
   fi

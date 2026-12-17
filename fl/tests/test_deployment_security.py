@@ -187,6 +187,7 @@ def test_production_data_plane_overlays_split_private_key_from_worker():
     # reach a production aggregator, which would refuse to start on it.
     assert 'AGGREGATOR_ENFORCE_EXCLUSION: "1"' in aggregator
     assert 'AGGREGATOR_RECEIPT_CONTEXT: "1"' in aggregator
+    assert "${AGGREGATOR_REPLAY_ABORT_SECONDS:-5400}" in aggregator
     assert "AGGREGATOR_CA_CERT_PATH" in worker
     assert "AGGREGATOR_AUTH_TOKEN:?" in worker
     assert "FLCHAIN_THRESHOLD_UNMASK_STATE_DIR:?" in worker
@@ -1795,6 +1796,8 @@ def test_a_global_model_directory_also_satisfies_the_worker(tmp_path):
         ({"AGGREGATOR_RECEIPT_CONTEXT": "0"}, "AGGREGATOR_RECEIPT_CONTEXT=1"),
         ({"AGGREGATOR_ROUND_ABORT_SECONDS": "0"}, "AGGREGATOR_ROUND_ABORT_SECONDS"),
         ({"AGGREGATOR_ROUND_ABORT_SECONDS": "inf"}, "AGGREGATOR_ROUND_ABORT_SECONDS"),
+        ({"AGGREGATOR_REPLAY_ABORT_SECONDS": "inf"}, "AGGREGATOR_REPLAY_ABORT_SECONDS"),
+        ({"AGGREGATOR_REPLAY_ABORT_SECONDS": "0"}, "AGGREGATOR_REPLAY_ABORT_SECONDS"),
     ],
 )
 def test_production_aggregator_env_rejects_disabling_s6b(tmp_path, overrides, finding):

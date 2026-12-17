@@ -1037,6 +1037,57 @@ class RewardMaturityCrank:
         return submitted
 
 
+def round_crank_due(chain, task_id: int, shard: int) -> bool:
+    """Avoid paying for a no-op on every poll of a live round.
+
+    This is a transaction scheduling hint only. The pallet rechecks the
+    attempt, deadlines and final verdicts. Every read uses one finalized head.
+    """
+    state = chain.get_finalized_round(task_id, shard_index=shard)
+    if not state or state["phase"] not in {
+        "Open",
+        "CommitClosed",
+        "SeedFinalized",
+        "OpeningsVerified",
+        "AggregateProposed",
+        "Attesting",
+    }:
+        return True  # entry point for a new round or attempt
+    head = state["finalized_head"]
+
+    def read(pallet, name, params=None):
+        return chain._query_value(pallet, name, params, block_hash=head)
+
+    # An extrinsic submitted now will land after this finalized block.
+    if read("System", "Number") >= state["phase_deadline"]:
+        return True
+    if state["phase"] != "SeedFinalized" or not chain.get_round_audit_pending(
+        task_id, shard_index=shard, block_hash=head
+    ):
+        return False
+    scope = [task_id, shard]
+    if read("Aggregation", "AnomalyRequestRetries", scope):
+        return True
+    participants = read("Aggregation", "RoundParticipants", scope)
+    if not participants:
+        raise ConnectionError("replay hold has no finalized participant list")
+    epoch = read("TaskRegistry", "Tasks", [task_id])["epoch"]
+    passed = set()
+    for row in read("FlPow", "AuditResults", [task_id]):
+        if (
+            row["task_id"] != task_id
+            or row["epoch"] != epoch
+            or row["shard_index"] != shard
+            or row["worker"] not in participants
+        ):
+            continue
+        if row["passed"] is False:
+            return True  # crank the abort, never authorize a fold here
+        if row["passed"] is True:
+            passed.add(row["worker"])
+    return passed == set(participants)
+
+
 def main() -> None:
     if AUDIT_COMMITTEE_RETRY_BLOCKS < 1:
         raise RuntimeError("AUDIT_COMMITTEE_RETRY_BLOCKS must be >= 1")
@@ -1154,13 +1205,14 @@ def main() -> None:
                 # (OPERATOR_SHARDS, default the legacy shard 0).
                 for shard in OPERATOR_SHARDS:
                     try:
-                        chain.crank_round(TASK_ID, shard_index=shard)
-                        state = chain.get_round(TASK_ID, shard_index=shard) or {}
-                        print(
-                            f"crank_round[shard {shard}]: round={state.get('round_id')} "
-                            f"attempt={state.get('attempt')} phase={state.get('phase')}",
-                            flush=True,
-                        )
+                        if round_crank_due(chain, TASK_ID, shard):
+                            chain.crank_round(TASK_ID, shard_index=shard)
+                            state = chain.get_round(TASK_ID, shard_index=shard) or {}
+                            print(
+                                f"crank_round[shard {shard}]: round={state.get('round_id')} "
+                                f"attempt={state.get('attempt')} phase={state.get('phase')}",
+                                flush=True,
+                            )
                     except Exception as exc:
                         # Deterministic "nothing to do" outcomes are expected on
                         # most passes; anything else is worth logging.

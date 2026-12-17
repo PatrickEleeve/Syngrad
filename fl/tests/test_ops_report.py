@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -9,7 +10,26 @@ import sys
 
 import pytest
 
-from flchain_fl.ops_report import OpsReportWriter
+from flchain_fl.ops_report import COUNTER_FIELDS, OpsReportWriter
+
+
+def test_aggregator_counter_names_are_registered():
+    # Even a disabled writer rejects unknown fields, so an unregistered
+    # counter on a rare timeout or replay path can interrupt the round.
+    source = Path(__file__).parents[1] / "flchain_fl" / "aggregator.py"
+    counters = {
+        call.args[0].value
+        for call in ast.walk(ast.parse(source.read_text(encoding="utf-8")))
+        if isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Attribute)
+        and call.func.attr in {"increment", "set_counter"}
+        and isinstance(call.func.value, ast.Attribute)
+        and call.func.value.attr == "_ops_report"
+        and call.args
+        and isinstance(call.args[0], ast.Constant)
+    }
+    assert "rounds_folded_unscored_cohort" in counters
+    assert counters <= COUNTER_FIELDS
 
 
 def test_disabled_writer_is_a_noop(tmp_path):

@@ -760,6 +760,19 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         #: (`RoundExcluded` absent: cohort below `MinRobustCohort`). Folded
         #: like an empty verdict, but counted, so the coverage gap is visible.
         self._round_exclusion_unscored: set[tuple[int, int]] = set()
+        # A finalized replay hold can survive a failed poll. It conveys no
+        # authority to fold and belongs to exactly one attempt and epoch.
+        self._replay_pending: dict[tuple[int, int], tuple[int, int, int | None]] = {}
+        self._replay_abort_seconds = float(
+            os.getenv("AGGREGATOR_REPLAY_ABORT_SECONDS", "5400") or "5400"
+        )
+        if (
+            not math.isfinite(self._replay_abort_seconds)
+            or self._replay_abort_seconds <= 0
+        ):
+            raise RuntimeError(
+                "AGGREGATOR_REPLAY_ABORT_SECONDS must be positive and finite"
+            )
         production = _is_production()
         # S6b enforcement is OPT-IN outside production: without a chain-backed
         # refresher feeding `set_round_exclusion`, every round would look like
@@ -1703,6 +1716,8 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             if previous != new_ctx:
                 self._round_exclusion[key] = (False, set())
                 self._round_exclusion_unscored.discard(key)
+                if self._replay_pending.get(key) != new_ctx:
+                    self._replay_pending.pop(key, None)
             return True
 
     def _prune_receipt_bootstrap_locked(self) -> None:
@@ -1718,7 +1733,10 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 self._receipt_context_tasks.discard(task_id)
                 self._receipt_bootstrap_seen.pop(task_id, None)
                 # A task no longer polled cannot retain finalized authority.
-                for key in [key for key in self._receipt_context if key[0] == task_id]:
+                for key in self._receipt_context.keys() | self._replay_pending.keys():
+                    if key[0] != task_id:
+                        continue
+                    self._replay_pending.pop(key, None)
                     self._receipt_context.pop(key, None)
                     self._round_exclusion.pop(key, None)
                     self._round_exclusion_unscored.discard(key)
@@ -1869,6 +1887,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         known: bool = True,
         round_context: "tuple[int, int] | None" = None,
         scored: bool = True,
+        replay_pending: bool = False,
     ) -> None:
         """Publish S6a's on-chain exclusion set for ``(task, shard)``.
 
@@ -1885,6 +1904,12 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         is stale and is recorded as unknown instead."""
         with self._lock:
             key = (int(task_id), int(shard_index))
+            if replay_pending:
+                current = self._receipt_context.get(key)
+                if current is None or current[:2] != round_context:
+                    return
+                self._replay_pending[key] = current
+                known = False
             if known and round_context is not None:
                 current = self._receipt_context.get(key)
                 if current is None or tuple(current[:2]) != tuple(round_context):
@@ -1894,10 +1919,27 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 bool(known),
                 {_account_key(account) for account in accounts} if known else set(),
             )
+            released = self._replay_pending.pop(key, None) if known else None
             if known and not scored:
                 self._round_exclusion_unscored.add(key)
             else:
                 self._round_exclusion_unscored.discard(key)
+        if released is not None:
+            # Same-host diagnostic only. Never perform I/O under the lock.
+            print(
+                json.dumps(
+                    {
+                        "event": "aggregator_replay_release_seen",
+                        "task_id": key[0],
+                        "shard_index": key[1],
+                        "round_id": released[0],
+                        "attempt": released[1],
+                        "epoch": released[2],
+                        "monotonic_ms": int(time.monotonic() * 1000),
+                    }
+                ),
+                flush=True,
+            )
 
     def _excluded_worker_ids_locked(
         self, task_id: int, epoch: int, workers: dict[str, RegisteredWorker]
@@ -3573,6 +3615,26 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         if self._enforce_exclusion:
             known, excluded = self._excluded_worker_ids_locked(task_id, epoch, workers)
             if not known:
+                # An explicit on-chain hold outlasts ordinary upload timeouts.
+                # Measure from the first chunk, never from a repeated poll.
+                if any(
+                    (
+                        ctx := self._replay_pending.get(
+                            (int(task_id), int(self._expected_shard_for(record)))
+                        )
+                    )
+                    is not None
+                    and ctx[2] == epoch
+                    for record in workers.values()
+                ):
+                    if started is not None and (
+                        time.monotonic() - started >= self._replay_abort_seconds
+                    ):
+                        self._abandon_round_locked(key, epoch, workers)
+                        self._ops_report.increment(
+                            "rounds_abandoned_exclusion_verdict_missing"
+                        )
+                    return
                 # The chain has not published a verdict for every participating
                 # shard yet. Wait — but BOUNDED: outside production an
                 # exclusion that never arrives degrades to S6a's observe-only
@@ -3644,16 +3706,6 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             return
         if excluded:
             self._ops_report.increment("workers_excluded", len(excluded))
-        if self._enforce_exclusion and any(
-            (int(task_id), int(self._expected_shard_for(record)))
-            in self._round_exclusion_unscored
-            for record in workers.values()
-        ):
-            # S6a could not score this cohort (too small or ragged), so the
-            # fold has no statistical check. Dropout can leave fewer than
-            # five actual openings even with a full five-worker assignment.
-            # The chain independently requires replay in that case.
-            self._ops_report.increment("rounds_folded_unscored_cohort")
         dropped = round_worker_ids - survivors
         round_seed = os.urandom(32)
         fixed_wall_at = time.time()
@@ -3678,6 +3730,16 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         if reveal_wall_at is not None:
             self._v2_reveal_phase_at[key] = self._v2_seed_fixed_at[key]
             self._v2_reveal_phase_wall_at[key] = reveal_wall_at
+        if self._enforce_exclusion and any(
+            (int(task_id), int(self._expected_shard_for(record)))
+            in self._round_exclusion_unscored
+            for record in workers.values()
+        ):
+            # S6a could not score this cohort (too small or ragged), so the
+            # fold has no statistical check. Dropout can leave fewer than
+            # five actual openings even with a full five-worker assignment.
+            # The chain independently requires replay in that case.
+            self._ops_report.increment("rounds_folded_unscored_cohort")
         if timed_out:
             self._ops_report.increment("round_timeouts")
         if started is not None:
@@ -9256,6 +9318,34 @@ class ReceiptContextRefresher:
             "Settled",
         )
         if not decided:
+            head = state.get("finalized_head")
+            pending = getattr(self._chain, "get_round_audit_pending", None)
+            if head and state.get("phase") == "SeedFinalized" and callable(pending):
+                try:
+                    held = pending(task_id, shard_index=shard, block_hash=head)
+                except Exception as exc:  # noqa: BLE001 - no authority on RPC failure
+                    print(
+                        json.dumps(
+                            {
+                                "event": "replay_poll_error",
+                                "task_id": task_id,
+                                "shard_index": shard,
+                                "error": str(exc),
+                            }
+                        ),
+                        flush=True,
+                    )
+                else:
+                    if held is True:
+                        self._server.set_round_exclusion(
+                            task_id,
+                            [],
+                            shard_index=shard,
+                            known=False,
+                            round_context=(state["round_id"], state["attempt"]),
+                            replay_pending=True,
+                        )
+                        return
             self._server.set_round_exclusion(
                 task_id, [], shard_index=shard, known=False
             )
@@ -9322,6 +9412,33 @@ class ReceiptContextRefresher:
             self._stop.wait(self._interval)
 
 
+class _SerializedChainReader:
+    """Share one Substrate connection between gRPC and the receipt refresher.
+
+    Runtime metadata, the active block and the WebSocket reply queue are
+    mutable across the entire read. Locking individual sends or connection
+    swaps still lets another query see a partially initialized runtime.
+    Release the lock before returning data to the service or raising.
+    """
+
+    def __init__(self, reader: Any) -> None:
+        self._reader = reader
+        self._lock = Lock()
+
+    def __getattr__(self, name: str):
+        if not name.startswith(("get_", "is_")):
+            raise AttributeError(name)
+        method = getattr(self._reader, name)
+        if not callable(method):
+            raise AttributeError(name)
+
+        def read(*args, **kwargs):
+            with self._lock:
+                return method(*args, **kwargs)
+
+        return read
+
+
 def _build_aggregator_chain_reader():
     """Create the shared finalized-chain reader for production admission."""
 
@@ -9336,9 +9453,11 @@ def _build_aggregator_chain_reader():
     try:
         from .chain_client import SubstrateRPCClient
 
-        return SubstrateRPCClient(
-            rpc_url,
-            signer_uri=os.getenv("CHAIN_SIGNER_URI", "").strip() or None,
+        return _SerializedChainReader(
+            SubstrateRPCClient(
+                rpc_url,
+                signer_uri=os.getenv("CHAIN_SIGNER_URI", "").strip() or None,
+            )
         )
     except Exception as exc:  # noqa: BLE001
         if production:

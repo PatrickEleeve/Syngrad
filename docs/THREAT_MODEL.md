@@ -372,22 +372,12 @@ struck-through because the RESIDUALS under each are the part that still
    well-formed near-zero updates earns measurably less. Residual: the
    signal lives on the opened projection only, so it inherits that
    projection's resolution.
-9. ~~Byzantine-robust aggregation is foreclosed~~ (G6) — mitigated at
-   S6a+S6b. Secure aggregation still forecloses Krum/trimmed-mean over
-   full vectors, so the mitigation runs where the chain CAN see: a
-   per-coordinate median/MAD statistic over the opened projection, with
-   flagged workers masked out of the aggregate by treating them as dropped
-   (pairwise masks cancel only over the exact survivor set, so exclusion
-   has to be a drop). Protocol 6 permits the corresponding pairwise-DH
-   recovery only after that exclusion appears in the immutable finalized
-   unmask plan; a late or merely local verdict cannot authorize it.
-   **Residuals:** outside production enforcement is opt-in
-   (`AGGREGATOR_ENFORCE_EXCLUSION`) and degrades to observe-only if the chain
-   verdict is late; production enforces it and abandons rather than folds a
-   verdict-less round, trading liveness for safety; a worker that
-   registered no chain pubkey cannot be joined to a chain account and so can
-   never be excluded; and this bounds PER-ROUND influence, never a patient
-   sub-threshold campaign.
+9. **The sketch covers only sampled coordinates.** A statistical flag or
+   fewer than five actual openings require replay of the entire participating
+   cohort. A flag alone can neither identify a malicious worker nor justify
+   mask recovery. Delayed evidence can stall aggregation until the deadline.
+   Re-execution can validate a step on a committed sample, while the sample's
+   authenticity and unseen update coordinates remain outside this guarantee.
 10. **The audit reveals raw training records** (T1 tier, S7) — the
    deliberate hole in the privacy story. `AuditedStepsPerRound ×
    batch_size` records (~192 deployed) go to the sampled committee per

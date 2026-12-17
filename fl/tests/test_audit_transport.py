@@ -971,6 +971,7 @@ def test_operator_runs_empty_epoch_rescue_once_before_profile_and_shards(
     chain.list_commitments = lambda task_id: []
     chain.crank_round = lambda task_id, shard_index: events.append(shard_index)
     chain.get_round = lambda task_id, shard_index: None
+    chain.get_finalized_round = lambda task_id, shard_index: None
 
     class StopLoop(BaseException):
         pass
@@ -1377,8 +1378,21 @@ def test_audit_worker_identity_matches_backend_storage_identity():
     assert InMemoryChainClient().audit_worker_identity("worker-7") == "worker-7"
 
     client = object.__new__(SubstrateRPCClient)
-    client._signer = SimpleNamespace(ss58_address="5Signer")
-    assert client.audit_worker_identity("friendly-name") == "5Signer"
+    pytest.importorskip("scalecodec")
+    from flchain_fl._substrate import Keypair
+
+    client._signer = Keypair.create_from_uri("//Charlie", ss58_format=42)
+    expected = Keypair.create_from_uri("//Charlie", ss58_format=0).ss58_address
+    client._substrate = SimpleNamespace(get_constant=lambda pallet, name: None)
+    with pytest.raises(ConnectionError, match="System.SS58Prefix"):
+        client.audit_worker_identity("friendly-name")
+    client._substrate = SimpleNamespace(
+        get_constant=lambda pallet, name: {("System", "SS58Prefix"): 0}[pallet, name]
+    )
+    assert client.audit_worker_identity("friendly-name") == expected
+    assert client.account_id != expected
+    assert client.account_pubkey(expected) == client.proof_worker_bytes()
+    assert client.audit_worker_identity("//Bob") == expected
 
 
 # --------------------------------------------------------------------------
@@ -1502,3 +1516,76 @@ def test_aligned_smoke_fixture_is_local_only_and_uses_distinct_records(monkeypat
     trainer = aligned_trainer(batch_size=2, max_grad_norm=0.0008)
     assert len({r["target"].item() for r in trainer.data_loader.records}) == 128
     assert trainer.train_steps(50).num_steps == 50
+
+
+class _ReplayRound:
+    phase = "SeedFinalized"
+    block = 123
+    retry = None
+    pending = True
+    participants = ("a", "b")
+    verdicts = ()
+
+    def get_finalized_round(self, task_id, *, shard_index):
+        assert (task_id, shard_index) == (3, 2)
+        if self.phase is None:
+            return None
+        return dict(phase=self.phase, phase_deadline=500, finalized_head="final")
+
+    def get_round_audit_pending(self, task_id, *, shard_index, block_hash):
+        assert (task_id, shard_index, block_hash) == (3, 2, "final")
+        return self.pending
+
+    def _query_value(self, pallet, item, params, *, block_hash):
+        assert block_hash == "final"
+        return {
+            ("System", "Number"): self.block,
+            ("Aggregation", "AnomalyRequestRetries"): self.retry,
+            ("Aggregation", "RoundParticipants"): self.participants,
+            ("TaskRegistry", "Tasks"): {"epoch": 7},
+            ("FlPow", "AuditResults"): self.verdicts,
+        }[pallet, item]
+
+
+def test_operator_waits_for_all_final_passes_or_one_final_failure():
+    chain = _ReplayRound()
+    due = auditor_settle_loop.round_crank_due
+    assert not due(chain, 3, 2)
+    first = dict(task_id=3, epoch=7, shard_index=2, worker="a", passed=True)
+    second = dict(first, worker="b")
+    chain.verdicts = (
+        first,
+        first,
+        dict(second, epoch=6),
+        dict(second, shard_index=1, passed=False),
+        dict(second, task_id=4),
+        dict(second, worker="other", passed=False),
+        dict(second, passed=None),
+    )
+    assert not due(chain, 3, 2)
+    chain.verdicts = [dict(second, passed=False)]
+    assert due(chain, 3, 2)
+    chain.verdicts = [first, second]
+    assert due(chain, 3, 2)
+
+
+def test_operator_keeps_retry_deadline_and_round_entry_paths_live():
+    chain = _ReplayRound()
+    due = auditor_settle_loop.round_crank_due
+    chain.retry = ["a"]
+    assert due(chain, 3, 2)
+    chain.pending = False
+    assert not due(chain, 3, 2)
+    chain.retry = None
+    chain.pending = True
+    chain.participants = None
+    with pytest.raises(ConnectionError, match="participant"):
+        due(chain, 3, 2)
+    chain.block = 500
+    assert due(chain, 3, 2)
+    chain.phase = "Open"
+    assert due(chain, 3, 2)
+    chain.block = 499
+    assert not due(chain, 3, 2)
+    for chain.phase in (None, "Settled", "Closed"):
+        assert due(chain, 3, 2)

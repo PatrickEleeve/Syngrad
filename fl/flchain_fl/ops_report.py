@@ -47,6 +47,10 @@ COUNTER_FIELDS = frozenset(
         # V4 dropout: the frozen same-shard cohort fell below its recovery
         # threshold and the round attempt was abandoned.
         "rounds_abandoned_below_quorum",
+        # Count once when the survivor set is fixed without a MAD score.
+        "rounds_folded_unscored_cohort",
+        # A stale statistical label never permits individual mask recovery.
+        "rounds_abandoned_statistical_anomaly",
         # S6b production fail-closed: the round reached the hard abort cap
         # without an exclusion verdict and was abandoned rather than folded.
         "rounds_abandoned_exclusion_verdict_missing",

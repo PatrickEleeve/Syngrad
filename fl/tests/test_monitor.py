@@ -416,6 +416,9 @@ def test_render_exports_m8_ops_report_metrics(tmp_path):
                     "loss_reports_submitted": 6,
                     "leader_rounds_proposed": 9,
                     "leader_dropped_openers": 2,
+                    "rounds_folded_unscored_cohort": 3,
+                    "rounds_abandoned_statistical_anomaly": 4,
+                    "rounds_abandoned_below_quorum": 5,
                     "reward_accounting_total": 987,
                     "slash_accounting_total": 12,
                     "attestation_participation_ratio": 0.83,
@@ -445,6 +448,9 @@ def test_render_exports_m8_ops_report_metrics(tmp_path):
     assert "flchain_loss_reports_total 6" in rendered
     assert "flchain_leader_rounds_proposed_total 9" in rendered
     assert "flchain_leader_dropped_openers_total 2" in rendered
+    assert "flchain_rounds_folded_unscored_cohort_total 3" in rendered
+    assert "flchain_rounds_abandoned_statistical_anomaly_total 4" in rendered
+    assert "flchain_rounds_abandoned_below_quorum_total 5" in rendered
     assert "flchain_reward_accounting_total 987" in rendered
     assert "flchain_slash_accounting_total 12" in rendered
     # Gauges.

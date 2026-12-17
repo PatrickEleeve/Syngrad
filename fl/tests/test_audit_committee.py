@@ -436,6 +436,33 @@ def test_voter_never_reveals_while_commit_phase_is_open():
     chain.block = 50
     assert voter.run_once(0)[0]["event"] == "audit_vote_revealed"
     assert len(chain.reveals) == 1
+    # PendingAudits remains visible until close. Re-polls must not
+    # relabel a successful reveal as an abstention.
+    assert voter.run_once(0) == []
+    assert len(chain.reveals) == 1
+
+
+@pytest.mark.parametrize(
+    "rejection", ["DuplicateAuditVote", "AuditVoteClosed", "AuditNotFound"]
+)
+def test_rejected_reveal_is_not_reported_as_included(rejection):
+    class Rejected(_FakeChain):
+        def reveal_audit_vote(self, *args):
+            raise RuntimeError(rejection)
+
+    chain = Rejected(committee=[ME.hex()], commit_deadline=50, deadline=100, block=1)
+    voter = AuditCommitteeVoter(
+        chain,
+        account_pubkey=ME,
+        reveal_store=_Store(present=True),
+        auditor=_Auditor(passed=True),
+    )
+    assert voter.run_once(0)[0]["event"] == "audit_vote_committed"
+    chain.block = 50
+    (event,) = voter.run_once(0)
+    assert event["event"] == "audit_vote_dropped"
+    assert event["reason"] == "reveal_unconfirmed"
+    assert voter.run_once(0) == []
 
 
 def test_voter_abstains_when_spec33_commit_deadline_rpc_is_missing():
@@ -466,6 +493,57 @@ def test_voter_records_coverage_warning_for_missing_committee():
     events = voter.run_once(0)
     assert events[0]["reason"] == "audit_committee_unavailable"
     assert chain.commits == []
+
+
+@pytest.mark.parametrize("passed", [True, False])
+def test_retired_committee_is_not_a_new_abstention(passed):
+    chain = _FakeChain(committee=[])
+    reads = []
+
+    def settled(key):
+        reads.append(key)
+        return {"verdict": passed, "challenge_deadline": 123}
+
+    chain.settled_audit_vote = settled
+    voter = AuditCommitteeVoter(
+        chain, account_pubkey=ME, reveal_store=_Store(present=True)
+    )
+    assert voter.run_once(0) == []
+    assert reads == [audit_key(0, chain.account_pubkey("w1"), 1, 0)]
+    assert not chain.commits and not chain.reveals and not chain.policy_reads
+
+
+@pytest.mark.parametrize(
+    "record",
+    [None, {}, {"verdict": True, "challenge_deadline": 0},
+     {"verdict": "false", "challenge_deadline": 123}, ConnectionError("offline")],
+)
+def test_unknown_settlement_keeps_the_missing_committee_warning(record):
+    chain = _FakeChain(committee=[])
+
+    def settled(key):
+        if isinstance(record, Exception):
+            raise record
+        return record
+
+    chain.settled_audit_vote = settled
+    voter = AuditCommitteeVoter(
+        chain, account_pubkey=ME, reveal_store=_Store(present=True)
+    )
+    [event] = voter.run_once(0)
+    assert event["event"] == "audit_vote_abstained"
+    assert event["reason"] == "audit_committee_unavailable"
+    assert not chain.commits and not chain.reveals
+
+
+@pytest.mark.parametrize("record", [("false", [], 100), (False, [], True), (True, [], 0)])
+def test_malformed_retained_vote_does_not_coerce_into_a_verdict(record):
+    from flchain_fl.chain_client import SubstrateRPCClient
+
+    chain = object.__new__(SubstrateRPCClient)
+    chain._query_value = lambda *args: record
+    with pytest.raises(ValueError, match="SettledAuditVotes"):
+        chain.settled_audit_vote(bytes(32))
 
 
 def test_voter_ignores_audits_it_was_not_sampled_onto():
@@ -613,6 +691,18 @@ class _ReopenedChallengeChain(_ChallengeChain):
             self.missing_commit_error = None
             raise RuntimeError(message)
         super().reveal_audit_challenge_vote(*args)
+
+
+def test_retained_base_vote_cannot_hide_a_missing_challenge_committee():
+    chain = _ChallengeChain()
+    chain.committee = []
+    chain.settled_audit_vote = lambda key: {"verdict": True, "challenge_deadline": 123}
+    voter = AuditCommitteeVoter(
+        chain, account_pubkey=ME, reveal_store=_Store(present=True)
+    )
+    [event] = voter.run_once(0)
+    assert event["challenge"] and event["reason"] == "audit_committee_unavailable"
+    assert not chain.challenge_commits and not chain.challenge_reveals
 
 
 def test_voter_enumerates_and_uses_public_challenge_vote_calls(tmp_path):

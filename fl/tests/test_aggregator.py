@@ -1071,6 +1071,72 @@ def test_shard_range_seed_waits_for_every_prepared_cohort(monkeypatch):
         assert service._v2_dropped_by_round[key] == set()
 
 
+def test_admission_and_cached_refresher_share_one_serial_reader(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from flchain_fl import aggregator, chain_client
+
+    entered, resume, polling, observed = (Event() for _ in range(4))
+
+    class Reader:
+        def get_task_shard_workers(self, task_id, shard_index):
+            entered.set()
+            assert resume.wait(5)
+            return {b"worker"}
+
+        def get_finalized_receipt_authority(self, task_id, *, shard_index):
+            observed.set()
+            return dict(round_id=7, attempt=3, task_epoch=1, phase="SeedFinalized")
+
+    monkeypatch.setenv("CHAIN_RPC_URL", "ws://127.0.0.1:9944")
+    monkeypatch.setattr(chain_client, "SubstrateRPCClient", lambda *a, **kw: Reader())
+    reader = aggregator._build_aggregator_chain_reader()
+    service = AggregatorWorkerService(chain_reader=reader)
+    service._receipt_context_tasks.add(0)
+    refresher = aggregator.ReceiptContextRefresher(service, reader, shards=[0])
+
+    def poll():
+        polling.set()
+        return refresher.refresh_once()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        admission = pool.submit(reader.get_task_shard_workers, 0, 0)
+        try:
+            assert entered.wait(5)
+            update = pool.submit(poll)
+            assert polling.wait(5)
+            assert not observed.wait(0.1)
+        finally:
+            resume.set()
+        assert admission.result(timeout=5) == {b"worker"}
+        assert update.result(timeout=5) == 1
+    assert observed.is_set()
+    assert service._receipt_context[(0, 0)] == (7, 3, 1)
+
+
+def test_aggregator_reader_releases_after_error_and_preserves_missing_methods():
+    from flchain_fl.aggregator import _SerializedChainReader
+
+    class Reader:
+        def get_genesis_hash(self):
+            raise ConnectionError("temporary metadata failure")
+
+        def is_task_epoch_settled(self, task_id, epoch):
+            return (task_id, epoch) == (2, 4)
+
+        def submit_call(self):
+            raise AssertionError("the reader must not expose dispatch")
+
+    reader = _SerializedChainReader(Reader())
+    assert getattr(reader, "get_round_exclusion_verdict", None) is None
+    assert getattr(reader, "submit_call", None) is None
+    with pytest.raises(ConnectionError, match="temporary metadata"):
+        reader.get_genesis_hash()
+    assert not reader._lock.locked()
+    assert reader.is_task_epoch_settled(2, epoch=4)
+
+
 def test_receipt_context_refresher_binds_receipts_to_the_live_round():
     # Regression: set_receipt_context was called by NO shipped daemon, so
     # production receipts were signed with (round_id=0, attempt=0) and the

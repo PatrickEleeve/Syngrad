@@ -6,6 +6,7 @@ only a cleared evidence verdict permits the unchanged cohort to aggregate.
 
 from __future__ import annotations
 
+import json
 
 import pytest
 
@@ -188,7 +189,7 @@ class _Folded(Exception):
     """Raised by the stubbed survivor step: the round got past exclusion."""
 
 
-def _arm_verdictless_round(service, monkeypatch, *, age_seconds: float):
+def _arm_verdictless_round(service, monkeypatch, *, age_seconds: float, stop_at_fold=True):
     """One fully uploaded two-worker round whose shard verdict is missing."""
     key = (7, 1)
     service._workers_by_epoch[1] = _workers(("w-a", ALICE, 0), ("w-b", BOB, 0))
@@ -203,7 +204,8 @@ def _arm_verdictless_round(service, monkeypatch, *, age_seconds: float):
     def folded(*_args, **_kwargs):
         raise _Folded
 
-    monkeypatch.setattr(service, "_demote_unrecoverable_survivors_locked", folded)
+    if stop_at_fold:
+        monkeypatch.setattr(service, "_demote_unrecoverable_survivors_locked", folded)
     abandoned: list = []
     monkeypatch.setattr(
         service,
@@ -312,6 +314,98 @@ class _VerdictChain:
         return self.scored, self.accounts
 
 
+class _ReplayChain(_VerdictChain):
+    phase = "SeedFinalized"
+    failing = False
+
+    def get_finalized_receipt_authority(self, task_id, *, shard_index=0):
+        authority = super().get_finalized_receipt_authority(
+            task_id, shard_index=shard_index
+        )
+        return {**authority, "phase": self.phase}
+
+    def get_round_audit_pending(self, task_id, *, shard_index=0, block_hash=None):
+        if self.failing:
+            raise ConnectionError("lost node")
+        self.reads.append((task_id, shard_index, block_hash))
+        return True
+
+
+def test_finalized_replay_uses_a_bounded_wait_and_requires_positive_release(
+    monkeypatch, tmp_path, capsys
+):
+    from flchain_fl.aggregator import ReceiptContextRefresher
+
+    service = _production_service(monkeypatch, tmp_path, v2_round_abort_seconds=5)
+    service._receipt_context_tasks.add(7)
+    key, abandoned = _arm_verdictless_round(service, monkeypatch, age_seconds=2400)
+    chain = _ReplayChain(scored=False)
+    refresher = ReceiptContextRefresher(service, chain, shards=[0])
+    refresher.refresh_once()
+    assert chain.reads == [(7, 0, "0xfinal")]
+    service._maybe_fix_round_seed_locked(key)
+    chain.failing = True
+    refresher.refresh_once()
+    service._maybe_fix_round_seed_locked(key)
+    assert abandoned == [] and key not in service._round_seed_by_round
+    chain.phase = "OpeningsVerified"
+    refresher.refresh_once()
+    assert not service._replay_pending
+    refresher.refresh_once()
+    [seen] = [
+        json.loads(line) for line in capsys.readouterr().out.splitlines()
+        if "aggregator_replay_release_seen" in line
+    ]
+    assert seen.pop("monotonic_ms") >= 0
+    assert seen == {
+        "event": "aggregator_replay_release_seen", "task_id": 7, "shard_index": 0,
+        "epoch": 1, "round_id": 3, "attempt": 1,
+    }
+    assert (7, 0) in service._round_exclusion_unscored
+    with pytest.raises(_Folded):
+        service._maybe_fix_round_seed_locked(key)
+
+
+def test_replay_expiry_is_from_first_chunk_even_after_repeated_polls(monkeypatch):
+    from flchain_fl.aggregator import ReceiptContextRefresher
+
+    monkeypatch.setenv("AGGREGATOR_REPLAY_ABORT_SECONDS", "55")
+    service = _service(monkeypatch, wait="0")
+    service._receipt_context_tasks.add(7)
+    key, abandoned = _arm_verdictless_round(service, monkeypatch, age_seconds=20)
+    refresher = ReceiptContextRefresher(service, _ReplayChain(), shards=[0])
+    refresher.refresh_once()
+    service._maybe_fix_round_seed_locked(key)
+    assert abandoned == []
+    service._v2_first_chunk_at[key] -= 40
+    refresher.refresh_once()
+    service._maybe_fix_round_seed_locked(key)
+    assert abandoned == [(key, 1)]
+    assert key not in service._round_seed_by_round
+
+
+def test_stale_replay_does_not_extend_another_attempt(monkeypatch, tmp_path):
+    service = _production_service(monkeypatch, tmp_path, v2_round_abort_seconds=5)
+    key, abandoned = _arm_verdictless_round(service, monkeypatch, age_seconds=20)
+    service.set_receipt_context(7, 3, 1, task_epoch=1)
+    service.set_round_exclusion(7, [], round_context=(3, 1), replay_pending=True)
+    service.invalidate_receipt_context(7)
+    service.set_receipt_context(7, 3, 1, task_epoch=1)
+    service._maybe_fix_round_seed_locked(key)
+    assert not abandoned
+    service.set_receipt_context(7, 3, 2, task_epoch=1)
+    service.set_round_exclusion(7, [], round_context=(3, 1), replay_pending=True)
+    service._maybe_fix_round_seed_locked(key)
+    assert abandoned == [(key, 1)]
+
+
+@pytest.mark.parametrize("cap", ["0", "-1", "nan", "inf"])
+def test_replay_rejects_non_finite_or_non_positive_abort(monkeypatch, cap):
+    monkeypatch.setenv("AGGREGATOR_REPLAY_ABORT_SECONDS", cap)
+    with pytest.raises(RuntimeError, match="AGGREGATOR_REPLAY_ABORT_SECONDS"):
+        _service(monkeypatch)
+
+
 def test_refresher_reads_the_verdict_at_the_authority_finalized_head(monkeypatch):
     from flchain_fl.aggregator import ReceiptContextRefresher
 
@@ -337,16 +431,38 @@ def test_production_refresher_without_a_finalized_head_stays_unknown(
     assert service._round_exclusion[(7, 0)] == (False, set())
 
 
-def test_unscored_cohort_folds_and_is_counted(monkeypatch):
+@pytest.mark.parametrize("reporting", [True, False])
+@pytest.mark.parametrize("scored", [True, False])
+def test_released_cohort_counts_unscored_seed_once(monkeypatch, tmp_path, reporting, scored):
     from flchain_fl.aggregator import ReceiptContextRefresher
 
+    path = tmp_path / "ops.json"
+    monkeypatch.setenv("FLCHAIN_OPS_REPORT_PATH", str(path) if reporting else "")
     service = _service(monkeypatch)
     service._receipt_context_tasks.add(7)
-    ReceiptContextRefresher(
-        service, _VerdictChain(scored=False), shards=[0]
-    ).refresh_once()
+    key, abandoned = _arm_verdictless_round(
+        service, monkeypatch, age_seconds=1, stop_at_fold=False
+    )
+    chain = _ReplayChain(scored=scored)
+    refresher = ReceiptContextRefresher(service, chain, shards=[0])
+    refresher.refresh_once()
+    service._maybe_fix_round_seed_locked(key)
+    assert key not in service._round_seed_by_round
+    chain.phase = "OpeningsVerified"
+    refresher.refresh_once()
     assert service._round_exclusion[(7, 0)] == (True, set())
-    assert (7, 0) in service._round_exclusion_unscored
+    assert ((7, 0) in service._round_exclusion_unscored) is (not scored)
+    service._maybe_fix_round_seed_locked(key)
+    seed = service._round_seed_by_round[key]
+    service._maybe_fix_round_seed_locked(key)
+    assert service._round_seed_by_round[key] == seed
+    assert service._v2_survivors_by_round[key] == {"w-a", "w-b"}
+    assert abandoned == []
+    if reporting:
+        counts = json.loads(path.read_text(encoding="utf-8"))["summary"]
+        assert counts.get("rounds_folded_unscored_cohort", 0) == int(not scored)
+    else:
+        assert not path.exists()
 
 
 def test_in_memory_chain_keeps_absent_apart_from_empty():
@@ -360,12 +476,17 @@ def test_in_memory_chain_keeps_absent_apart_from_empty():
 
 
 def test_statistical_label_waits_then_aborts_without_mask_recovery(monkeypatch, tmp_path):
+    path = tmp_path / "ops.json"
+    monkeypatch.setenv("FLCHAIN_OPS_REPORT_PATH", str(path))
     service = _production_service(monkeypatch, tmp_path, v2_round_abort_seconds=5)
     key, abandoned = _arm_verdictless_round(service, monkeypatch, age_seconds=1)
     service.set_round_exclusion(7, [ALICE], shard_index=0, known=True)
     service._maybe_fix_round_seed_locked(key)
     assert abandoned == []
-    key, abandoned = _arm_verdictless_round(service, monkeypatch, age_seconds=10)
+    service._v2_first_chunk_at[key] -= 10
     service._maybe_fix_round_seed_locked(key)
     assert abandoned == [(key, 1)]
     assert key not in service._round_seed_by_round
+    counts = json.loads(path.read_text(encoding="utf-8"))["summary"]
+    assert counts["rounds_abandoned_statistical_anomaly"] == 1
+    assert "rounds_folded_unscored_cohort" not in counts
