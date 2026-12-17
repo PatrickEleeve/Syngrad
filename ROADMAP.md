@@ -5,6 +5,10 @@ gated by reproducible verification rather than calendar promises, and real
 on-chain reward payouts remain **disabled** ([ADR 0088](docs/adr/0088-onchain-reward-kill-switch.md))
 until Phase 3 qualification gates are independently satisfied.
 
+A Chinese engineering roadmap that adds the trillion-scale distributed MoE
+track alongside the verifiable artifact cloud is in
+[`docs/ROADMAP_DUAL_TRACK_2026-12.md`](docs/ROADMAP_DUAL_TRACK_2026-12.md).
+
 ## Phase 1 — Verifiable Training Release & Community Foundation (`v0.5.x`)
 
 **Goal:** Enable any external developer to install, run, understand, and verify
