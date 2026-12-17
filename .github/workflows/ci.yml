@@ -7,6 +7,11 @@ on:
   pull_request:
     branches: ["main"]
   workflow_dispatch:
+    inputs:
+      upgrade_builds:
+        description: "Optional Linux smoke run IDs for specs 54 through 58, comma separated"
+        type: string
+        required: false
 
 # A newer commit on the same PR/branch cancels the older run so its jobs release
 # their runners. On main each run gets its own group (run_id): a shared group
@@ -21,6 +26,42 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  upgrade-rehearsal:
+    if: github.event_name == 'workflow_dispatch' && inputs.upgrade_builds != ''
+    name: Signed runtime upgrade rehearsal
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Stage reviewed Linux binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPGRADE_RUNS: ${{ inputs.upgrade_builds }}
+        run: python scripts/stage_upgrade_nodes.py --nodes "$RUNNER_TEMP/nodes" --runs "$UPGRADE_RUNS"
+      - name: Exercise direct and staged upgrades and fresh genesis
+        env:
+          FLCHAIN_DEPLOYMENT_MODE: local
+          CHAIN_ALLOW_DEV_KEYS: "1"
+        run: |
+          python -m pip install -e 'fl[substrate]'
+          python -m scripts.rehearse_upgrade --nodes "$RUNNER_TEMP/nodes" --output "$RUNNER_TEMP/cutover"
+      - name: Retain hashes and finalized evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: spec-54-to-58-evidence
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/nodes/builds.json
+            ${{ runner.temp }}/cutover/evidence.json
+
   workflows:
     name: Lint GitHub Actions
     runs-on: ubuntu-24.04

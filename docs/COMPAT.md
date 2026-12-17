@@ -57,7 +57,7 @@ wire fields, receipt or signature/proof domains. FL stays at 14. The
    mixed history. There is no unbounded scan or live roster conversion.
 3. Upgrade all nodes and clients together. A direct jump from 54 still
    needs the 55 queue migration, 56 verifier index and 57 FL-14 transition
-   below. Check repeat hooks and compare against a staged rehearsal before
+   below. Check repeat hooks and compare against a [signed staged rehearsal](testing/runtime-upgrade.md) before
    live use. Recreate tasks with fresh five-holder contexts and verify
    finality, page rotation and recovery. After new data is written, rollback
    requires a pre-upgrade snapshot and coordinated reconciliation.
