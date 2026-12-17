@@ -29,6 +29,10 @@ on:
     - cron: "17 3 * * *" # nightly, off the :00 rush
   workflow_dispatch:
     inputs:
+      signed_capacity:
+        description: "Also run signed admission, scheduling, settlement and challenge trials"
+        type: boolean
+        default: false
       committee_replay:
         description: "Also run long, signed seven-voter development rehearsals"
         type: boolean
@@ -254,3 +258,74 @@ jobs:
       OMP_NUM_THREADS: "1"
       MKL_NUM_THREADS: "1"
     steps: *live-steps
+
+  signed-capacity:
+    if: github.event_name == 'workflow_dispatch' && inputs.signed_capacity
+    needs: build
+    name: Signed capacity (${{ matrix.case }}, ${{ matrix.workers }} workers, ${{ matrix.batch }} leaves)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 110
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {case: handoff, workers: 5, batch: 0}
+          - {case: scheduling, workers: 320, batch: 0}
+          - {case: challenge, workers: 20, batch: 20}
+          - {case: capacity, workers: 80, batch: 0}
+          - {case: capacity, workers: 80, batch: 32}
+          - {case: capacity, workers: 320, batch: 32}
+    env:
+      FLCHAIN_DEPLOYMENT_MODE: local
+      CHAIN_ALLOW_DEV_KEYS: "1"
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Download release node and wheel
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: live-smoke-linux-build
+          path: smoke-build/
+
+      - name: Install smoke build
+        run: |
+          chmod +x smoke-build/flchain-node
+          python -m venv .venv
+          .venv/bin/python -m pip install --no-deps smoke-build/*.whl
+
+      - name: Install FL stack (CPU torch)
+        run: |
+          .venv/bin/python -m pip install --find-links https://download.pytorch.org/whl/cpu/torch/ 'torch==2.13.0+cpu' 'filelock>=4.3' 'setuptools>=84.1'
+          .venv/bin/python -m pip install -e "fl[substrate,privacy,dev]"
+
+      - name: Verify the signed lifecycle using a private development node
+        env:
+          MODE: ${{ matrix.case }}
+          WORKERS: ${{ matrix.workers }}
+          LEAVES: ${{ matrix.batch }}
+        run: |
+          set -euo pipefail
+          common=(--node "$GITHUB_WORKSPACE/smoke-build/flchain-node" --output "$RUNNER_TEMP/summary")
+          if [[ "$MODE" == challenge ]]; then
+            .venv/bin/python -m scripts.rehearse_challenge "${common[@]}"
+          else
+            args=(--case "$MODE" --workers "$WORKERS")
+            if [[ "$MODE" == capacity ]]; then args+=(--batch-size "$LEAVES"); fi
+            .venv/bin/python -m scripts.signed_capacity "${args[@]}" "${common[@]}"
+          fi
+      - name: Preserve finalized evidence only
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-${{ matrix.case }}-${{ matrix.workers }}-${{ matrix.batch }}
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/summary/enroll.json
+            ${{ runner.temp }}/summary/evidence.json

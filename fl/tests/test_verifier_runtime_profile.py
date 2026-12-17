@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ast
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -185,6 +187,26 @@ def test_runtime_profile_hashes_policy_and_transport_critical_sources():
         "fl/flchain_fl/round_commitment.py",
         "scripts/verifier_loop.py",
     }.issubset(RUNTIME_SOURCE_FILES)
+
+
+def test_runtime_sources_are_checked_out_with_lf(tmp_path):
+    """Even with autocrlf, a fresh checkout must preserve fingerprint inputs."""
+    git = shutil.which("git")
+    if not git:
+        pytest.skip("git is required to check checkout attributes")
+    shutil.copyfile(ROOT / ".gitattributes", tmp_path / ".gitattributes")
+    subprocess.run([git, "init", "--quiet"], cwd=tmp_path, check=True)
+    result = subprocess.run(
+        [git, "-c", "core.autocrlf=true", "check-attr", "--stdin", "eol"],
+        input="\n".join(RUNTIME_SOURCE_FILES) + "\n",
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.splitlines() == [
+        f"{path}: eol: lf" for path in RUNTIME_SOURCE_FILES
+    ]
 
 
 def test_runtime_source_inventory_covers_local_import_closure():
