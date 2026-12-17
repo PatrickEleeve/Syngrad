@@ -483,12 +483,34 @@ def package_versions() -> dict[str, str | None]:
     return versions
 
 
+def _profile_source(package: Path, relative: str) -> Path:
+    """Resolve the stable profile key against the actual imported package."""
+    if relative.startswith("fl/flchain_fl/"):
+        return package / relative.removeprefix("fl/flchain_fl/")
+    if relative != "scripts/verifier_loop.py":
+        raise RuntimeError(f"unmapped PoTT runtime source: {relative}")
+
+    # Only an editable/source checkout reads the repository script. Never
+    # look for a verifier in the working directory or on the import path.
+    project = package.parent
+    bundled = package / "_profile_sources" / "verifier_loop.py"
+    if (
+        project.name == "fl"
+        and (project / "pyproject.toml").is_file()
+        and not (project / "PKG-INFO").exists()
+    ):
+        if bundled.exists():
+            raise RuntimeError("ambiguous PoTT verifier in source checkout")
+        return project.parent / relative
+    return bundled
+
+
 def source_digests() -> dict[str, str]:
-    """Hash the production replay implementation from a source checkout."""
-    root = Path(__file__).resolve().parents[2]
+    """Hash every required raw source, preserving the checkout's profile keys."""
+    package = Path(__file__).resolve().parent
     result: dict[str, str] = {}
     for relative in RUNTIME_SOURCE_FILES:
-        source = root / relative
+        source = _profile_source(package, relative)
         try:
             payload = source.read_bytes()
         except OSError as exc:

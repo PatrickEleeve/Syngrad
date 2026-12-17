@@ -8,6 +8,9 @@ Version tags use the `vX.Y.Z` format.
 
 ### Runtime spec 58 / FL 14 — five-worker shard capacity (ADR 0095)
 
+* Include the verifier loop in the FL wheel and source distribution.
+  Verify all 46 PoTT inputs after an isolated installation. Deploy matching
+  clients and recompute the fingerprint before switching audit policies.
 * Fix the Python SDK's batch call encoding for the runtime's single-field
   `BoundedVec` metadata. Exercise the Rust golden vector and 1, 5, 20 and 32
   signed leaves against a real node before the default smoke run.

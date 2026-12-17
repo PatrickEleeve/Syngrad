@@ -502,6 +502,14 @@ FAIL vote. ε is read from `FlPow.AuditPolicySnapshots` +
 `FlPow.AuditPolicies`, never from a verifier environment variable in
 production.
 
+**Installed verifier identity.** A source checkout and a wheel built from it
+must bind identical raw replay inputs, including the verifier loop. The
+wheel carries a copy of the loop. The verifier compares its executing file
+with the script digest in the locally derived profile. Missing code or a
+mismatched loop stops fingerprint declaration and prevents an audit vote.
+Never substitute a hash from a nearby checkout or an operator setting.
+See the [client compatibility notes](COMPAT.md).
+
 **Transport, stated plainly.** Protocol 5 carries the reveal in the finite,
 tagged `flchain-dp-audit-reveal-v3` envelope. The worker sr25519-signs canonical
 bytes under `FLCHAIN-AUDIT-REVEAL-ENVELOPE-V2`; those bytes bind the chain

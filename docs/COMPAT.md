@@ -20,6 +20,27 @@ checkout of the target revision, recompute the profile from the actual
 distribution and compare before declaring it. Do not normalize the hash
 input or reuse a policy merely because the Git commit matches.
 
+The FL wheel and source distribution now include the checkout's
+`scripts/verifier_loop.py` under `flchain_fl/_profile_sources/`. The
+profile still uses the same 46 logical source keys and hashes raw bytes.
+The 45 package sources are read from the imported package. A checkout
+reads the repository's verifier. An installed wheel reads its own copy.
+A running verifier checks its own bytes against that input before
+declaring a fingerprint or using it for replay. Missing or mixed sources
+must be corrected before resuming voting.
+
+This fixes fingerprint derivation outside a source checkout. The changed
+Python sources change the fingerprint value. Recompute it for every
+distribution and check the pinned policy before switching workers and
+verifiers. Drain prior work or retain the exact old clients for those
+liabilities. Existing calibration evidence does not carry over. There
+is no storage, runtime version, wire format or digest algorithm change.
+For a locally built wheel, run
+`python scripts/check_fl_wheel_profile.py path/to/flchain_fl.whl`
+with the actual wheel filename to compare an isolated installation with
+the checkout. This tests source parity only. Numeric and dependency
+settings still have to match.
+
 Individual transport chunks use payload protocol 5.
 The aggregator issues the complete-vector V3 receipt at version 8. The
 name `completion_v6` in smoke summaries refers to the sentinel semantics

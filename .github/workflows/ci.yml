@@ -277,6 +277,12 @@ jobs:
           python -m pip install --no-user ruff
           ruff check --select F --exclude flchain_fl/proto . ../scripts ../simulation
 
+      - name: Verify installed FL wheel against checkout sources
+        run: |
+          wheel_dir="$(mktemp -d "$RUNNER_TEMP/fl-wheel-XXXXXX")"
+          python -m pip wheel --no-deps --wheel-dir "$wheel_dir" .
+          python ../scripts/check_fl_wheel_profile.py "$wheel_dir"/*.whl
+
       - name: Validate checked-in production genesis policy
         # The seed audit policy is allowed only until B4 calibration writes a
         # real one into the patch; drop --allow-seed-audit-policy then.

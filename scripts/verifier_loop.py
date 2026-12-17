@@ -39,11 +39,13 @@ tolerated here), exception-tolerant.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
 import traceback
 from functools import lru_cache
+from pathlib import Path
 
 from flchain_fl.chain_client import SubstrateRPCClient
 from flchain_fl.verifier import RoundVerifier
@@ -203,6 +205,11 @@ def _derive_local_runtime_fingerprint(
         max_grad_norm=max_grad_norm,
         scale_log2=scale_log2,
     )
+    # A standalone sidecar can be launched against a different installed
+    # wheel. It must not declare or vote under that wheel's verifier bytes.
+    actual = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    if actual != profile["source_sha256"]["scripts/verifier_loop.py"]:
+        raise RuntimeError("running verifier does not match the PoTT runtime profile")
     return bytes.fromhex(runtime_profile_fingerprint(profile))
 
 

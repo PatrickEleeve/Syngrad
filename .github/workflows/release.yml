@@ -386,6 +386,7 @@ jobs:
           python3 scripts/check_distribution.py verify-fl-wheel \
             --wheel "$wheel" \
             --release-version "$GITHUB_REF_NAME"
+          python3 scripts/check_fl_wheel_profile.py "$wheel"
           native_lock="dist/flchain-native-python-lock-${GITHUB_REF_NAME}.toml"
           cp fl/uv.lock "$native_lock"
           python3 scripts/check_distribution.py verify-python-lock \
