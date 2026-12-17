@@ -12,6 +12,10 @@ on:
         description: "Optional Linux smoke run IDs for specs 54 through 58, comma separated"
         type: string
         required: false
+      capacity_benchmarks:
+        description: Measure spec 58 scheduling, admission, voting and finalization in Wasm
+        type: boolean
+        default: false
 
 # A newer commit on the same PR/branch cancels the older run so its jobs release
 # their runners. On main each run gets its own group (run_id): a shared group
@@ -61,6 +65,60 @@ jobs:
           path: |
             ${{ runner.temp }}/nodes/builds.json
             ${{ runner.temp }}/cutover/evidence.json
+
+  capacity-benchmarks:
+    name: Measure scheduling and audit settlement in Wasm
+    if: github.event_name == 'workflow_dispatch' && inputs.capacity_benchmarks
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 180
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+      CARGO_BUILD_JOBS: "2"
+      STEPS: "12"
+      REPEAT: "6"
+      OUT_DIR: target/capacity-measurements
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare hosted Linux benchmark dependencies
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y protobuf-compiler libclang-dev libssl-dev pkg-config
+          cargo install frame-omni-bencher --version '=0.17.3' --locked
+      - name: Measure both pallets without installing production weights
+        run: |
+          set -euo pipefail
+          mkdir -p "$OUT_DIR"
+          {
+            git rev-parse HEAD
+            sha256sum Cargo.lock
+            rustc -Vv
+            frame-omni-bencher --version
+            uname -sm
+            lscpu
+          } > "$OUT_DIR/environment.txt"
+          bash scripts/benchmark_weights.sh pallet_task_registry pallet_fl_pow 2>&1 | tee "$OUT_DIR/benchmark.log"
+          sha256sum target/release/wbuild/flchain-runtime/flchain_runtime.compact.compressed.wasm >> "$OUT_DIR/environment.txt"
+          git diff --exit-code
+          for name in auto_assign_epoch_tasks submit_commitment_storage submit_commitment_batch \
+              submit_first_leaf_of_next_epoch submit_full_roster_tail submit_full_roster_rotation \
+              audit_queue_resolve_committee close_audit_vote_settled \
+              finalize_settled_audit_pass finalize_settled_audit_fail; do
+            grep -q "fn $name(" "$OUT_DIR"/*_weights.rs
+          done
+      - name: Preserve generated estimates and host information for review
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: capacity-wasm-measurements
+          path: target/capacity-measurements/
+          if-no-files-found: warn
+          retention-days: 14
 
   workflows:
     name: Lint GitHub Actions

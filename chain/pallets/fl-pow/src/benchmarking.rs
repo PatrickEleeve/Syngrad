@@ -111,7 +111,7 @@ fn selection<T: Config>(worker: &T::AccountId, pre: [u8; 32]) -> AuditSelectionO
 }
 
 /// The worst case for the pending-audit scan on the resolve path: the task's
-/// audit queue holds 63 other audits.
+/// audit queue has one slot remaining.
 fn fill_pending_audits<T: Config>() {
     let cap = T::MaxTaskAuditEntries::get().saturating_sub(1);
     let entries: Vec<_> = (0..cap)
@@ -264,6 +264,76 @@ fn setup_batch_chain<T: Config>() -> Vec<T::AccountId> {
     workers
 }
 
+/// Keep the original batch and one-leaf rotation controls. Here the
+/// assignment scan has all 80 entries, in shard order, and the signers
+/// occupy the last b positions. Only the measured workers need funded
+/// signing keys. Earlier rows model existing state outside the timed call.
+fn full_roster_leaves<T: Config>(
+    b: u32,
+    rotate: bool,
+) -> BoundedVec<SignedLeafOf<T>, T::MaxBatchLeaves> {
+    let workers = setup_batch_chain::<T>();
+    let width = T::MaxVerifiedCommitmentsPerTask::get();
+    assert_eq!(width, 16 * 5);
+    assert!(b > 0 && b <= workers.len() as u32 && b <= width);
+    let first = width - b;
+    let epoch = if rotate { EPOCH + 1 } else { EPOCH };
+    flchain_task_registry::Tasks::<T>::mutate(TASK, |task| {
+        let task = task.as_mut().expect("bench task");
+        task.epoch = epoch;
+        task.model.num_shards = 16;
+        task.crt_primes = sp_std::vec![
+            59u64, 61, 67, 71, 73, 79, 83, 89, 97, 101, 103, 107, 109, 113, 127, 131,
+        ]
+        .try_into()
+        .expect("16 shards");
+    });
+    let genesis = frame_system::Pallet::<T>::block_hash(BlockNumberFor::<T>::from(0u32));
+    let mut roster = Vec::new();
+    let mut existing = Vec::new();
+    let mut leaves = Vec::new();
+    for i in 0..width {
+        let who = if i < first {
+            account("prior", i, 0)
+        } else {
+            workers[(i - first) as usize].clone()
+        };
+        let shard_index = (i / 5) as u16;
+        roster.push(flchain_task_registry::ShardAssignmentData {
+            task_id: TASK,
+            worker_id: who.clone(),
+            shard_index,
+            priority: i,
+        });
+        if rotate || i < first {
+            let mut prior = batch_leaf_commitment::<T>(who.clone());
+            prior.shard_index = shard_index;
+            prior.submitted_at = 1;
+            existing.push(prior);
+        }
+        if i >= first {
+            let mut commitment = batch_leaf_commitment::<T>(who.clone());
+            commitment.shard_index = shard_index;
+            commitment.epoch = epoch;
+            let message = crate::batch_leaf_message(
+                T::BatchProtocolVersion::get(),
+                genesis.as_ref(),
+                &commitment,
+            );
+            leaves.push(SignedLeafData {
+                commitment,
+                signature: <T as Config>::BenchmarkHelper::sign(&who, &message),
+            });
+        }
+    }
+    flchain_task_registry::TaskAssignments::<T>::insert(
+        TASK,
+        BoundedVec::try_from(roster).expect("full assignment"),
+    );
+    VerifiedCommitments::<T>::insert(TASK, BoundedVec::try_from(existing).expect("page"));
+    BoundedVec::try_from(leaves).expect("batch bound")
+}
+
 /// `v` bonded verifiers that declare the default policy's fingerprint.
 fn bond_bench_verifiers<T: Config>(v: u32) {
     AuditPolicies::<T>::insert(
@@ -334,6 +404,115 @@ fn open_audit_vote<T: Config>(worker: &T::AccountId, m: u32) -> ([u8; 32], Vec<T
     (key, members)
 }
 
+/// Exercise the same provisional vote as call 10, then time only call 15.
+/// One task can retain four pages. Vary the split between pending audits
+/// and finalized results without filling both buffers with 320 live rows.
+/// At seven liabilities this is the normal path. Larger samples stress
+/// cleanup of retained parties up to the storage bound, not a claim that
+/// a seven-member committee can seat 128 voters.
+fn prepare_finalization<T: Config>(passed: bool, p: u32, l: u32) -> T::AccountId {
+    frame_system::Pallet::<T>::set_block_number(1_000u32.into());
+    insert_bench_task::<T>();
+    fund_task_escrow::<T>();
+    let worker: T::AccountId = account("worker", 0, 0);
+    fund::<T>(&worker);
+    flchain_task_registry::WorkerCapabilities::<T>::insert(
+        &worker,
+        flchain_task_registry::WorkerCapabilityData {
+            worker_id: worker.clone(),
+            gpu_memory_gb: 8,
+            bandwidth_mbps: 100,
+            reliability_bps: 9_000,
+            max_concurrent_shards: 1,
+            active: true,
+        },
+    );
+    Pallet::<T>::lock_commitment_collateral(TASK, &worker, EPOCH, 0).expect("collateral");
+    T::CommitmentObserver::on_verified_commitment(TASK, EPOCH, &worker, 0, 65_536, 500, true);
+    let (key, members) = open_audit_vote::<T>(&worker, 7);
+    let mut liable = members.clone();
+    liable.extend((7..l).map(|i| account::<T::AccountId>("retained", i, 0)));
+    for who in &liable {
+        OpenVerifierLiabilities::<T>::insert(who, 1u32);
+    }
+    AuditLiableVerifiers::<T>::insert(key, BoundedVec::try_from(liable).expect("liability bound"));
+    OpenAuditWorkByWorker::<T>::insert(&worker, 1u32);
+    UnresolvedAuditsByEpochWorker::<T>::insert(EPOCH, &worker, 1u32);
+    let pending: Vec<_> = (0..p)
+        .map(|i| AuditRequestOf::<T> {
+            worker: if i + 1 == p {
+                worker.clone()
+            } else {
+                account("pending", i, 0)
+            },
+            task_id: TASK,
+            epoch: EPOCH,
+            shard_index: 0,
+            audit_score_parts: 0,
+            requested_at: 1,
+        })
+        .collect();
+    PendingAudits::<T>::insert(TASK, BoundedVec::try_from(pending).expect("pending bound"));
+    let results: Vec<_> = (p..T::MaxTaskAuditEntries::get())
+        .map(|i| AuditResultOf::<T> {
+            worker: account("resolved", i, 0),
+            task_id: TASK,
+            epoch: EPOCH,
+            shard_index: 0,
+            passed: true,
+            audit_score_bps: 9_000,
+            resolved_at: 999,
+        })
+        .collect();
+    AuditResults::<T>::insert(TASK, BoundedVec::try_from(results).expect("result bound"));
+    let reveals: Vec<_> = members
+        .into_iter()
+        .map(|who| (who, passed, if passed { 9_000u16 } else { 0u16 }))
+        .collect();
+    AuditVoteReveals::<T>::insert(key, BoundedVec::try_from(reveals).expect("reveal bound"));
+    AuditRevealDigests::<T>::insert(key, [4u8; 32]);
+    let caller: T::AccountId = whitelisted_caller();
+    Pallet::<T>::close_audit_vote(
+        RawOrigin::Signed(caller).into(),
+        TASK,
+        worker.clone(),
+        EPOCH,
+        0,
+    )
+    .expect("provisional vote");
+    let (verdict, votes, deadline) = SettledAuditVotes::<T>::get(key).expect("challenge window");
+    assert_eq!(verdict, passed);
+    assert_eq!(votes.len(), 7);
+    assert!(CommitmentCollaterals::<T>::contains_key(key));
+    frame_system::Pallet::<T>::set_block_number(deadline);
+    worker
+}
+
+fn check_finalization<T: Config>(worker: T::AccountId, passed: bool, p: u32, l: u32) {
+    let key = crate::audit_key(TASK, &worker, EPOCH, 0);
+    let results = AuditResults::<T>::get(TASK);
+    assert_eq!(results.len() as u32, T::MaxTaskAuditEntries::get() - p + 1);
+    let result = results.last().expect("final result");
+    assert!(result.worker == worker && result.passed == passed);
+    assert_eq!(PendingAudits::<T>::get(TASK).len() as u32, p - 1);
+    assert!(!SettledAuditVotes::<T>::contains_key(key));
+    assert!(!SettledAuditScores::<T>::contains_key(key));
+    assert!(!SettledAuditCommittees::<T>::contains_key(key));
+    assert!(!AuditRevealDigests::<T>::contains_key(key));
+    assert!(!AuditBeacons::<T>::contains_key(key));
+    assert!(!AuditPolicySnapshots::<T>::contains_key(key));
+    assert!(!CommitmentCollaterals::<T>::contains_key(key));
+    assert!(!Pallet::<T>::has_open_audit_work(&worker));
+    assert!(!UnresolvedAuditsByEpochWorker::<T>::contains_key(
+        EPOCH, &worker
+    ));
+    assert!(!AuditLiableVerifiers::<T>::contains_key(key));
+    for i in 0..l {
+        let who: T::AccountId = account(if i < 7 { "verifier" } else { "retained" }, i, 0);
+        assert!(!Pallet::<T>::has_open_verifier_liability(&who));
+    }
+}
+
 #[benchmarks]
 mod benchmarks {
     use super::*;
@@ -364,9 +543,13 @@ mod benchmarks {
     /// is measured separately), with `n` commitments already in the task and
     /// `q` selections already queued for the same height. The task's reward
     /// escrow is funded and the DP budget is charged, so the reward observer
-    /// and the budget take their live paths.
+    /// and the budget take their live paths. Sample one page of FIFO
+    /// arrivals for comparison. The FIFO itself has no page-size cap.
     #[benchmark]
-    fn submit_commitment_storage(n: Linear<0, 63>, q: Linear<0, 63>) {
+    fn submit_commitment_storage(
+        n: Linear<0, { T::MaxVerifiedCommitmentsPerTask::get().saturating_sub(1) }>,
+        q: Linear<0, { T::MaxVerifiedCommitmentsPerTask::get().saturating_sub(1) }>,
+    ) {
         frame_system::Pallet::<T>::set_block_number(1_000u32.into());
         insert_bench_task::<T>();
         fund_task_escrow::<T>();
@@ -483,6 +666,8 @@ mod benchmarks {
             );
         }
         assert!(SubmittedCommitments::<T>::get((&who, TASK, EPOCH, 0u16)));
+        assert_eq!(VerifiedCommitments::<T>::get(TASK).len() as u32, n + 1);
+        assert_eq!(AuditSelectionQueueLen::<T>::get(resolve_at), q + 1);
     }
     /// Spec 57 (ADR 0094): the real `submit_commitment_batch` call with `b`
     /// worker-signed leaves on a production-shaped chain (see
@@ -571,6 +756,71 @@ mod benchmarks {
             T::MaxVerifiedCommitmentsPerTask::get() as usize
         );
         assert_eq!(VerifiedCommitments::<T>::get(TASK).len(), 1);
+    }
+
+    /// Fill the final b positions of the active page in one signed call.
+    #[benchmark]
+    fn submit_full_roster_tail(b: Linear<1, { T::MaxBatchLeaves::get() }>) {
+        let leaves = full_roster_leaves::<T>(b, false);
+        let leader = leaves[b as usize - 1].commitment.worker.clone();
+        #[block]
+        {
+            Pallet::<T>::submit_commitment_batch(
+                RawOrigin::Signed(leader).into(),
+                TASK,
+                EPOCH,
+                leaves,
+            )
+            .expect("last batch");
+        }
+        let page = VerifiedCommitments::<T>::get(TASK);
+        assert_eq!(page.len(), 80);
+        assert_eq!(VerifiedV2CommitmentShards::<T>::get(TASK, EPOCH).len(), 16);
+        assert!(!ArchivedCommitmentPages::<T>::contains_key(TASK, EPOCH));
+        for entry in page.iter().skip(80 - b as usize) {
+            assert_eq!(entry.epoch, EPOCH);
+            assert!(SubmittedCommitments::<T>::get((
+                &entry.worker,
+                TASK,
+                EPOCH,
+                entry.shard_index
+            )));
+        }
+    }
+
+    /// Rotate a full 80-entry page and admit b leaves in the same call.
+    #[benchmark]
+    fn submit_full_roster_rotation(b: Linear<1, { T::MaxBatchLeaves::get() }>) {
+        let leaves = full_roster_leaves::<T>(b, true);
+        let leader = leaves[b as usize - 1].commitment.worker.clone();
+        #[block]
+        {
+            Pallet::<T>::submit_commitment_batch(
+                RawOrigin::Signed(leader).into(),
+                TASK,
+                EPOCH + 1,
+                leaves,
+            )
+            .expect("first batch");
+        }
+        let old = ArchivedCommitmentPages::<T>::get(TASK, EPOCH).expect("archived page");
+        assert_eq!(old.len(), 80);
+        assert!(old.iter().all(|entry| entry.epoch == EPOCH));
+        assert!(ArchivedCommitmentEpochs::<T>::get(TASK).contains(&EPOCH));
+        let current = VerifiedCommitments::<T>::get(TASK);
+        assert_eq!(current.len(), b as usize);
+        let shards = VerifiedV2CommitmentShards::<T>::get(TASK, EPOCH + 1);
+        assert_eq!(shards.len(), b.div_ceil(5) as usize);
+        assert_eq!(shards.last(), Some(&15));
+        for entry in current.iter() {
+            assert_eq!(entry.epoch, EPOCH + 1);
+            assert!(SubmittedCommitments::<T>::get((
+                &entry.worker,
+                TASK,
+                EPOCH + 1,
+                entry.shard_index
+            )));
+        }
     }
 
     /// Pin the entropy of a height that has queued selections.
@@ -679,6 +929,36 @@ mod benchmarks {
         close_audit_vote(RawOrigin::Signed(caller), TASK, worker, EPOCH, 0);
 
         assert!(SettledAuditVotes::<T>::contains_key(key));
+    }
+
+    /// Finalize an unchallenged PASS, returning the worker's collateral.
+    #[benchmark]
+    fn finalize_settled_audit_pass(
+        p: Linear<1, { T::MaxTaskAuditEntries::get() }>,
+        l: Linear<7, 128>,
+    ) {
+        let worker = prepare_finalization::<T>(true, p, l);
+        let caller: T::AccountId = whitelisted_caller();
+
+        #[extrinsic_call]
+        prune_settled_audit_votes(RawOrigin::Signed(caller), TASK, worker.clone(), EPOCH, 0);
+
+        check_finalization::<T>(worker, true, p, l);
+    }
+
+    /// Finalize an unchallenged FAIL, forfeiting the worker's collateral.
+    #[benchmark]
+    fn finalize_settled_audit_fail(
+        p: Linear<1, { T::MaxTaskAuditEntries::get() }>,
+        l: Linear<7, 128>,
+    ) {
+        let worker = prepare_finalization::<T>(false, p, l);
+        let caller: T::AccountId = whitelisted_caller();
+
+        #[extrinsic_call]
+        prune_settled_audit_votes(RawOrigin::Signed(caller), TASK, worker.clone(), EPOCH, 0);
+
+        check_finalization::<T>(worker, false, p, l);
     }
 
     /// `close_audit_vote` settling with quorum while `s` committed members
