@@ -196,6 +196,12 @@ jobs:
           .venv/bin/python -m pip install --find-links https://download.pytorch.org/whl/cpu/torch/ 'torch==2.13.0+cpu' 'filelock>=4.3' 'setuptools>=84.1'
           .venv/bin/python -m pip install -e "fl[substrate,privacy,dev]"
 
+      - name: Verify FL 14 batch arguments against the node metadata
+        if: matrix.variant == 'default'
+        run: |
+          FLCHAIN_TEST_BATCH_NODE="$GITHUB_WORKSPACE/smoke-build/flchain-node" \
+            .venv/bin/python -m pytest -q fl/tests/test_batch_commitments.py
+
       - name: Run three-daemon smoke
         env:
           SMOKE_STREAMING: ${{ matrix.streaming }}

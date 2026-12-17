@@ -57,7 +57,14 @@ _REPLAY_REQUIRED_FIELDS = frozenset(
     }
 )
 _REPLAY_OPTIONAL_FIELDS = frozenset(
-    {"submission_index", "delivered_round_id", "delivered_attempt"}
+    {
+        "submission_index",
+        "delivered_round_id",
+        "delivered_attempt",
+        "batch_leaf",
+        "batch_accountant",
+        "batch_retry_started",
+    }
 )
 _MANIFEST_V1_FIELDS = frozenset(
     {
@@ -305,6 +312,23 @@ def _decode_replay(path: str) -> dict[str, Any]:
         raise PreparedPayloadRecoveryError(
             "prepared payload replay journal fields are incomplete or ambiguous"
         )
+    if ("batch_leaf" in body) != ("batch_accountant" in body):
+        raise PreparedPayloadRecoveryError("incomplete signed batch journal")
+    if "batch_leaf" in body:
+        leaf = body["batch_leaf"]
+        if (
+            state == "prepared"
+            or not isinstance(body["batch_accountant"], dict)
+            or not isinstance(leaf, dict)
+            or set(leaf) != {"commitment", "signature"}
+            or not isinstance(leaf["commitment"], dict)
+            or not isinstance(leaf["signature"], dict)
+        ):
+            raise PreparedPayloadRecoveryError("invalid signed batch journal")
+    if "batch_retry_started" in body and (
+        body["batch_retry_started"] is not True or "batch_leaf" not in body
+    ):
+        raise PreparedPayloadRecoveryError("invalid batch recovery marker")
     has_delivery_round = "delivered_round_id" in body
     has_delivery_attempt = "delivered_attempt" in body
     if has_delivery_round != has_delivery_attempt or (
@@ -1154,12 +1178,52 @@ class PreparedPayloadStore:
             comparable.pop("submission_index", None)
             comparable.pop("delivered_round_id", None)
             comparable.pop("delivered_attempt", None)
+            comparable.pop("batch_leaf", None)
+            comparable.pop("batch_accountant", None)
+            comparable.pop("batch_retry_started", None)
             candidate = dict(metadata)
             candidate.pop("state", None)
             if comparable != candidate:
                 raise RuntimeError("existing replay envelope differs from retry")
             return
         _replace_fsynced(replay_path, _encode_replay(metadata))
+
+    def bind_batch_leaf(
+        self, path: str, leaf: dict[str, Any], *, accountant: dict[str, Any]
+    ) -> None:
+        """Persist the complete signed, normalized intent before relay handoff."""
+        with self._exclusive():
+            target = self._configured_payload_path(path)
+            self.load_replay_path(target)
+            journal = os.path.join(target, "replay.json")
+            replay = _decode_replay(journal)
+            if replay["state"] != "submitting":
+                raise PreparedPayloadRecoveryError("batch requires submitting state")
+            if "batch_leaf" in replay and (
+                replay["batch_leaf"] != leaf or replay["batch_accountant"] != accountant
+            ):
+                raise PreparedPayloadRecoveryError("a different batch intent is sealed")
+            replay["batch_leaf"] = leaf
+            replay["batch_accountant"] = accountant
+            _replace_fsynced(journal, _encode_replay(replay))
+
+    def claim_batch_retry(self, path: str, leaf: dict[str, Any]) -> None:
+        """Allow one recovery send. A second ambiguous send stays parked."""
+        with self._exclusive():
+            target = self._configured_payload_path(path)
+            self.load_replay_path(target)
+            journal = os.path.join(target, "replay.json")
+            replay = _decode_replay(journal)
+            if (
+                replay["state"] != "submitting"
+                or replay.get("batch_leaf") != leaf
+                or "batch_retry_started" in replay
+            ):
+                raise PreparedPayloadRecoveryError(
+                    "cannot repeat a batch recovery send"
+                )
+            replay["batch_retry_started"] = True
+            _replace_fsynced(journal, _encode_replay(replay))
 
     def transition_replay(
         self,

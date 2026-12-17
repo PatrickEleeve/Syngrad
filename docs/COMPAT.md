@@ -8,6 +8,18 @@ per epoch, eight attempts per crank and 80 placements per task. Python
 supports spec 58 only. No changes to call indices, element encodings,
 wire fields, receipt or signature/proof domains. FL stays at 14. The
 [batch vector](../protocol/batch-leaf-v1.hex) remains authoritative.
+Python supplies the signed leaf list as the single member of the
+metadata's `BoundedVec` composite. The encoded call still contains one
+compact vector length. Rebuild the client and recompute its runtime
+fingerprint before rehearsing real votes.
+
+The opt-in V2 batch path adds private local fields to `replay.json`. It
+persists the complete signed leaf, the post-charge accountant snapshot
+and, when needed, a one-time recovery marker. These fields never enter
+SCALE, the relay payload or the signed digest. Older workers reject these
+extended journals. Drain pending batch work before downgrading, and keep
+each journal with its DP, VRF, transcript and audit state. An older journal
+without a signed leaf cannot authorize an automatic owner resend.
 
 * Wider bounds retain the SCALE vector encoding. `ActiveWorkers` grows
   from 64 to 320, `TaskAssignments` and `VerifiedCommitments` from 64 to

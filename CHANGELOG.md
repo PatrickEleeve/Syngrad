@@ -8,6 +8,16 @@ Version tags use the `vX.Y.Z` format.
 
 ### Runtime spec 58 / FL 14 — five-worker shard capacity (ADR 0095)
 
+* Fix the Python SDK's batch call encoding for the runtime's single-field
+  `BoundedVec` metadata. Exercise the Rust golden vector and 1, 5, 20 and 32
+  signed leaves against a real node before the default smoke run.
+* Check single-submit eligibility before the batch privacy charge. Persist
+  the signed intent before handing it to a relay and verify all business
+  fields at finality on restart. Check the page, deduplication key, task,
+  unique assignment and VRF key at one finalized head before a live or
+  recovered fallback. An opt-in owner retry may send the same
+  update once with a fresh VRF without retraining or a second charge.
+
 - Schedule five distinct holders per shard with up to 320 registered active
   workers, 80 placements per task and eight matching attempts per call.
   Rotate blocked work and meter the session observer.

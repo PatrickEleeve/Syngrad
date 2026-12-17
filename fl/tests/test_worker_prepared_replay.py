@@ -778,3 +778,128 @@ pathlib.Path(done).write_bytes(b'done')
     stdout, stderr = child.communicate(timeout=5)
     assert child.returncode == 0, (stdout, stderr)
     assert done.read_bytes() == b"done"
+
+
+def _submitting_journal(monkeypatch, tmp_path):
+    _, _, worker, result = _committed_round(monkeypatch, tmp_path)
+    path = result.v2_update["prepared_payload_path"]
+    journal = Path(path, "replay.json")
+    metadata = json.loads(journal.read_bytes())
+    metadata["state"] = "submitting"
+    metadata.pop("submission_index", None)
+    journal.write_bytes(_encode_replay(metadata))
+    leaf = {"commitment": {"epoch": EPOCH}, "signature": {"Sr25519": "0x" + "01" * 64}}
+    return worker._prepared_payload_store, path, leaf, journal
+
+
+@pytest.mark.parametrize("subprocesses", [False, True])
+def test_batch_retry_serializes_competing_restarts(monkeypatch, tmp_path, subprocesses):
+    from concurrent.futures import ThreadPoolExecutor
+
+    store, path, leaf, journal = _submitting_journal(monkeypatch, tmp_path)
+    store.bind_batch_leaf(path, leaf, accountant={"steps": 3})
+    store.bind_batch_leaf(path, leaf, accountant={"steps": 3})
+    with pytest.raises(PreparedPayloadRecoveryError, match="different batch"):
+        store.bind_batch_leaf(
+            path, dict(leaf, commitment={"epoch": EPOCH + 1}), accountant={"steps": 3}
+        )
+
+    def claim(_):
+        directory = str(tmp_path / "prepared-payloads")
+        if subprocesses:
+            child = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    """
+import json, sys
+from flchain_fl.prepared_payload import PreparedPayloadRecoveryError, PreparedPayloadStore
+try:
+    PreparedPayloadStore(sys.argv[1]).claim_batch_retry(sys.argv[2], json.loads(sys.argv[3]))
+except PreparedPayloadRecoveryError as exc:
+    if 'repeat' not in str(exc):
+        raise
+    sys.exit(42)
+""",
+                    directory,
+                    path,
+                    json.dumps(leaf),
+                ],
+                env=dict(
+                    os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1])
+                ),
+                capture_output=True,
+                timeout=30,
+            )
+            assert child.returncode in {0, 42}, child.stderr
+            return child.returncode == 0
+        restarted = PreparedPayloadStore(directory)
+        try:
+            restarted.claim_batch_retry(path, leaf)
+        except PreparedPayloadRecoveryError as exc:
+            assert "repeat" in str(exc)
+            return False
+        return True
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert sum(pool.map(claim, range(4))) == 1
+    persisted = json.loads(journal.read_bytes())
+    assert persisted["batch_retry_started"] is True
+    assert persisted["state"] == "submitting"
+    assert persisted["batch_leaf"] == leaf
+    store.transition_replay(path, "committed", submission_index="recovered")
+    with pytest.raises(PreparedPayloadRecoveryError, match="submitting state"):
+        store.bind_batch_leaf(path, leaf, accountant={"steps": 3})
+
+
+@pytest.mark.parametrize("damage", ["checksum", "untagged", "partial", "marker"])
+def test_batch_recovery_parks_damaged_intent(monkeypatch, tmp_path, damage):
+    store, path, leaf, journal = _submitting_journal(monkeypatch, tmp_path)
+    store.bind_batch_leaf(path, leaf, accountant={"steps": 3})
+    data = json.loads(journal.read_bytes())
+    if damage == "checksum":
+        data["batch_leaf"]["commitment"]["epoch"] += 1
+        journal.write_text(json.dumps(data), encoding="utf-8")
+    else:
+        if damage == "untagged":
+            del data["batch_leaf"]
+            data["batch_retry_started"] = True
+        if damage == "partial":
+            del data["batch_leaf"]["signature"]
+        if damage == "marker":
+            data["batch_retry_started"] = 1
+        journal.write_bytes(_encode_replay(data))
+    with pytest.raises(PreparedPayloadRecoveryError):
+        store.claim_batch_retry(path, leaf)
+
+
+@pytest.mark.parametrize(
+    "case", ["ok", "later", "missing", "fewer-steps", "lower-cost", "no-path"]
+)
+def test_batch_accounting_floor_is_read_only_across_restart(tmp_path, case):
+    from flchain_fl.dp import RDPAccountant
+
+    state_file = tmp_path / "dp.json"
+    owner = SimpleNamespace(
+        _dp_state_file=str(state_file) if case != "no-path" else None
+    )
+    paid = RDPAccountant()
+    paid.record_steps(5, sigma=1.0)
+    snapshot = paid.state_dict()
+    if case == "later":
+        paid.record_steps(2, sigma=1.0)
+    elif case in {"fewer-steps", "lower-cost"}:
+        paid = RDPAccountant()
+        paid.record_steps(
+            4 if case == "fewer-steps" else 5,
+            sigma=2.0 if case == "lower-cost" else 1.0,
+        )
+    if case != "missing":
+        paid.save_state(state_file)
+    previous = state_file.read_bytes() if state_file.exists() else None
+    if case in {"ok", "later"}:
+        FLWorker._check_batch_accountant(owner, snapshot, 5)
+    else:
+        with pytest.raises(ValueError, match="account"):
+            FLWorker._check_batch_accountant(owner, snapshot, 5)
+    assert (state_file.read_bytes() if state_file.exists() else None) == previous

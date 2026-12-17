@@ -2488,10 +2488,8 @@ class SubstrateRPCClient:
             "vrf_output": {"pre_output": [0] * 32, "proof": [0] * 64},
         }
 
-    def sign_commitment_leaf(
-        self, task_id: int, payload: dict[str, Any], *, vrf_public_key: bytes
-    ) -> dict[str, Any]:
-        """Sign a leaf only when this worker also has its own single-submit key."""
+    def require_batch_vrf(self, vrf_public_key: bytes) -> None:
+        """Check this signer's finalized single-submit key before batching."""
         record = self._query_value(
             "FlPow",
             "WorkerRecords",
@@ -2507,6 +2505,12 @@ class SubstrateRPCClient:
             != vrf_public_key
         ):
             raise ValueError("single-submit VRF key missing or mismatched")
+
+    def sign_commitment_leaf(
+        self, task_id: int, payload: dict[str, Any], *, vrf_public_key: bytes
+    ) -> dict[str, Any]:
+        """Sign a leaf only when this worker also has its own single-submit key."""
+        self.require_batch_vrf(vrf_public_key)
         commitment = self._batch_fields(self._commitment_payload(task_id, payload))
         digest = self._batch_digest(commitment, self._batch_context())
         signature = bytes(self._signer.sign(digest))
@@ -2552,9 +2556,137 @@ class SubstrateRPCClient:
         call = self._substrate.compose_call(
             call_module="FlPow",
             call_function="submit_commitment_batch",
-            call_params={"task_id": task_id, "epoch": epoch, "leaves": leaves},
+            # Metadata exposes BoundedVec<SignedLeaf> as a one-field composite.
+            # This wraps the encoder input, without adding a second SCALE length.
+            call_params={
+                "task_id": task_id,
+                "epoch": epoch,
+                "leaves": _bounded_vec(leaves),
+            },
         )
         return self._submit_call(call, keypair=self._signer)
+
+    def _batch_fallback_state(
+        self,
+        task_id: int,
+        *,
+        worker_identity: bytes,
+        epoch: int,
+        shard_index: int,
+        vrf_public_key: bytes,
+    ) -> dict[str, Any] | None:
+        """Return an existing record or prove this owner may try a single.
+
+        Relay timeout, decoded VRF retries and process recovery all need
+        the same finalized snapshot. A missing page alone is insufficient.
+        """
+        head = self._get_finalized_head_hash()
+        record = _find_vector_commitment(
+            self.list_commitments(task_id, block_hash=head, epoch=epoch),
+            worker_identity=worker_identity,
+            epoch=epoch,
+            shard_index=shard_index,
+        )
+        if record is not None:
+            return record
+
+        def read(module, item, params):
+            return self._query_value(module, item, params, block_hash=head)
+
+        task = read("TaskRegistry", "Tasks", [task_id])
+        roster = read("TaskRegistry", "TaskAssignments", [task_id])
+        worker = read("FlPow", "WorkerRecords", [self.account_id])
+        seen = read(
+            "FlPow",
+            "SubmittedCommitments",
+            [self.account_id, task_id, epoch, shard_index],
+        )
+        if (
+            seen is not False
+            or not task
+            or task["status"] != "Assigned"
+            or type(task["epoch"]) is not int
+            or task["epoch"] != epoch
+            or not roster
+            or sum(
+                type(a["task_id"]) is int
+                and a["task_id"] == task_id
+                and type(a["shard_index"]) is int
+                and a["shard_index"] == shard_index
+                and _account_identity_bytes(a["worker_id"]) == worker_identity
+                for a in roster
+            )
+            != 1
+            or not worker
+            or len(vrf_public_key) != 32
+            or not any(vrf_public_key)
+            or _strict_hash32_bytes(worker["vrf_public_key"], field="vrf_public_key")
+            != vrf_public_key
+        ):
+            raise ConnectionError("cannot establish single-submit eligibility")
+        return None
+
+    def reconcile_batch_leaf(
+        self,
+        leaf: dict[str, Any],
+        *,
+        task_id: int,
+        epoch: int,
+        shard_index: int,
+        record: dict[str, Any] | None,
+        vrf_public_key: bytes,
+        prepare_retry: Callable[[], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Recover one durable worker intent, never sign a leaf on its behalf.
+
+        Verify the original signature under this chain's domain even if the
+        relay has disappeared. Only an explicit owner retry may construct a
+        fresh single-submit proof. All business fields stay fixed.
+        """
+        signed = leaf["commitment"]
+        identity = bytes(self._signer.public_key)
+        if (
+            signed != self._batch_fields(signed)
+            or _account_identity_bytes(signed["worker"]) != identity
+            or (signed["task_id"], signed["epoch"], signed["shard_index"])
+            != (task_id, epoch, shard_index)
+        ):
+            raise ValueError("signed batch identity or scope mismatch")
+        context = self._batch_context()
+        expected = self._batch_digest(signed, context)
+        self._verify_batch_signature(leaf, expected)
+        scope = dict(worker_identity=identity, epoch=epoch, shard_index=shard_index)
+        if record is None:
+            if prepare_retry is None:
+                raise ConnectionError("no finalized record for the signed batch")
+            record = self._batch_fallback_state(
+                task_id, vrf_public_key=vrf_public_key, **scope
+            )
+            if record is None:
+                proof = _encode_vrf_output(prepare_retry())
+                call = self._substrate.compose_call(
+                    call_module="FlPow",
+                    call_function="submit_commitment",
+                    call_params={"commitment": dict(signed, vrf_output=proof)},
+                )
+                try:
+                    self._submit_call(call, keypair=self._signer)
+                except ConnectionError:
+                    # A concurrent relay may have won. Never use a dispatch
+                    # rejection, or a pool acknowledgment, as a receipt.
+                    record = self.get_vector_commitment(task_id, **scope)
+                    if record is None:
+                        raise
+                else:
+                    record = self._wait_for_finalized_vector_commitment(
+                        task_id, **scope
+                    )
+        if (
+            record is None
+            or self._batch_digest(self._batch_fields(record), context) != expected
+        ):
+            raise RuntimeError("finalized commitment differs from signed intent")
+        return record
 
     def _submit_via_batch(
         self,
@@ -2587,6 +2719,11 @@ class SubstrateRPCClient:
             leaf = self.sign_commitment_leaf(
                 task_id, payload, vrf_public_key=vrf_public_key
             )
+            persist = payload.get("persist_batch_leaf")
+            if persist is not None:
+                # A disk error precedes relay handoff and must not trigger
+                # the transport-timeout fallback below.
+                persist(leaf)
             try:
                 outcome = self.batch_relay(leaf)
             except OSError:
@@ -2600,10 +2737,13 @@ class SubstrateRPCClient:
                     record = None
                 if matches(record):
                     return "batch-finalized"
-            # A lost response does not imply rejection. An RPC error here
-            # propagates and keeps the durable journal in submitting state.
-            if matches(self.get_vector_commitment(task_id, **scope)):
-                return "recovered-finalized"
+
+        # A lost response does not imply rejection. Keep the durable intent
+        # parked if the finalized state cannot confirm eligibility.
+        if matches(
+            self._batch_fallback_state(task_id, vrf_public_key=vrf_public_key, **scope)
+        ):
+            return "recovered-finalized"
 
         # Only this worker can sign its single submission. A stale VRF is
         # re-signed by the worker's existing bounded retry loop.

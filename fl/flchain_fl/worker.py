@@ -3769,13 +3769,34 @@ class FLWorker:
             )
         return authority
 
+    def _check_batch_accountant(self, snapshot: dict[str, Any], steps: int) -> None:
+        """Check the local post-charge floor without changing either accountant."""
+        if not self._dp_state_file or steps <= 0:
+            raise ValueError("missing durable batch accounting")
+        # Loading folds each cumulative counter by maximum. A changed copy
+        # means at least one durable counter regressed after signing.
+        disk = RDPAccountant.load_state(self._dp_state_file)
+        before = disk.state_dict()
+        disk.load_state_dict(snapshot)
+        if (
+            snapshot.get("schema") != RDPAccountant.STATE_SCHEMA
+            or snapshot.get("steps", 0) < steps
+            or disk.state_dict() != before
+        ):
+            raise ValueError("batch privacy accountant below signed-round floor")
+
     def recover_prepared_v2_round(
         self,
         *,
         epoch: int,
         shard_index: int,
+        retry_missing_batch: bool = False,
     ) -> WorkerResult | None:
         """Recover one finalized, still-unsettled V2 contribution.
+
+        An explicit batch recovery may send the same signed intent once as
+        a single after proving the finalized key vacant. A missing record
+        alone never authorizes upload, new training or a new privacy charge.
 
         Recovery is intentionally stricter than an in-process retry. It reads
         the exact finalized chain commitment and current shard assignment
@@ -3869,6 +3890,87 @@ class FLWorker:
             raise PreparedPayloadRecoveryError(
                 "could not verify the prepared V2 commitment at a finalized head"
             ) from exc
+        if "batch_leaf" in replay:
+            leaf = replay["batch_leaf"]
+            key = self._audit_reveal_key(epoch, shard_index)
+            try:
+                signed = leaf["commitment"]
+                self._check_batch_accountant(
+                    replay["batch_accountant"], signed["num_steps"]
+                )
+                _validate_recovered_chain_commitment(signed, commitment, loaded)
+                if (
+                    bytes(commitment.proof_worker) != worker_identity
+                    or _chain_field_bytes(signed["dp_noise_commitment"])
+                    != bytes(commitment.dp_noise_commitment)
+                    or signed["verification_profile"] != "V2Sketch"
+                    or signed["vector_meta"]["quantization_version"]
+                    != int(commitment.vector_meta.quantization_version)
+                ):
+                    raise ValueError("signed batch does not match the durable payload")
+
+                def prepare_retry():
+                    # Never retrain or recharge the local RDP accountant. Require
+                    # the durable opening for the exact previously charged update.
+                    reveal = self.audit_reveals[key]
+                    if (
+                        replay["state"] != "submitting"
+                        or signed.get("dp_policy") != self.dp_policy.as_dict()
+                        or reveal.get(SUBMISSION_STATE_FIELD) != SUBMISSION_SUBMITTING
+                        or self._audit_opening_published(reveal)
+                    ):
+                        raise ValueError("missing pending batch opening")
+                    original = build_commitment_bundle(
+                        quantized_norm=int(replay["quantized_norm"]),
+                        shard_index=shard_index,
+                        dp_noise_seed=reveal["dp_noise_seed"],
+                        dp_sigma=reveal["dp_sigma"],
+                        dp_policy=self.dp_policy,
+                        proof_worker=worker_identity,
+                    )
+                    if (
+                        bytes.fromhex(original.dp_noise_commitment)
+                        != bytes(commitment.dp_noise_commitment)
+                        or original.dp_sigma_quantized != signed["dp_sigma_quantized"]
+                    ):
+                        raise ValueError("DP evidence changed since batch signing")
+                    meta = signed.get("transcript_meta")
+                    if meta is not None:
+                        session = self.pott_session
+                        transcript = session.transcript_for(epoch) if session else None
+                        if (
+                            not transcript
+                            or transcript.root()
+                            != _chain_field_bytes(meta["transcript_root"])
+                            or transcript.commitment()
+                            != _chain_field_bytes(meta["training_commitment"])
+                            or session.update_vector_len(epoch)
+                            != int(loaded["vector_length"])
+                        ):
+                            raise ValueError("missing exact batch transcript or update")
+                    proof = _sign_vrf(
+                        self._vrf_keypair,
+                        int(self.config.chain.task_id),
+                        epoch,
+                        shard_index,
+                        self.chain_client,
+                    )
+                    store.claim_batch_retry(str(loaded["prepared_payload_path"]), leaf)
+                    return proof
+
+                chain_record = self.chain_client.reconcile_batch_leaf(
+                    leaf,
+                    task_id=int(self.config.chain.task_id),
+                    epoch=epoch,
+                    shard_index=shard_index,
+                    record=chain_record,
+                    vrf_public_key=bytes(self._vrf_keypair[0]),
+                    prepare_retry=prepare_retry if retry_missing_batch else None,
+                )
+            except Exception as exc:
+                raise PreparedPayloadRecoveryError(
+                    "cannot reconcile signed batch with finalized state"
+                ) from exc
         if chain_record is None:
             raise PreparedPayloadRecoveryError(
                 "prepared V2 state has no matching finalized chain commitment"
@@ -3910,6 +4012,8 @@ class FLWorker:
         # every current receipt/assignment check above has succeeded, one step
         # at a time so the journal's monotone transition checks remain useful.
         replay_state = str(replay["state"])
+        if "batch_leaf" in replay and key in self.audit_reveals:
+            self._set_audit_submission_state(key, SUBMISSION_CONFIRMED)
         if replay_state == "prepared":
             store.transition_replay(str(loaded["prepared_payload_path"]), "submitting")
             replay_state = "submitting"
@@ -5037,6 +5141,19 @@ class FLWorker:
         # Retain the DP audit material so this worker can answer a
         # probabilistic audit for this commitment (see flchain_fl.settlement).
         clipped_norm = max(0.0, min(gradient_norm, self.dp.max_gradient_norm))
+        batching = getattr(self.chain_client, "batch_relay", None) is not None
+        if batching:
+            if (
+                v2_update is None
+                or self._prepared_payload_store is None
+                or not self._vrf_seed_file
+                or not self._dp_state_file
+                or not self._audit_reveal_state
+            ):
+                raise RuntimeError(
+                    "batch submission requires durable V2, VRF and audit state"
+                )
+            self.chain_client.require_batch_vrf(bytes(self._vrf_keypair[0]))
         # All numeric/wire conversion stays before durable state or privacy
         # spend. A deterministic configuration failure must not consume a
         # logical round that was never submitted.
@@ -5126,7 +5243,16 @@ class FLWorker:
         last_error: Exception | None = None
         submission_index = None
         for attempt in range(3):
-            if getattr(self.chain_client, "batch_relay", None) is not None:
+            if batching:
+
+                def persist_batch_leaf(leaf):
+                    snapshot = self.dp_accountant.state_dict()
+                    self._check_batch_accountant(snapshot, effective_num_steps)
+                    self._prepared_payload_store.bind_batch_leaf(
+                        v2_update["prepared_payload_path"], leaf, accountant=snapshot
+                    )
+
+                payload["persist_batch_leaf"] = persist_batch_leaf
                 payload["batch_vrf_public_key"] = bytes(self._vrf_keypair[0])
                 payload["offer_to_batch"] = attempt == 0
             payload["vrf_output"] = _sign_vrf(
@@ -8146,7 +8272,10 @@ def main() -> int:
             if resumed is None and task_profile == "V2Sketch":
                 try:
                     resumed = worker.recover_prepared_v2_round(
-                        epoch=int(epoch), shard_index=int(shard_index)
+                        epoch=int(epoch),
+                        shard_index=int(shard_index),
+                        retry_missing_batch=getattr(chain_client, "batch_relay", None)
+                        is not None,
                     )
                 except PreparedPayloadRecoveryError as exc:
                     # Durable bytes exist but finality, assignment, context or

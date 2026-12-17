@@ -1248,3 +1248,22 @@ Initial delayed selection mixes the leaf digest with pinned entropy. A later
 anomaly request uses the stored zero pre-output, fresh delayed entropy and
 the worker, task, epoch, shard and request height. All selected steps must
 still be replayed for PASS. The reward freeze remains in force.
+
+The worker checks its own finalized VRF registration before charging a
+batch, then persists the signed leaf and post-charge privacy counters
+before relay handoff. A restarted worker verifies the original signature,
+genesis, scope, prepared bytes and cumulative accounting floor. Recovery
+can tolerate later charges. A missing or regressed local accountant parks
+the update. This does not protect against rollback of the entire host.
+
+The SDK defaults to read-only recovery. With an explicitly configured
+batch relay the worker can request one recovery single. Live relay timeout,
+VRF retries and restart recovery all check the current task epoch, a unique
+shard assignment, VRF key, commitment page and deduplication bit at one
+finalized head before single submission. Recovery requires the original private
+opening, DP policy and any bound transcript and update. The sender
+durably claims the retry before sending. A missing response keeps the
+record parked until an exact finalized match. Neither the single nor a
+competing batch can create a second chain commitment for the same key.
+A relay receives only the public signed leaf. The callback alone provides
+no network authentication, deadlines or cross-host availability.

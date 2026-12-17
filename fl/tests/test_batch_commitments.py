@@ -2,6 +2,8 @@
 
 import copy
 import hashlib
+import json
+import os
 import struct
 from pathlib import Path
 from types import SimpleNamespace
@@ -75,7 +77,9 @@ def fake_call(*, call_module, call_function, call_params):
         args = encode(call_params["commitment"])
     else:
         assert call_function == "submit_commitment_batch"
-        leaves = call_params["leaves"]
+        # The runtime exposes BoundedVec as a one-field tuple around Vec.
+        (leaves,) = call_params["leaves"]
+        assert isinstance(leaves, list)
         args = struct.pack(
             "<QIB", call_params["task_id"], call_params["epoch"], len(leaves) << 2
         )
@@ -143,7 +147,7 @@ def worker():
     return client, payload
 
 
-def test_cross_language_vector(worker):
+def check_cross_language_vector(worker):
     client, payload = worker
     preimage, digest, signature, args = map(
         bytes.fromhex, VECTOR.read_text().splitlines()
@@ -165,6 +169,12 @@ def test_cross_language_vector(worker):
     leaf["signature"]["Sr25519"] = "0x" + signature[1:].hex()
     assert client.submit_commitment_batch([leaf]) == "tx"
     assert client._submit_call.call_args.args[0].data.data[2:] == args
+    return leaf
+
+
+def test_cross_language_vector(worker):
+    leaf = check_cross_language_vector(worker)
+    client, _ = worker
     client.get_genesis_hash = lambda: h(2)
     with pytest.raises(ValueError, match="invalid batch leaf"):
         client.submit_commitment_batch([leaf])
@@ -176,6 +186,12 @@ def test_cross_language_vector(worker):
 @pytest.mark.parametrize("size", [1, 5, 20, 32])
 def test_grouping_across_shards_and_rejection_before_send(worker, size):
     client, payload = worker
+    leaves = signed_leaves(client, payload, size)
+    client.submit_commitment_batch(leaves)
+    check_rejections(client, leaves)
+
+
+def signed_leaves(client, payload, size):
     leaves = []
     for index in range(size):
         pair = sr25519.pair_from_seed(h(index + 1))
@@ -189,7 +205,10 @@ def test_grouping_across_shards_and_rejection_before_send(worker, size):
                 42, dict(payload, shard_index=index // 5), vrf_public_key=VRF
             )
         )
-    client.submit_commitment_batch(leaves)
+    return leaves
+
+
+def check_rejections(client, leaves):
     for bad in ([], leaves * 33, [leaves[0], leaves[0]]):
         with pytest.raises(ValueError):
             client.submit_commitment_batch(bad)
@@ -210,11 +229,45 @@ def test_grouping_across_shards_and_rejection_before_send(worker, size):
     client._submit_call.assert_called_once()
 
 
+@pytest.mark.skipif(
+    not os.getenv("FLCHAIN_TEST_BATCH_NODE"),
+    reason="requires the matching Linux node supplied by Live smoke",
+)
+def test_batch_with_runtime_metadata(worker, tmp_path):
+    """Use the node's actual BoundedVec, AccountId and MultiSignature codecs.
+
+    Only the genesis, registered test key and submission are fixtures. No
+    signed intent for the golden vector's genesis is broadcast on this node.
+    """
+    from scripts.rehearse_upgrade import development_spec, finalized, node
+
+    binary = Path(os.environ["FLCHAIN_TEST_BATCH_NODE"]).resolve(strict=True)
+    spec = tmp_path / "dev.json"
+    spec.write_text(json.dumps(development_spec(binary)))
+    client, payload = worker
+    with node(binary, spec, tmp_path / "db", tmp_path / "node.log") as (chain, _):
+        head = finalized(chain)
+        assert chain.get_block_runtime_version(head)["specVersion"] == 58
+        client._substrate = chain
+        check_cross_language_vector(worker)
+        for size in (1, 5, 20, 32):
+            leaves = signed_leaves(client, payload, size)
+            client.submit_commitment_batch(leaves)
+            call = client._submit_call.call_args.args[0]
+            expected = fake_call(
+                call_module="FlPow",
+                call_function="submit_commitment_batch",
+                call_params={"task_id": 42, "epoch": 7, "leaves": [leaves]},
+            )
+            assert bytes(call.data.data)[1:] == expected.data.data[1:]
+
+
 @pytest.mark.parametrize(
     "mode", ["included", "omitted", "restart", "lost", "race", "timeout"]
 )
 def test_finality_and_single_fallback(worker, mode):
     client, payload = worker
+    recovery_fixture(worker)
     record = client._commitment_payload(42, payload)
     client.batch_relay = Mock(
         return_value="sent" if mode in ("included", "timeout") else None
@@ -224,9 +277,9 @@ def test_finality_and_single_fallback(worker, mode):
         client.get_vector_commitment.return_value = record
     if mode == "lost":
         client.batch_relay.side_effect = TimeoutError()
-        client.get_vector_commitment.side_effect = [None, record]
+        client.list_commitments.return_value = [record]
     if mode == "race":
-        client.get_vector_commitment.side_effect = [None, None, record]
+        client.get_vector_commitment.side_effect = [None, record]
         client._submit_call.side_effect = ConnectionError()
     if mode == "timeout":
         client._wait_for_finalized_vector_commitment.side_effect = [
@@ -254,3 +307,182 @@ def test_no_fallback_key_no_relay_and_mismatch_never_authorizes_upload(worker):
     with pytest.raises(RuntimeError, match="differs"):
         client.submit_commitment(42, payload)
     client._submit_call.assert_not_called()
+
+
+def test_persistence_failure_cannot_reach_relay_or_single(worker):
+    client, payload = worker
+    client.batch_relay = Mock()
+    payload["persist_batch_leaf"] = Mock(side_effect=OSError("disk unavailable"))
+    with pytest.raises(OSError, match="disk unavailable"):
+        client.submit_commitment(42, payload)
+    client.batch_relay.assert_not_called()
+    client._submit_call.assert_not_called()
+
+
+def recovery_fixture(worker):
+    client, payload = worker
+    leaf = client.sign_commitment_leaf(42, payload, vrf_public_key=VRF)
+    signed = leaf["commitment"]
+    record = dict(signed, submitted_at=99)
+    client.list_commitments = Mock(return_value=[])
+    proof = Mock(return_value=payload["vrf_output"])
+    reads = {
+        ("FlPow", "SubmittedCommitments"): False,
+        ("TaskRegistry", "Tasks"): {"status": "Assigned", "epoch": 7},
+        ("TaskRegistry", "TaskAssignments"): [
+            {"task_id": 42, "worker_id": signed["worker"], "shard_index": 2}
+        ],
+        ("FlPow", "WorkerRecords"): {"vrf_public_key": VRF},
+    }
+
+    def read(module, item, params, block_hash):
+        assert block_hash == "finalized"
+        if item == "SubmittedCommitments":
+            assert params == [signed["worker"], 42, 7, 2]
+        return reads[(module, item)]
+
+    client._query_value = read
+    client._wait_for_finalized_vector_commitment.return_value = record
+    args = dict(
+        task_id=42,
+        epoch=7,
+        shard_index=2,
+        record=None,
+        vrf_public_key=VRF,
+        prepare_retry=proof,
+    )
+    return client, leaf, record, args, reads
+
+
+@pytest.mark.parametrize("source", ["first", "recheck", "race", "absent"])
+def test_signed_restart_reconciles_exact_final_bytes(worker, source):
+    client, leaf, record, args, _ = recovery_fixture(worker)
+    if source == "first":
+        args["record"] = record
+    elif source == "recheck":
+        client.list_commitments.return_value = [record]
+    elif source == "race":
+        client._submit_call.side_effect = ConnectionError("relay landed concurrently")
+        client.get_vector_commitment.return_value = record
+    assert client.reconcile_batch_leaf(leaf, **args) == record
+    if source in ("first", "recheck"):
+        args["prepare_retry"].assert_not_called()
+        client._submit_call.assert_not_called()
+    else:
+        args["prepare_retry"].assert_called_once_with()
+        client._submit_call.assert_called_once()
+        call = client._submit_call.call_args.args[0]
+        assert client._submit_call.call_args.kwargs["keypair"] is client._signer
+        original = client._commitment_payload(42, worker[1])
+        original["submitted_at"] = 0
+        assert bytes(call.data.data)[2:] == encode(original)
+
+
+@pytest.mark.parametrize(
+    "issue",
+    [
+        "wrong-genesis",
+        "other-owner",
+        "bad-scope",
+        "tampered",
+        "already-submitted",
+        "missing-index",
+        "unassigned",
+        "old-epoch",
+        "changed-vrf",
+        "ambiguous",
+        "no-consent",
+        "wrong-bytes",
+        "lost-receipt",
+        "rpc",
+    ],
+)
+def test_signed_restart_refuses_ambiguity_and_changed_business_fields(worker, issue):
+    client, leaf, record, args, reads = recovery_fixture(worker)
+    if issue == "wrong-genesis":
+        client.get_genesis_hash = lambda: h(91)
+    elif issue == "other-owner":
+        client._signer.public_key = h(41)
+    elif issue == "bad-scope":
+        args["epoch"] = 6
+    elif issue == "tampered":
+        leaf["signature"] = {"Sr25519": "0x" + "00" * 64}
+    elif issue == "already-submitted":
+        reads["FlPow", "SubmittedCommitments"] = True
+    elif issue == "missing-index":
+        reads["FlPow", "SubmittedCommitments"] = None
+    elif issue == "unassigned":
+        reads["TaskRegistry", "TaskAssignments"] = []
+    elif issue == "old-epoch":
+        reads["TaskRegistry", "Tasks"]["epoch"] = 8
+    elif issue == "changed-vrf":
+        args["vrf_public_key"] = h(51)
+    elif issue == "ambiguous":
+        client.list_commitments.return_value = [record, record]
+    elif issue == "no-consent":
+        args["prepare_retry"] = None
+    elif issue == "wrong-bytes":
+        args["record"] = dict(record, dp_sigma_quantized=1)
+    elif issue == "lost-receipt":
+        client._wait_for_finalized_vector_commitment.return_value = None
+    elif issue == "rpc":
+        client.list_commitments.side_effect = ConnectionError("no finalized state")
+    with pytest.raises((ValueError, RuntimeError, ConnectionError)):
+        client.reconcile_batch_leaf(leaf, **args)
+    assert client._submit_call.call_count == int(issue == "lost-receipt")
+
+@pytest.mark.parametrize("relay", [True, False], ids=["lost-reply", "vrf-retry"])
+@pytest.mark.parametrize(
+    "issue",
+    [
+        "submitted",
+        "unknown",
+        "missing-assignment",
+        "duplicate-assignment",
+        "wrong-task",
+        "old-epoch",
+        "frozen-task",
+        "changed-vrf",
+        "rpc",
+        "conflict",
+    ],
+)
+def test_live_single_requires_finalized_eligibility(worker, relay, issue):
+    client, _, record, _, reads = recovery_fixture(worker)
+    payload = worker[1]
+    payload["offer_to_batch"] = relay
+    client.batch_relay = Mock(side_effect=TimeoutError("lost reply"))
+    if issue == "submitted":
+        reads["FlPow", "SubmittedCommitments"] = True
+    elif issue == "unknown":
+        reads["FlPow", "SubmittedCommitments"] = None
+    elif issue == "missing-assignment":
+        reads["TaskRegistry", "TaskAssignments"] = []
+    elif issue == "duplicate-assignment":
+        reads["TaskRegistry", "TaskAssignments"] *= 2
+    elif issue == "wrong-task":
+        reads["TaskRegistry", "TaskAssignments"][0]["task_id"] = 43
+    elif issue == "old-epoch":
+        reads["TaskRegistry", "Tasks"]["epoch"] = 8
+    elif issue == "frozen-task":
+        reads["TaskRegistry", "Tasks"]["status"] = "Paused"
+    elif issue == "changed-vrf":
+        if relay:
+
+            def rotate_key(_leaf):
+                reads["FlPow", "WorkerRecords"] = {"vrf_public_key": h(51)}
+                raise TimeoutError("key rotated")
+
+            client.batch_relay.side_effect = rotate_key
+        else:
+            reads["FlPow", "WorkerRecords"] = {"vrf_public_key": h(51)}
+    elif issue == "rpc":
+        client.list_commitments.side_effect = ConnectionError("unavailable")
+    elif issue == "conflict":
+        client.list_commitments.return_value = [dict(record, dp_sigma_quantized=1)]
+    with pytest.raises((RuntimeError, ConnectionError)):
+        client.submit_commitment(42, payload)
+    client.list_commitments.assert_called_once_with(42, block_hash="finalized", epoch=7)
+    assert client.batch_relay.call_count == int(relay)
+    client._submit_call.assert_not_called()
+    client._wait_for_finalized_vector_commitment.assert_not_called()
