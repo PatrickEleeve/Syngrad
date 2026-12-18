@@ -180,8 +180,8 @@ worker-chosen scalar and nothing in production verified it after spec 40.
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
 | Capability | Value |
 |---|---:|
-| Runtime `spec_version` | `54` |
-| FL protocol version | `13` |
+| Runtime `spec_version` | `55` |
+| FL protocol version | `14` |
 | Consensus | `aura, grandpa` |
 | Validator source | `dpos-session` |
 | Audit probability (bps) | `2500` |

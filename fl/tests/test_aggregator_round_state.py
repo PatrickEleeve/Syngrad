@@ -184,6 +184,21 @@ def test_record_hash_corruption_fails_closed(tmp_path):
     reopened.close()
 
 
+def test_legacy_unsigned_journal_schema_fails_closed(tmp_path):
+    path = tmp_path / "private-rounds" / "rounds.sqlite3"
+    store = AggregatorRoundStateStore(path)
+    store.close()
+    connection = sqlite3.connect(path)
+    connection.execute(
+        "UPDATE metadata SET value='2' WHERE key='schema_version'"
+    )
+    connection.commit()
+    connection.close()
+
+    with pytest.raises(AggregatorRoundStateError, match="schema is unsupported"):
+        AggregatorRoundStateStore(path)
+
+
 def test_record_limit_is_enforced_before_insert(monkeypatch, tmp_path):
     monkeypatch.setattr(round_state_module, "MAX_DURABLE_RECORDS", 1)
     store = AggregatorRoundStateStore(

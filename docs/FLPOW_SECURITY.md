@@ -21,6 +21,13 @@ Since runtime 53, candidate no-reward mode is enforced through governance-owned
 commitments while halted create no reward contribution or escrow draw (see
 [ADR 0088](adr/0088-onchain-reward-kill-switch.md)).
 
+Runtime 55 / FL protocol 14 authenticates the complete off-chain scalar
+submission with the registered worker's sr25519 key before duplicate admission
+or journaling. The signature binds genesis and the finalized task, epoch,
+shard, round and attempt; schema-3 restart state retains the proof and refuses
+legacy unauthenticated rows. See
+[ADR 0090](adr/0090-authenticated-scalar-submissions.md).
+
 Spec 50 / FL protocol 11 security admission and outstanding-liability rules are
 specified in [ADR 0061](adr/0061-security-admission-and-liability.md): production
 DA fails closed, cohort preparation is signed by the worker, slashed reserves
