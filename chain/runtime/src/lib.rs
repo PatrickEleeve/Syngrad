@@ -181,7 +181,10 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // 54: FL_PROTOCOL_VERSION 13 (unchanged). On-chain reward kill switch (ADR 0088):
     // ComputeGovernance.RewardsHalted, HaltRewards/ResumeRewards actions;
     // upgrading from <54 halts rewards until governance explicitly resumes them.
-    spec_version: 54,
+    // 55: FL_PROTOCOL_VERSION 13 (unchanged). V2.1 reward authorization keeps
+    // exact committed/finalized shard sets (ADR 0090), so one shard's opening
+    // cannot pay a sibling commitment whose worker was dropped.
+    spec_version: 55,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 2,
@@ -699,11 +702,16 @@ impl pallet_aggregation::V2CommitmentProvider<AccountId> for FlPowV2Commitments 
 }
 
 /// M3 adapter: on-chain-verified V2.1 sketch outcomes feed the rewards
-/// pallet keyed by `(task, epoch, worker)`.
+/// pallet keyed by `(task, epoch, shard, worker)`.
 pub struct RewardsSketchStatus;
 impl pallet_aggregation::SketchStatusNotifier<AccountId> for RewardsSketchStatus {
-    fn note_sketch_verified(task_id: pallet_task_registry::TaskId, epoch: u32, worker: &AccountId) {
-        Rewards::note_epoch_sketch_verified(task_id, epoch, worker);
+    fn note_sketch_verified(
+        task_id: pallet_task_registry::TaskId,
+        epoch: u32,
+        shard_index: u16,
+        worker: &AccountId,
+    ) {
+        Rewards::note_epoch_sketch_verified(task_id, epoch, shard_index, worker);
     }
 }
 

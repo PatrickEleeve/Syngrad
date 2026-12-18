@@ -183,13 +183,19 @@ impl<AccountId> AnomalyAuditProvider<AccountId> for () {
 /// round actually finalizes, so a failed attempt can never leave a rewards
 /// latch behind for a worker the retry dropped.
 pub trait SketchStatusNotifier<AccountId> {
-    fn note_sketch_verified(task_id: flchain_task_registry::TaskId, epoch: u32, worker: &AccountId);
+    fn note_sketch_verified(
+        task_id: flchain_task_registry::TaskId,
+        epoch: u32,
+        shard_index: ShardIndex,
+        worker: &AccountId,
+    );
 }
 
 impl<AccountId> SketchStatusNotifier<AccountId> for () {
     fn note_sketch_verified(
         _task_id: flchain_task_registry::TaskId,
         _epoch: u32,
+        _shard_index: ShardIndex,
         _worker: &AccountId,
     ) {
     }
@@ -3909,7 +3915,7 @@ pub mod pallet {
                 && let Some(participants) = RoundParticipants::<T>::get(task_id, shard_index)
             {
                 for worker in participants.iter() {
-                    T::SketchStatus::note_sketch_verified(task_id, epoch, worker);
+                    T::SketchStatus::note_sketch_verified(task_id, epoch, shard_index, worker);
                 }
             }
 
