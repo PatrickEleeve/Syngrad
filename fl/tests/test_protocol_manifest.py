@@ -66,6 +66,9 @@ def test_manifest_declares_the_live_runtime_capabilities():
     assert manifest["vss_in_commitment"] is False
     assert manifest["gradient_norm_on_chain"] is False
     assert manifest["inconclusive_reward_policy"] == "withhold-task-no-slash"
+    assert manifest["audit_reveal_availability_policy"] == (
+        "quorum-signed-retained-vote-receipts"
+    )
     retry_index = manifest["retry_audit_committee_call_index"]
     assert retry_index == 18
     assert (
@@ -137,7 +140,7 @@ def test_manifest_declares_the_live_runtime_capabilities():
     } <= set(manifest["receipt_domain_separators"])
 
 
-def test_spec54_runtime_and_python_floor_require_protocol_v13():
+def test_spec55_runtime_and_python_floor_require_protocol_v13():
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     assert (
         manifest["runtime_spec_version"],
@@ -429,6 +432,10 @@ def test_generated_doc_blocks_publish_audit_contract():
         f"| Audit vote total window (blocks) | `{manifest['audit_vote_total_blocks']}` |",
         f"| Audit outcomes | `{', '.join(manifest['audit_outcomes'])}` |",
         f"| `INCONCLUSIVE` reward policy | `{manifest['inconclusive_reward_policy']}` |",
+        (
+            "| Audit reveal availability | "
+            f"`{manifest['audit_reveal_availability_policy']}` |"
+        ),
         f"| `retry_audit_committee` call index | `{manifest['retry_audit_committee_call_index']}` |",
         f"| Reward funding model | `{manifest['reward_funding_model']}` |",
         f"| Reward sovereign `PalletId` | `{manifest['reward_pallet_id']}` |",

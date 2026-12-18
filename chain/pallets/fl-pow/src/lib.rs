@@ -783,8 +783,10 @@ pub mod pallet {
     /// fraud proof that cannot name who voted wrongly cannot slash anyone,
     /// which is the entire point of S3.3.
     ///
-    /// Pruned when the challenge window closes; a challenge opened inside
-    /// the window keeps it alive until adjudication.
+    /// For a base vote, each retained signer is also the accountable
+    /// availability-receipt holder for the immutable `AuditRevealDigests`
+    /// value under that audit key. Pruned when the challenge window closes;
+    /// a challenge opened inside the window keeps it alive until adjudication.
     #[pallet::storage]
     #[pallet::getter(fn settled_audit_votes)]
     pub type SettledAuditVotes<T: Config> = StorageMap<
@@ -795,6 +797,25 @@ pub mod pallet {
             bool, // settled verdict
             BoundedVec<(T::AccountId, bool), T::MaxAuditVotes>,
             BlockNumberFor<T>, // challenge deadline
+        ),
+    >;
+
+    /// Threshold base vote reveals retained for an inconclusive split vote.
+    ///
+    /// Unlike `SettledAuditVotes`, this map carries no provisional verdict:
+    /// it preserves the accountable availability signers and their vote data
+    /// only. The matching immutable digest, beacon and policy snapshot remain
+    /// live until call 15 permissionlessly prunes all four bindings after the
+    /// receipt-retention deadline.
+    #[pallet::storage]
+    #[pallet::getter(fn settled_audit_availability_receipts)]
+    pub type SettledAuditAvailabilityReceipts<T: Config> = StorageMap<
+        _,
+        Blake2_128Concat,
+        [u8; 32],
+        (
+            BoundedVec<(T::AccountId, bool, u16), T::MaxAuditVotes>,
+            BlockNumberFor<T>,
         ),
     >;
 
@@ -897,6 +918,10 @@ pub mod pallet {
         StorageDoubleMap<_, Blake2_128Concat, [u8; 32], Blake2_128Concat, T::AccountId, [u8; 32]>;
 
     /// P1: revealed votes `(voter, passed, score_bps)` for one audit.
+    ///
+    /// A base reveal is also the signer's accountable receipt for fetching
+    /// and re-executing the exact envelope named by `AuditRevealDigests` under
+    /// this audit key. Challenge-key reveals remain adjudication votes only.
     #[pallet::storage]
     #[pallet::getter(fn audit_vote_reveals)]
     pub type AuditVoteReveals<T: Config> = StorageMap<
@@ -2086,6 +2111,7 @@ pub mod pallet {
                         let retained = base_pending
                             || AuditVoteDeadlines::<T>::contains_key(key)
                             || SettledAuditVotes::<T>::contains_key(key)
+                            || SettledAuditAvailabilityReceipts::<T>::contains_key(key)
                             || AuditChallenges::<T>::contains_key(key);
                         if !retained {
                             InconclusiveAuditKeys::<T>::remove(key);
@@ -2302,6 +2328,12 @@ pub mod pallet {
         }
 
         /// P1: reveal a previously committed audit verdict.
+        ///
+        /// For a base audit, the signed origin, frozen committee membership,
+        /// audit key, immutable envelope digest, policy snapshot and committed
+        /// vote make this call an accountable availability receipt. The
+        /// existing commitment check prevents a different verdict or context
+        /// from being substituted during the reveal phase.
         #[pallet::call_index(9)]
         #[pallet::weight(<T as Config>::WeightInfo::reveal_audit_vote())]
         pub fn reveal_audit_vote(
@@ -2690,8 +2722,9 @@ pub mod pallet {
 
             let members = committee.len() as u32;
             let threshold = members.saturating_mul(2).div_ceil(3).max(1);
+            let revealed = reveals.len() as u32;
             let pass_votes = reveals.iter().filter(|(_, p, _)| *p).count() as u32;
-            let fail_votes = reveals.len() as u32 - pass_votes;
+            let fail_votes = revealed - pass_votes;
             // spec 45: a determinate verdict claims the committee
             // re-executed the worker's reveal. With no committed
             // `AuditRevealDigests` entry there was never anything to
@@ -2708,12 +2741,24 @@ pub mod pallet {
             // above, and reaching this point proves its whole first-write
             // window (`AuditVoteCommitDeadlines` ⊂ `AuditVoteDeadlines`)
             // has closed — so the miss is priced in the `None` branch
-            // below. A PRESENT digest whose votes never reach quorum is
-            // the non-attributable inconclusive case: fetching and
-            // re-executing the committed envelope runs over off-chain
-            // storage/transport, which stays penalty-free.
+            // below.
+            //
+            // spec 55: digest presence alone does not prove disclosure. A
+            // base vote reveal is a signed, accountable availability
+            // receipt: its signer is one of this frozen committee, the call
+            // is keyed to this worker/audit context, and the immutable
+            // `AuditRevealDigests` value names the exact envelope the voter
+            // claims to have fetched and re-executed. Require the same 2/3
+            // threshold of those receipts before either a verdict or a
+            // penalty-free inconclusive release can rely on availability.
+            // A worker that posts arbitrary non-zero bytes and withholds the
+            // object therefore needs threshold committee collusion to recover
+            // its collateral; zero or minority receipts forfeit only that
+            // commitment's collateral and remain INCONCLUSIVE, without a
+            // worker-bond slash or reliability fault.
             let reveal_missing = !AuditRevealDigests::<T>::contains_key(key);
-            let verdict = if reveal_missing {
+            let availability_confirmed = !reveal_missing && revealed >= threshold;
+            let verdict = if !availability_confirmed {
                 None
             } else if pass_votes >= threshold {
                 Some(true)
@@ -2723,33 +2768,35 @@ pub mod pallet {
                 None
             };
 
-            let revealed = reveals.len() as u32;
             // S3.3: retain the verdict and WHO voted which way before the
             // live maps are cleared. Without this a later fraud proof could
             // show the verdict was wrong but not name anyone to slash for
             // it, which is the whole point of making the committee
             // accountable rather than merely trusted.
+            let retain_until = frame_system::Pallet::<T>::block_number()
+                .saturating_add(T::ChallengeWindowBlocks::get().into());
             if let Some(settled) = verdict {
                 let voted: Vec<(T::AccountId, bool)> = reveals
                     .iter()
                     .map(|(voter, passed, _)| (voter.clone(), *passed))
                     .collect();
                 if let Ok(bounded) = BoundedVec::try_from(voted) {
-                    SettledAuditVotes::<T>::insert(
-                        key,
-                        (
-                            settled,
-                            bounded,
-                            frame_system::Pallet::<T>::block_number()
-                                .saturating_add(T::ChallengeWindowBlocks::get().into()),
-                        ),
-                    );
+                    SettledAuditVotes::<T>::insert(key, (settled, bounded, retain_until));
                 }
 
                 // Preserve the complete base committee, not just revealers.
                 // The latter would let a withholding base member sit on the
                 // nominally disjoint second opinion.
                 SettledAuditCommittees::<T>::insert(key, committee.clone());
+            } else if availability_confirmed {
+                // Split threshold votes establish availability without a
+                // determinate verdict. Preserve every signer, vote, exact
+                // digest and replay binding for the same bounded interval as
+                // a challengeable verdict; call 15 prunes them together.
+                SettledAuditAvailabilityReceipts::<T>::insert(
+                    key,
+                    (reveals.clone(), retain_until),
+                );
             }
             let _ = AuditVoteCommits::<T>::clear_prefix(key, T::MaxAuditVotes::get(), None);
             AuditVoteReveals::<T>::remove(key);
@@ -2782,9 +2829,11 @@ pub mod pallet {
                     // retain these two bindings until prune/adjudication so a
                     // second committee can re-execute the exact same steps
                     // under the exact same chain-owned policy.
-                    AuditBeacons::<T>::remove(key);
-                    AuditPolicySnapshots::<T>::remove(key);
-                    AuditRevealDigests::<T>::remove(key);
+                    if !availability_confirmed {
+                        AuditBeacons::<T>::remove(key);
+                        AuditPolicySnapshots::<T>::remove(key);
+                        AuditRevealDigests::<T>::remove(key);
+                    }
                     InconclusiveAudits::<T>::mutate(|count| *count = count.saturating_add(1));
                     InconclusiveAuditKeys::<T>::insert(key, ());
                     // An inconclusive audit is terminal, not retryable: the
@@ -2793,7 +2842,14 @@ pub mod pallet {
                     // would permanently consume one of the task's bounded
                     // audit slots until later audits start being dropped.
                     T::CommitmentObserver::on_audit_inconclusive(task_id, epoch, &worker);
-                    Self::settle_commitment_collateral(key, reveal_missing);
+                    // Collateral backs both correctness and accountable
+                    // availability. A bare digest or a minority receipt set
+                    // cannot release it; a threshold of signed vote reveals
+                    // can, even when split votes leave the verdict
+                    // INCONCLUSIVE. Worker-bond/reliability sanctions below
+                    // remain limited to the objectively attributable case in
+                    // which the worker never committed any digest.
+                    Self::settle_commitment_collateral(key, !availability_confirmed);
                     if reveal_missing {
                         // Absence of a digest is attributable non-performance,
                         // not evidence of fraudulent training. Price it through
@@ -2904,7 +2960,8 @@ pub mod pallet {
         }
 
         /// Finalize and delete one provisional base verdict after its
-        /// challenge window.
+        /// challenge window, or prune retained split-vote availability
+        /// receipts after their matching retention window.
         ///
         /// `SettledAuditVotes` cannot be removed inside `close_audit_vote`:
         /// those votes are the evidence a fraud challenge needs. Leaving every
@@ -2923,36 +2980,54 @@ pub mod pallet {
         ) -> DispatchResult {
             ensure_signed(origin)?;
             let key = super::audit_key(task_id, &worker, epoch, shard_index);
-            let (settled, _, challenge_deadline) =
-                SettledAuditVotes::<T>::get(key).ok_or(Error::<T>::AuditNotFound)?;
+            if let Some((settled, _, challenge_deadline)) =
+                SettledAuditVotes::<T>::get(key)
+            {
+                ensure!(
+                    frame_system::Pallet::<T>::block_number() >= challenge_deadline,
+                    Error::<T>::AuditVoteOpen
+                );
+                ensure!(
+                    !AuditChallenges::<T>::contains_key(key),
+                    Error::<T>::ChallengeAlreadyOpen
+                );
+                let audit_score_bps =
+                    SettledAuditScores::<T>::get(key).ok_or(Error::<T>::AuditNotFound)?;
+                // This is the sole no-challenge finalization point. The base
+                // vote deliberately left PendingAudits intact and never
+                // notified Rewards, so applying it here cannot duplicate or
+                // reverse an irreversible worker penalty.
+                Self::finalize_audit(
+                    task_id,
+                    worker,
+                    epoch,
+                    shard_index,
+                    settled,
+                    audit_score_bps,
+                )?;
+                SettledAuditVotes::<T>::remove(key);
+                SettledAuditScores::<T>::remove(key);
+                SettledAuditCommittees::<T>::remove(key);
+                AuditChallengeAttempts::<T>::remove(key);
+                AuditBeacons::<T>::remove(key);
+                AuditPolicySnapshots::<T>::remove(key);
+                return Ok(());
+            }
+
+            let (_, retention_deadline) = SettledAuditAvailabilityReceipts::<T>::get(key)
+                .ok_or(Error::<T>::AuditNotFound)?;
             ensure!(
-                frame_system::Pallet::<T>::block_number() >= challenge_deadline,
+                frame_system::Pallet::<T>::block_number() >= retention_deadline,
                 Error::<T>::AuditVoteOpen
             );
             ensure!(
                 !AuditChallenges::<T>::contains_key(key),
                 Error::<T>::ChallengeAlreadyOpen
             );
-            let audit_score_bps =
-                SettledAuditScores::<T>::get(key).ok_or(Error::<T>::AuditNotFound)?;
-            // This is the sole no-challenge finalization point. The base vote
-            // deliberately left PendingAudits intact and never notified
-            // Rewards, so applying it here cannot duplicate or reverse an
-            // irreversible worker penalty.
-            Self::finalize_audit(
-                task_id,
-                worker,
-                epoch,
-                shard_index,
-                settled,
-                audit_score_bps,
-            )?;
-            SettledAuditVotes::<T>::remove(key);
-            SettledAuditScores::<T>::remove(key);
-            SettledAuditCommittees::<T>::remove(key);
-            AuditChallengeAttempts::<T>::remove(key);
+            SettledAuditAvailabilityReceipts::<T>::remove(key);
             AuditBeacons::<T>::remove(key);
             AuditPolicySnapshots::<T>::remove(key);
+            AuditRevealDigests::<T>::remove(key);
             Ok(())
         }
 

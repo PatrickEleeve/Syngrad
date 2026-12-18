@@ -17,8 +17,8 @@ For the reward-free public network's independent-validator and external-observer
 gate, use [Testnet validator acceptance](TESTNET_VALIDATOR_ACCEPTANCE.md).
 
 > **Release status:** The compose files and setup scripts pin `v0.5.0`, the
-> release prepared for the runtime spec 54 / FL protocol 13 no-reward candidate
-> (ADR 0088, matching `protocol/current-capabilities.json`). Prebuilt pulls
+> release prepared for the runtime spec 55 / FL protocol 13 no-reward candidate
+> (ADRs 0088 and 0090, matching `protocol/current-capabilities.json`). Prebuilt pulls
 > require the published `v0.5.0` GitHub Release and public GHCR images; when
 > running from source before the release is published or when testing local
 > changes, build images on each host as described in
@@ -748,7 +748,7 @@ provide failover (leader rotates on timeout/challenge). Per aggregator host:
 | `FLCHAIN_AUDIT_REVEAL_GCS_PREFIX` | GCS reveal-store clients | optional safe prefix, default `audit-reveals`; do not mix active GCS configuration with S3 settings or single-host rehearsal |
 | `GOOGLE_APPLICATION_CREDENTIALS` / workload identity ADC | GCS reveal-store clients | distinct writer/reader/janitor service accounts; prefer workload identity, never commit key files; only the GCS service agent gets direct KMS encrypt/decrypt |
 | `FLCHAIN_DP_AUDIT_REVEAL_DIR`, `FLCHAIN_AUDIT_REVEAL_REQUIRE_AUTH` | worker + verifier + operator | directory applies only to local rehearsal; production remote reveals require `FLCHAIN_AUDIT_REVEAL_REQUIRE_AUTH=1` and authenticated envelopes. POSIX is not a production multi-host bridge |
-| `OPERATOR_AUDIT_CLEANUP_STATE` | operator | durable bounded cleanup queue and call-18 retry watermark; retain reveals through the challenge window, use call 15 for unchallenged finalization/pruning and call 12 for challenge adjudication. The S3 janitor has only `s3:GetObject` plus `s3:DeleteObjectVersion`, never delete markers; GCS uses get/delete with generation + generation-match. Both retry deletion after locked retention |
+| `OPERATOR_AUDIT_CLEANUP_STATE` | operator | durable bounded cleanup queue and call-18 retry watermark; retain reveals through the challenge or split-receipt retention window, use call 15 for unchallenged finalization/pruning and call 12 for challenge adjudication. The S3 janitor has only `s3:GetObject` plus `s3:DeleteObjectVersion`, never delete markers; GCS uses get/delete with generation + generation-match. Both retry deletion after locked retention |
 | `AUDIT_COMMITTEE_RETRY_BLOCKS` | operator | minimum durable block interval between call-18 attempts for the same missing committee (default 50); provisional/challenged audits are never retried |
 | `OPERATOR_SETTLE_BATCHES_PER_TICK` | operator | fee-paying reward-settlement calls allowed before yielding back to audit close/retry work (default 2); task epochs with known unresolved audits submit none |
 | `OPERATOR_START_EPOCH` | operator recovery only | optional manual settlement frontier override; normally omit it because restart recovery reads `Rewards.TaskSettledEpochs` and resumes from the newest contiguous task marker |

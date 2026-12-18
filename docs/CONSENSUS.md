@@ -9,7 +9,7 @@ training step. This document specifies both tracks and their interaction.
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
 | Capability | Value |
 |---|---:|
-| Runtime `spec_version` | `54` |
+| Runtime `spec_version` | `55` |
 | FL protocol version | `13` |
 | Consensus | `aura, grandpa` |
 | Validator source | `dpos-session` |
@@ -22,6 +22,7 @@ training step. This document specifies both tracks and their interaction.
 | Audit vote total window (blocks) | `200` |
 | Audit outcomes | `PASS, FAIL, INCONCLUSIVE` |
 | `INCONCLUSIVE` reward policy | `withhold-task-no-slash` |
+| Audit reveal availability | `quorum-signed-retained-vote-receipts` |
 | `retry_audit_committee` call index | `18` |
 | Reward funding model | `task-reserve-to-sovereign-pot` |
 | Reward sovereign `PalletId` | `fl/rewar` |
@@ -54,7 +55,7 @@ training step. This document specifies both tracks and their interaction.
 | Protobuf package | `flchain.v1` |
 | Protobuf `protocol_version` fields | `18` |
 | Protobuf `protocol_version` read defaults | `0` |
-| Python min supported runtime spec | `54` |
+| Python min supported runtime spec | `55` |
 | PoTT required in production | `True` |
 | Payload root required in production | `True` |
 | Default audit policy configured in production | `True` |

@@ -30,12 +30,15 @@ evidence of training.
 
 ## A. Production-blocking security gaps (code, do first)
 
-### Audit launch gate — Open-with-launch-assumption (spec 53)
+### Audit availability and committee gate (spec 55)
 
-The present-digest INCONCLUSIVE exit lets a selected worker withhold an audit
-envelope while recovering K without penalty. **Open worker admission is unsafe
-until an availability receipt with fault attribution exists; first launch
-requires permissioned worker admission.** Spec 53 does not enforce permissioning.
+Spec 55 closes the worker-only present-digest exit: a bare digest or minority
+signed vote-reveal receipts cannot release K. The outcome remains
+`INCONCLUSIVE` without worker bond/reliability fault, while that commitment's
+collateral is forfeited. Threshold split votes release K because accountable
+committee members attest availability without manufacturing a verdict. Their
+receipt tuples and exact digest/context remain on chain, and the remote object
+remains in the operator cleanup queue, until the bounded retention deadline.
 
 Committee collusion/blocking and second-vote challenges remain
 **Open-with-launch-assumption**. Require permissioned, independently controlled
@@ -232,11 +235,13 @@ but retains the locked version. Missing, malformed, wrong-digest, unsigned or
 unavailable material is `INCONCLUSIVE`; storage, network, RPC or KMS failure is
 never PASS or worker FAIL.
 
-This closes the missing implementation, not the launch gate. SSE-KMS is
+This closes the missing transport implementation, not the committee launch
+gate. SSE-KMS is
 server-side encryption rather than committee-only client encryption, so the
 S3/KMS control plane and every authorized reader remain trusted with raw
-records. There is no cryptographic availability receipt or fault attribution
-for absence. Before real launch, review and test bucket-owner/KMS policy,
+records. The provider supplies no cryptographic receipt or fault attribution
+for absence; spec 55 instead requires threshold signed verifier receipts before
+collateral release. Before real launch, review and test bucket-owner/KMS policy,
 conditional-write enforcement using both `s3:if-none-match` and
 `s3:ObjectCreationOperation`, credential separation, versioning/retention,
 backup/restore, terminal cleanup and WAN/failure behavior on the intended
@@ -531,10 +536,11 @@ and was paid whenever unaudited. Off-profile commitments are still paid when
 not selected, like any undetected cheat that S8 prices. The initial profile
 keeps a permissioned worker/task allowlist, and open admission still wants
 admission-time profile binding (a next-protocol candidate). Likewise, the worker-signed protocol-5 envelope plus chain digest
-proves exact content authenticity, but the S3-compatible transport has no
-accountable availability receipt. Missing/unreadable/authentication-invalid
-data therefore remains INCONCLUSIVE rather than being attributed to the
-worker. A5's production IAM/KMS/retention review and multi-host evidence remain
+proves exact content authenticity, and spec 55's threshold signed vote reveals
+govern collateral release. Missing/unreadable/authentication-invalid data
+therefore remains INCONCLUSIVE rather than being attributed to the worker;
+without threshold receipts, only that commitment's collateral is forfeited.
+A5's production IAM/KMS/retention review and multi-host evidence remain
 unsatisfied.
 
 See `docs/FLEET_CALIBRATION.md` for sharding, privacy handling, candidate

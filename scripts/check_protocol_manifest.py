@@ -447,6 +447,39 @@ def extract_audit_contract() -> dict[str, Any]:
             + ", ".join(present_forbidden)
         )
 
+    close_body = _rust_function_body(fl_pow, "close_audit_vote", FL_POW_PATH)
+    availability_markers = (
+        "let availability_confirmed = !reveal_missing && revealed >= threshold;",
+        "let verdict = if !availability_confirmed",
+        "SettledAuditAvailabilityReceipts::<T>::insert(",
+        "Self::settle_commitment_collateral(key, !availability_confirmed);",
+    )
+    missing_availability_markers = [
+        marker for marker in availability_markers if marker not in close_body
+    ]
+    if missing_availability_markers:
+        raise ValueError(
+            "audit collateral release must require quorum-signed vote receipts: "
+            + ", ".join(missing_availability_markers)
+        )
+
+    prune_body = _rust_function_body(
+        fl_pow, "prune_settled_audit_votes", FL_POW_PATH
+    )
+    retained_receipt_markers = (
+        "SettledAuditAvailabilityReceipts::<T>::get(key)",
+        "SettledAuditAvailabilityReceipts::<T>::remove(key);",
+        "AuditRevealDigests::<T>::remove(key);",
+    )
+    missing_retention_markers = [
+        marker for marker in retained_receipt_markers if marker not in prune_body
+    ]
+    if missing_retention_markers:
+        raise ValueError(
+            "audit availability receipts must retain and prune their exact digest: "
+            + ", ".join(missing_retention_markers)
+        )
+
     # PASS/FAIL are the two values of the resolved callback's boolean; the
     # separate inconclusive callback establishes the third outcome. The policy
     # label is emitted only after the Rewards implementation above proves both
@@ -454,6 +487,7 @@ def extract_audit_contract() -> dict[str, Any]:
     return {
         "audit_outcomes": ["PASS", "FAIL", "INCONCLUSIVE"],
         "inconclusive_reward_policy": "withhold-task-no-slash",
+        "audit_reveal_availability_policy": "quorum-signed-retained-vote-receipts",
         "retry_audit_committee_call_index": retry_call_index,
     }
 

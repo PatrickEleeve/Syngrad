@@ -6,6 +6,22 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Audit reveal availability
+
+- Require a 2/3 threshold of signed base vote reveals before a
+  digest-present `INCONCLUSIVE` audit can release per-commitment collateral.
+  Bare digests and minority receipt sets now forfeit only that collateral;
+  infrastructure uncertainty remains `INCONCLUSIVE` and does not become a
+  worker bond or reliability fault.
+- Add runtime spec 55 / ADR 0090 compatibility declarations and regression
+  source for digest-only withholding, one colluding receipt, threshold split
+  receipts, and ordinary PASS/FAIL settlement. FL protocol 13 and all existing
+  call, SCALE, envelope and signature/proof-domain encodings are unchanged.
+- Retain threshold split-vote receipt identities, digest and replay context in
+  an additive map until call 15 prunes them, while the operator cleanup queue
+  keeps the remote envelope for the same interval. Rebuild daemons and refresh
+  source-bound fingerprints/calibration evidence before deployment.
+
 ## [v0.5.0] - 2026-12-12
 
 ### Testnet candidate scope

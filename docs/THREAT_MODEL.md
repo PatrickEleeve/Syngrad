@@ -146,17 +146,21 @@ This remains **masked-update payload transport**, not audit-reveal data
 availability. The V5 audit-envelope family, now binding FL protocol field 6,
 supplies the separate chain-anchored S3-compatible reveal path described above;
 the two transports do not substitute for one another. The reveal path provides
-exact-byte integrity and deployable role separation, but not a cryptographic
-availability receipt or fault attribution for an absent object.
+exact-byte integrity and deployable role separation. The object store does not
+sign provider receipts, but spec 55 treats each signed base vote reveal as an
+accountable receipt for the immutable digest and context.
 
-### Open-with-launch-assumption: audit availability and committees (spec 53)
+### Audit availability receipts and committee assumptions (spec 55)
 
-The present-digest INCONCLUSIVE exit releases K without penalty when no quorum
-forms. A worker can post a nonzero digest and withhold its envelope; this defeats
-the selected-fabrication deterrence premise. **Open worker admission is unsafe
-until an availability receipt with fault attribution exists. The first launch
-requires permissioned worker admission.** This is an operational launch gate,
-not an on-chain permission check added by spec 53.
+The worker-only digest-withholding exit is closed. A bare nonzero digest or
+fewer than `ceil(2c/3)` signed base vote reveals cannot release K. The audit
+remains `INCONCLUSIVE` and does not create worker bond/reliability fault, but
+that commitment's collateral is forfeited. Threshold split votes release K
+because they prove accountable availability without inventing PASS or FAIL.
+Recovering K for an unavailable envelope therefore requires threshold
+committee collusion, not merely worker-controlled digest bytes. Split receipt
+identities, votes, digest and replay context remain on chain, and the operator
+queue retains the remote object, through a bounded deadline.
 
 Committee collusion and silent blocking are also **Open-with-launch-assumption**:
 permissioned, independently controlled verifiers and monitored participation are
@@ -355,10 +359,11 @@ struck-through because the RESIDUALS under each are the part that still
    candidate, and permissioned admission remains a first-launch assumption;
    *(i)* protocol 5 anchors one exact worker-signed v3 envelope digest on chain
    and conditionally creates a role-scoped, SSE-KMS S3 object. It prevents
-   cross-context replay and post-anchor byte substitution, but has no signed
-   availability receipt: a missing object still cannot distinguish worker
-   withholding from S3/IAM/KMS or network failure. Verifiers abstain rather
-   than slash on that ambiguity. Shared POSIX remains a trusted single-host
+   cross-context replay and post-anchor byte substitution. Spec 55 treats
+   signed base vote reveals as threshold receipts for the exact digest and
+   context. A missing object still cannot distinguish worker withholding from
+   S3/IAM/KMS or network failure, so verifiers abstain rather than cast FAIL;
+   absent threshold receipts forfeit only commitment collateral. Shared POSIX remains a trusted single-host
    rehearsal; reviewed remote IAM/KMS/bucket controls and multi-host evidence
    remain launch dependencies. The
    operator's persistent cleanup queue plus call 15 finalization/pruning, call

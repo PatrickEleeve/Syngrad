@@ -1,7 +1,8 @@
 # Open issues after the 2026-11-12 math review
 
-Current status: runtime 53 / FL 13; no deployment is claimed. Spec-53 decisions
-are in [ADR 0087](adr/0087-audit-risk-fixes.md). The findings below retain their
+Current status: runtime 55 / FL 13; no deployment is claimed. Spec-55 closes
+the worker-only digest-withholding collateral bypass in
+[ADR 0090](adr/0090-quorum-audit-reveal-availability-receipts.md). The findings below retain their
 historical spec-52 evidence; the status table supersedes their old next steps.
 Original decisions are in [ADR 0084](adr/0084-math-review-economic-and-statistical-boundaries.md);
 the claim-by-claim check is in [MATH_REVIEW_2026-11-12](MATH_REVIEW_2026-11-12.md).
@@ -19,7 +20,7 @@ Each item says what is known, how it was established, and the proposed next step
 | 7.3 reliability stops at 9993 | **Fixed (spec 53)**: PASS rounds upward to reach 10000; FAIL rounding unchanged. |
 | 7.3 upper-median comment | **Fixed (spec 53)**: comment matches `values[len/2]`; calculation unchanged. |
 | 7.3 stale CollateralLifecycle.tla | **Fixed (spec 53)**: committee timeout and bounded anomaly re-audit added; TLC checks the finite abstraction, not the Rust implementation. |
-| 7.1 digest-only withholding | **Open-with-launch-assumption**: open worker admission is unsafe until an availability receipt with fault attribution exists; first launch requires permissioned worker admission. |
+| 7.1 digest-only withholding | **Fixed (spec 55)**: a bare digest or minority signed vote receipts forfeit per-commitment collateral; release requires the existing 2/3 committee threshold. Committee collusion remains separate below. |
 | 3 committee collusion | **Open-with-launch-assumption**: permissioned, independently controlled verifiers; honest-committee assumption is not removed. |
 | 7.2 free committee blocking | **Open-with-launch-assumption**: monitored permissioned verifiers; never-commit silence remains unslashed and can prevent quorum. |
 | 7.2 second-vote challenge | **Open-with-launch-assumption**: not a fraud proof; pools below 21 have unchallengeable verdicts, and exclusions can require more. Provision disjoint fingerprint-compatible challenge capacity. |
@@ -122,30 +123,21 @@ independently re-read, **model** means it holds in the Lean model only.
 
 ### 7.1 Digest-only withholding voids the collateral premise (read)
 
-- **Known.** A selected worker can call `commit_audit_reveal` with any
-  non-zero digest (`fl-pow/src/lib.rs:3191-3194`) and never publish the
-  envelope. The reference verifier abstains on a missing reveal
-  (`fl/flchain_fl/transcript_audit.py:334-346`). With no quorum and a digest
-  present, `close_audit_vote` ends INCONCLUSIVE, releases K and applies no
-  penalty (`fl-pow/src/lib.rs:2709-2722`, `2794`). `on_audit_inconclusive`
-  only withholds that contribution (`rewards/src/lib.rs:2572`).
-- **Consequence.** A worker who fabricates everything and takes this exit
-  when selected expects `(1-P)*R = 75` per commitment at zero compute, for
-  every K. That is positive outright and beats honest work once true cost
-  exceeds `P*R = 25`. No colluding verifier is needed.
-- **Why it matters.** Every positive deterrence theorem (ADR 0084's
-  `P*K >= lambda*max(C,(1-P)*R)` included) assumes a selected fabrication
-  ends in FAIL or a missing reveal. This exit is neither.
-- **Already documented, not priced.** `THREAT_MODEL.md:139,330` and
-  `PRODUCTION_READINESS.md:222` state there is no availability receipt and
-  name permissioned admission as a first-launch assumption. The economic
-  consequence above is not stated there or in ADR 0084.
+- **Fixed in spec 55.** `close_audit_vote` treats signed base vote reveals as
+  digest/context-bound availability receipts. Fewer than `ceil(2c/3)` receipts
+  forfeit K even when a worker posted a nonzero digest; threshold split votes
+  remain `INCONCLUSIVE` and release K without worker bond/reliability fault.
+  Split receipt tuples, exact context and the remote object remain retained
+  until a bounded, permissionlessly prunable deadline.
+- **Security boundary.** The worker-only strategy no longer releases K. A
+  bypass now needs threshold committee collusion, which is the separately
+  documented committee-capture assumption rather than worker-controlled input.
 - **Lean.** `Selection.data_withholding_beats_honest_work`,
   `Lifecycle.break_present_digest_no_quorum_exit`,
   `Collateral.break_release_path_profitable_collateralOnly`.
-- **Next step.** A design decision: a signed availability receipt, a
-  per-worker cap or escalating cost on present-digest inconclusives, or an
-  explicit statement that open admission is unsafe until one exists.
+- **Remaining work.** Update the historical spec-52 formal counterexample to
+  model spec-55 threshold receipts; it is no longer evidence about current
+  settlement code.
 
 ### 7.2 Other gaps
 
