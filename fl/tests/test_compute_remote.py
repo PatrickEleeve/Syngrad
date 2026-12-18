@@ -1,3 +1,4 @@
+import socket
 import threading
 import pytest
 from flchain_fl.compute_remote import RemoteTaskQueue,RemoteAPI,RemoteClient,RemoteTransportError,execution_identity,validate_task
@@ -90,7 +91,12 @@ def test_actual_https_pull_heartbeat_result_replay_and_identity_pinning(queue,tm
         execution=q.publish(task(),'worker-a')
         lease=a.lease('claim');assert lease==a.lease('claim')
         identity=execution_identity(lease['task'])
-        assert a.heartbeat(lease['lease_id'],identity)['expires_at']==200
+        slow=a.context.wrap_socket(socket.create_connection((a.host,a.port),timeout=3),server_hostname=a.host)
+        slow.sendall(b'POST /v1/remote/lease HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n{')
+        try:
+            assert a.heartbeat(lease['lease_id'],identity)['expires_at']==200
+        finally:
+            slow.close()
         with pytest.raises(RemoteTransportError) as error:b.heartbeat(lease['lease_id'],identity)
         assert error.value.status==403
         chunk_capability=a.input_grant(lease['lease_id'],identity,D,'chunk-grant-1')
@@ -161,6 +167,8 @@ def test_result_cannot_include_preacceptance_signature(queue):
 
 def test_api_rejects_unpinned_identity_and_oversized_or_wrong_version(queue):
     q,*_=queue;api=RemoteAPI(q,workers={'ab'*32:'worker-a'})
+    assert api.authorize_peer('ab'*32) is True
+    assert api.authorize_peer('cd'*32) is False
     assert api.handle('POST','/v1/remote/lease',{'authorization':'ab'*32},{'version':1,'request_id':'claim'})[0]==401
     assert api.handle('POST','/v1/remote/lease',{'tls-peer-sha256':'ab'*32},{'version':True,'request_id':'claim'})[0]==400
     assert api.handle('POST','/v1/remote/lease',{'tls-peer-sha256':'ab'*32},{'version':1,'request_id':'claim','extra':'x'*100001})[0]==400

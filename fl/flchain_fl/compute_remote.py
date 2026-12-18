@@ -274,6 +274,9 @@ class RemoteAPI:
             _text(worker,'worker id')
         if len(set(self.workers.values()))!=len(self.workers): raise ValueError('one pinned certificate per worker identity')
 
+    def authorize_peer(self,fingerprint):
+        return fingerprint in self.workers
+
     @staticmethod
     def request_limit(path):
         return MAX_CHECKPOINT_PROPOSAL if path=='/v1/remote/output-grant' else MAX_MESSAGE
