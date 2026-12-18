@@ -819,18 +819,33 @@ class InMemoryChainClient:
         # DuplicateCommitment (0x22), and in-memory runs must surface the
         # same failure so daemon logic (round-resume cache, epoch parking)
         # is exercised without a live chain.
-        worker_id = str(payload.get("worker_id", ""))
+        worker_id = str(payload.get("worker_id", "in-memory-worker"))
         epoch = int(payload.get("epoch", -1))
         shard_index = int(payload.get("shard_index", 0))
         for existing in self.tasks[task_id].submissions:
             if (
-                str(existing.get("worker_id", "")) == worker_id
+                str(existing.get("worker_id", "in-memory-worker")) == worker_id
                 and int(existing.get("epoch", -1)) == epoch
                 and int(existing.get("shard_index", 0)) == shard_index
             ):
                 raise ValueError(
                     "DuplicateCommitment: worker already submitted for this "
                     "(task, epoch, shard)"
+                )
+        state = self.rounds.get((int(task_id), shard_index))
+        if state is not None and state.get("phase") != "Open":
+            outcome = self.round_outcomes.get(
+                (int(task_id), shard_index, int(state["round_id"]))
+            )
+            from_older_epoch = (
+                state.get("phase") in _TERMINAL_ROUND_PHASES
+                and outcome is not None
+                and outcome.get("task_epoch") != epoch
+            )
+            if not from_older_epoch:
+                raise ValueError(
+                    "CommitmentWindowClosed: aggregation already froze this "
+                    "shard attempt"
                 )
         self.tasks[task_id].submissions.append(payload)
         return len(self.tasks[task_id].submissions) - 1
@@ -1083,12 +1098,16 @@ class InMemoryChainClient:
     def close_commits(self, task_id: int, *, shard_index: int = 0) -> str:
         state = self._round_in_phase(task_id, "Open", shard_index=shard_index)
         epoch = self._require_task(task_id).epoch
-        if not any(
-            int(record.get("epoch", -1)) == epoch
-            and int(record.get("shard_index", 0)) == int(shard_index)
+        commitments = [
+            dict(record)
             for record in self.list_commitments(task_id)
-        ):
+            if int(record.get("epoch", -1)) == epoch
+            and int(record.get("shard_index", 0)) == int(shard_index)
+        ]
+        if not commitments:
             raise ValueError("ShardWithoutCommitments")
+        state["commitments"] = commitments
+        state["commitment_epoch"] = epoch
         state["phase"] = "CommitClosed"
         return "commits_closed"
 
@@ -1111,10 +1130,15 @@ class InMemoryChainClient:
     ) -> str:
         """In-memory mirror of the spec-12 V2.1 `submit_openings` extrinsic.
 
-        The in-memory client has no fl-pow commitment registry, so Merkle
-        verification is not replayed here; it records the opening set while
-        the round is `SeedFinalized` (phase gating mirrors the chain)."""
+        Merkle verification is not replayed here, but participant identity is
+        resolved from the pre-seed snapshot exactly like the chain."""
         state = self._round_in_phase(task_id, "SeedFinalized", shard_index=shard_index)
+        eligible = {
+            str(record.get("worker_id", "in-memory-worker"))
+            for record in state.get("commitments", [])
+        }
+        if worker_id not in eligible:
+            raise ValueError(f"NotRoundParticipant: {worker_id}")
         recorded = state.setdefault("openings", {})
         if worker_id in recorded:
             raise ValueError(f"duplicate opening for worker {worker_id}")
@@ -1909,11 +1933,12 @@ class SubstrateRPCClient:
     #: Spec 53 hardens admission, collateral retries and reward quality (ADR 0087).
     #: Spec 54 adds the on-chain governance reward kill switch (ADR 0088). Unknown
     #: reward-switch state must never authorize a reward-bearing task.
-    MIN_SUPPORTED_SPEC_VERSION = 54
+    #: Spec 55 freezes per-shard commitments before opening coordinates become public.
+    MIN_SUPPORTED_SPEC_VERSION = 55
     #: Newer runtimes may change DP-policy bounds or commitment semantics.
     #: Refuse unknown versions until this client has been reviewed against
     #: their capability manifest.
-    MAX_SUPPORTED_SPEC_VERSION = 54
+    MAX_SUPPORTED_SPEC_VERSION = 55
 
     def _check_runtime_capability(self) -> None:
         mode = normalize_deployment_mode(os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local"))

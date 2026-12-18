@@ -67,15 +67,17 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
     }
 
     fn close_commits() -> Weight {
+        // Reads the bounded full commitment provider and writes the compact
+        // pre-seed snapshot in addition to advancing round state.
         T::DbWeight::get()
-            .reads_writes(5, 1)
-            .saturating_add(Weight::from_parts(20_000_000, 64 * 1024))
+            .reads_writes(5, 2)
+            .saturating_add(Weight::from_parts(100_000_000, 192 * 1024))
     }
 
     fn finalize_seed() -> Weight {
-        // Reads the lagged block hash and commitment set to fix the seed.
+        // Reads the lagged block hash and frozen commitment set to fix the seed.
         T::DbWeight::get()
-            .reads_writes(4, 1)
+            .reads_writes(5, 1)
             .saturating_add(Weight::from_parts(30_000_000, 0))
     }
 
@@ -185,7 +187,7 @@ impl WeightInfo for () {
         )
     }
     fn close_commits() -> Weight {
-        Weight::from_parts(20_000_000, 0)
+        Weight::from_parts(100_000_000, 192 * 1024)
     }
     fn finalize_seed() -> Weight {
         Weight::from_parts(30_000_000, 0)

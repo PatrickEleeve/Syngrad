@@ -83,7 +83,17 @@ use sp_std::vec::Vec;
 /// One task-epoch V2 commitment binding as seen by this pallet, provided by
 /// the fl-pow pallet through the runtime (no crate dependency in either
 /// direction — same pattern as `flchain_rewards::RoundFinalizedProvider`).
-#[derive(Clone, PartialEq, Eq, sp_runtime::RuntimeDebug)]
+#[derive(
+    Clone,
+    PartialEq,
+    Eq,
+    codec::Encode,
+    codec::Decode,
+    codec::DecodeWithMemTracking,
+    codec::MaxEncodedLen,
+    scale_info::TypeInfo,
+    sp_runtime::RuntimeDebug,
+)]
 pub struct V2CommitmentInfo<AccountId> {
     pub worker: AccountId,
     pub shard_index: u16,
@@ -260,6 +270,12 @@ pub type CoordinateOpeningOf<T> = CoordinateOpeningData<
 >;
 pub type OpeningRecordOf<T> =
     OpeningRecordData<BoundedVec<i128, <T as pallet::Config>::MaxOpenedCoords>>;
+pub type FrozenCommitmentsOf<T> = BoundedVec<
+    V2CommitmentInfo<<T as frame_system::Config>::AccountId>,
+    <T as pallet::Config>::MaxRoundParticipants,
+>;
+/// `(round_id, attempt, task_epoch, commitments)` frozen before seed publication.
+pub type RoundCommitmentSnapshotOf<T> = (RoundId, u32, u32, FrozenCommitmentsOf<T>);
 
 #[allow(clippy::too_many_arguments)]
 fn receipt_digest_v3_encoded_worker(
@@ -338,9 +354,10 @@ pub mod pallet {
 
     use super::{
         AggregateProposalOf, AnomalyAuditProvider, AttemptRecordOf, AttestationCommitteeProvider,
-        CidOf, CoordinateOpeningOf, LeaderSignatureVerifier, OpeningRecordOf, RoundContext,
-        RoundId, RoundOutcomeOf, RoundPhase, RoundStateData, RoundStateOf, ShardIndex,
-        SketchStatusNotifier, V2CommitmentInfo, V2CommitmentProvider, binding,
+        CidOf, CoordinateOpeningOf, FrozenCommitmentsOf, LeaderSignatureVerifier,
+        OpeningRecordOf, RoundCommitmentSnapshotOf, RoundContext, RoundId, RoundOutcomeOf,
+        RoundPhase, RoundStateData, RoundStateOf, ShardIndex, SketchStatusNotifier,
+        V2CommitmentInfo, V2CommitmentProvider, binding,
     };
     use crate::types::{
         AggregatorSlashReason, CONFLICT_EVIDENCE_DOMAIN, PROPOSAL_BINDING_DOMAIN, RECEIPT_DOMAIN,
@@ -594,6 +611,22 @@ pub mod pallet {
         Blake2_128Concat,
         ShardIndex,
         RoundStateOf<T>,
+    >;
+
+    /// Exact verified commitment identities and roots admitted to the current
+    /// shard-round attempt. `close_commits` writes this bounded snapshot before
+    /// the seed can be finalized; opening verification never consults the live
+    /// FL-PoW provider after that boundary.
+    #[pallet::storage]
+    #[pallet::getter(fn round_commitment_snapshot)]
+    pub type RoundCommitmentSnapshots<T: Config> = StorageDoubleMap<
+        _,
+        Blake2_128Concat,
+        TaskId,
+        Blake2_128Concat,
+        ShardIndex,
+        RoundCommitmentSnapshotOf<T>,
+        OptionQuery,
     >;
 
     /// Failed attempts of each shard round, preserved (never overwritten)
@@ -1355,6 +1388,10 @@ pub mod pallet {
         /// substitute a complete assigned cohort, but closing commits may not.
         ShardWithoutCommitments,
         DataAvailabilityCommitmentRequired,
+        /// A post-close transition could not resolve the exact commitment
+        /// snapshot for the current round attempt. Missing or stale state
+        /// fails closed instead of falling back to live commitments.
+        CommitmentSnapshotMissing,
     }
 
     #[pallet::call]
@@ -1990,15 +2027,23 @@ pub mod pallet {
                 let attempt_had_openings = RoundOpenings::<T>::iter_prefix((task_id, shard_index))
                     .next()
                     .is_some();
-                let infos = flchain_task_registry::Pallet::<T>::tasks(task_id)
-                    .map(|task| Self::shard_commitments(task_id, task.epoch, shard_index))
-                    .unwrap_or_default();
+                let (task_epoch, infos) = if state.phase == RoundPhase::Open {
+                    match flchain_task_registry::Pallet::<T>::tasks(task_id) {
+                        Some(task) => (
+                            Some(task.epoch),
+                            Self::shard_commitments(task_id, task.epoch, shard_index),
+                        ),
+                        None => (None, Vec::new()),
+                    }
+                } else {
+                    let (epoch, commitments) =
+                        Self::frozen_commitments(task_id, shard_index, &state)?;
+                    (Some(epoch), commitments.into_inner())
+                };
                 let openings_required = infos.iter().any(|info| info.vector_len.is_some());
                 let evidence_round = RoundAuditPending::<T>::contains_key(task_id, shard_index);
-                if evidence_round
-                    && let Some(task) = flchain_task_registry::Pallet::<T>::tasks(task_id)
-                {
-                    AbortedAuditEpochs::<T>::insert(task_id, task.epoch, true);
+                if evidence_round && let Some(epoch) = task_epoch {
+                    AbortedAuditEpochs::<T>::insert(task_id, epoch, true);
                 }
                 if !evidence_round
                     && (attempt_had_openings || (!infos.is_empty() && !openings_required))
@@ -2049,10 +2094,15 @@ pub mod pallet {
                 Self::ensure_leader_in_phase(origin, task_id, shard_index, RoundPhase::Open)?;
             let task = flchain_task_registry::Pallet::<T>::tasks(task_id)
                 .ok_or(Error::<T>::TaskNotFound)?;
-            ensure!(
-                T::CommitmentSource::verified_v2_commitment_shards(task_id, task.epoch)
-                    .contains(&shard_index),
-                Error::<T>::ShardWithoutCommitments
+            let commitments: FrozenCommitmentsOf<T> =
+                Self::shard_commitments(task_id, task.epoch, shard_index)
+                    .try_into()
+                    .map_err(|_| Error::<T>::TooManyParticipants)?;
+            ensure!(!commitments.is_empty(), Error::<T>::ShardWithoutCommitments);
+            RoundCommitmentSnapshots::<T>::insert(
+                task_id,
+                shard_index,
+                (state.round_id, state.attempt, task.epoch, commitments),
             );
             Self::advance_phase(&mut state, RoundPhase::CommitClosed);
             let (round_id, attempt) = (state.round_id, state.attempt);
@@ -2078,6 +2128,9 @@ pub mod pallet {
                 shard_index,
                 RoundPhase::CommitClosed,
             )?;
+            // A pre-upgrade or corrupt CommitClosed round without the exact
+            // frozen set must not publish opening coordinates.
+            let _ = Self::frozen_commitments(task_id, shard_index, &state)?;
             // LOW-2 (documented, bounded weakening): the seed derives from
             // `block_hash(now - SeedFinalityLagBlocks)` evaluated at the
             // moment THIS extrinsic runs, and the leader chooses that moment
@@ -2122,7 +2175,7 @@ pub mod pallet {
             let mut state =
                 Rounds::<T>::get(task_id, shard_index).ok_or(Error::<T>::RoundNotFound)?;
             ensure!(leader == state.leader, Error::<T>::NotRoundLeader);
-            let task = flchain_task_registry::Pallet::<T>::tasks(task_id)
+            flchain_task_registry::Pallet::<T>::tasks(task_id)
                 .ok_or(Error::<T>::TaskNotFound)?;
 
             ensure!(
@@ -2134,7 +2187,8 @@ pub mod pallet {
                 RoundPhase::SeedFinalized => {
                     // Legacy V2.0 skip requires at least one participant; an
                     // empty round must not finalize a checkpoint.
-                    let infos = Self::shard_commitments(task_id, task.epoch, shard_index);
+                    let (_, infos) =
+                        Self::frozen_commitments(task_id, shard_index, &state)?;
                     ensure!(
                         infos.iter().any(|info| info.vector_len.is_none()),
                         Error::<T>::OpeningsRequired
@@ -2363,7 +2417,7 @@ pub mod pallet {
             // Per-shard rounds: the worker's commitment must be for THIS
             // shard (for single-shard tasks every commitment is shard 0, so
             // the legacy path is unchanged).
-            let infos = Self::shard_commitments(task_id, task.epoch, shard_index);
+            let (_, infos) = Self::frozen_commitments(task_id, shard_index, &state)?;
             let info: V2CommitmentInfo<T::AccountId> = infos
                 .into_iter()
                 .find(|info| info.worker == who)
@@ -2485,11 +2539,12 @@ pub mod pallet {
             if RoundAuditPending::<T>::get(task_id, shard_index) {
                 return Self::resolve_anomaly_audit(task_id, shard_index, state);
             }
-            let task = flchain_task_registry::Pallet::<T>::tasks(task_id)
+            flchain_task_registry::Pallet::<T>::tasks(task_id)
                 .ok_or(Error::<T>::TaskNotFound)?;
             // Per-shard rounds: only THIS shard's verified commitments are
-            // the round's expected participants.
-            let infos = Self::shard_commitments(task_id, task.epoch, shard_index);
+            // the round's expected participants, frozen before seed publication.
+            let (task_epoch, infos) =
+                Self::frozen_commitments(task_id, shard_index, &state)?;
             ensure!(!infos.is_empty(), Error::<T>::NoOpeningParticipants);
             ensure!(
                 dropped.len() <= infos.len(),
@@ -2540,7 +2595,7 @@ pub mod pallet {
                 RoundAuditPending::<T>::insert(task_id, shard_index, true);
                 // Audit EVERY member: a colluding majority can invert the MAD labels.
                 for worker in participants.iter() {
-                    let _ = T::AnomalyAudit::request(task_id, task.epoch, shard_index, worker);
+                    let _ = T::AnomalyAudit::request(task_id, task_epoch, shard_index, worker);
                 }
                 state.phase_deadline = frame_system::Pallet::<T>::block_number()
                     .saturating_add(T::AnomalyAuditTimeoutBlocks::get().saturated_into());
@@ -3067,49 +3122,16 @@ pub mod pallet {
                     // A leader signature proves that the aggregator issued a
                     // receipt, but without this join a worker could present a
                     // correctly signed receipt for an arbitrary, uncommitted
-                    // root. Resolve the current task epoch's finalized
-                    // commitment and require exactly one matching
-                    // (worker, shard) record whose stored payload root equals
-                    // the receipt root. Missing legacy roots and impossible
-                    // duplicate/equivocating records both fail closed.
-                    // Finalizing the last active shard advances `task.epoch`
-                    // immediately, while the finalized round remains
-                    // challengeable. Prefer the archived round's epoch
-                    // snapshot whenever an outcome exists; only a genuinely
-                    // live round may fall back to the task's current epoch.
-                    // A terminal pre-snapshot/corrupt outcome is
-                    // unverifiable and therefore rejected, never joined to a
-                    // later epoch's commitment by accident.
-                    let outcome = RoundOutcomes::<T>::get((task_id, shard_index, state.round_id));
-                    let task_epoch = match outcome {
-                        Some(outcome) => {
-                            ensure!(
-                                outcome.attempt == state.attempt,
-                                Error::<T>::ChallengeInvalid
-                            );
-                            match outcome.task_epoch {
-                                Some(epoch) => epoch,
-                                None => {
-                                    ensure!(state.phase.is_live(), Error::<T>::ChallengeInvalid);
-                                    flchain_task_registry::Pallet::<T>::tasks(task_id)
-                                        .ok_or(Error::<T>::ChallengeInvalid)?
-                                        .epoch
-                                }
-                            }
-                        }
-                        None => {
-                            ensure!(state.phase.is_live(), Error::<T>::ChallengeInvalid);
-                            flchain_task_registry::Pallet::<T>::tasks(task_id)
-                                .ok_or(Error::<T>::ChallengeInvalid)?
-                                .epoch
-                        }
-                    };
-                    let mut commitments =
-                        T::CommitmentSource::verified_v2_commitments(task_id, task_epoch)
-                            .into_iter()
-                            .filter(|info| {
-                                info.shard_index == shard_index && info.worker == worker
-                            });
+                    // root. Resolve the pre-seed snapshot and require exactly
+                    // one matching worker record whose stored payload root
+                    // equals the receipt root. Missing snapshots, legacy
+                    // roots and duplicate/equivocating records fail closed.
+                    let (_, frozen) =
+                        Self::frozen_commitments(task_id, shard_index, &state)
+                            .map_err(|_| Error::<T>::ChallengeInvalid)?;
+                    let mut commitments = frozen
+                        .into_iter()
+                        .filter(|info| info.worker == worker);
                     let commitment = commitments.next().ok_or(Error::<T>::ChallengeInvalid)?;
                     ensure!(commitments.next().is_none(), Error::<T>::ChallengeInvalid);
                     ensure!(
@@ -3302,6 +3324,52 @@ pub mod pallet {
                 .into_iter()
                 .filter(|info| info.shard_index == shard_index)
                 .collect()
+        }
+
+        /// Resolve the exact pre-seed commitment set for one round attempt.
+        /// Metadata mismatch or absence is unsafe state and never falls back
+        /// to the append-only live provider.
+        fn frozen_commitments(
+            task_id: TaskId,
+            shard_index: ShardIndex,
+            state: &RoundStateOf<T>,
+        ) -> Result<(u32, FrozenCommitmentsOf<T>), Error<T>> {
+            let (round_id, attempt, task_epoch, commitments) =
+                RoundCommitmentSnapshots::<T>::get(task_id, shard_index)
+                    .ok_or(Error::<T>::CommitmentSnapshotMissing)?;
+            ensure!(
+                round_id == state.round_id && attempt == state.attempt,
+                Error::<T>::CommitmentSnapshotMissing
+            );
+            Ok((task_epoch, commitments))
+        }
+
+        /// Runtime-wired FL-PoW admission gate. Commitments remain valid while
+        /// a shard attempt is `Open`, and become admissible again only after a
+        /// terminal outcome belongs to an older task epoch.
+        pub fn commitment_window_open(
+            task_id: TaskId,
+            epoch: u32,
+            shard_index: ShardIndex,
+        ) -> bool {
+            let Some(task) = flchain_task_registry::Pallet::<T>::tasks(task_id) else {
+                return false;
+            };
+            if task.epoch != epoch {
+                return false;
+            }
+            let Some(state) = Rounds::<T>::get(task_id, shard_index) else {
+                return true;
+            };
+            match state.phase {
+                RoundPhase::Open => true,
+                RoundPhase::Finalized | RoundPhase::Settled | RoundPhase::Closed => {
+                    RoundOutcomes::<T>::get((task_id, shard_index, state.round_id))
+                        .and_then(|outcome| outcome.task_epoch)
+                        .is_some_and(|outcome_epoch| outcome_epoch != epoch)
+                }
+                _ => false,
+            }
         }
 
         /// Deterministic leader for (task, shard, round, attempt): hash-based
@@ -4151,6 +4219,7 @@ pub mod pallet {
                 T::MaxOpeningsClear::get(),
                 None,
             );
+            RoundCommitmentSnapshots::<T>::remove(task_id, shard_index);
             RoundParticipants::<T>::remove(task_id, shard_index);
             // Invariant: a failed attempt's S5 alignment must not survive into
             // settlement for a later attempt's participant set. Drop THIS

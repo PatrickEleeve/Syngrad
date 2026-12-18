@@ -884,6 +884,18 @@ cannot prove an exact 50–500-step mean. See ADR 0041.
 
 ### S5 — A per-worker contribution signal *(closes G5)*
 
+Before the opening seed is published, `close_commits` freezes the exact
+per-shard worker identities, update roots and payload bindings for that round
+attempt. FL-PoW's runtime-wired phase gate rejects later first commitments from
+`CommitClosed` onward, and aggregation verifies openings only against the
+frozen records. A retry gets a fresh `Open` window and seed; a terminal round
+admits the next task epoch normally. Missing or stale snapshots fail closed.
+
+This ordering matters independently of commitment immutability: without it, a
+worker could delay its first root until `SeedFinalized`, choose benign values at
+every now-known coordinate, and still satisfy each Merkle opening while
+tailoring uninspected coordinates.
+
 `ContributionScore.loss_delta_milli` is filled from
 `RoundLoss::loss_delta_milli(task_id, epoch)` — the committee median for the
 *round*. On its own every worker in that task/epoch would receive the identical

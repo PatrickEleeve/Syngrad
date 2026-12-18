@@ -137,6 +137,27 @@ def test_phases_only_move_forward():
         client.close_commits(TASK)
 
 
+def test_commitment_window_closes_before_seed_publication():
+    client = _client()
+    client.crank_round(TASK)
+    client.submit_commitment(
+        TASK, {"epoch": 1, "shard_index": 0, "worker_id": "before-close"}
+    )
+    client.close_commits(TASK)
+    with pytest.raises(ValueError, match="CommitmentWindowClosed"):
+        client.submit_commitment(
+            TASK, {"epoch": 1, "shard_index": 0, "worker_id": "after-close"}
+        )
+    client.finalize_seed(TASK)
+
+    with pytest.raises(ValueError, match="CommitmentWindowClosed"):
+        client.submit_commitment(
+            TASK, {"epoch": 1, "shard_index": 0, "worker_id": "after-seed"}
+        )
+    with pytest.raises(ValueError, match="NotRoundParticipant"):
+        client.submit_openings(TASK, [{"value": 1}], worker_id="after-seed")
+
+
 def test_crank_does_not_preempt_a_live_round():
     client = _client()
     client.crank_round(TASK)

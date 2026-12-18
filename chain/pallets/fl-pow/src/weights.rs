@@ -80,6 +80,9 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
                 SUBMIT_VERIFY_REF_TIME,
                 SUBMIT_PROOF_SIZE,
             ))
+            // Spec 55: task epoch, aggregation round and terminal outcome
+            // (worst case) enforce the per-shard commitment cutoff.
+            .saturating_add(T::DbWeight::get().reads(3))
             // Spec 50: reserve eligibility and bounded verifier liability accounting.
             .saturating_add(T::DbWeight::get().reads(1))
             // Spec 52: per-commitment collateral reserve (account, reserves,

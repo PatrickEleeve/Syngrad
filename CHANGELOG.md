@@ -6,6 +6,21 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Runtime spec 55 / FL protocol 13
+
+- Freeze each shard attempt's bounded worker identities and commitment roots at
+  `close_commits`, before `SeedFinalized` publishes opening coordinates.
+  Opening-stage checks now resolve only that snapshot, and missing snapshots
+  fail closed.
+- Wire FL-PoW commitment admission to the aggregation phase so first
+  commitments remain valid during `Open` but are rejected after
+  `CommitClosed`; retries, sibling shards and later task epochs remain usable.
+- Add state-machine coverage in Rust and the in-memory Python twin. The new
+  aggregation storage prefix and errors are additive; calls, FL protocol 13,
+  receipts and proof domains are unchanged. Drain live rounds and challenge
+  windows before upgrade, or reset development/test state; Python accepts spec
+  55 only. See ADR 0090.
+
 ## [v0.5.0] - 2026-12-12
 
 ### Testnet candidate scope

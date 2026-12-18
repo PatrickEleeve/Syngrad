@@ -159,6 +159,7 @@ impl crate::Config for Test {
     type AuditEntropyDelayBlocks = ConstU32<1>;
     type CommitmentObserver = ();
     type EmptyEpochCleanup = ();
+    type CommitmentAdmission = ();
     type AuditCommittee = TestCommittee;
     type MaxAuditVotes = ConstU32<32>;
     type PruneRetentionEpochs = ConstU32<2>;

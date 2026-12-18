@@ -103,6 +103,7 @@ impl pallet_fl_pow::AuditCommitteeProvider<u64> for TestCommittee {
 }
 
 impl pallet_fl_pow::Config for Test {
+    type CommitmentAdmission = ();
     type EmptyEpochCleanup = ();
     type MaxAuditCommittee = ConstU32<7>;
     type MaxChallengeCommittee = ConstU32<14>;
