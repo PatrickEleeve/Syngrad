@@ -7,6 +7,7 @@ import pytest
 
 from flchain_fl.aggregator import (
     AggregatorWorkerService,
+    MAX_EPOCH,
     RegisteredWorker,
     SecureAggregator,
     _LivenessContext,
@@ -719,6 +720,52 @@ def _register(service, worker_id, epoch, shard=None):
     if shard is not None:
         request.chain_shard_index = shard
     return service.Register(request, _FakeContext())
+
+
+def test_rejected_max_epoch_heartbeat_preserves_threshold_cohort(monkeypatch):
+    pytest.importorskip("grpc")
+    import grpc
+    from flchain_fl.proto import worker_pb2
+
+    monkeypatch.setenv("FLCHAIN_DEPLOYMENT_MODE", "local")
+    monkeypatch.setenv("FLCHAIN_THRESHOLD_UNMASK", "1")
+    service = AggregatorWorkerService(
+        secure_agg_protocol="dh", session_retention_epochs=1
+    )
+    _register(service, "worker-a", 7)
+    _share_key(service, "worker-a", 7, b"\x01" * 32)
+
+    request = worker_pb2.WorkerHeartbeat(
+        worker_id="unknown-worker", epoch=MAX_EPOCH, current_step=0
+    )
+    with pytest.raises(_ShareKeyAbort) as excinfo:
+        service.Heartbeat(request, _FakeContext())
+    assert excinfo.value.code == grpc.StatusCode.FAILED_PRECONDITION
+    assert service._max_seen_epoch == -1
+    assert set(service._workers_by_epoch[7]) == {"worker-a"}
+    assert set(service._public_keys_by_epoch[7]) == {"worker-a"}
+
+    _register(service, "worker-b", 7)
+    _share_key(service, "worker-b", 7, b"\x02" * 32)
+    _register(service, "worker-c", 7)
+    _share_key(service, "worker-c", 7, b"\x03" * 32)
+
+    assert service._max_seen_epoch == -1
+    assert set(service._workers_by_epoch[7]) == {
+        "worker-a",
+        "worker-b",
+        "worker-c",
+    }
+    heartbeat = service.Heartbeat(
+        worker_pb2.WorkerHeartbeat(worker_id="worker-b", epoch=7, current_step=1),
+        _FakeContext(),
+    )
+    assert heartbeat.continue_training
+    assert set(service._public_keys_by_epoch[7]) == {
+        "worker-a",
+        "worker-b",
+        "worker-c",
+    }
 
 
 def test_register_adopts_chain_declared_shard():
