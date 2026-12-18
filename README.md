@@ -180,14 +180,14 @@ worker-chosen scalar and nothing in production verified it after spec 40.
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
 | Capability | Value |
 |---|---:|
-| Runtime `spec_version` | `54` |
+| Runtime `spec_version` | `55` |
 | FL protocol version | `13` |
 | Consensus | `aura, grandpa` |
 | Validator source | `dpos-session` |
 | Audit probability (bps) | `2500` |
 | Audited PoTT steps per round | `5` |
 | Base audit committee size | `7` |
-| Minimum eligible audit verifiers | `7` |
+| Minimum eligible audit verifiers | `14` |
 | Minimum assigned workers per shard | `3` |
 | Audit commit phase (blocks) | `100` |
 | Audit vote total window (blocks) | `200` |
@@ -225,7 +225,7 @@ worker-chosen scalar and nothing in production verified it after spec 40.
 | Protobuf package | `flchain.v1` |
 | Protobuf `protocol_version` fields | `18` |
 | Protobuf `protocol_version` read defaults | `0` |
-| Python min supported runtime spec | `54` |
+| Python min supported runtime spec | `55` |
 | PoTT required in production | `True` |
 | Payload root required in production | `True` |
 | Default audit policy configured in production | `True` |
@@ -289,8 +289,9 @@ container logs, and safer RPC defaults.
 > normal protocol path (task creation → verification → audit → settlement →
 > pruning) requires **no Root**: tasks are creator-funded (reward escrow),
 > rewards are conservation-bound to that escrow. PoTT audit committees are
-> sampled from a bonded verifier pool after at least seven eligible bonded
-> verifiers remain after excluding the audited worker; before the one-way
+> sampled from a bonded verifier pool after at least fourteen eligible bonded
+> verifiers remain after excluding the audited worker, preserving one disjoint
+> seven-member replacement committee; before the one-way
 > bootstrap latch closes, the active DPoS delegates are the fallback.
 > Round-finalization attestations remain a separate DPoS-delegate committee.
 

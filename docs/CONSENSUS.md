@@ -9,14 +9,14 @@ training step. This document specifies both tracks and their interaction.
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
 | Capability | Value |
 |---|---:|
-| Runtime `spec_version` | `54` |
+| Runtime `spec_version` | `55` |
 | FL protocol version | `13` |
 | Consensus | `aura, grandpa` |
 | Validator source | `dpos-session` |
 | Audit probability (bps) | `2500` |
 | Audited PoTT steps per round | `5` |
 | Base audit committee size | `7` |
-| Minimum eligible audit verifiers | `7` |
+| Minimum eligible audit verifiers | `14` |
 | Minimum assigned workers per shard | `3` |
 | Audit commit phase (blocks) | `100` |
 | Audit vote total window (blocks) | `200` |
@@ -54,7 +54,7 @@ training step. This document specifies both tracks and their interaction.
 | Protobuf package | `flchain.v1` |
 | Protobuf `protocol_version` fields | `18` |
 | Protobuf `protocol_version` read defaults | `0` |
-| Python min supported runtime spec | `54` |
+| Python min supported runtime spec | `55` |
 | PoTT required in production | `True` |
 | Payload root required in production | `True` |
 | Default audit policy configured in production | `True` |
@@ -241,10 +241,11 @@ records with Merkle paths into the pre-committed `data_root`, and the round
 seed. Each committee member RE-EXECUTES one optimizer step and accepts iff
 the recomputed state matches within `ε` (docs/FLPOW_SECURITY.md S1).
 
-Before seven eligible bonded verifiers remain after excluding the audited
+Before fourteen eligible bonded verifiers remain after excluding the audited
 worker, the active DPoS delegates are the audit bootstrap fallback. The
 one-way latch then closes permanently and the base committee is sampled 7/7
-from the eligible bonded-verifier pool. This conditionally separates the
+from the eligible bonded-verifier pool while one disjoint replacement remains.
+This conditionally separates the
 roles; it does not prove operator independence. If an already scheduled audit
 cannot draw that minimum, it remains pending and reward-escrowed; any signed
 operator can use call 18 to retry the exact draw after the immutable beacon and

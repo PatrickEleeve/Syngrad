@@ -123,6 +123,7 @@ impl crate::Config for Test {
     type MaxAuditCommittee = ConstU32<7>;
     type MaxChallengeCommittee = ConstU32<14>;
     type MinAuditCommitteeSize = ConstU32<3>;
+    type MinAuditVerifierPoolSize = ConstU32<3>;
     type AuditVoteDeadlineBlocks = ConstU32<20>;
     type AuditCommitPhaseBlocks = ConstU32<10>;
     type AuditedStepsPerRound = ConstU32<3>;
@@ -3148,17 +3149,20 @@ fn audit_policy_vote_domains_match_python_golden_vector() {
 }
 
 #[test]
-fn a_short_quorum_closes_inconclusive_and_slashes_non_revealers() {
-    // "No quorum" must never read as a pass, and a member that commits but
-    // never reveals is indistinguishable from withholding.
+fn never_commit_members_are_slashed_and_replaced_before_terminal_inconclusive() {
+    // spec 55 regression: three silent seats in a seven-member committee
+    // previously forced an immediate terminal INCONCLUSIVE while avoiding
+    // the slash loop by never creating AuditVoteCommits rows.
     new_test_ext().execute_with(|| {
         System::set_block_number(1);
-        let verifiers = bond_verifiers(3);
+        let _verifiers = bond_verifiers(14);
         assert!(FlPow::schedule_audit(0, &8u64, 1, 0, 0, 1));
         assert_eq!(FlPow::unresolved_audits_by_epoch_worker(1, 8), 1);
         let key = crate::audit_key(0, &8u64, 1, 0);
         crate::AuditBeacons::<Test>::insert(key, ([0x32; 32], 50));
         assert!(FlPow::draw_audit_committee(0, &8u64, 1, 0));
+        let first_committee = FlPow::audit_committee_members(key).expect("committee");
+        assert_eq!(first_committee.len(), 7);
         assert_ok!(FlPow::commit_audit_reveal(
             RuntimeOrigin::signed(8),
             0,
@@ -3168,19 +3172,31 @@ fn a_short_quorum_closes_inconclusive_and_slashes_non_revealers() {
             [0x81; 32],
         ));
 
-        // One member commits and never reveals; nobody else votes.
-        let nonce = [5u8; 32];
-        let commitment =
-            crate::audit_vote_commitment(&verifiers[0], &key, 0, true, 9_000, &None, &nonce);
-        assert_ok!(FlPow::commit_audit_vote(
-            RuntimeOrigin::signed(verifiers[0]),
-            0,
-            8,
-            1,
-            0,
-            commitment
-        ));
-        let bond_before = TaskRegistry::verifier_bonds(verifiers[0]).expect("bonded");
+        let bonds_before: Vec<(u64, u128)> = first_committee
+            .iter()
+            .map(|member| {
+                (
+                    *member,
+                    TaskRegistry::verifier_bonds(*member).expect("bonded"),
+                )
+            })
+            .collect();
+
+        // Four honest members reveal PASS. Three members create no commit
+        // row at all, leaving four votes below ceil(2*7/3) = 5.
+        for (index, voter) in first_committee.iter().take(4).enumerate() {
+            let nonce = [(index as u8) + 1; 32];
+            let commitment =
+                crate::audit_vote_commitment(voter, &key, 0, true, 9_000, &None, &nonce);
+            assert_ok!(FlPow::commit_audit_vote(
+                RuntimeOrigin::signed(*voter),
+                0,
+                8,
+                1,
+                0,
+                commitment
+            ));
+        }
 
         // Closing before the deadline is refused.
         assert_noop!(
@@ -3188,7 +3204,22 @@ fn a_short_quorum_closes_inconclusive_and_slashes_non_revealers() {
             crate::Error::<Test>::AuditVoteOpen
         );
 
-        System::set_block_number(500);
+        System::set_block_number(11);
+        for (index, voter) in first_committee.iter().take(4).enumerate() {
+            assert_ok!(FlPow::reveal_audit_vote(
+                RuntimeOrigin::signed(*voter),
+                0,
+                8,
+                1,
+                0,
+                true,
+                9_000,
+                None,
+                [(index as u8) + 1; 32],
+            ));
+        }
+
+        System::set_block_number(21);
         assert_ok!(FlPow::close_audit_vote(
             RuntimeOrigin::signed(1),
             0,
@@ -3197,29 +3228,91 @@ fn a_short_quorum_closes_inconclusive_and_slashes_non_revealers() {
             0
         ));
 
-        assert_eq!(FlPow::inconclusive_audits(), 1);
-        assert!(
-            TaskRegistry::verifier_bonds(verifiers[0]).expect("still bonded") < bond_before,
-            "commit-without-reveal must be slashed"
-        );
-        // State is drained.
+        // The audit is still live and its immutable replay bindings remain.
+        assert_eq!(FlPow::inconclusive_audits(), 0);
+        assert_eq!(FlPow::pending_audits(0).len(), 1);
+        assert_eq!(FlPow::unresolved_audits_by_epoch_worker(1, 8), 1);
+        assert_eq!(FlPow::audit_reveal_digest(key), Some([0x81; 32]));
+        assert!(FlPow::audit_beacon(key).is_some());
+        assert!(FlPow::audit_policy_snapshot(key).is_some());
         assert!(FlPow::audit_committee_members(key).is_none());
         assert!(FlPow::audit_vote_reveals(key).is_empty());
         assert!(FlPow::audit_vote_commit_deadline(key).is_none());
         assert!(FlPow::audit_vote_deadline(key).is_none());
-        assert!(FlPow::audit_reveal_digest(key).is_none());
-        assert_eq!(FlPow::unresolved_audits_by_epoch_worker(1, 8), 0);
-        assert!(!FlPow::has_unresolved_audit_work(1, &8));
-        assert!(!FlPow::has_open_audit_work(&8));
         assert!(FlPow::audit_results(0).is_empty());
-        assert!(!System::events().iter().any(|record| matches!(
-            record.event,
-            RuntimeEvent::FlPow(crate::Event::AuditResolved { .. })
-        )));
         assert!(System::events().iter().any(|record| matches!(
             record.event,
-            RuntimeEvent::FlPow(crate::Event::AuditInconclusive { .. })
+            RuntimeEvent::FlPow(crate::Event::AuditVoteRetryRequired {
+                revealed: 4,
+                ..
+            })
         )));
+
+        for (index, (member, before)) in bonds_before.iter().enumerate() {
+            let after = TaskRegistry::verifier_bonds(*member).expect("bond record retained");
+            if index < 4 {
+                assert_eq!(after, *before, "revealing members keep their bonds");
+            } else {
+                assert!(after < *before, "never-commit members are slashable");
+            }
+        }
+
+        // Call 18 draws a disjoint replacement from the same frozen beacon;
+        // replenishing a slashed account cannot put it back on this audit.
+        System::set_block_number(22);
+        assert_ok!(FlPow::retry_audit_committee(
+            RuntimeOrigin::signed(99),
+            0,
+            8,
+            1,
+            0,
+        ));
+        let replacement = FlPow::audit_committee_members(key).expect("replacement committee");
+        assert_eq!(replacement.len(), 7);
+        assert!(
+            replacement
+                .iter()
+                .all(|member| !first_committee.contains(member)),
+            "replacement committee excludes every prior sampled member"
+        );
+
+        for (index, voter) in replacement.iter().enumerate() {
+            let nonce = [(index as u8) + 11; 32];
+            let commitment =
+                crate::audit_vote_commitment(voter, &key, 0, true, 9_000, &None, &nonce);
+            assert_ok!(FlPow::commit_audit_vote(
+                RuntimeOrigin::signed(*voter),
+                0,
+                8,
+                1,
+                0,
+                commitment,
+            ));
+        }
+        System::set_block_number(32);
+        for (index, voter) in replacement.iter().enumerate() {
+            assert_ok!(FlPow::reveal_audit_vote(
+                RuntimeOrigin::signed(*voter),
+                0,
+                8,
+                1,
+                0,
+                true,
+                9_000,
+                None,
+                [(index as u8) + 11; 32],
+            ));
+        }
+        System::set_block_number(42);
+        assert_ok!(FlPow::close_audit_vote(
+            RuntimeOrigin::signed(99),
+            0,
+            8,
+            1,
+            0,
+        ));
+        assert!(FlPow::settled_audit_votes(key).is_some());
+        assert_eq!(FlPow::settled_audit_score(key), Some(9_000));
     });
 }
 
@@ -3460,7 +3553,16 @@ fn a_missing_reveal_digest_is_an_attributable_worker_miss_not_free_silence() {
             .expect("registered")
             .reliability_bps;
 
-        bond_verifiers(3);
+        let verifiers = bond_verifiers(3);
+        let verifier_bonds_before: Vec<(u64, u128)> = verifiers
+            .iter()
+            .map(|verifier| {
+                (
+                    *verifier,
+                    TaskRegistry::verifier_bonds(*verifier).expect("bonded"),
+                )
+            })
+            .collect();
         let key = crate::audit_key(0, &WORKER, 1, 0);
         assert!(FlPow::schedule_audit(0, &WORKER, 1, 0, 0, 1));
         crate::AuditBeacons::<Test>::insert(key, ([0x55; 32], 50));
@@ -3511,11 +3613,18 @@ fn a_missing_reveal_digest_is_an_attributable_worker_miss_not_free_silence() {
             record.event,
             RuntimeEvent::FlPow(crate::Event::AuditInconclusive { .. })
         )));
+        for (verifier, before) in verifier_bonds_before {
+            assert_eq!(
+                TaskRegistry::verifier_bonds(verifier),
+                Some(before),
+                "missing worker evidence preserves verifier abstention"
+            );
+        }
     });
 }
 
 #[test]
-fn a_present_digest_with_no_quorum_stays_a_pure_inconclusive() {
+fn a_present_digest_with_no_quorum_retries_then_times_out_without_worker_fault() {
     // The OTHER inconclusive subpath is not attributable and must stay
     // penalty-free: the digest was committed on chain, but the committee
     // could not fetch/re-execute the envelope — off-chain transport state,
@@ -3536,11 +3645,21 @@ fn a_present_digest_with_no_quorum_stays_a_pure_inconclusive() {
             .expect("registered")
             .reliability_bps;
 
-        bond_verifiers(3);
+        let verifiers = bond_verifiers(3);
+        let verifier_bonds_before: Vec<(u64, u128)> = verifiers
+            .iter()
+            .map(|verifier| {
+                (
+                    *verifier,
+                    TaskRegistry::verifier_bonds(*verifier).expect("bonded"),
+                )
+            })
+            .collect();
         let key = crate::audit_key(0, &WORKER, 1, 0);
         assert!(FlPow::schedule_audit(0, &WORKER, 1, 0, 0, 1));
         crate::AuditBeacons::<Test>::insert(key, ([0x55; 32], 50));
         assert!(FlPow::draw_audit_committee(0, &WORKER, 1, 0));
+        let committee = FlPow::audit_committee_members(key).expect("committee");
         assert_ok!(FlPow::commit_audit_reveal(
             RuntimeOrigin::signed(WORKER),
             0,
@@ -3549,8 +3668,34 @@ fn a_present_digest_with_no_quorum_stays_a_pure_inconclusive() {
             0,
             [0x47; 32],
         ));
-        // Nobody votes: the reveal could not be re-executed, but the digest
-        // commitment itself landed — infrastructure inconclusive.
+        // Every selected verifier explicitly records INCONCLUSIVE with the
+        // reserved all-zero commitment. It is participation, not a verdict,
+        // and carries no reveal duty or availability slash.
+        for voter in &committee {
+            assert_ok!(FlPow::commit_audit_vote(
+                RuntimeOrigin::signed(*voter),
+                0,
+                WORKER,
+                1,
+                0,
+                [0u8; 32],
+            ));
+        }
+        System::set_block_number(11);
+        assert_noop!(
+            FlPow::reveal_audit_vote(
+                RuntimeOrigin::signed(committee[0]),
+                0,
+                WORKER,
+                1,
+                0,
+                true,
+                9_000,
+                None,
+                [9u8; 32],
+            ),
+            crate::Error::<Test>::AuditVoteNotCommitted
+        );
         System::set_block_number(21);
         assert_ok!(FlPow::close_audit_vote(
             RuntimeOrigin::signed(999),
@@ -3558,6 +3703,35 @@ fn a_present_digest_with_no_quorum_stays_a_pure_inconclusive() {
             WORKER,
             1,
             0
+        ));
+
+        // Present evidence plus an all-abstain attempt is retryable, not terminal.
+        assert_eq!(FlPow::inconclusive_audits(), 0);
+        assert_eq!(FlPow::pending_audits(0).len(), 1);
+        assert_eq!(FlPow::audit_reveal_digest(key), Some([0x47; 32]));
+        assert!(FlPow::audit_beacon(key).is_some());
+        assert!(FlPow::audit_policy_snapshot(key).is_some());
+        assert!(System::events().iter().any(|record| matches!(
+            record.event,
+            RuntimeEvent::FlPow(crate::Event::AuditVoteRetryRequired { .. })
+        )));
+        for (verifier, before) in &verifier_bonds_before {
+            assert_eq!(
+                TaskRegistry::verifier_bonds(*verifier),
+                Some(*before),
+                "explicit evidence-unavailable abstention preserves the verifier bond"
+            );
+        }
+
+        // The fixed request-time horizon still guarantees a neutral terminal
+        // outcome if no replacement committee becomes available.
+        System::set_block_number(72);
+        assert_ok!(FlPow::retry_audit_committee(
+            RuntimeOrigin::signed(999),
+            0,
+            WORKER,
+            1,
+            0,
         ));
 
         // Retain a real transcript-bound commitment so the old requeue path
@@ -4483,15 +4657,14 @@ fn a_failed_challenge_slashes_the_challenger() {
 
 #[test]
 fn inconclusive_challenges_rotate_once_then_finalize_the_base_verdict() {
-    // Failing to reach quorum is not evidence about who was right. Slashing
-    // on it would punish verifier UNAVAILABILITY, which is a liveness
-    // problem, not a fraud one.
+    // Failing to reach quorum is not evidence about which disputed side was
+    // right. Challengers and original voters therefore avoid fraud slashes,
+    // while sampled members that never participate pay the liveness slash.
     new_test_ext().execute_with(|| {
         System::set_block_number(1);
         const WORKER: u64 = 44;
         let verifiers = bond_verifiers(24);
         let first_challenger = verifiers[0];
-        let second_challenger = verifiers[1];
         let original = verifiers[6];
         let key = settle_verdict(WORKER, true, &[(original, true)]);
         assert!(FlPow::has_unresolved_task_work(0));
@@ -4507,6 +4680,15 @@ fn inconclusive_challenges_rotate_once_then_finalize_the_base_verdict() {
         let first_committee = FlPow::audit_committee_members(challenge)
             .expect("first challenge committee")
             .into_inner();
+        let first_member_bonds: Vec<(u64, u128)> = first_committee
+            .iter()
+            .map(|member| {
+                (
+                    *member,
+                    TaskRegistry::verifier_bonds(*member).expect("bonded member"),
+                )
+            })
+            .collect();
         assert_eq!(FlPow::audit_challenge_attempts(key), 1);
 
         // No commits or reveals: quorum is never reached, but infrastructure
@@ -4530,6 +4712,12 @@ fn inconclusive_challenges_rotate_once_then_finalize_the_base_verdict() {
             TaskRegistry::verifier_bonds(original).expect("bonded"),
             original_before
         );
+        for (member, before) in &first_member_bonds {
+            assert!(
+                TaskRegistry::verifier_bonds(*member).expect("bond retained") < *before,
+                "never-commit challenge members pay the availability slash"
+            );
+        }
         assert!(crate::SettledAuditVotes::<Test>::contains_key(key));
         assert!(FlPow::settled_audit_score(key).is_some());
         assert!(FlPow::settled_audit_committee(key).is_some());
@@ -4548,6 +4736,14 @@ fn inconclusive_challenges_rotate_once_then_finalize_the_base_verdict() {
         // The retry keeps the base beacon fixed but mixes the retained
         // attempt counter into the draw, so it does not simply summon the
         // same unavailable committee again.
+        let second_challenger = *verifiers
+            .iter()
+            .find(|candidate| {
+                **candidate != first_challenger
+                    && **candidate != original
+                    && !first_committee.contains(*candidate)
+            })
+            .expect("fresh bonded challenger");
         assert_ok!(FlPow::challenge_audit_verdict(
             RuntimeOrigin::signed(second_challenger),
             0,
@@ -4559,6 +4755,15 @@ fn inconclusive_challenges_rotate_once_then_finalize_the_base_verdict() {
         let second_committee = FlPow::audit_committee_members(challenge)
             .expect("retry challenge committee")
             .into_inner();
+        let second_member_bonds: Vec<(u64, u128)> = second_committee
+            .iter()
+            .map(|member| {
+                (
+                    *member,
+                    TaskRegistry::verifier_bonds(*member).expect("bonded member"),
+                )
+            })
+            .collect();
         assert_ne!(second_committee, first_committee);
         assert_eq!(FlPow::audit_challenge_attempts(key), 2);
 
@@ -4581,6 +4786,12 @@ fn inconclusive_challenges_rotate_once_then_finalize_the_base_verdict() {
             TaskRegistry::verifier_bonds(original).expect("bonded"),
             original_before
         );
+        for (member, before) in second_member_bonds {
+            assert!(
+                TaskRegistry::verifier_bonds(member).expect("bond retained") < before,
+                "the exhausted committee still owes its availability duty"
+            );
+        }
 
         assert!(!FlPow::has_open_verifier_liability(&first_challenger));
         assert!(!FlPow::has_open_verifier_liability(&second_challenger));

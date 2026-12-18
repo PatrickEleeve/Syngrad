@@ -297,10 +297,10 @@ Implemented in `chain/pallets/fl-pow/src/vrf.rs` + `verification.rs`.
 - Selected submissions are written to the pallet's pending-audit queue
 - The worker publishes only that selected round's authenticated DP + PoTT
   envelope; auditors read the authoritative commitment, beacon and policy from chain
-- Before seven eligible bonded verifiers remain after excluding the audited
+- Before fourteen eligible bonded verifiers remain after excluding the audited
   worker, active DPoS delegates are the audit bootstrap fallback. The latch
   then closes permanently and exact 7/7 eligible non-worker base committees
-  are sampled from the verifier pool. Base and larger
+  are sampled while one disjoint replacement remains. Base and larger
   challenge committees vote in separate commit–reveal domains (calls 8/9 and
   16/17); call 18 retries a missing base draw without re-rolling an open
   window. Role separation does not prove operator independence.

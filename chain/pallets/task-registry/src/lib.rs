@@ -2361,8 +2361,9 @@ pub mod pallet {
             actual
         }
 
-        /// Slash `bps` of a verifier's bond (P1: missed reveal, or a verdict
-        /// overturned on challenge). Returns the amount actually slashed.
+        /// Slash `bps` of a verifier's bond (P1: sampled-seat nonparticipation,
+        /// missed reveal, or a verdict overturned on challenge). Returns the
+        /// amount actually slashed.
         ///
         /// Works while the verifier is still bonded OR waiting out its
         /// unbond — `unbond_verifier` deliberately keeps `VerifierBonds`

@@ -704,10 +704,10 @@ def close_elapsed_audit_votes(
                     waiting += 1
                     continue
                 # A delayed selection whose verifier pool was temporarily
-                # short remains pending and reward-escrowed. Spec 33 call 18
-                # lets any signed operator retry the draw after availability
-                # recovers; a failed draw is still a successful extrinsic and
-                # retains the pending audit for a later pass.
+                # short, or a present-digest vote that missed quorum, remains
+                # pending and reward-escrowed. Call 18 lets any signed operator
+                # draw a replacement after availability recovers; a failed
+                # draw remains pending for a later pass or fixed timeout.
                 if cleanup_state_path:
                     # Write the cooldown before submitting. If the RPC
                     # response is lost after inclusion, a restart still waits

@@ -1,7 +1,9 @@
 # Open issues after the 2026-11-12 math review
 
-Current status: runtime 53 / FL 13; no deployment is claimed. Spec-53 decisions
-are in [ADR 0087](adr/0087-audit-risk-fixes.md). The findings below retain their
+Current status: runtime 55 / FL 13; no deployment is claimed. Spec-53 decisions
+are in [ADR 0087](adr/0087-audit-risk-fixes.md), with verifier participation
+recovery in [ADR 0090](adr/0090-verifier-participation-and-base-replacement.md).
+The findings below retain their
 historical spec-52 evidence; the status table supersedes their old next steps.
 Original decisions are in [ADR 0084](adr/0084-math-review-economic-and-statistical-boundaries.md);
 the claim-by-claim check is in [MATH_REVIEW_2026-11-12](MATH_REVIEW_2026-11-12.md).
@@ -21,7 +23,7 @@ Each item says what is known, how it was established, and the proposed next step
 | 7.3 stale CollateralLifecycle.tla | **Fixed (spec 53)**: committee timeout and bounded anomaly re-audit added; TLC checks the finite abstraction, not the Rust implementation. |
 | 7.1 digest-only withholding | **Open-with-launch-assumption**: open worker admission is unsafe until an availability receipt with fault attribution exists; first launch requires permissioned worker admission. |
 | 3 committee collusion | **Open-with-launch-assumption**: permissioned, independently controlled verifiers; honest-committee assumption is not removed. |
-| 7.2 free committee blocking | **Open-with-launch-assumption**: monitored permissioned verifiers; never-commit silence remains unslashed and can prevent quorum. |
+| 7.2 free committee blocking | **Fixed (spec 55)**: sampled-seat accounting slashes present-digest silent members without commit rows; all-zero preserves explicit INCONCLUSIVE abstention, and base no-quorum retains evidence for a disjoint replacement until the fixed timeout. |
 | 7.2 second-vote challenge | **Open-with-launch-assumption**: not a fraud proof; pools below 21 have unchallengeable verdicts, and exclusions can require more. Provision disjoint fingerprint-compatible challenge capacity. |
 | 6 MAD at three workers | **Open**: assigned cohort 3 remains below robust floor 5. |
 | 3 drift, declared C and lambda | **Open**: no whole-trajectory proof, measured-cost admission or attacker-derived lambda. |
@@ -124,11 +126,11 @@ independently re-read, **model** means it holds in the Lean model only.
 
 - **Known.** A selected worker can call `commit_audit_reveal` with any
   non-zero digest (`fl-pow/src/lib.rs:3191-3194`) and never publish the
-  envelope. The reference verifier abstains on a missing reveal
-  (`fl/flchain_fl/transcript_audit.py:334-346`). With no quorum and a digest
-  present, `close_audit_vote` ends INCONCLUSIVE, releases K and applies no
-  penalty (`fl-pow/src/lib.rs:2709-2722`, `2794`). `on_audit_inconclusive`
-  only withholds that contribution (`rewards/src/lib.rs:2572`).
+  envelope. The reference verifier explicitly abstains on a missing reveal.
+  Since spec 55 each present-digest no-quorum attempt retains K and opens a
+  disjoint replacement opportunity, but the fixed request-time horizon still
+  ends INCONCLUSIVE, releases K and applies no worker penalty when no committee
+  can obtain the bytes. `on_audit_inconclusive` only withholds that contribution.
 - **Consequence.** A worker who fabricates everything and takes this exit
   when selected expects `(1-P)*R = 75` per commitment at zero compute, for
   every K. That is positive outright and beats honest work once true cost
@@ -163,9 +165,12 @@ independently re-read, **model** means it holds in the Lean model only.
   `retry_audit_committee` checks `AuditPolicySnapshots` before the timeout
   branch (`fl-pow/src/lib.rs:3130-3144`). Reported: only dev and local chain
   specs lack a default policy.
-- **Committee blocking is free (reported).** Three of seven members staying
-  silent force INCONCLUSIVE; only commit-without-reveal is slashed. An
-  inconclusive base verdict cannot be challenged.
+- **Committee blocking was free (fixed in spec 55).** Three of seven members
+  staying silent formerly forced immediate INCONCLUSIVE while avoiding the
+  commit-map-only slash. Close now enumerates the sampled committee, slashes
+  present-digest silent non-revealers, preserves explicit all-zero abstention,
+  and retains the audit for a disjoint call-18 replacement until the fixed
+  timeout. Operator independence remains open.
 - **`challenge_audit_verdict` is a second vote, not a fraud proof
   (reported).** It needs 14 further verifiers, so pools under 21 have
   unchallengeable verdicts, and 5 of those 14 staying silent in both attempts
