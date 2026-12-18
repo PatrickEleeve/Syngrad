@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import ssl
+import stat
 import tempfile
 import threading
 import time
@@ -59,11 +60,86 @@ from .compute_service_oci import ConfiguredOCIPort
 from .compute_workloads import WorkloadManifest, builtin_registry, verify_builtin_output
 
 
+MAX_EXECUTION_METADATA_BYTES = 16 * 1024
+_MAX_EXECUTION_METADATA_BASE64 = ((MAX_EXECUTION_METADATA_BYTES + 2) // 3) * 4
+_EXECUTION_METADATA_FIELDS = {
+    "version",
+    "status",
+    "returncode",
+    "verification",
+    "architecture",
+    "gpu_devices",
+    "environment_digest",
+}
+
+
 def _bare(value):
     value = value.removeprefix("sha256:").removeprefix("0x")
     if not re.fullmatch("[0-9a-f]{64}", value):
         raise ValueError("32-byte lowercase commitment required")
     return value
+
+
+def _validate_execution_metadata(value):
+    if type(value) is not dict or set(value) != _EXECUTION_METADATA_FIELDS:
+        raise ValueError("invalid execution metadata fields")
+    if type(value["version"]) is not int or value["version"] != 1:
+        raise ValueError("invalid execution metadata version")
+    if (
+        value["status"] != "COMPLETED"
+        or type(value["returncode"]) is not int
+        or value["returncode"] != 0
+        or value["verification"] != "not_performed"
+    ):
+        raise ValueError("execution evidence missing")
+    architecture = value["architecture"]
+    if type(architecture) is not str or len(architecture.encode()) > 32:
+        raise ValueError("invalid execution architecture")
+    devices = value["gpu_devices"]
+    if type(devices) is not list or len(devices) > 64:
+        raise ValueError("invalid execution GPU devices")
+    if any(
+        type(device) is not str or not 1 <= len(device.encode()) <= 128
+        for device in devices
+    ) or len(set(devices)) != len(devices):
+        raise ValueError("invalid execution GPU devices")
+    environment = value["environment_digest"]
+    if type(environment) is not str or (
+        environment
+        and re.fullmatch(r"sha256:[0-9a-f]{64}", environment) is None
+    ):
+        raise ValueError("invalid execution environment digest")
+    return value
+
+
+def load_execution_metadata(path):
+    """Read only the small, exact worker evidence schema from a regular file."""
+    fd = os.open(Path(path), os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as source:
+        metadata = os.fstat(source.fileno())
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or not 1 <= metadata.st_size <= MAX_EXECUTION_METADATA_BYTES
+        ):
+            raise ValueError("execution metadata exceeds independent limit")
+        raw = source.read(MAX_EXECUTION_METADATA_BYTES + 1)
+        if len(raw) != metadata.st_size:
+            raise ValueError("execution metadata changed while reading")
+    try:
+        value = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError("invalid execution metadata JSON") from exc
+    return _validate_execution_metadata(value)
+
+
+def _require_bounded_execution_member(index):
+    try:
+        execution = index.file("execution.json")
+    except FileNotFoundError as exc:
+        raise ValueError("output checkpoint lacks execution metadata") from exc
+    if not 1 <= execution.size <= MAX_EXECUTION_METADATA_BYTES:
+        raise ValueError("execution metadata exceeds independent limit")
+    return execution
 
 
 def stream_artifact(store, identifier, destination, *, tenant, principal):
@@ -148,6 +224,7 @@ def materialize_remote_output(
     raw = store.read(identifier, tenant=tenant, principal=principal)
     if root.format == CHECKPOINT_FORMAT:
         index = checkpoint_from_bytes(raw)
+        _require_bounded_execution_member(index)
 
         def fetch(shard, out):
             if (
@@ -161,6 +238,7 @@ def materialize_remote_output(
         materialize_checkpoint(
             index, destination, fetch_shard=fetch, resume_dir=resume_dir
         )
+        load_execution_metadata(destination / "execution.json")
         return index
     bundle = json.loads(raw)
     if (
@@ -171,6 +249,14 @@ def materialize_remote_output(
         or len(bundle["files"]) > 256
     ):
         raise ValueError("invalid output bundle")
+    execution_entry = bundle["files"].get("execution.json")
+    if (
+        type(execution_entry) is not dict
+        or set(execution_entry) != {"sha256", "data_base64"}
+        or type(execution_entry["data_base64"]) is not str
+        or len(execution_entry["data_base64"]) > _MAX_EXECUTION_METADATA_BASE64
+    ):
+        raise ValueError("execution metadata exceeds independent limit")
     destination.mkdir()
     total = 0
     for name, entry in bundle["files"].items():
@@ -188,6 +274,7 @@ def materialize_remote_output(
         target = destination / name
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
+    load_execution_metadata(destination / "execution.json")
     return None
 
 
@@ -1499,13 +1586,7 @@ class ConfiguredRemoteBase(ConfiguredOCIPort):
                     resume_dir=Path(self.artifacts.root)
                     / ".checkpoint-verification-cache",
                 )
-                execution = json.loads((outputs / "execution.json").read_text())
-                if (
-                    execution["status"] != "COMPLETED"
-                    or execution["returncode"] != 0
-                    or execution["verification"] != "not_performed"
-                ):
-                    raise ValueError("execution evidence missing")
+                load_execution_metadata(outputs / "execution.json")
                 from .compute_training_verifier import POLICY_ID, CUDA_POLICY_ID
 
                 # Exact funded workload/policy pairs only. A readable checkpoint
