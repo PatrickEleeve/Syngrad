@@ -29,7 +29,7 @@ flchain-ops-health = "flchain_fl.storage_health:main"
 weights = ["numpy==2.3.5", "zstandard>=0.25,<0.27"]
 compute = ["psycopg[binary]>=3.2,<4"]
 torch = ["torch==2.13.0", "numpy==2.3.5"]
-flower = ["flwr>=1.46,<1.47"]
+flower = ["flwr>=1.46,<1.48"]
 # RPC and signing dependencies for the private Apache-licensed client.
 substrate = [
     "websocket-client<2,>=0.57.0",
@@ -69,7 +69,7 @@ all = [
     "google-cloud-storage>=2.18",
     "cffi>=1.15",
     "cryptography>=50.0.2",
-    "flwr>=1.46,<1.47",
+    "flwr>=1.46,<1.48",
     "grpcio-tools>=1.78",
     "hypothesis>=6.0",
     "ipfshttpclient>=0.8.0a2,<0.9",
