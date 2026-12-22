@@ -91,7 +91,10 @@ def main():
     if mode == "resume" and restart_count == 1:
         # Static agents retain their store across local restarts. Use a fresh
         # store for the retried process group on the isolated rank network.
-        os.environ["MASTER_PORT"] = str(int(os.environ["MASTER_PORT"]) + 1)
+        master_port = int(os.environ["MASTER_PORT"])
+        if not 1 <= master_port <= 65534:
+            raise ValueError("MASTER_PORT + 1 must be <= 65535")
+        os.environ["MASTER_PORT"] = str(master_port + 1)
         os.environ["TORCHELASTIC_USE_AGENT_STORE"] = "False"
     run_gpu_attempt(
         profile["spec"], inputs, outputs, run,

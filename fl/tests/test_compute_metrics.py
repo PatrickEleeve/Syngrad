@@ -59,6 +59,7 @@ def test_unique_output_and_retry_counts_survive_duplicate_observation(tmp_path):
 
 def test_financial_snapshot_preserves_separate_flows_and_exact_conservation():
     source = {
+        "finalized": True,
         "block_hash": "0x" + "a" * 64,
         "ledger": {
             "deposited": 100,
@@ -78,9 +79,64 @@ def test_financial_snapshot_preserves_separate_flows_and_exact_conservation():
     assert result["selected_unit_income_raw"] == {"Compute": 35, "Audit": 6}
     assert result["subsidy_raw"] is None and result["compensation_raw"] is None
     assert result["usd_value"] is None
+    with pytest.raises(ValueError, match="finalized"):
+        financial_snapshot({**source, "finalized": False})
+    with pytest.raises(ValueError, match="finalized"):
+        financial_snapshot({k: v for k, v in source.items() if k != "finalized"})
     source["ledger"]["withdrawn"] = 42
     with pytest.raises(ValueError, match="conservation"):
         financial_snapshot(source)
+
+
+def test_prometheus_headers_cancelled_classification_and_stale_attempt_guard(tmp_path):
+    import asyncio
+
+    ticks = iter([100, 140, 200, 250])
+    journal = MetricsJournal(
+        tmp_path / "metrics.sqlite", wall_ns=lambda: 10, monotonic_ns=lambda: next(ticks)
+    )
+    with pytest.raises(asyncio.CancelledError):
+        with journal.span("execute"):
+            raise asyncio.CancelledError()
+    with pytest.raises(KeyboardInterrupt):
+        with journal.span("verify"):
+            raise KeyboardInterrupt()
+    journal.observe_unit(
+        "job",
+        "unit",
+        {
+            "attempt": 3,
+            "verification": "accepted",
+            "output": "sha256:" + "a" * 64,
+            "settlement": "closed",
+        },
+    )
+    # Stale attempt regression must not overwrite verification/settlement.
+    journal.observe_unit(
+        "job",
+        "unit",
+        {
+            "attempt": 1,
+            "verification": "pending",
+            "output": "sha256:" + "a" * 64,
+            "settlement": "authorized",
+        },
+    )
+    assert journal.last_error == "ValueError"
+    snapshot = journal.snapshot()
+    assert snapshot["units"]["unique_accepted_outputs"] == 1
+    assert snapshot["units"]["financially_closed_units"] == 1
+    assert snapshot["units"]["retries"] == 2
+    assert {item["outcome"] for item in snapshot["stages"]} == {"cancelled"}
+    prom = prometheus(snapshot)
+    assert "# HELP flchain_compute_spans_total" in prom
+    assert "# TYPE flchain_compute_spans_total counter" in prom
+    assert "# HELP flchain_compute_stage_seconds_total" in prom
+    assert "# TYPE flchain_compute_stage_seconds_total counter" in prom
+    assert "# HELP flchain_compute_observed_units" in prom
+    assert "# TYPE flchain_compute_observed_units gauge" in prom
+    assert 'outcome="cancelled"' in prom
+    journal.close()
 
 
 def test_worker_telemetry_cannot_authorize_output_or_break_recovery(tmp_path):

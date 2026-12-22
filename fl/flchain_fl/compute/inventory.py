@@ -190,12 +190,46 @@ class DurableInventory:
         with self.control._tx():
             self.control._fence(owner, epoch)
             # Changing capacity under a live allocation would overbook or move it.
+            # Refreshing measurement timestamps/evidence without altering capacity
+            # or policy is allowed so long-running leases do not deadlock on TTL.
             leases = self.control.db.execute(
                 "SELECT assignments FROM resource_leases WHERE released=0 AND expires>?",
                 (self.control.clock(),),
             )
             if any(profile.node_id in json.loads(row[0]) for row in leases):
-                raise Conflict("node has active resource leases")
+                existing = self.control.db.execute(
+                    "SELECT profile FROM compute_inventory WHERE node_id=?",
+                    (profile.node_id,),
+                ).fetchone()
+                if existing is None:
+                    raise Conflict("node has active resource leases")
+                old = json.loads(existing[0])
+                new = asdict(profile)
+                # Normalize tuple fields to lists for comparison against JSON.
+                for key in (
+                    "verification_policies",
+                    "data_scopes",
+                    "image_digests",
+                    "trust_policies",
+                ):
+                    new[key] = list(new[key])
+                refreshable = {
+                    "measured_at",
+                    "measurement_ttl",
+                    "topology_measured_at",
+                    "topology_ttl",
+                    "measurement_evidence_hash",
+                }
+                if (
+                    any(
+                        new.get(k) != old.get(k)
+                        for k in set(old) | set(new)
+                        if k not in refreshable
+                    )
+                    or new["measured_at"] < old["measured_at"]
+                    or new["topology_measured_at"] < old["topology_measured_at"]
+                ):
+                    raise Conflict("node has active resource leases")
             self.control.db.execute(
                 "INSERT INTO compute_inventory VALUES(?,?) ON CONFLICT(node_id) DO UPDATE SET profile=excluded.profile",
                 (profile.node_id, json.dumps(asdict(profile), sort_keys=True)),
@@ -244,10 +278,10 @@ class DurableInventory:
         if not isinstance(request, GangRequest):
             raise ValueError("typed gang request required")
         integer(ttl, "ttl", 1)
-        admission = self._admission(request)
         encoded = json.dumps(asdict(request), sort_keys=True)
         with self.control._tx():
             self.control._fence(owner, epoch)
+            admission = self._admission(request)
             now = self.control.clock()
             if request.deadline <= now:
                 raise Conflict("contract deadline passed")

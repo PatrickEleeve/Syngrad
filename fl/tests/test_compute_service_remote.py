@@ -984,3 +984,73 @@ def test_partial_checkpoint_plan_closes_future_pins_and_late_upload_after_termin
         for m in (root, first, second)
     )
     local.db.close()
+
+
+def test_postgresql_fence_reader_reuses_connection_and_raises_transient_error(monkeypatch):
+    import sys
+    from types import ModuleType
+
+    from flchain_fl.compute_service_remote import TransientFenceError
+
+    # Keep this simulated connection test runnable without the optional driver.
+    psycopg = ModuleType("psycopg")
+    psycopg.OperationalError = type("OperationalError", (Exception,), {})
+    psycopg.InterfaceError = type("InterfaceError", (Exception,), {})
+    rows = ModuleType("psycopg.rows")
+    rows.dict_row = object()
+    monkeypatch.setitem(sys.modules, "psycopg", psycopg)
+    monkeypatch.setitem(sys.modules, "psycopg.rows", rows)
+
+    connects = []
+    fail_mode = [False]
+    identity = {
+        "job_id": "job",
+        "unit_id": "unit",
+        "coordinator_epoch": 1,
+        "attempt": 1,
+        "generation": 1,
+        "reservation_id": "unit",
+    }
+    valid_row = {
+        "job_state": "active",
+        "coordinator_epoch": 1,
+        "epoch": 1,
+        "coordinator_expires": 200,
+        "lease_until": 200,
+        "attempt": 1,
+        "auth": json.dumps({"generation": 1, "reservation_id": "unit", "submit_until": 200}),
+        "output": None,
+    }
+
+    class FakeConn:
+        closed = False
+
+        def execute(self, query, params):
+            if fail_mode[0]:
+                raise psycopg.OperationalError("connection reset")
+            return SimpleNamespace(fetchone=lambda: valid_row)
+
+        def close(self):
+            self.closed = True
+
+    def fake_connect(dsn, **kwargs):
+        assert kwargs.get("autocommit") is True
+        assert kwargs.get("connect_timeout") == 5
+        connects.append(dsn)
+        return FakeConn()
+
+    psycopg.connect = fake_connect
+    reader = PostgreSQLFenceReader("postgresql://fake/db", clock=lambda: 100)
+    try:
+        assert reader(identity) is True
+        assert reader(identity) is True
+        assert len(connects) == 1
+        fail_mode[0] = True
+        with pytest.raises(TransientFenceError):
+            reader(identity)
+        assert len(connects) == 2
+        fail_mode[0] = False
+        assert reader(identity) is True
+        assert len(connects) == 3
+    finally:
+        reader.close()

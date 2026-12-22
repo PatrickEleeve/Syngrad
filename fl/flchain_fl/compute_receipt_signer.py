@@ -12,8 +12,10 @@ from __future__ import annotations
 from dataclasses import fields
 import hashlib
 import math
+import os
 from pathlib import Path
 import sqlite3
+import stat
 import threading
 import time
 from typing import Callable
@@ -58,7 +60,7 @@ class ReceiptSignerJournal:
 
     acceptance(receipt) must return literal True only after output publication,
     accepted verifier policy, and current finalized contract checks. It runs
-    before a new intent and again under the final signing lock. Existing signed
+    before a new intent and again before the final signing lock. Existing signed
     receipts replay without another signing side effect or acceptance callback.
     """
 
@@ -77,6 +79,13 @@ class ReceiptSignerJournal:
         self.public_key = fixed_bytes(signer.public_key, 32, "provider key")
         self.crypto_type = 1
         self._signer, self._acceptance = signer, acceptance
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or not 0 <= timeout <= (2**31 - 1) / 1000
+        ):
+            raise ValueError("finite nonnegative SQLite timeout required")
         path = Path(path).absolute()
         if (
             path.is_symlink()
@@ -85,15 +94,22 @@ class ReceiptSignerJournal:
         ):
             raise ValueError("journal must be an ordinary persistent file")
         path.parent.mkdir(parents=True, exist_ok=True)
+        # Create or verify the journal file atomically with 0o600 and O_NOFOLLOW
+        # before sqlite3.connect opens it, avoiding symlink/umask race windows.
+        fd = os.open(
+            os.fspath(path),
+            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW,
+            0o600,
+        )
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("journal must be an ordinary persistent file")
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
         self.path = path.resolve()
         self._lock = threading.RLock()
-        if (
-            isinstance(timeout, bool)
-            or not isinstance(timeout, (int, float))
-            or not math.isfinite(timeout)
-            or not 0 <= timeout <= (2**31 - 1) / 1000
-        ):
-            raise ValueError("finite nonnegative SQLite timeout required")
         deadline = time.monotonic() + timeout
         delay = 0.005
         while True:
@@ -105,7 +121,6 @@ class ReceiptSignerJournal:
                 connection = sqlite3.connect(
                     self.path, timeout=0, isolation_level=None, check_same_thread=False
                 )
-                self.path.chmod(0o600)
                 mode = connection.execute("PRAGMA journal_mode=WAL").fetchone()
                 if mode is None or mode[0].lower() != "wal":
                     raise RuntimeError("receipt journal requires SQLite WAL mode")
@@ -199,6 +214,8 @@ class ReceiptSignerJournal:
     def sign(self, receipt: ComputeReceipt) -> bytes:
         if not isinstance(receipt, ComputeReceipt):
             raise TypeError("unsigned canonical ComputeReceipt required")
+        if receipt.usage_counter != 0:
+            raise ValueError("fixed-price v1 requires usage_counter=0")
         if (
             receipt.provider_key != self.public_key
             or fixed_bytes(self._signer.public_key, 32, "signer key") != self.public_key
@@ -207,12 +224,20 @@ class ReceiptSignerJournal:
             raise ValueError("provider key identity changed")
         payload, slot = receipt.signing_payload(), self._slot(receipt)
         with self._lock:
+            # Fast read check and initial authorization run OUTSIDE BEGIN IMMEDIATE
+            # so heavy RPC/verification I/O never holds SQLite's write lock.
+            existing = self._row(slot)
+            if existing is not None:
+                signature = self._validate_row(existing, payload)
+                if signature is not None:
+                    return signature
+            else:
+                self._authorize(receipt)
             # Phase 1 is committed and fsynced BEFORE any signer invocation.
             self._db.execute("BEGIN IMMEDIATE")
             try:
                 row = self._row(slot)
                 if row is None:
-                    self._authorize(receipt)
                     self._db.execute(
                         "INSERT INTO intents VALUES (?,?,?,?,?,?,?,NULL)",
                         (*slot, payload, hashlib.sha256(payload).hexdigest()),
@@ -224,8 +249,18 @@ class ReceiptSignerJournal:
                         return signature
                 self._db.execute("COMMIT")
             except BaseException:
-                self._db.execute("ROLLBACK")
+                if self._db.in_transaction:
+                    self._db.execute("ROLLBACK")
                 raise
+            # Re-check authoritative acceptance after durable intent commit and
+            # before acquiring the final signing lock (skipping if another
+            # process already completed this exact intent).
+            existing = self._row(slot)
+            if existing is not None:
+                signature = self._validate_row(existing, payload)
+                if signature is not None:
+                    return signature
+            self._authorize(receipt)
             # Another process may have completed this exact intent between phases.
             self._db.execute("BEGIN IMMEDIATE")
             try:
@@ -234,7 +269,6 @@ class ReceiptSignerJournal:
                     raise RuntimeError("durable receipt intent disappeared")
                 signature = self._validate_row(row, payload)
                 if signature is None:
-                    self._authorize(receipt)
                     signature = receipt.sign(self._signer)
                     self._db.execute(
                         "UPDATE intents SET signature=? WHERE genesis=? AND job=? AND unit=? AND reservation=? AND generation=?",
@@ -243,7 +277,8 @@ class ReceiptSignerJournal:
                 self._db.execute("COMMIT")
                 return signature
             except BaseException:
-                self._db.execute("ROLLBACK")
+                if self._db.in_transaction:
+                    self._db.execute("ROLLBACK")
                 raise
 
     def signer_adapter(self):

@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 import hashlib
 import fcntl
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import csv
 import io
 import ipaddress
@@ -29,6 +29,7 @@ import re
 import subprocess
 import stat
 import sqlite3
+import threading
 import time
 from typing import Callable
 
@@ -116,7 +117,23 @@ class DockerCapabilities:
             info.get(name) is True
             for name in ("MemoryLimit", "SwapLimit", "CpuCfsQuota", "PidsLimit")
         )
-        if not any("seccomp" in option for option in security):
+        seccomp_options = [
+            option
+            for option in security
+            if isinstance(option, str) and "seccomp" in option.lower()
+        ]
+        if (
+            not seccomp_options
+            or any("unconfined" in option.lower() for option in seccomp_options)
+            or any(
+                isinstance(option, str)
+                and (
+                    "seccomp=unconfined" in option.lower()
+                    or "profile=unconfined" in option.lower()
+                )
+                for option in security
+            )
+        ):
             raise RuntimeError("Docker default seccomp profile required")
         devices = []
         gpu_runtime = "nvidia" in info.get("Runtimes", {})
@@ -429,27 +446,36 @@ class DockerOCIBackend:
         self.capabilities = capabilities
         self.workspace_root = Path(workspace_root).resolve(strict=True)
         self.runner, self.clock = runner, clock
-        self.journal = sqlite3.connect(
-            self.workspace_root / ".execution-journal.sqlite", check_same_thread=False
-        )
-        self.journal.execute(
-            "CREATE TABLE IF NOT EXISTS executions (name TEXT PRIMARY KEY, deadline REAL NOT NULL, output_dir TEXT NOT NULL, state TEXT NOT NULL)"
-        )
-        self.journal.execute(
-            "CREATE TABLE IF NOT EXISTS gpu_allocations(uuid TEXT PRIMARY KEY,name TEXT NOT NULL,deadline REAL NOT NULL)"
-        )
-        self.journal.execute(
-            "CREATE TABLE IF NOT EXISTS cancellations(name TEXT PRIMARY KEY)"
-        )
-        self.journal.execute(
-            "CREATE TABLE IF NOT EXISTS cancellation_stops(name TEXT PRIMARY KEY)"
-        )
-        self.journal.commit()
-        (self.workspace_root / ".execution-locks").mkdir(exist_ok=True, mode=0o700)
+        self._journal_lock = threading.Lock()
+        journal_path = self.workspace_root / ".execution-journal.sqlite"
+        if journal_path.is_symlink():
+            raise ValueError("executor journal cannot be a symlink")
+        lock_dir = self.workspace_root / ".execution-locks"
+        if lock_dir.is_symlink():
+            raise ValueError("execution lock directory cannot be a symlink")
+        self.journal = sqlite3.connect(journal_path, check_same_thread=False)
+        with self._journal_lock:
+            self.journal.execute(
+                "CREATE TABLE IF NOT EXISTS executions (name TEXT PRIMARY KEY, deadline REAL NOT NULL, output_dir TEXT NOT NULL, state TEXT NOT NULL)"
+            )
+            self.journal.execute(
+                "CREATE TABLE IF NOT EXISTS gpu_allocations(uuid TEXT PRIMARY KEY,name TEXT NOT NULL,deadline REAL NOT NULL)"
+            )
+            self.journal.execute(
+                "CREATE TABLE IF NOT EXISTS cancellations(name TEXT PRIMARY KEY)"
+            )
+            self.journal.execute(
+                "CREATE TABLE IF NOT EXISTS cancellation_stops(name TEXT PRIMARY KEY)"
+            )
+            self.journal.commit()
+        lock_dir.mkdir(exist_ok=True, mode=0o700)
 
     @contextmanager
     def _launch_lock(self, name, *, blocking=True):
-        path = self.workspace_root / ".execution-locks" / name
+        lock_dir = self.workspace_root / ".execution-locks"
+        if lock_dir.is_symlink():
+            raise ValueError("execution lock directory cannot be a symlink")
+        path = lock_dir / name
         fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         locked = False
         try:
@@ -465,9 +491,9 @@ class DockerOCIBackend:
             os.close(fd)
 
     def _cancelled(self, name):
-        with sqlite3.connect(self.workspace_root / ".execution-journal.sqlite") as db:
+        with self._journal_lock:
             return (
-                db.execute(
+                self.journal.execute(
                     "SELECT 1 FROM cancellations WHERE name=?", (name,)
                 ).fetchone()
                 is not None
@@ -597,29 +623,30 @@ class DockerOCIBackend:
         return architecture, selected
 
     def _allocate_gpus(self, devices, lease):
-        self.journal.execute("BEGIN IMMEDIATE")
-        try:
-            for device in devices:
-                self.journal.execute(
-                    "INSERT INTO gpu_allocations VALUES(?,?,?)",
-                    (
-                        device.uuid,
-                        self.container_name(lease),
-                        min(lease.expires_at, lease.deadline),
-                    ),
-                )
-            self.journal.commit()
-        except sqlite3.IntegrityError as exc:
-            self.journal.rollback()
-            raise RuntimeError(
-                "physical GPU already reserved; stop/reap prior execution before reuse"
-            ) from exc
-        except BaseException:
-            self.journal.rollback()
-            raise
+        with self._journal_lock:
+            self.journal.execute("BEGIN IMMEDIATE")
+            try:
+                for device in devices:
+                    self.journal.execute(
+                        "INSERT INTO gpu_allocations VALUES(?,?,?)",
+                        (
+                            device.uuid,
+                            self.container_name(lease),
+                            min(lease.expires_at, lease.deadline),
+                        ),
+                    )
+                self.journal.commit()
+            except sqlite3.IntegrityError as exc:
+                self.journal.rollback()
+                raise RuntimeError(
+                    "physical GPU already reserved; stop/reap prior execution before reuse"
+                ) from exc
+            except BaseException:
+                self.journal.rollback()
+                raise
 
     def _release_gpus(self, name):
-        with self.journal:
+        with self._journal_lock, self.journal:
             self.journal.execute("DELETE FROM gpu_allocations WHERE name=?", (name,))
 
     def _confirm_stopped(self, name):
@@ -724,11 +751,15 @@ class DockerOCIBackend:
                 for item in observed.get("IPAM", {}).get("Config", [])
                 if item.get("Subnet")
             ]
+            options = observed.get("Options")
+            encrypted = (
+                options.get("encrypted") if isinstance(options, dict) else None
+            )
             if policy.driver == "overlay" and (
                 observed.get("Id") != policy.network_id
                 or observed.get("Scope") != "swarm"
                 or observed.get("Attachable") is not True
-                or "encrypted" not in observed.get("Options", {})
+                or encrypted not in ("true", "")
             ):
                 raise PermissionError(
                     "overlay must be pinned, encrypted, attachable and Swarm-scoped"
@@ -922,7 +953,7 @@ class DockerOCIBackend:
             if self.clock() >= deadline or self._cancelled(name):
                 stopped = self._cancel_name(name)
                 if stopped.status == "CANCELLED":
-                    with self.journal:
+                    with self._journal_lock, self.journal:
                         self.journal.execute(
                             "UPDATE executions SET state='expired' WHERE name=?",
                             (name,),
@@ -930,23 +961,26 @@ class DockerOCIBackend:
                     removed.append(identifier)
         # Recover a crash between durable allocation and Docker launch. Expiry
         # alone is insufficient: the local daemon must confirm no live process.
-        records = list(
-            self.journal.execute(
-                "SELECT DISTINCT name FROM gpu_allocations WHERE deadline<=?",
-                (self.clock(),),
+        with self._journal_lock:
+            records = list(
+                self.journal.execute(
+                    "SELECT DISTINCT name FROM gpu_allocations WHERE deadline<=?",
+                    (self.clock(),),
+                )
             )
-        )
         for (name,) in records:
             self._cancel_name(name)
-        for (name,) in list(
-            self.journal.execute(
-                "SELECT name FROM cancellations WHERE name NOT IN (SELECT name FROM cancellation_stops)"
+        with self._journal_lock:
+            pending_cancellations = list(
+                self.journal.execute(
+                    "SELECT name FROM cancellations WHERE name NOT IN (SELECT name FROM cancellation_stops)"
+                )
             )
-        ):
+        for (name,) in pending_cancellations:
             self._cancel_name(name)
         return tuple(removed)
 
-    def _cancel_name(self, name):
+    def _cancel_name(self, name, *, locked: bool = False):
         # The shared GPU ledger also contains native CUDA references. Docker
         # absence cannot establish that a native process stopped. Only its
         # pidfd supervisor/recovery may release this reserved owner namespace.
@@ -958,8 +992,8 @@ class DockerOCIBackend:
             )
         # Commit before touching Docker: absence is not evidence that a delayed
         # launch cannot still create the container.
-        with sqlite3.connect(self.workspace_root / ".execution-journal.sqlite") as db:
-            db.execute("INSERT OR IGNORE INTO cancellations VALUES(?)", (name,))
+        with self._journal_lock, self.journal:
+            self.journal.execute("INSERT OR IGNORE INTO cancellations VALUES(?)", (name,))
         try:
             self.runner(
                 ["docker", "--host=unix:///var/run/docker.sock", "rm", "--force", name],
@@ -972,7 +1006,8 @@ class DockerOCIBackend:
             removed = True
         except (OSError, subprocess.SubprocessError):
             removed = False
-        with self._launch_lock(name, blocking=False) as quiescent:
+        lock_ctx = nullcontext(True) if locked else self._launch_lock(name, blocking=False)
+        with lock_ctx as quiescent:
             if not quiescent or (not removed and not self._confirm_stopped(name)):
                 return ExecutionResult(
                     "INCONCLUSIVE",
@@ -980,10 +1015,8 @@ class DockerOCIBackend:
                     "cancellation durable; launch/termination unconfirmed",
                 )
             self._release_gpus(name)
-            with sqlite3.connect(
-                self.workspace_root / ".execution-journal.sqlite"
-            ) as db:
-                db.execute(
+            with self._journal_lock, self.journal:
+                self.journal.execute(
                     "INSERT OR IGNORE INTO cancellation_stops VALUES(?)", (name,)
                 )
             return ExecutionResult(
@@ -1010,27 +1043,28 @@ class DockerOCIBackend:
         devices = self.resolve_gpu_devices(spec.gpu_devices) if spec.gpu_devices else ()
         if devices:
             self._allocate_gpus(devices, lease)
-        with self.journal:
+        name = self.container_name(lease)
+        with self._journal_lock, self.journal:
             self.journal.execute(
                 "INSERT OR REPLACE INTO executions VALUES (?, ?, ?, 'running')",
                 (
-                    self.container_name(lease),
+                    name,
                     self.clock() + timeout,
                     str(spec.output_dir),
                 ),
             )
 
         def finish(status, returncode, evidence):
-            if self._cancelled(self.container_name(lease)):
+            if self._cancelled(name):
                 status = (
                     "CANCELLED"
-                    if self._confirm_stopped(self.container_name(lease))
+                    if self._confirm_stopped(name)
                     else "INCONCLUSIVE"
                 )
                 evidence = "durable cancellation; output rejected"
             if devices:
-                if self._confirm_stopped(self.container_name(lease)):
-                    self._release_gpus(self.container_name(lease))
+                if self._confirm_stopped(name):
+                    self._release_gpus(name)
                 else:
                     status = "INCONCLUSIVE"
                     evidence = "GPU execution stop unconfirmed; device allocation remains locked"
@@ -1041,10 +1075,10 @@ class DockerOCIBackend:
                     sorted({d.driver_version for d in devices})
                 )
             evidence += "; architecture=" + self.capabilities.architecture
-            with self.journal:
+            with self._journal_lock, self.journal:
                 self.journal.execute(
                     "UPDATE executions SET state=? WHERE name=?",
-                    (status.lower(), self.container_name(lease)),
+                    (status.lower(), name),
                 )
             return ExecutionResult(
                 status,
@@ -1055,6 +1089,25 @@ class DockerOCIBackend:
                 self.environment_fingerprint(spec, devices),
             )
 
+        def _cleanup_created():
+            try:
+                self.runner(
+                    [
+                        "docker",
+                        "--host=unix:///var/run/docker.sock",
+                        "rm",
+                        "--force",
+                        name,
+                    ],
+                    timeout=10,
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    env={"PATH": "/usr/local/bin:/usr/bin:/bin"},
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+
         # A private job directory is essential: mounts must never contain host
         # keys, Docker sockets, tenant credentials or unrelated tenant data.
         # Allocation/database contention cannot extend an execution authority.
@@ -1062,6 +1115,7 @@ class DockerOCIBackend:
             timeout = min(spec.max_seconds, lease.remaining(self.clock()))
         except ValueError:
             return finish("EXPIRED", None, "lease expired before OCI launch")
+        container_created = False
         try:
             # A detached/late Docker CLI after executor death may create only a
             # STOPPED container. Removal then fences any delayed start request;
@@ -1080,8 +1134,9 @@ class DockerOCIBackend:
                 return finish(
                     "INCONCLUSIVE", created.returncode, "OCI container creation failed"
                 )
-            if self._cancelled(self.container_name(lease)):
-                self._cancel_name(self.container_name(lease))
+            container_created = True
+            if self._cancelled(name):
+                self._cancel_name(name, locked=True)
                 return finish(
                     "CANCELLED", None, "durable cancellation prevents OCI start"
                 )
@@ -1092,7 +1147,7 @@ class DockerOCIBackend:
                     "--host=unix:///var/run/docker.sock",
                     "start",
                     "--attach",
-                    self.container_name(lease),
+                    name,
                 ],
                 timeout=timeout,
                 check=False,
@@ -1108,7 +1163,7 @@ class DockerOCIBackend:
                         "--host=unix:///var/run/docker.sock",
                         "rm",
                         "--force",
-                        self.container_name(lease),
+                        name,
                     ],
                     timeout=10,
                     check=True,
@@ -1126,11 +1181,15 @@ class DockerOCIBackend:
                 "EXPIRED", None, "bounded lease/deadline reached; container removed"
             )
         except ValueError:
-            self._cancel_name(self.container_name(lease))
+            if container_created:
+                self._cancel_name(name, locked=True)
             return finish("EXPIRED", None, "lease expired before OCI start")
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
+            if container_created:
+                _cleanup_created()
             return finish("INCONCLUSIVE", None, "OCI infrastructure unavailable")
         if result.returncode in (125, 126, 127):
+            _cleanup_created()
             return finish(
                 "INCONCLUSIVE",
                 result.returncode,

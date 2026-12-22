@@ -183,13 +183,14 @@ class RemoteTaskQueue:
             self.db.execute('INSERT INTO remote_tasks(execution_id,worker,task,identity,state,expires) VALUES(?,?,?,?,?,?)',(execution_id,worker_id,encoded,identity,'queued',task['lease_until']))
         return execution_id
 
-    def _request(self,worker,route,request_id,payload,action,*,max_bytes=MAX_MESSAGE):
+    def _request(self,worker,route,request_id,payload,action,*,max_bytes=MAX_MESSAGE,before_replay=None):
         _text(worker,'worker');_text(request_id,'request id',128)
         encoded=canonical(payload,max_bytes=max_bytes)
         with self._tx():
             old=self.db.execute('SELECT payload,response FROM remote_requests WHERE worker=? AND route=? AND request_id=?',(worker,route,request_id)).fetchone()
             if old:
                 if old['payload']!=encoded: raise Conflict('request ID reused with different payload')
+                if before_replay is not None: before_replay()
                 return json.loads(old['response'])
             result=action()
             self.db.execute('INSERT INTO remote_requests VALUES(?,?,?,?,?)',(worker,route,request_id,encoded,canonical(result)))
@@ -303,7 +304,7 @@ class RemoteAPI:
                     assignment=self.queue._envelope(self.queue._active(*args))
                     assignment['worker_tls_sha256']=fingerprint
                     return self.grant_input(assignment,body['artifact_id'])
-                return 200,self.queue._request(worker,'input-grant',body['request_id'],body,input_grant)
+                return 200,self.queue._request(worker,'input-grant',body['request_id'],body,input_grant,before_replay=lambda:self.queue._active(*args))
             if path=='/v1/remote/output-grant':
                 if self.grant_output is None: return 503,{'error':'output grant service unavailable'}
                 if type(body['manifest']) is not dict: raise ValueError('manifest must be object')
@@ -311,7 +312,7 @@ class RemoteAPI:
                     assignment=self.queue._envelope(self.queue._active(*args))
                     assignment['worker_tls_sha256']=fingerprint
                     return self.grant_output(assignment,body['manifest'])
-                return 200,self.queue._request(worker,'output-grant',body['request_id'],body,grant,max_bytes=MAX_CHECKPOINT_PROPOSAL)
+                return 200,self.queue._request(worker,'output-grant',body['request_id'],body,grant,max_bytes=MAX_CHECKPOINT_PROPOSAL,before_replay=lambda:self.queue._active(*args))
             return 404,{'error':'route not found'}
         except PermissionError: return 403,{'error':'lease identity is unauthorized, expired or cancelled'}
         except Conflict as exc: return 409,{'error':str(exc)}

@@ -268,3 +268,118 @@ def test_postgres_audited_service_slots_compete_atomically(postgres):
     assert db.db.execute("SELECT COUNT(*) FROM service_slots").fetchone()[0] == 2
     assert db.db.execute("SELECT COUNT(*) FROM admission_cache").fetchone()[0] == 1
     db.close()
+
+
+def test_postgres_schema_sql_and_connection_hardening(monkeypatch):
+    from contextlib import contextmanager
+    from pathlib import Path
+    import sys
+    import types
+
+    schema_sql = (
+        Path(__file__).resolve().parents[1]
+        / "flchain_fl"
+        / "compute"
+        / "postgres_schema.sql"
+    ).read_text()
+    for token in (
+        "reservation_id",
+        "generation",
+        "scope_status",
+        "workflow_queue_history",
+        "workflow_visits",
+        "workflow_unit_drained_payload",
+        "outbox_dead_letters",
+    ):
+        assert token in schema_sql
+
+    calls = []
+
+    class FakeCursor:
+        def __init__(self, rows):
+            self._rows = list(rows)
+
+        def fetchone(self):
+            return self._rows[0] if self._rows else None
+
+        def __iter__(self):
+            return iter(self._rows)
+
+    class FakeConn:
+        def __init__(self, schema_name, fail_schema=False):
+            self.schema_name = schema_name
+            self.fail_schema = fail_schema
+            self.closed = False
+            self.locked = []
+
+        @contextmanager
+        def transaction(self):
+            yield
+
+        def execute(self, sql, params=()):
+            if "current_database()" in sql:
+                return FakeCursor([{"db": "flchain", "schema": self.schema_name}])
+            if "pg_advisory_xact_lock" in sql:
+                self.locked.append(params[0])
+                return FakeCursor([{"pg_advisory_xact_lock": ""}])
+            if "SELECT version FROM compute_schema" in sql:
+                if self.fail_schema:
+                    return FakeCursor([{"version": 99}])
+                return FakeCursor([{"version": 1}])
+            return FakeCursor([])
+
+        def close(self):
+            self.closed = True
+
+    fake_conns = []
+
+    def fake_connect(dsn, **kwargs):
+        calls.append((dsn, kwargs))
+        schema = "schema_a" if "schema_a" in dsn else "schema_b"
+        conn = FakeConn(schema, fail_schema="fail=1" in dsn)
+        fake_conns.append(conn)
+        return conn
+
+    fake_psycopg = types.ModuleType("psycopg")
+    fake_psycopg.connect = fake_connect
+    fake_rows = types.ModuleType("psycopg.rows")
+    fake_rows.dict_row = object()
+    fake_conninfo = types.ModuleType("psycopg.conninfo")
+    fake_conninfo.conninfo_to_dict = lambda dsn: (
+        {"options": "-c search_path=schema_a"} if "schema_a" in dsn else {}
+    )
+    monkeypatch.setitem(sys.modules, "psycopg", fake_psycopg)
+    monkeypatch.setitem(sys.modules, "psycopg.rows", fake_rows)
+    monkeypatch.setitem(sys.modules, "psycopg.conninfo", fake_conninfo)
+
+    a = PostgreSQLControlPlane(
+        "postgresql://localhost/flchain?schema_a",
+        clock=lambda: 100,
+        authorization_reader=lambda _: None,
+    )
+    b = PostgreSQLControlPlane(
+        "postgresql://localhost/flchain?schema_b",
+        clock=lambda: 100,
+        authorization_reader=lambda _: None,
+    )
+    try:
+        assert calls[0][1]["connect_timeout"] == 10
+        assert "-c search_path=schema_a" in calls[0][1]["options"]
+        assert "-c statement_timeout=30000" in calls[0][1]["options"]
+        assert "-c lock_timeout=10000" in calls[0][1]["options"]
+        assert a._advisory_lock_key != b._advisory_lock_key
+        assert a._advisory_lock_key != 731427891
+        assert fake_conns[0].locked == [a._advisory_lock_key]
+        assert fake_conns[1].locked == [b._advisory_lock_key]
+    finally:
+        a.close()
+        b.close()
+
+    # Connection must be closed if schema initialization fails.
+    with pytest.raises(RuntimeError, match="unsupported compute database schema"):
+        PostgreSQLControlPlane(
+            "postgresql://localhost/flchain?fail=1",
+            clock=lambda: 100,
+            authorization_reader=lambda _: None,
+        )
+    assert fake_conns[-1].closed is True

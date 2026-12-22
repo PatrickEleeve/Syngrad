@@ -38,10 +38,15 @@ class Port:
 
     def receipt_intent(self, job, unit, output):
         self.signatures += 1
+        auth = json.loads(self.control._unit(job, unit)["auth"])
         return {
             "receipt_id": "stable-receipt",
             "signature": "same-signed-bytes",
             "output": output,
+            "reservation_id": auth["reservation_id"],
+            "generation": auth["generation"],
+            "job_id": job,
+            "unit_id": unit,
         }
 
     def deliver_receipt(self, intent):
@@ -1010,3 +1015,73 @@ def test_postgresql_postmigration_new_row_is_unbound_despite_multiple_reservatio
         _new_queue_after_empty_legacy_schema(db, auth)
     finally:
         db.close()
+
+
+def test_service_stores_canonical_receipt_id_enforces_scope_and_dead_letters_bad_outbox(
+    plane,
+):
+    db, now, auth, path = plane
+    db.submit_job(spec(), "request")
+    # Inject a corrupt JSON outbox event BEFORE normal processing.
+    with db._tx():
+        db.db.execute(
+            "INSERT INTO outbox(event,payload) VALUES('corrupt','{not-json')"
+        )
+    port = Port(db)
+    loop = WorkerLoop(db, port, owner="worker", coordinator_ttl=10, attempt_ttl=3)
+    loop.run_once()
+    dead = db.db.execute("SELECT event,payload,error FROM outbox_dead_letters").fetchall()
+    assert len(dead) == 1 and dead[0]["event"] == "corrupt"
+    # Valid job progressed despite bad outbox event, and stored canonical receipt_id.
+    row = db.db.execute("SELECT receipt_id FROM workflow_queue").fetchone()
+    assert row["receipt_id"] == "stable-receipt"
+    # Missing required scope keys in receipt intent must be rejected.
+    with pytest.raises(PermissionError, match="receipt differs"):
+        loop._check_intent_scope(
+            json.dumps({"receipt_id": "only-id"}), "job", ("r", 3), "unit"
+        )
+    with pytest.raises(PermissionError, match="receipt differs"):
+        loop._check_intent_scope(
+            json.dumps({"reservation_id": "r", "generation": 3, "job_id": "job"}),
+            "job",
+            ("r", 3),
+            "unit",
+        )
+
+
+def test_service_renews_coordinator_lease_between_stages_and_run_forever_recovers(
+    plane,
+):
+    import threading
+
+    db, now, auth, path = plane
+    db.submit_job(spec(), "request")
+
+    class SlowStagePort(Port):
+        def execute(self, job, unit, attempt, lease_until):
+            # Advance clock inside execute; without renewal, coordinator lease
+            # would expire before later stages complete.
+            now[0] += 4
+            auth[0] = fixtures.replace(auth[0], observed_at=now[0])
+            return super().execute(job, unit, attempt, lease_until)
+
+    port = SlowStagePort(db)
+    loop = WorkerLoop(db, port, owner="worker", coordinator_ttl=6, attempt_ttl=6)
+    loop.run_once()
+    expires = db.db.execute("SELECT expires FROM coordinator WHERE id=1").fetchone()[0]
+    assert expires >= now[0] + 6
+
+    # run_forever catches transient exceptions, backs off, and exits cleanly on stop_event.
+    stop = threading.Event()
+    calls = []
+
+    def flaky_run_once():
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("transient db blip")
+        stop.set()
+
+    loop.run_once = flaky_run_once
+    loop.run_forever(poll_seconds=0.01, max_backoff=0.05, stop_event=stop)
+    assert len(calls) == 2
+    assert loop.last_loop_error == "RuntimeError"

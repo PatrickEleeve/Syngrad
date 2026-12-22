@@ -10,6 +10,7 @@ multi-host, NCCL, FSDP or network performance qualification.
 from __future__ import annotations
 
 import argparse
+import base64
 from dataclasses import dataclass
 from datetime import timedelta
 import hashlib
@@ -22,12 +23,14 @@ import random
 import re
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import sysconfig
 import time
 from typing import Protocol
 import uuid
+import zipfile
 
 DISTRIBUTED_WORKLOADS = frozenset({"byte-lm-ddp-train-v1", "byte-lm-fsdp-train-v1"})
 POLICY_ENV = "FLCHAIN_DISTRIBUTED_POLICY"
@@ -1153,9 +1156,139 @@ def bound_checkpoint(root, binding, *, maximum=1024**4, check=None):
     return path
 
 
+_MAX_CHECKPOINT_ZIP_BYTES = 512 * 1024 * 1024
+_MAX_RANK_METADATA_BYTES = 1024 * 1024
+
+
+def _validate_checkpoint_zip(path: Path, max_bytes: int = _MAX_CHECKPOINT_ZIP_BYTES):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            raise ValueError("bounded regular checkpoint archive required")
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            try:
+                with zipfile.ZipFile(stream, "r") as archive:
+                    entries = archive.infolist()
+                    if (
+                        len(entries) > 1024
+                        or sum(e.file_size for e in entries) > max_bytes
+                        or any(e.compress_type != zipfile.ZIP_STORED for e in entries)
+                    ):
+                        raise ValueError("unsupported or compressed checkpoint archive")
+            except zipfile.BadZipFile as exc:
+                raise ValueError("checkpoint must be a valid stored zip archive") from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _encode_rank_local(local: dict) -> bytes:
+    cpu_rng = local["cpu_rng"].detach().cpu().contiguous().view(-1)
+    cuda_rng = (
+        None
+        if local["cuda_rng"] is None
+        else local["cuda_rng"].detach().cpu().contiguous().view(-1)
+    )
+    py_ver, py_state, py_gauss = local["python_rng"]
+    payload = {
+        "runtime_digest": local["runtime_digest"],
+        "rank": local["rank"],
+        "node_rank": local["node_rank"],
+        "node": local["node"],
+        "local_rank": local["local_rank"],
+        "world_size": local["world_size"],
+        "step": local["step"],
+        "epoch": local["epoch"],
+        "cursor": local["cursor"],
+        "cpu_rng": base64.b64encode(bytes(cpu_rng.tolist())).decode("ascii"),
+        "python_rng": [int(py_ver), [int(v) for v in py_state], py_gauss],
+        "cuda_rng": None
+        if cuda_rng is None
+        else base64.b64encode(bytes(cuda_rng.tolist())).decode("ascii"),
+    }
+    encoded = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode("utf-8")
+    if len(encoded) > _MAX_RANK_METADATA_BYTES:
+        raise ValueError("rank metadata exceeds bounded exchange size")
+    return encoded
+
+
+def _decode_rank_local(raw: bytes) -> dict:
+    import torch
+
+    if len(raw) > _MAX_RANK_METADATA_BYTES:
+        raise ValueError("rank metadata exceeds bounded exchange size")
+    item = json.loads(raw.decode("utf-8"))
+    if type(item) is not dict:
+        raise ValueError("invalid rank metadata mapping")
+    pr = item["python_rng"]
+    if (
+        type(pr) is not list
+        or len(pr) != 3
+        or type(pr[0]) is not int
+        or type(pr[1]) is not list
+        or any(type(v) is not int for v in pr[1])
+        or (pr[2] is not None and (type(pr[2]) not in (int, float) or not math.isfinite(pr[2])))
+    ):
+        raise ValueError("invalid rank python RNG state")
+    cpu_bytes = base64.b64decode(item["cpu_rng"], validate=True)
+    cuda_raw = item["cuda_rng"]
+    cuda_tensor = (
+        None
+        if cuda_raw is None
+        else torch.tensor(
+            list(base64.b64decode(cuda_raw, validate=True)), dtype=torch.uint8
+        )
+    )
+    return {
+        "runtime_digest": str(item["runtime_digest"]),
+        "rank": int(item["rank"]),
+        "node_rank": int(item["node_rank"]),
+        "node": str(item["node"]),
+        "local_rank": int(item["local_rank"]),
+        "world_size": int(item["world_size"]),
+        "step": int(item["step"]),
+        "epoch": int(item["epoch"]),
+        "cursor": int(item["cursor"]),
+        "cpu_rng": torch.tensor(list(cpu_bytes), dtype=torch.uint8),
+        "python_rng": (pr[0], tuple(pr[1]), None if pr[2] is None else float(pr[2])),
+        "cuda_rng": cuda_tensor,
+    }
+
+
+def _all_gather_bounded_bytes(
+    payload: bytes, *, world: int, device, max_bytes: int
+) -> list[bytes]:
+    import torch
+    import torch.distributed as dist
+
+    if not 0 < len(payload) <= max_bytes:
+        raise ValueError("collective payload outside allowed byte bounds")
+    length = torch.tensor([len(payload)], dtype=torch.int64, device=device)
+    lengths = [torch.zeros(1, dtype=torch.int64, device=device) for _ in range(world)]
+    dist.all_gather(lengths, length)
+    parsed_lengths = [int(item.item()) for item in lengths]
+    if any(not 0 < size <= max_bytes for size in parsed_lengths):
+        raise ValueError("peer collective payload outside allowed byte bounds")
+    width = max(parsed_lengths)
+    send = torch.zeros(width, dtype=torch.uint8, device=device)
+    send[: len(payload)] = torch.tensor(list(payload), dtype=torch.uint8, device=device)
+    received = [torch.zeros(width, dtype=torch.uint8, device=device) for _ in range(world)]
+    dist.all_gather(received, send)
+    return [
+        bytes(buf[:size].cpu().tolist())
+        for buf, size in zip(received, parsed_lengths)
+    ]
+
+
 def _load_complete(path, identity):
     import torch
 
+    _validate_checkpoint_zip(Path(path))
     saved = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
     if (
         type(saved) is not dict
@@ -1364,8 +1497,13 @@ def _rank_main(config, input_dir, stage, session):
             if device.type == "cuda"
             else None,
         }
-        ranks = [None] * world if rank == 0 else None
-        dist.gather_object(local, ranks, dst=0)
+        gathered_raw = _all_gather_bounded_bytes(
+            _encode_rank_local(local),
+            world=world,
+            device=device,
+            max_bytes=_MAX_RANK_METADATA_BYTES,
+        )
+        ranks = [_decode_rank_local(raw_item) for raw_item in gathered_raw] if rank == 0 else None
         if fsdp:
             from torch.distributed.fsdp import (
                 StateDictType,
@@ -1394,8 +1532,13 @@ def _rank_main(config, input_dir, stage, session):
                     for value in weights.values()
                 )
             ).hexdigest()
-            hashes = [None] * world
-            dist.all_gather_object(hashes, digest)
+            digest_payload = json.dumps(
+                {"digest": digest}, sort_keys=True, separators=(",", ":")
+            ).encode("utf-8")
+            gathered_digests = _all_gather_bounded_bytes(
+                digest_payload, world=world, device=device, max_bytes=256
+            )
+            hashes = [json.loads(item.decode("utf-8"))["digest"] for item in gathered_digests]
             if len(set(hashes)) != 1:
                 raise RuntimeError("DDP replicas diverged")
         if rank == 0:
@@ -1646,6 +1789,8 @@ def run_distributed(
             path = stage / name
             if path.is_symlink() or not path.is_file() or _hash(path) != digest:
                 raise ValueError("distributed checkpoint shard integrity mismatch")
+        max_zip = getattr(transport, "maximum", _MAX_CHECKPOINT_ZIP_BYTES)
+        _validate_checkpoint_zip(stage / "training.pt", max_bytes=max_zip)
         raw = torch.load(stage / "training.pt", map_location="cpu", weights_only=True)
         if raw["identity"] != _expected_identity(config, policy, transport):
             raise ValueError("checkpoint training identity differs")
@@ -1654,8 +1799,10 @@ def run_distributed(
         if len(state.get("ranks", [])) != world:
             raise ValueError("missing global rank state")
         for rank, item in enumerate(state["ranks"]):
+            shard_path = stage / f"rank-{rank}.pt"
+            _validate_checkpoint_zip(shard_path, max_bytes=max_zip)
             shard = torch.load(
-                stage / f"rank-{rank}.pt", map_location="cpu", weights_only=True
+                shard_path, map_location="cpu", weights_only=True
             )
             if (
                 shard["rank"] != rank

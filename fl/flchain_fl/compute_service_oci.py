@@ -17,6 +17,8 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
+import subprocess
 import time
 
 from .compute import (
@@ -802,6 +804,60 @@ class ConfiguredOCIPort:
                         (record[0],),
                     )
 
+    def _measured_image_digest(self, image_ref: str) -> str:
+        if getattr(self.backend, "runner", None) is subprocess.run:
+            result = self.backend.runner(
+                [
+                    "docker",
+                    "--host=unix:///var/run/docker.sock",
+                    "image",
+                    "inspect",
+                    "--format",
+                    "{{json .RepoDigests}}",
+                    image_ref,
+                ],
+                timeout=10,
+                check=True,
+                capture_output=True,
+                text=True,
+                env={"PATH": "/usr/local/bin:/usr/bin:/bin"},
+            )
+            repo_digests = json.loads(result.stdout)
+            if isinstance(repo_digests, list):
+                for entry in repo_digests:
+                    if isinstance(entry, str) and "@sha256:" in entry:
+                        measured = "sha256:" + entry.split("@sha256:", 1)[1]
+                        if re.fullmatch(r"sha256:[0-9a-f]{64}", measured):
+                            return measured
+            raise RuntimeError("measured OCI image digest unavailable from docker inspect")
+        if "@sha256:" not in image_ref:
+            raise ValueError("pinned OCI image reference required")
+        measured = "sha256:" + image_ref.split("@sha256:", 1)[1]
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", measured):
+            raise ValueError("invalid OCI image digest")
+        return measured
+
+    @staticmethod
+    def _read_bounded_output(outputs: Path, name: str, limit: int = 16 * 1024 * 1024) -> bytes:
+        if outputs.is_symlink() or not outputs.is_dir():
+            raise ValueError("ordinary output directory required")
+        path = outputs / name
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(path, flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > limit:
+                raise ValueError("bounded ordinary output file required")
+            with os.fdopen(fd, "rb") as stream:
+                fd = -1
+                raw = stream.read(limit + 1)
+            if len(raw) > limit:
+                raise ValueError("output exceeds maximum supported size")
+            return raw
+        finally:
+            if fd >= 0:
+                os.close(fd)
+
     def execute(self, job_id, unit_id, attempt, lease_until):
         binding = self._binding(job_id, unit_id)
         self._require_compute(binding)
@@ -815,10 +871,12 @@ class ConfiguredOCIPort:
         ).hexdigest()
         task = self.backend.workspace_root / name
         inputs, outputs = task / "inputs", task / "outputs"
-        inputs.mkdir(parents=True, exist_ok=True, mode=0o755)
-        inputs.chmod(0o755)
-        outputs.mkdir(exist_ok=True, mode=0o777)
-        outputs.chmod(0o777)
+        task.mkdir(parents=True, exist_ok=True, mode=0o700)
+        task.chmod(0o700)
+        inputs.mkdir(parents=True, exist_ok=True, mode=0o700)
+        inputs.chmod(0o700)
+        outputs.mkdir(exist_ok=True, mode=0o700)
+        outputs.chmod(0o700)
         (inputs / "numbers").write_bytes(data)
         (inputs / "numbers").chmod(0o444)
         row = self.control._unit(job_id, unit_id)
@@ -847,14 +905,16 @@ class ConfiguredOCIPort:
         )
         if execution.status != "COMPLETED":
             raise RuntimeError("OCI execution unavailable or lease ended")
+        measured_image_digest = self._measured_image_digest(APPROVED_IMAGE)
+        output_bytes = self._read_bounded_output(outputs, "result")
         manifest = self.artifacts.publish(
-            (outputs / "result").read_bytes(),
+            output_bytes,
             tenant=binding.spec.tenant_id,
             readers=("verifier",),
             obligations=self._obligations(binding),
             retain_until=binding.submit_until + 600,
             safety_period=7,
-            environment_digest=binding.spec.image_digest,
+            environment_digest=measured_image_digest,
         )
         self._track_artifact(binding, manifest.manifest_hash)
         return "sha256:" + manifest.manifest_hash
@@ -867,11 +927,14 @@ class ConfiguredOCIPort:
             tenant=binding.spec.tenant_id,
             principal="verifier",
         )
+        output_id = output_hash.removeprefix("sha256:")
         output = self.artifacts.read(
-            output_hash.removeprefix("sha256:"),
+            output_id,
             tenant=binding.spec.tenant_id,
             principal="verifier",
         )
+        output_manifest = self.artifacts.manifest(output_id)
+        measured_image_digest = output_manifest.environment_digest
         policy = VerificationPolicy(
             binding.spec.verification_policy_id,
             binding.spec.image_digest,
@@ -882,7 +945,7 @@ class ConfiguredOCIPort:
             policy,
             input_bytes=source,
             output_bytes=output,
-            actual_image_digest=binding.spec.image_digest,
+            actual_image_digest=measured_image_digest,
             recompute=lambda data: str(sum(map(int, data.split()))).encode(),
         )
         report = json.dumps(
@@ -895,7 +958,7 @@ class ConfiguredOCIPort:
             obligations=self._obligations(binding),
             retain_until=binding.submit_until + 600,
             safety_period=7,
-            environment_digest=binding.spec.image_digest,
+            environment_digest=measured_image_digest,
             format="application/json",
         )
         self._track_artifact(binding, evidence.manifest_hash)

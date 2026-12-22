@@ -254,3 +254,123 @@ def test_cancel_during_create_never_starts_delayed_container(tmp_path):
     assert results[0].status == "CANCELLED"
     assert any("create" in call for call in calls)
     assert not any("start" in call or "run" in call for call in calls)
+    assert (
+        backend.journal.execute(
+            "SELECT COUNT(*) FROM cancellation_stops"
+        ).fetchone()[0]
+        == 1
+    )
+
+
+@pytest.mark.parametrize(
+    "security",
+    [
+        ["name=seccomp,profile=unconfined"],
+        ["seccomp=unconfined"],
+        ["name=seccomp", "profile=unconfined"],
+        [],
+    ],
+)
+def test_probe_rejects_unconfined_seccomp(security):
+    import json
+
+    def probe(command, **kwargs):
+        return SimpleNamespace(
+            stdout=json.dumps(
+                dict(
+                    OSType="linux",
+                    Architecture="x86_64",
+                    MemoryLimit=True,
+                    SwapLimit=True,
+                    CpuCfsQuota=True,
+                    PidsLimit=True,
+                    SecurityOptions=security,
+                )
+            )
+        )
+
+    with pytest.raises(RuntimeError, match="seccomp"):
+        DockerCapabilities.probe(admitted_provider=True, runner=probe)
+
+
+def test_journal_symlink_rejected(tmp_path):
+    target = tmp_path / "elsewhere.sqlite"
+    target.write_bytes(b"")
+    (tmp_path / ".execution-journal.sqlite").symlink_to(target)
+    with pytest.raises(ValueError, match="symlink"):
+        DockerOCIBackend(
+            DockerCapabilities(True, True, True, True),
+            workspace_root=tmp_path,
+            runner=lambda *a, **k: SimpleNamespace(returncode=0),
+        )
+
+
+def test_docker_start_failure_cleans_up_created_container(tmp_path):
+    calls = []
+
+    def runner(command, **kwargs):
+        calls.append(command)
+        if "start" in command:
+            return SimpleNamespace(returncode=125)
+        return SimpleNamespace(returncode=0, stdout="")
+
+    spec, lease, backend = fixture(tmp_path, runner)
+    res = backend.run(spec, lease)
+    assert res.status == "INCONCLUSIVE"
+    assert any(c[2:4] == ["rm", "--force"] for c in calls)
+
+
+def test_docker_start_oserror_cleans_up_created_container(tmp_path):
+    calls = []
+
+    def runner(command, **kwargs):
+        calls.append(command)
+        if "start" in command:
+            raise OSError("daemon socket dropped")
+        return SimpleNamespace(returncode=0, stdout="")
+
+    spec, lease, backend = fixture(tmp_path, runner)
+    res = backend.run(spec, lease)
+    assert res.status == "INCONCLUSIVE"
+    assert any(c[2:4] == ["rm", "--force"] for c in calls)
+
+
+def test_overlay_rejects_encrypted_false(tmp_path, monkeypatch):
+    import json
+    from dataclasses import replace
+    from flchain_fl import compute_executor as executor
+    from flchain_fl.compute_executor import PrivateIslandNetwork
+
+    spec, lease, backend = fixture(tmp_path)
+    policy = PrivateIslandNetwork(
+        "reviewed-island",
+        ("10.45.0.0/24",),
+        "island",
+        "a" * 64,
+        5,
+        100,
+        "10.45.0.2",
+        "overlay",
+        "a" * 24,
+        "10.45.0.3",
+    )
+    info = {
+        "Name": policy.network_name,
+        "Id": policy.network_id,
+        "Driver": "overlay",
+        "Scope": "swarm",
+        "Internal": True,
+        "Attachable": True,
+        "Options": {"encrypted": "false"},
+        "IPAM": {"Config": [{"Subnet": "10.45.0.0/24"}]},
+    }
+
+    def run(*args, **kwargs):
+        return SimpleNamespace(stdout=json.dumps(info), returncode=0)
+
+    backend.runner = run
+    monkeypatch.setattr(executor.subprocess, "run", run)
+    with pytest.raises(PermissionError, match="encrypted"):
+        backend._network(replace(spec, network_policy=policy))
+    info["Options"] = {"encrypted": "true"}
+    assert backend._network(replace(spec, network_policy=policy)) == "reviewed-island"

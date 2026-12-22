@@ -11,9 +11,11 @@ import hashlib
 import io
 import json
 import math
+import os
 from pathlib import Path
 import random
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -102,16 +104,40 @@ def installed_identity(config, descriptor):
 
 def _read(root, name, maximum=MAX_BYTES):
     relative = Path(name)
-    path = Path(root)
-    if path.is_symlink():
-        raise _MissingEvidence("linked evidence root")
-    for part in relative.parts:
-        path /= part
-        if path.is_symlink():
-            raise _MissingEvidence("linked evidence path")
-    if not path.is_file() or path.stat().st_size > maximum:
-        raise _MissingEvidence("bounded ordinary evidence missing")
-    return path.read_bytes()
+    if relative.is_absolute() or not relative.parts or any(p in (".", "..") for p in relative.parts):
+        raise _MissingEvidence("invalid evidence path")
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        dfd = os.open(Path(root), dir_flags)
+    except OSError as exc:
+        raise _MissingEvidence("linked or missing evidence root") from exc
+    fd = -1
+    try:
+        for part in relative.parts[:-1]:
+            next_dfd = os.open(part, dir_flags, dir_fd=dfd)
+            os.close(dfd)
+            dfd = next_dfd
+        file_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+        fd = os.open(relative.parts[-1], file_flags, dir_fd=dfd)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > maximum:
+            raise _MissingEvidence("bounded ordinary evidence missing")
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            data = stream.read(maximum + 1)
+        if len(data) > maximum:
+            raise _MissingEvidence("bounded ordinary evidence missing")
+        return data
+    except OSError as exc:
+        raise _MissingEvidence("linked or missing evidence path") from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        os.close(dfd)
 
 
 def _decode(raw):
@@ -359,15 +385,29 @@ def verify_ddp_output(config, inputs, outputs, *, descriptor, policy_id=POLICY_I
             request.write_text(
                 json.dumps({"config": config, "identity": identity}, allow_nan=False)
             )
+            package_root = str(Path(__file__).resolve().parents[1])
+            minimal_env = {
+                "PATH": "/usr/local/bin:/usr/bin:/bin",
+                "HOME": str(temporary),
+                "TMPDIR": str(temporary),
+                "PYTHONPATH": package_root,
+                "OMP_NUM_THREADS": "1",
+                "MKL_NUM_THREADS": "1",
+                "OPENBLAS_NUM_THREADS": "1",
+                "PYTHONDONTWRITEBYTECODE": "1",
+            }
             child = subprocess.run(
                 [
                     sys.executable,
+                    "-s",
                     "-m",
                     "flchain_fl.compute_ddp_verifier",
                     str(request),
                     str(Path(inputs).resolve(strict=True)),
                     str(Path(outputs).resolve(strict=True)),
                 ],
+                cwd=temporary,
+                env=minimal_env,
                 capture_output=True,
                 timeout=TIMEOUT_SECONDS,
                 check=False,
@@ -393,14 +433,16 @@ def main():
 
         resource.setrlimit(resource.RLIMIT_CPU, (TIMEOUT_SECONDS, TIMEOUT_SECONDS))
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-        if sys.platform == "linux":
-            resource.setrlimit(resource.RLIMIT_AS, (8 * 1024**3, 8 * 1024**3))
+        if sys.platform != "linux":
+            raise RuntimeError("address-space limit enforcement requires Linux")
+        resource.setrlimit(resource.RLIMIT_AS, (8 * 1024**3, 8 * 1024**3))
         resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_BYTES, MAX_BYTES))
         import torch
 
         torch.set_num_threads(1)
         torch.set_num_interop_threads(1)
-        request = json.loads(Path(sys.argv[1]).read_text())
+        request_path = Path(sys.argv[1])
+        request = json.loads(_read(request_path.parent, request_path.name, 65536))
         result = _verify(
             request["config"], Path(sys.argv[2]), Path(sys.argv[3]), request["identity"]
         )

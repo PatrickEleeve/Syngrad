@@ -60,9 +60,24 @@ class ArtifactManifest:
 
 class LocalArtifactStore:
     def __init__(self, root: Path):
+        import time
+
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.db = sqlite3.connect(self.root / "catalog.sqlite")
+        self.db = sqlite3.connect(self.root / "catalog.sqlite", timeout=10)
+        self.db.execute("PRAGMA busy_timeout=10000")
+        deadline = time.monotonic() + 10.0
+        delay = 0.005
+        while True:
+            try:
+                self.db.execute("PRAGMA journal_mode=WAL")
+                break
+            except sqlite3.OperationalError:
+                if time.monotonic() >= deadline:
+                    self.db.close()
+                    raise
+                time.sleep(delay)
+                delay = min(delay * 2, 0.1)
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS artifacts (id TEXT PRIMARY KEY, manifest BLOB NOT NULL, closed_at INTEGER)"
         )
@@ -70,6 +85,15 @@ class LocalArtifactStore:
             "CREATE TABLE IF NOT EXISTS obligations (artifact TEXT, obligation TEXT, PRIMARY KEY(artifact, obligation))"
         )
         self.db.commit()
+
+    def close(self) -> None:
+        self.db.close()
+
+    def __enter__(self) -> LocalArtifactStore:
+        return self
+
+    def __exit__(self, *_) -> None:
+        self.close()
 
     def _path(self, identifier: str) -> Path:
         safe_name(identifier)
@@ -154,7 +178,8 @@ class LocalArtifactStore:
                 )
             self.db.commit()
         except BaseException:
-            self.db.rollback()
+            if self.db.in_transaction:
+                self.db.rollback()
             raise
         finally:
             if temporary is not None:
@@ -213,7 +238,8 @@ class LocalArtifactStore:
                 )
             self.db.commit()
         except BaseException:
-            self.db.rollback()
+            if self.db.in_transaction:
+                self.db.rollback()
             raise
 
     def close_obligation(self, identifier: str, obligation: str, *, now: int) -> None:
@@ -223,23 +249,21 @@ class LocalArtifactStore:
         self.db.execute("BEGIN IMMEDIATE")
         try:
             self.manifest(identifier)
-            deleted = self.db.execute(
+            self.db.execute(
                 "DELETE FROM obligations WHERE artifact=? AND obligation=?",
                 (identifier, obligation),
-            ).rowcount
-            if (
-                deleted
-                and not self.db.execute(
-                    "SELECT 1 FROM obligations WHERE artifact=?", (identifier,)
-                ).fetchone()
-            ):
+            )
+            if not self.db.execute(
+                "SELECT 1 FROM obligations WHERE artifact=?", (identifier,)
+            ).fetchone():
                 self.db.execute(
                     "UPDATE artifacts SET closed_at=COALESCE(closed_at,?) WHERE id=?",
                     (now, identifier),
                 )
             self.db.commit()
         except BaseException:
-            self.db.rollback()
+            if self.db.in_transaction:
+                self.db.rollback()
             raise
 
     def cleanup(self, identifier: str, *, now: int) -> bool:

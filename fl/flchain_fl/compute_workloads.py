@@ -9,11 +9,15 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict, dataclass
 import hashlib
+import io
 import json
 import math
+import os
 from pathlib import Path
 import re
+import stat
 from typing import Any
+import zipfile
 
 _IMAGE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._/:\-]*@sha256:[0-9a-f]{64}")
 _ID = re.compile(r"[a-z][a-z0-9-]{0,63}")
@@ -553,11 +557,49 @@ def _device(name):
     return torch.device(name)
 
 
+_MAX_CHECKPOINT_BYTES = 128 * 1024 * 1024
+_MAX_RESULT_JSON_BYTES = 65536
+
+
+def _read_bounded_regular_file(root: Path, name: str, limit: int) -> bytes:
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError("ordinary directory required")
+    path = root / name
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
+            raise ValueError("bounded ordinary file required")
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            data = stream.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError("bounded ordinary file required")
+        return data
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 def _checkpoint(root, binding):
     import torch
 
-    path, _ = _bound_file(root, binding)
-    value = torch.load(path, map_location="cpu", weights_only=True)
+    _, raw = _bound_file(root, binding)
+    if len(raw) > _MAX_CHECKPOINT_BYTES:
+        raise ValueError("checkpoint exceeds supported 128 MiB limit")
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            entries = archive.infolist()
+            if (
+                len(entries) > 256
+                or sum(e.file_size for e in entries) > _MAX_CHECKPOINT_BYTES
+                or any(e.compress_type != zipfile.ZIP_STORED for e in entries)
+            ):
+                raise ValueError("unsupported checkpoint archive")
+    except zipfile.BadZipFile as exc:
+        raise ValueError("checkpoint must be a stored zip archive") from exc
+    value = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
     _keys(value, ("version", "identity", "model", "optimizer", "steps", "cursor"))
     if value["version"] != 1:
         raise ValueError("unsupported checkpoint version")
@@ -850,7 +892,11 @@ def verify_builtin_output(
         )
     try:
         _, raw = _bound_file(Path(input_dir).resolve(strict=True), config["dataset"])
-        actual = json.loads((Path(output_dir) / "result.json").read_text())
+        actual = json.loads(
+            _read_bounded_regular_file(
+                Path(output_dir), "result.json", _MAX_RESULT_JSON_BYTES
+            )
+        )
     except (OSError, ValueError, KeyError, TypeError):
         return {
             "status": "INCONCLUSIVE",

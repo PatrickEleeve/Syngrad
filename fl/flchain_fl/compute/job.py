@@ -94,7 +94,7 @@ class JobSpec:
             "deadline_policy_id",
         ):
             identifier(getattr(self, name), name)
-        integer(self.budget_raw, "budget_raw")
+        integer(self.budget_raw, "budget_raw", 1)
         if self.budget_raw >= 2**128:
             raise ValueError("budget exceeds chain Balance")
         digest(self.image_digest)

@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from contextlib import closing
 import ctypes
+import math
 import os
 from pathlib import Path
 import re
@@ -148,6 +149,13 @@ class CUDAReference:
             if work is not None:
                 shutil.rmtree(work)
             raise
+        if (
+            type(timeout) not in (int, float)
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            raise ValueError("positive finite timeout required")
+        cpu_seconds = max(1, int(math.ceil(timeout)))
         deadline = time.time() + timeout
         process = None
         process_fd = None
@@ -182,6 +190,7 @@ class CUDAReference:
                 "OPENBLAS_NUM_THREADS": "1",
                 "PYTHONDONTWRITEBYTECODE": "1",
                 "CUDA_VISIBLE_DEVICES": self.gpu_uuid,
+                "CUBLAS_WORKSPACE_CONFIG": ":4096:8",
             }
             with (work / "stderr.log").open("wb") as errors:
                 process = subprocess.Popen(
@@ -193,7 +202,7 @@ class CUDAReference:
                         str(os.getpid()),
                         str(threading.get_native_id()),
                         str(work),
-                        str(timeout),
+                        str(cpu_seconds),
                     ],
                     cwd=work,
                     env=environment,
@@ -289,11 +298,14 @@ def _reference_main():
     import resource
     import sys
 
+    raw_seconds = float(sys.argv[4])
+    if not math.isfinite(raw_seconds) or raw_seconds <= 0:
+        raise ValueError("positive finite timeout required")
     parent, thread, work, seconds = (
         int(sys.argv[1]),
         int(sys.argv[2]),
         Path(sys.argv[3]),
-        int(sys.argv[4]),
+        max(1, int(math.ceil(raw_seconds))),
     )
     # Install the death signal before importing Torch; close the parent-death
     # race by checking ppid after prctl. No preexec_fn in a threaded coordinator.
@@ -320,6 +332,11 @@ def _reference_main():
     total = torch.cuda.get_device_properties(0).total_memory
     if total < 4 * 1024**3:
         raise RuntimeError("reference GPU capacity unavailable")
+    torch.use_deterministic_algorithms(True)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
     torch.cuda.set_per_process_memory_fraction(GPU_ALLOCATOR_BYTES / total, 0)
     config = {
         "workload": "byte-lm-train-v1",

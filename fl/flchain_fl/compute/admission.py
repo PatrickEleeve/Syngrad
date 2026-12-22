@@ -81,6 +81,8 @@ class FinalizedAdmissionCache:
             or binding.reservation_id != reservation_id
         ):
             raise PermissionError("unknown immutable reservation binding")
+        if binding.unit_id not in {task.task_id for task in binding.spec.tasks}:
+            raise PermissionError("unit not in immutable job DAG")
         block = self.substrate.get_chain_finalised_head()
         if not block:
             raise ConnectionError("finalized chain unavailable")
@@ -109,6 +111,20 @@ class FinalizedAdmissionCache:
             or ledger["locked"] < terms["price"]
         ):
             raise PermissionError("finalized funded accepted quote required")
+        if "service" in terms and terms["service"] != "Compute":
+            raise PermissionError("finalized contract service must be Compute")
+        if (
+            "image_digest" in terms
+            and hex32(terms["image_digest"])
+            != "0x" + binding.spec.image_digest.removeprefix("sha256:")
+        ):
+            raise PermissionError("finalized contract image_digest mismatch")
+        if (
+            "input_manifest_hash" in terms
+            and hex32(terms["input_manifest_hash"])
+            != hex32(binding.input_manifest_hash)
+        ):
+            raise PermissionError("finalized contract input_manifest_hash mismatch")
         profile = query("Providers", [terms["provider"]])
         if (
             not isinstance(profile, (list, tuple))
@@ -197,8 +213,15 @@ class FinalizedAdmissionCache:
                 terms["submit_by"],
                 height,
             )
-            self.control._observe_finality(check)
-            expires = min(now + self.max_age, binding.submit_until)
+            first_seen = self.control._observe_finality(check)
+            if first_seen is None:
+                seen_row = self.control.db.execute(
+                    "SELECT first_seen FROM finality_observations WHERE block_hash=?",
+                    (str(block),),
+                ).fetchone()
+                first_seen = seen_row[0] if seen_row is not None else observed_at
+            effective_observed_at = min(observed_at, first_seen)
+            expires = min(effective_observed_at + self.max_age, binding.submit_until)
             resource_until = binding.submit_until
             configs = []
             for role, account, service_bond in services:
@@ -250,7 +273,7 @@ class FinalizedAdmissionCache:
                 terms["provider"],
                 terms["price"],
                 hex32(terms["quote_hash"]),
-                observed_at,
+                effective_observed_at,
                 expires,
                 True,
                 True,

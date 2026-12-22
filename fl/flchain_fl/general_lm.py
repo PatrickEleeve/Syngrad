@@ -36,6 +36,8 @@ def bundle_manifest(root):
             raise ValueError("model bundle must not contain symlinks")
         if path.is_dir():
             continue
+        if not path.is_file():
+            raise ValueError("model bundle must contain only ordinary files")
         if path.suffix not in (".json", ".safetensors"):
             raise ValueError("model bundle accepts only JSON and safetensors")
         files[path.relative_to(root).as_posix()] = sha256(path)
@@ -202,6 +204,8 @@ def run(
     if device.type == "cuda":
         if os.environ.get("CUBLAS_WORKSPACE_CONFIG") not in (":4096:8", ":16:8"):
             raise ValueError("set CUBLAS_WORKSPACE_CONFIG before starting CUDA ranks")
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = False
     distributed = world > 1

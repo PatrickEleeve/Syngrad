@@ -1012,3 +1012,46 @@ def test_rank_command_bounds_rendezvous_by_collective_and_lease(tmp_path, monkey
     assert wait() == "timeout=60"
     task.lease_until = clock + 12
     assert wait() == "timeout=12"
+
+
+def test_no_pickle_object_collectives_and_rank_local_json_roundtrip():
+    import random
+    import inspect
+    from flchain_fl import compute_distributed as mod
+
+    torch = pytest.importorskip("torch")
+    source = inspect.getsource(mod)
+    assert "gather_object" not in source
+    assert "all_gather_object" not in source
+    rng = random.Random(123).getstate()
+    sample = {
+        "runtime_digest": "native-local-reviewed-v1",
+        "rank": 1,
+        "node_rank": 1,
+        "node": "node-b",
+        "local_rank": 0,
+        "world_size": 2,
+        "step": 5,
+        "epoch": 1,
+        "cursor": 2,
+        "cpu_rng": torch.Generator().manual_seed(7).get_state(),
+        "python_rng": rng,
+        "cuda_rng": None,
+    }
+    encoded = mod._encode_rank_local(sample)
+    decoded = mod._decode_rank_local(encoded)
+    assert decoded["python_rng"] == rng
+    assert torch.equal(decoded["cpu_rng"], sample["cpu_rng"])
+    assert decoded["cuda_rng"] is None
+    assert decoded["rank"] == 1 and decoded["node"] == "node-b"
+
+
+def test_validate_checkpoint_zip_rejects_deflated_archive(tmp_path):
+    import zipfile
+    from flchain_fl.compute_distributed import _validate_checkpoint_zip
+
+    compressed = tmp_path / "bomb.pt"
+    with zipfile.ZipFile(compressed, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("data.pkl", b"0" * 65536)
+    with pytest.raises(ValueError, match="compressed|unsupported"):
+        _validate_checkpoint_zip(compressed)

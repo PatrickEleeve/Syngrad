@@ -209,3 +209,43 @@ def test_actual_mtls_truncated_success_is_transport_failure(tmp_path):
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def test_cached_grant_replay_rejected_after_lease_revoked_or_expired(queue):
+    q, now, fence, _ = queue
+    execution = q.publish(task(), 'worker-a')
+    lease = q.lease('worker-a', 'claim')
+    identity = execution_identity(task())
+    api = RemoteAPI(
+        q,
+        workers={'ab' * 32: 'worker-a'},
+        grant_input=lambda a, aid: {'token': 'in-secret', 'artifact_id': aid},
+        grant_output=lambda a, m: {'token': 'out-secret', 'manifest': m},
+    )
+    headers = {'tls-peer-sha256': 'ab' * 32}
+    in_body = {
+        'version': 1,
+        'lease_id': lease['lease_id'],
+        'identity': identity,
+        'artifact_id': D,
+        'request_id': 'in-req-1',
+    }
+    out_body = {
+        'version': 1,
+        'lease_id': lease['lease_id'],
+        'identity': identity,
+        'manifest': {'hash': D},
+        'request_id': 'out-req-1',
+    }
+    assert api.handle('POST', '/v1/remote/input-grant', headers, in_body)[0] == 200
+    assert api.handle('POST', '/v1/remote/input-grant', headers, in_body)[0] == 200
+    assert api.handle('POST', '/v1/remote/output-grant', headers, out_body)[0] == 200
+    assert api.handle('POST', '/v1/remote/output-grant', headers, out_body)[0] == 200
+    # Once lease expires or is cancelled, cached bearer token replays must fail.
+    now[0] = 200
+    assert api.handle('POST', '/v1/remote/input-grant', headers, in_body)[0] == 403
+    assert api.handle('POST', '/v1/remote/output-grant', headers, out_body)[0] == 403
+    now[0] = 100
+    q.cancel(execution)
+    assert api.handle('POST', '/v1/remote/input-grant', headers, in_body)[0] == 403
+    assert api.handle('POST', '/v1/remote/output-grant', headers, out_body)[0] == 403

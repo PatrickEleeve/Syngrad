@@ -69,7 +69,8 @@ class SQLiteControlPlane:
             yield
             self.db.execute("COMMIT")
         except BaseException:
-            self.db.execute("ROLLBACK")
+            if getattr(self.db, "in_transaction", True):
+                self.db.execute("ROLLBACK")
             raise
 
     def _event(self, event, **payload):
@@ -86,6 +87,30 @@ class SQLiteControlPlane:
             or row["expires"] <= self.clock()
         ):
             raise PermissionError("stale coordinator lease")
+
+    def _maybe_fence(self, owner, epoch):
+        if owner is None and epoch is None:
+            return
+        if owner is None or epoch is None:
+            raise ValueError("owner and epoch must be specified together")
+        self._fence(owner, epoch)
+
+    def _has_table(self, name):
+        if hasattr(self.db, "conn"):
+            return (
+                self.db.execute(
+                    "SELECT 1 FROM information_schema.tables WHERE table_schema=current_schema() AND table_name=?",
+                    (name,),
+                ).fetchone()
+                is not None
+            )
+        return (
+            self.db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (name,),
+            ).fetchone()
+            is not None
+        )
 
     def _unit(self, job_id, unit_id):
         row = self.db.execute(
@@ -114,12 +139,15 @@ class SQLiteControlPlane:
             )
             return epoch
 
-    def submit_job(self, spec: JobSpec, client_request_id):
+    def submit_job(
+        self, spec: JobSpec, client_request_id, *, owner=None, epoch=None
+    ):
         if not isinstance(spec, JobSpec):
             raise ValueError("typed JobSpec required")
         identifier(client_request_id, "client_request_id")
         encoded = spec.storage_json()
         with self._tx():
+            self._maybe_fence(owner, epoch)
             previous = self.db.execute(
                 "SELECT job_id,spec FROM jobs WHERE tenant=? AND request_id=?",
                 (spec.tenant_id, client_request_id),
@@ -143,12 +171,15 @@ class SQLiteControlPlane:
             self._event("job_submitted", job_id=spec.job_id)
             return spec.job_id
 
-    def receive_admission(self, event_id, payload):
+    def receive_admission(self, event_id, payload, *, owner=None, epoch=None):
         """Persist an API adoption hint, never manufacture chain authorization.
 
         Callers may retry after either database commits. A delivered API event
         remains pending here until a worker verifies the exact finalized contract.
         """
+        from ..compute_api import chain_unit_id as derive_chain_unit_id, namespaced_id
+        from ..compute_protocol import reservation_id as derive_reservation_id
+
         fields = {
             "version",
             "event_id",
@@ -203,6 +234,7 @@ class SQLiteControlPlane:
             raise ValueError("admission event exceeds bound")
         fingerprint = hashlib.sha256(encoded.encode()).hexdigest()
         with self._tx():
+            self._maybe_fence(owner, epoch)
             self._unit(payload["job_id"], payload["unit_id"])
             job = self.db.execute(
                 "SELECT tenant FROM jobs WHERE job_id=?", (payload["job_id"],)
@@ -233,6 +265,14 @@ class SQLiteControlPlane:
                     raise Conflict(
                         "generation differs from existing control authorization"
                     )
+                if payload["generation"] < active["generation"]:
+                    raise Conflict(
+                        "admission generation precedes active control authorization"
+                    )
+            if current["output"]:
+                raise Conflict(
+                    "submitted fixed-price output cannot accept new admission"
+                )
             same = self.db.execute(
                 "SELECT fingerprint FROM service_admissions WHERE job_id=? AND unit_id=? AND reservation_id=? AND generation=?",
                 (
@@ -244,6 +284,74 @@ class SQLiteControlPlane:
             ).fetchone()
             if same:
                 raise Conflict("reservation already has another admission event")
+            # Verify cryptographic identity derivations before accepting new admission.
+            expected_job = namespaced_id(
+                payload["tenant_id"], "job", payload["public_job_id"]
+            )
+            expected_chain_unit = derive_chain_unit_id(
+                payload["tenant_id"],
+                payload["public_job_id"],
+                payload["unit_id"],
+                payload["generation"],
+            )
+            if (
+                payload["job_id"] != expected_job
+                or payload["chain_unit_id"] != expected_chain_unit
+            ):
+                raise ValueError("admission job_id or chain_unit_id derivation mismatch")
+            expected_rid = (
+                "0x"
+                + derive_reservation_id(
+                    payload["job_id"],
+                    payload["chain_unit_id"],
+                    payload["generation"],
+                ).hex()
+            )
+            if payload["reservation_id"] != expected_rid:
+                raise ValueError("admission reservation_id derivation mismatch")
+            identity = {
+                "job_id": payload["job_id"],
+                "unit_id": payload["unit_id"],
+                "reservation_id": payload["reservation_id"],
+                "generation": payload["generation"],
+                "chain_unit_id": payload["chain_unit_id"],
+                "quote_hash": payload["quote_hash"],
+            }
+            expected_event_id = (
+                "sha256:"
+                + hashlib.sha256(
+                    (
+                        "FLCHAIN_COMPUTE_ADMISSION_V1"
+                        + json.dumps(identity, sort_keys=True, separators=(",", ":"))
+                    ).encode()
+                ).hexdigest()
+            )
+            if event_id != expected_event_id:
+                raise ValueError("admission event_id derivation mismatch")
+            max_adm = self.db.execute(
+                "SELECT MAX(generation) FROM service_admissions WHERE job_id=? AND unit_id=?",
+                (payload["job_id"], payload["unit_id"]),
+            ).fetchone()[0]
+            if max_adm is not None and payload["generation"] < max_adm:
+                raise Conflict("admission generation precedes existing admission")
+            max_res = self.db.execute(
+                "SELECT MAX(generation) FROM reservations WHERE job_id=? AND unit_id=?",
+                (payload["job_id"], payload["unit_id"]),
+            ).fetchone()[0]
+            if max_res is not None:
+                if payload["generation"] < max_res:
+                    raise Conflict(
+                        "admission generation precedes historical reservation"
+                    )
+                if payload["generation"] == max_res:
+                    prior_res = self.db.execute(
+                        "SELECT reservation_id FROM reservations WHERE job_id=? AND unit_id=? AND generation=?",
+                        (payload["job_id"], payload["unit_id"], max_res),
+                    ).fetchone()
+                    if prior_res and prior_res[0] != payload["reservation_id"]:
+                        raise Conflict(
+                            "admission generation conflicts with historical reservation"
+                        )
             self.db.execute(
                 "INSERT INTO service_admissions(event_id,job_id,unit_id,reservation_id,generation,payload,fingerprint) VALUES(?,?,?,?,?,?,?)",
                 (
@@ -332,6 +440,14 @@ class SQLiteControlPlane:
             ).fetchone()
             if existing:
                 raise Conflict("reservation already assigned")
+            max_gen = self.db.execute(
+                "SELECT MAX(generation) FROM reservations WHERE job_id=? AND unit_id=?",
+                (job_id, unit_id),
+            ).fetchone()[0]
+            if max_gen is not None and auth.generation <= max_gen:
+                raise Conflict(
+                    "generation must strictly exceed previous unit generations"
+                )
             committed = sum(
                 int(r["spent_raw"])
                 + (json.loads(r["auth"])["maximum_raw"] if r["auth"] else 0)
@@ -440,19 +556,30 @@ class SQLiteControlPlane:
                 output=output_manifest_hash,
             )
 
-    def cancel_job(self, job_id):
+    def cancel_job(self, job_id, *, owner=None, epoch=None):
         with self._tx():
+            self._maybe_fence(owner, epoch)
             row = self.db.execute(
                 "SELECT state FROM jobs WHERE job_id=?", (job_id,)
             ).fetchone()
             if row is None:
                 raise KeyError(job_id)
             if row[0] == "active":
+                now = self.clock()
                 pending = self.db.execute(
-                    "SELECT auth FROM units WHERE job_id=? AND auth IS NOT NULL",
-                    (job_id,),
+                    "SELECT 1 FROM units WHERE job_id=? AND (auth IS NOT NULL OR lease_until>?)",
+                    (job_id, now),
                 ).fetchone()
-                state = "draining" if pending else "closed"
+                pending_lease = (
+                    self.db.execute(
+                        "SELECT 1 FROM resource_leases WHERE job_id=? AND released=0 AND expires>?",
+                        (job_id, now),
+                    ).fetchone()
+                    is not None
+                    if self._has_table("resource_leases")
+                    else False
+                )
+                state = "draining" if (pending or pending_lease) else "closed"
                 self.db.execute(
                     "UPDATE jobs SET state=? WHERE job_id=?", (state, job_id)
                 )
@@ -483,9 +610,10 @@ class SQLiteControlPlane:
             )
         ]
 
-    def acknowledge_event(self, event_id):
+    def acknowledge_event(self, event_id, *, owner=None, epoch=None):
         # Delivery is at-least-once; consumers must deduplicate by this stable ID.
         with self._tx():
+            self._maybe_fence(owner, epoch)
             self.db.execute("UPDATE outbox SET delivered=1 WHERE id=?", (event_id,))
 
     def refresh_authorization(self, owner, epoch, job_id, unit_id):
@@ -671,9 +799,12 @@ class SQLiteControlPlane:
             (auth.finalized_block_hash,),
         ).fetchone()
         if row is None:
+            first_seen = min(auth.observed_at, self.clock())
             self.db.execute(
                 "INSERT INTO finality_observations VALUES(?,?)",
-                (auth.finalized_block_hash, min(auth.observed_at, self.clock())),
+                (auth.finalized_block_hash, first_seen),
             )
-        elif self.clock() - row[0] > self.max_finality_age:
+            return first_seen
+        if self.clock() - row[0] > self.max_finality_age:
             raise PermissionError("chain finalized head has stopped advancing")
+        return row[0]

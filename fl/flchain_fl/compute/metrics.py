@@ -7,6 +7,8 @@ Prometheus labels have fixed vocabulary and expose no job, tenant or key values.
 
 from contextlib import contextmanager
 import argparse
+import asyncio
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -72,6 +74,13 @@ class MetricsJournal:
         outcome = "ok"
         try:
             yield
+        except (
+            asyncio.CancelledError,
+            concurrent.futures.CancelledError,
+            KeyboardInterrupt,
+        ):
+            outcome = "cancelled"
+            raise
         except BaseException:
             outcome = "infra_error"
             raise
@@ -111,12 +120,24 @@ class MetricsJournal:
                     old = self.db.execute(
                         "SELECT * FROM observed_units WHERE id=?", (identifier,)
                     ).fetchone()
-                    if (
-                        old is not None
-                        and old["output"] is not None
-                        and old["output"] != row["output"]
-                    ):
-                        raise ValueError("authoritative output changed")
+                    if old is not None:
+                        if attempt < old["attempt"]:
+                            raise ValueError("stale observed attempt regression")
+                        if (
+                            old["output"] is not None
+                            and old["output"] != row["output"]
+                        ):
+                            raise ValueError("authoritative output changed")
+                        if (
+                            old["verification"] in ("accepted", "rejected")
+                            and row["verification"] != old["verification"]
+                        ):
+                            raise ValueError("terminal verification state regressed")
+                        if (
+                            old["settlement"] == "closed"
+                            and row["settlement"] != "closed"
+                        ):
+                            raise ValueError("closed settlement state regressed")
                     self.db.execute(
                         "INSERT INTO observed_units VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET attempt=MAX(observed_units.attempt,excluded.attempt),verification=excluded.verification,output=excluded.output,settlement=excluded.settlement",
                         (
@@ -129,7 +150,8 @@ class MetricsJournal:
                     )
                     self.db.execute("COMMIT")
                 except BaseException:
-                    self.db.execute("ROLLBACK")
+                    if self.db.in_transaction:
+                        self.db.execute("ROLLBACK")
                     raise
         except Exception as exc:
             self.last_error = type(exc).__name__
@@ -174,6 +196,8 @@ def financial_snapshot(snapshot):
     The caller obtains this at a single finalized head. Compensation, subsidies,
     bonds and operating costs are separate accounts, not inferred from escrow.
     """
+    if snapshot.get("finalized") is not True:
+        raise ValueError("finalized snapshot required")
     block = snapshot.get("block_hash")
     if not isinstance(block, str) or not block.startswith("0x") or len(block) != 66:
         raise ValueError("explicit finalized block reference required")
@@ -224,35 +248,58 @@ def financial_snapshot(snapshot):
     }
 
 
+_UNIT_METRIC_META = {
+    "observed_units": ("gauge", "Total compute units observed in local metrics journal."),
+    "retries": ("counter", "Cumulative observed retry attempts across compute units."),
+    "unique_accepted_outputs": (
+        "gauge",
+        "Observed compute units with an accepted authoritative output.",
+    ),
+    "rejected_outputs": ("gauge", "Observed compute units with a rejected verification outcome."),
+    "inconclusive_outputs": (
+        "gauge",
+        "Observed compute units with an inconclusive verification outcome.",
+    ),
+    "financially_closed_units": (
+        "gauge",
+        "Observed compute units whose settlement state is closed.",
+    ),
+}
+
+
 def prometheus(snapshot):
     lines = [
         "# Observations only; incomplete spans and unavailable data are not successes."
     ]
+    span_lines = []
+    duration_lines = []
     for item in snapshot["stages"]:
         stage = item["stage"]
         outcome = item["outcome"] or "incomplete"
         if stage not in STAGES or outcome not in OUTCOMES | {"incomplete"}:
             raise ValueError("invalid stored metric labels")
         labels = f'stage="{stage}",outcome="{outcome}"'
-        lines.append(f"flchain_compute_spans_total{{{labels}}} {item['count']}")
+        span_lines.append(f"flchain_compute_spans_total{{{labels}}} {item['count']}")
         if outcome != "incomplete":
-            lines.append(
+            duration_lines.append(
                 f"flchain_compute_stage_seconds_total{{{labels}}} {item['duration_ns'] / 1e9:.9f}"
             )
+    lines.append(
+        "# HELP flchain_compute_spans_total Total observed compute workflow stage spans by stage and outcome."
+    )
+    lines.append("# TYPE flchain_compute_spans_total counter")
+    lines.extend(span_lines)
+    lines.append(
+        "# HELP flchain_compute_stage_seconds_total Cumulative local monotonic seconds for completed compute stage spans."
+    )
+    lines.append("# TYPE flchain_compute_stage_seconds_total counter")
+    lines.extend(duration_lines)
     for name, value in snapshot["units"].items():
-        if (
-            name
-            not in (
-                "observed_units",
-                "retries",
-                "unique_accepted_outputs",
-                "rejected_outputs",
-                "inconclusive_outputs",
-                "financially_closed_units",
-            )
-            or type(value) is not int
-        ):
+        if name not in _UNIT_METRIC_META or type(value) is not int:
             raise ValueError("invalid metric counter")
+        metric_type, help_text = _UNIT_METRIC_META[name]
+        lines.append(f"# HELP flchain_compute_{name} {help_text}")
+        lines.append(f"# TYPE flchain_compute_{name} {metric_type}")
         lines.append(f"flchain_compute_{name} {value}")
     return "\n".join(lines) + "\n"
 

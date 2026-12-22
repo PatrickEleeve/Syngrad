@@ -132,7 +132,14 @@ def verify_sr25519(public_key, payload, signature):
 
 
 def provider_registration_payload(genesis_hash, provider, beneficiary, operator, island):
-    return b"FLCHAIN_COMPUTE_PROVIDER_V1" + b"".join(fixed_bytes(value,32,"registration field") for value in (genesis_hash,provider,beneficiary,operator,island))
+    return (
+        b"FLCHAIN_COMPUTE_PROVIDER_V1"
+        + fixed_bytes(genesis_hash, 32, "registration field")
+        + account_id_bytes(provider)
+        + account_id_bytes(beneficiary)
+        + fixed_bytes(operator, 32, "registration field")
+        + fixed_bytes(island, 32, "registration field")
+    )
 
 
 CONTRACT_FIELDS = ('service','maturity','provider','signing_key','beneficiary','verifier','arbitrator','quote_hash','image_digest','input_manifest_hash','parent_unit','audit_scope','parent_receipt','required_audits','generation','price','liability','submit_by','verify_by','challenge_period','arbitrate_by','challenge_deposit')
