@@ -170,12 +170,12 @@ def test_real_query_map_truncation_does_not_affect_snapshot():
     from scripts.monitor import _snapshot_rows, _scan_attempt_history
 
     substrate = _AttemptSubstrate()
-    for storage, truncated_length in (("AttemptHistory", 2), ("Rounds", 2), ("RoundOutcomes", 2)):
+    for storage, expected_key_length in (("AttemptHistory", 3), ("Rounds", 2), ("RoundOutcomes", 3)):
         result = SubstrateInterface.query_map(
             substrate, "Aggregation", storage, block_hash="0xabc",
             ignore_decoding_errors=False,
         )
-        assert len(result.records[0][0]) == truncated_length
+        assert len(result.records[0][0]) == expected_key_length
     history = dict(_snapshot_rows(substrate, "AttemptHistory", "0xabc"))
     assert history[(1, 0, 7)][0] == {"attempt": 1, "final_phase": "TimedOut"}
     assert _scan_attempt_history(substrate, "0xabc") == (2, 2, 1)

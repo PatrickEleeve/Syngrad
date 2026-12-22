@@ -41,7 +41,8 @@ from .pott import (
     derive_batch_indices,
     derive_round_seed,
     hyper_hash,
-    merkle_path,
+    merkle_path_from_levels,
+    merkle_tree_levels,
     state_chunk_opening,
     state_hash,
     trajectory_skeleton,
@@ -398,6 +399,9 @@ class PottSession:
         # auditor cannot rebuild a state carried over from earlier rounds, so
         # a v3+ transcript must show `optimizer_before == H([])` at step 0;
         # momentum warms up again within each round.
+        # Clear any in-memory states retained from an earlier round on this
+        # reused session so a shorter round cannot inherit trailing steps.
+        self._states.clear()
         optimizer_state = getattr(trainer.optimizer, "state", None)
         if optimizer_state is not None:
             optimizer_state.clear()
@@ -494,6 +498,7 @@ class PottSession:
         coordinates: Sequence[int],
         states: dict[int, Any],
         *,
+        num_leaves: int,
         trainable_only: bool = False,
     ) -> dict[str, Any] | None:
         from .sketch import coordinate_merkle_proof
@@ -503,10 +508,17 @@ class PottSession:
                 record = json.loads(handle.read().decode())
         except FileNotFoundError:
             return None
+        if int(num_leaves) <= 0:
+            raise LookupError(f"transcript for epoch {epoch} has no steps")
+        final_index = int(num_leaves) - 1
+        if 0 not in states or final_index not in states:
+            raise LookupError(
+                f"epoch {epoch} boundary states (0, {final_index}) were not retained"
+            )
         values = [int(v) for v in record["quantized_values"]]
         salts = [bytes.fromhex(salt) for salt in record["salts"]]
         start_state = states[0]["state_before"]
-        final_state = states[max(states)]["state_after"]
+        final_state = states[final_index]["state_after"]
         scale = self._config.scale_log2
         entries = []
         for coordinate in coordinates:
@@ -582,7 +594,6 @@ class PottSession:
                 "this round trained on"
             )
         salt = self._load_or_create_salt()
-        record_leaves = [dataset_leaf(record, salt=salt) for record in self._records]
         batch_size = int(transcript.hyper_params.get("batch_size", 0))
         if batch_size <= 0:
             raise LookupError(
@@ -612,10 +623,16 @@ class PottSession:
         trajectory = trajectory_skeleton(transcript)
         version = int(transcript.hyper_params.get("pott_version", 1))
 
+        # Precompute both Merkle trees once so opening all disclosed steps and
+        # batch records is O(N + disclosed * log N) instead of O(disclosed * N).
+        transcript_levels = merkle_tree_levels(transcript.leaves)
+        record_leaves = [dataset_leaf(record, salt=salt) for record in self._records]
+        record_levels = merkle_tree_levels(record_leaves)
+
         revealed: list[dict[str, Any]] = []
         for step in steps:
             step = int(step)
-            if step >= len(transcript.leaves):
+            if step < 0 or step >= len(transcript.leaves):
                 raise LookupError(f"step {step} is beyond the transcript")
             material = states.get(step)
             if material is None:
@@ -643,14 +660,19 @@ class PottSession:
                     "grad_norm_quantized": transcript.steps[step][
                         "grad_norm_quantized"
                     ],
-                    "leaf_path": [node.hex() for node in merkle_path(transcript.leaves, step)],
+                    "leaf_path": [
+                        node.hex()
+                        for node in merkle_path_from_levels(transcript_levels, step)
+                    ],
                     "batch": [
                         {
                             "index": record_index,
                             "record": self._records[record_index],
                             "path": [
                                 node.hex()
-                                for node in merkle_path(record_leaves, record_index)
+                                for node in merkle_path_from_levels(
+                                    record_levels, record_index
+                                )
                             ],
                         }
                         for record_index in indices
@@ -660,7 +682,11 @@ class PottSession:
 
         update_binding = (
             self._update_binding(
-                epoch, update_coordinates, states, trainable_only=version >= 4
+                epoch,
+                update_coordinates,
+                states,
+                num_leaves=len(transcript.leaves),
+                trainable_only=version >= 4,
             )
             if update_coordinates is not None
             else None

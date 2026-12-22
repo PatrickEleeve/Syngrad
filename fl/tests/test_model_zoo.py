@@ -159,3 +159,78 @@ def test_lora_dense_flag_disables_adapter_only(monkeypatch):
     except OSError as exc:
         pytest.skip(f"LoRA base model unavailable: {exc}")
     assert trainer.adapter_only is False
+
+
+def test_open_idx_caps_gzip_bomb_size(tmp_path):
+    from flchain_fl.model_zoo import _open_idx
+
+    bomb = tmp_path / "bomb.gz"
+    bomb.write_bytes(gzip.compress(b"\x00" * 4096))
+    with pytest.raises(ValueError, match="exceeds"):
+        _open_idx(bomb, max_bytes=1024)
+
+
+def test_load_mnist_idx_rejects_truncated_and_mismatched_payloads(tmp_path):
+    # Truncated image header
+    (tmp_path / "train-images-idx3-ubyte").write_bytes(b"\x00" * 4)
+    (tmp_path / "train-labels-idx1-ubyte").write_bytes(struct.pack(">II", 2049, 1) + b"\x01")
+    with pytest.raises(ValueError, match="truncated"):
+        load_mnist_idx(tmp_path)
+
+    # Image payload shorter than declared count * rows * cols
+    (tmp_path / "train-images-idx3-ubyte").write_bytes(
+        struct.pack(">IIII", 2051, 2, 28, 28) + b"\x00" * 10
+    )
+    (tmp_path / "train-labels-idx1-ubyte").write_bytes(
+        struct.pack(">II", 2049, 2) + b"\x01\x02"
+    )
+    with pytest.raises(ValueError, match="length mismatch"):
+        load_mnist_idx(tmp_path)
+
+    # Zero dimension
+    (tmp_path / "train-images-idx3-ubyte").write_bytes(
+        struct.pack(">IIII", 2051, 0, 28, 28)
+    )
+    with pytest.raises(ValueError, match="invalid IDX image dimensions"):
+        load_mnist_idx(tmp_path)
+
+
+def test_assert_no_active_dropout_covers_nd_alpha_and_mha():
+    import torch.nn as nn
+    from flchain_fl.model_zoo import assert_no_active_dropout
+
+    assert_no_active_dropout(nn.Sequential(nn.Dropout2d(0.0), nn.AlphaDropout(0.0)))
+    assert_no_active_dropout(nn.MultiheadAttention(8, 2, dropout=0.0))
+
+    with pytest.raises(ValueError, match="active dropout"):
+        assert_no_active_dropout(nn.Sequential(nn.Dropout2d(0.1)))
+    with pytest.raises(ValueError, match="active dropout"):
+        assert_no_active_dropout(nn.Sequential(nn.AlphaDropout(0.2)))
+    with pytest.raises(ValueError, match="active dropout"):
+        assert_no_active_dropout(nn.MultiheadAttention(8, 2, dropout=0.1))
+
+
+def test_build_trainer_lora_self_test_key_includes_env_knobs(monkeypatch):
+    import flchain_fl.model_zoo as mz
+
+    keys = []
+    monkeypatch.setattr(mz, "_build_named_trainer", lambda *a, **kw: object())
+    monkeypatch.setattr(
+        mz, "finish_trainer", lambda trainer, *, key: (keys.append(key), trainer)[1]
+    )
+
+    monkeypatch.setenv("FLCHAIN_LORA_R", "4")
+    monkeypatch.setenv("FLCHAIN_LORA_ALPHA", "8")
+    monkeypatch.setenv("FLCHAIN_LORA_DENSE", "0")
+    mz.build_trainer("lora", batch_size=4, max_grad_norm=1.0)
+
+    monkeypatch.setenv("FLCHAIN_LORA_R", "8")
+    mz.build_trainer("lora", batch_size=4, max_grad_norm=1.0)
+
+    monkeypatch.setenv("FLCHAIN_LORA_ALPHA", "16")
+    mz.build_trainer("lora", batch_size=4, max_grad_norm=1.0)
+
+    monkeypatch.setenv("FLCHAIN_LORA_DENSE", "1")
+    mz.build_trainer("lora", batch_size=4, max_grad_norm=1.0)
+
+    assert len(set(keys)) == 4

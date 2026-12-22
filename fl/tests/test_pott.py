@@ -497,3 +497,45 @@ def test_rollout_selection_preserves_uniform_anchors_and_cross_language_vectors(
         assert any(i + 1 in selected and i + 2 in selected for i in selected)
     assert derive_audit_steps(bytes([1]) * 32, 50, 5) == [20, 23, 34, 35, 36]
     assert derive_audit_steps(bytes([0xab]) * 32, 500, 5) == [192, 193, 194, 358, 479]
+
+
+def test_verify_merkle_path_enforces_exact_depth_and_32b_siblings():
+    from flchain_fl.pott import merkle_path_from_levels, merkle_tree_levels
+
+    leaves = [bytes([i]) * 32 for i in range(4)]
+    levels = merkle_tree_levels(leaves)
+    root = merkle_root(leaves)
+    assert levels[-1] == [root]
+
+    for index in range(len(leaves)):
+        path = merkle_path_from_levels(levels, index)
+        assert path == merkle_path(leaves, index)
+        assert verify_merkle_path(leaves[index], index, path, root, num_leaves=4)
+
+    # Opening an internal node at a shallower depth must fail when num_leaves is enforced.
+    internal_left = levels[1][0]
+    shallow_path = [levels[1][1]]
+    assert not verify_merkle_path(internal_left, 0, shallow_path, root, num_leaves=4)
+
+    # Non-32-byte sibling must be rejected even without num_leaves.
+    valid_path = merkle_path(leaves, 0)
+    assert not verify_merkle_path(leaves[0], 0, [b"\x00" * 31, valid_path[1]], root)
+    assert not verify_merkle_path(leaves[0], 0, [b"\x00" * 33, valid_path[1]], root)
+    assert not verify_merkle_path(leaves[0], -1, valid_path, root)
+    assert not verify_merkle_path(leaves[0], True, valid_path, root)
+    # Truncated path where index exceeds 2**len(path) must fail even without num_leaves.
+    assert not verify_merkle_path(leaves[2], 2, [valid_path[0]], root)
+
+
+def test_round_state_store_clear_drops_prior_steps(tmp_path):
+    from flchain_fl.pott import RoundStateStore
+
+    store = RoundStateStore(str(tmp_path))
+    for i in range(5):
+        store.record(i, state_before=[float(i)], optimizer_before=[], state_after=[float(i + 1)])
+    store.clear()
+    store.record(0, state_before=[10.0], optimizer_before=[], state_after=[11.0])
+    store.flush(task_id=1, epoch=2, shard_index=0)
+    loaded = store.load(task_id=1, epoch=2, shard_index=0)
+    assert list(loaded.keys()) == [0]
+    assert loaded[0]["state_after"] == [11.0]

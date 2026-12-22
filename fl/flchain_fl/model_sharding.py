@@ -109,6 +109,14 @@ def scatter_shard_delta(
     """Fold a shard-range mean delta back into the full-length global delta
     (aggregator side). Padding coordinates beyond the vector end are
     dropped."""
+    if (
+        isinstance(shard_start, bool)
+        or not isinstance(shard_start, int)
+        or shard_start < 0
+    ):
+        raise ValueError(
+            f"shard_start must be a non-negative integer, got {shard_start!r}"
+        )
     out = list(global_delta)
     for offset, value in enumerate(shard_delta):
         index = shard_start + offset
@@ -562,6 +570,8 @@ def create_shard_assignments(
     shard_config: ShardConfig = task_model_spec.shard_config
     shards = partition_model(task_model_spec, shard_config)
     num_shards = len(shards)
+    if num_shards == 0 or not available_workers:
+        return {}
 
     min_steps: int = int(getattr(task_model_spec, "min_steps", 50))
 

@@ -115,3 +115,50 @@ def test_pretraining_updates_use_existing_vector_layout(corpus):
     for key, tensor in a.model.state_dict().items():
         assert torch.isfinite(tensor).all(), key
     assert evaluate(a, corpus)["loss"] > 0
+
+
+def test_pretrainer_runtime_profile_validates_byte_lm_identity(corpus):
+    from flchain_fl.runtime_profile import (
+        build_runtime_profile,
+        runtime_profile_fingerprint,
+        validate_runtime_profile,
+    )
+
+    trainer = small(corpus)
+    profile = build_runtime_profile(
+        trainer,
+        model_name="byte-lm",
+        batch_size=2,
+        max_grad_norm=1.0,
+        scale_log2=16,
+    )
+    validate_runtime_profile(profile)
+    assert len(runtime_profile_fingerprint(profile)) == 64
+
+    bad = dict(profile, model_identity={**profile["model_identity"], "heads": 0})
+    with pytest.raises(ValueError, match="heads"):
+        validate_runtime_profile(bad)
+
+
+def test_save_checkpoint_fsyncs_unique_temp_file_and_evaluate_guards_exp_overflow(
+    corpus, tmp_path, monkeypatch
+):
+    import math
+    import os
+
+    trainer = small(corpus)
+    fsync_calls = []
+    real_fsync = os.fsync
+    monkeypatch.setattr(os, "fsync", lambda fd: (fsync_calls.append(fd), real_fsync(fd))[1])
+
+    ckpt = tmp_path / "ckpt.pt"
+    save_checkpoint(trainer, str(ckpt), 1)
+    assert ckpt.exists()
+    assert len(fsync_calls) == 1
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    # Guard math.exp(loss) overflow when loss is huge.
+    trainer.loss_fn = lambda out, _batch: torch.tensor(1000.0)
+    metrics = evaluate(trainer, corpus)
+    assert metrics["loss"] == pytest.approx(1000.0)
+    assert math.isinf(metrics["byte_perplexity"]) and metrics["byte_perplexity"] > 0

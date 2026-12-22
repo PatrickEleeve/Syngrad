@@ -106,3 +106,28 @@ def test_scatter_shard_delta_folds_into_window_and_drops_padding():
         window = shard_slice(values, 4, shard, pad_value=0.0)
         rebuilt = scatter_shard_delta(rebuilt, window, shard * len(window))
     assert rebuilt == values
+
+
+def test_scatter_shard_delta_rejects_negative_and_bool_shard_start():
+    import pytest
+
+    from flchain_fl.model_sharding import scatter_shard_delta
+
+    with pytest.raises(ValueError, match="non-negative"):
+        scatter_shard_delta([0.0] * 4, [1.0, 2.0], -1)
+    with pytest.raises(ValueError, match="non-negative"):
+        scatter_shard_delta([0.0] * 4, [1.0], True)
+
+
+def test_create_shard_assignments_handles_empty_shards():
+    from types import SimpleNamespace
+
+    from flchain_fl.model_sharding import ShardConfig, create_shard_assignments
+
+    spec = SimpleNamespace(
+        shard_config=ShardConfig(total_params=0, num_shards=0),
+        num_layers=0,
+        total_params=0,
+    )
+    workers = [SimpleNamespace(id=1, gpu_memory_gb=16, reputation_score=1.0)]
+    assert create_shard_assignments(spec, workers) == {}

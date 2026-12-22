@@ -378,3 +378,37 @@ def test_lora_local_base_loads_with_revision_set(tiny_base):
     evaluator = CheckpointLossEvaluator(_lora_spec(tiny_base, revision="v1.0"))
     task = evaluator._eval_task()
     assert task.manifest.total > 0
+
+
+def test_empty_model_and_short_round_delta_and_overflow_return_none(monkeypatch):
+    evaluator = CheckpointLossEvaluator(_demo_spec())
+    total = evaluator._eval_task().manifest.total
+    zeros = [0.0] * total
+
+    # Empty / whitespace model must be rejected instead of bypassing family check.
+    assert evaluator.evaluate(_checkpoint(zeros, zeros, model="")) is None
+    assert evaluator.evaluate(_checkpoint(zeros, zeros, model="   ")) is None
+
+    # Short round_delta must return None instead of IndexError.
+    assert evaluator.evaluate(_checkpoint(zeros, [0.0])) is None
+
+    # Huge finite loss difference that overflows * 1000.0 must return None.
+    losses = iter([1e308, -1e308])
+    monkeypatch.setattr(evaluator, "_mean_loss", lambda _t, _v: next(losses))
+    assert evaluator.evaluate(_checkpoint(zeros, zeros, model="demo")) is None
+
+
+def test_num_samples_rejects_bool_nonpositive_and_unbounded():
+    for bad in (True, False, 0, -5, 1_000_000):
+        with pytest.raises(ValueError, match="num_samples"):
+            CheckpointLossEvaluator(ValidationSetSpec("demo", 1337, bad))
+    with pytest.raises(ValueError, match="seed"):
+        CheckpointLossEvaluator(ValidationSetSpec("demo", True, 16))
+
+
+def test_lora_eval_zeroes_config_dropout(tiny_base):
+    from flchain_fl.model_zoo import assert_no_active_dropout
+
+    evaluator = CheckpointLossEvaluator(_lora_spec(tiny_base))
+    task = evaluator._eval_task()
+    assert_no_active_dropout(task.model)

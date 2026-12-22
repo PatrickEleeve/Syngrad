@@ -240,10 +240,16 @@ class SubstrateInterface:
         bool
         """
         if self.config.get('rpc_methods') is None:
-            self.config['rpc_methods'] = []
-            result = self.rpc_request("rpc_methods", []).get('result')
-            if result:
+            response = self.rpc_request("rpc_methods", [])
+            if not isinstance(response, dict):
+                raise SubstrateRequestException("Invalid response for rpc_methods")
+            if 'error' in response:
+                raise SubstrateRequestException(response['error'])
+            result = response.get('result')
+            if isinstance(result, dict):
                 self.config['rpc_methods'] = result.get('methods', [])
+            else:
+                self.config['rpc_methods'] = []
 
         return name in self.config['rpc_methods']
 
@@ -577,91 +583,113 @@ class SubstrateInterface:
         if (block_hash and block_hash == self.block_hash) or (block_id and block_id == self.block_id):
             return
 
-        if block_id is not None:
-            block_hash = self.get_block_hash(block_id)
+        target_block_hash = block_hash
+        target_block_id = block_id
 
-        if not block_hash:
-            block_hash = self.get_chain_head()
+        if target_block_id is not None:
+            target_block_hash = self.get_block_hash(target_block_id)
 
-        self.block_hash = block_hash
-        self.block_id = block_id
+        if not target_block_hash:
+            target_block_hash = self.get_chain_head()
 
         # In fact calls and storage functions are decoded against runtime of previous block, therefor retrieve
         # metadata and apply type registry of runtime of parent block
-        block_header = self.rpc_request('chain_getHeader', [self.block_hash])
+        block_header = self.rpc_request('chain_getHeader', [target_block_hash])
 
-        if block_header['result'] is None:
-            raise BlockNotFound(f'Block not found for "{self.block_hash}"')
+        if not isinstance(block_header, dict) or block_header.get('result') is None:
+            raise BlockNotFound(f'Block not found for "{target_block_hash}"')
 
         parent_block_hash = block_header['result']['parentHash']
 
         if parent_block_hash == '0x0000000000000000000000000000000000000000000000000000000000000000':
-            runtime_block_hash = self.block_hash
+            runtime_block_hash = target_block_hash
         else:
             runtime_block_hash = parent_block_hash
 
         runtime_info = self.get_block_runtime_version(block_hash=runtime_block_hash)
 
         if runtime_info is None:
-            raise SubstrateRequestException(f"No runtime information for block '{block_hash}'")
+            raise SubstrateRequestException(f"No runtime information for block '{target_block_hash}'")
 
-        # Check if runtime state already set to current block
-        if runtime_info.get("specVersion") == self.runtime_version:
+        new_runtime_version = runtime_info.get("specVersion")
+        new_transaction_version = runtime_info.get("transactionVersion")
+
+        # Check if runtime state already set to current block's runtime version
+        if new_runtime_version == self.runtime_version and self.metadata is not None:
+            self.block_hash = target_block_hash
+            self.block_id = target_block_id
             return
 
-        self.runtime_version = runtime_info.get("specVersion")
-        self.transaction_version = runtime_info.get("transactionVersion")
-
-        if self.cache_region and self.runtime_version not in self.__metadata_cache:
+        if self.cache_region and new_runtime_version not in self.__metadata_cache:
             # Try to retrieve metadata from Dogpile cache
-            cached_metadata = self.cache_region.get('METADATA_{}'.format(self.runtime_version))
+            cached_metadata = self.cache_region.get('METADATA_{}'.format(new_runtime_version))
             if cached_metadata:
-                self.debug_message('Retrieved metadata for {} from Redis'.format(self.runtime_version))
-                self.__metadata_cache[self.runtime_version] = cached_metadata
+                self.debug_message('Retrieved metadata for {} from Redis'.format(new_runtime_version))
+                self.__metadata_cache[new_runtime_version] = cached_metadata
 
-        if self.runtime_version in self.__metadata_cache:
+        fetched_from_node = False
+        if new_runtime_version in self.__metadata_cache:
             # Get metadata from cache
-            self.debug_message('Retrieved metadata for {} from memory'.format(self.runtime_version))
-            self.metadata = self.__metadata_cache[self.runtime_version]
+            self.debug_message('Retrieved metadata for {} from memory'.format(new_runtime_version))
+            new_metadata = self.__metadata_cache[new_runtime_version]
         else:
-            self.metadata = self.get_block_metadata(block_hash=runtime_block_hash, decode=True)
-            self.debug_message('Retrieved metadata for {} from Substrate node'.format(self.runtime_version))
+            new_metadata = self.get_block_metadata(block_hash=runtime_block_hash, decode=True)
+            self.debug_message('Retrieved metadata for {} from Substrate node'.format(new_runtime_version))
+            fetched_from_node = True
 
-            # Update metadata cache
-            self.__metadata_cache[self.runtime_version] = self.metadata
-
-            if self.cache_region:
-                self.debug_message('Stored metadata for {} in Redis'.format(self.runtime_version))
-                self.cache_region.set('METADATA_{}'.format(self.runtime_version), self.metadata)
-
-        # Update type registry
-        self.reload_type_registry(
-            use_remote_preset=self.config.get('use_remote_preset'),
-            auto_discover=self.config.get('auto_discover')
-        )
-
-        # Check if PortableRegistry is present in metadata (V14+), otherwise fall back on legacy type registry (<V14)
-        if self.implements_scaleinfo():
-            self.debug_message('Add PortableRegistry from metadata to type registry')
-            self.runtime_config.add_portable_registry(self.metadata)
-
-        # Set active runtime version
-        self.runtime_config.set_active_spec_version_id(self.runtime_version)
-
-        # Check and apply runtime constants
-        ss58_prefix_constant = self.get_constant("System", "SS58Prefix", block_hash=block_hash)
-
-        if ss58_prefix_constant:
-            self.ss58_format = ss58_prefix_constant.value
-
-        # Set runtime compatibility flags
+        prev_block_hash = self.block_hash
+        prev_block_id = self.block_id
+        prev_runtime_version = self.runtime_version
+        prev_transaction_version = self.transaction_version
+        prev_metadata = self.metadata
         try:
-            _ = self.runtime_config.create_scale_object("sp_weights::weight_v2::Weight")
-            self.config['is_weight_v2'] = True
-            self.runtime_config.update_type_registry_types({'Weight': 'sp_weights::weight_v2::Weight'})
-        except NotImplementedError:
-            self.config['is_weight_v2'] = False
-            self.runtime_config.update_type_registry_types({'Weight': 'WeightV1'})
+            self.block_hash = target_block_hash
+            self.block_id = target_block_id
+            self.runtime_version = new_runtime_version
+            self.transaction_version = new_transaction_version
+            self.metadata = new_metadata
+
+            if fetched_from_node:
+                self.__metadata_cache[new_runtime_version] = new_metadata
+                if self.cache_region:
+                    self.debug_message('Stored metadata for {} in Redis'.format(new_runtime_version))
+                    self.cache_region.set('METADATA_{}'.format(new_runtime_version), new_metadata)
+
+            # Update type registry
+            self.reload_type_registry(
+                use_remote_preset=self.config.get('use_remote_preset'),
+                auto_discover=self.config.get('auto_discover')
+            )
+
+            # Check if PortableRegistry is present in metadata (V14+), otherwise fall back on legacy type registry (<V14)
+            if self.implements_scaleinfo():
+                self.debug_message('Add PortableRegistry from metadata to type registry')
+                self.runtime_config.add_portable_registry(self.metadata)
+
+            # Set active runtime version
+            self.runtime_config.set_active_spec_version_id(self.runtime_version)
+
+            # Check and apply runtime constants
+            ss58_prefix_constant = self.get_constant("System", "SS58Prefix", block_hash=target_block_hash)
+
+            if ss58_prefix_constant:
+                self.ss58_format = ss58_prefix_constant.value
+
+            # Set runtime compatibility flags
+            try:
+                _ = self.runtime_config.create_scale_object("sp_weights::weight_v2::Weight")
+                self.config['is_weight_v2'] = True
+                self.runtime_config.update_type_registry_types({'Weight': 'sp_weights::weight_v2::Weight'})
+            except NotImplementedError:
+                self.config['is_weight_v2'] = False
+                self.runtime_config.update_type_registry_types({'Weight': 'WeightV1'})
+        except Exception:
+            self.block_hash = prev_block_hash
+            self.block_id = prev_block_id
+            self.runtime_version = prev_runtime_version
+            self.transaction_version = prev_transaction_version
+            self.metadata = prev_metadata
+            raise
 
     def query_map(self, module: str, storage_function: str, params: Optional[list] = None, block_hash: str = None,
                   max_results: int = None, start_key: str = None, page_size: int = 100,
@@ -790,7 +818,8 @@ class SubstrateInterface:
                             item_key = item_key_obj.value_object[1]
                         else:
                             item_key = tuple(
-                                item_key_obj.value_object[key + 1] for key in range(len(params), len(param_types) + 1, 2)
+                                item_key_obj.value_object[idx]
+                                for idx in range(1, len(key_type_string), 2)
                             )
 
                     except Exception:
@@ -1706,11 +1735,14 @@ class SubstrateInterface:
             raise TypeError("'extrinsic' must be of type Extrinsics")
 
         def result_handler(message, update_nr, subscription_id):
+            if 'params' not in message or not isinstance(message['params'], dict):
+                return None
+            raw_result = message['params'].get('result')
             # Check if extrinsic is included and finalized
-            if 'params' in message and type(message['params']['result']) is dict:
+            if isinstance(raw_result, dict):
 
                 # Convert result enum to lower for backwards compatibility
-                message_result = {k.lower(): v for k, v in message['params']['result'].items()}
+                message_result = {k.lower(): v for k, v in raw_result.items()}
 
                 if 'finalized' in message_result and wait_for_finalization:
                     self.rpc_request('author_unwatchExtrinsic', [subscription_id])
@@ -1726,8 +1758,23 @@ class SubstrateInterface:
                         'extrinsic_hash': '0x{}'.format(extrinsic.extrinsic_hash.hex()),
                         'finalized': False
                     }
-            elif message['params']['result'] in ['dropped']:
-                raise ValueError(f"Submit extrinsic failed: {message['params']['result']}")
+                elif any(
+                    status in message_result
+                    for status in ('dropped', 'invalid', 'usurped', 'finalitytimeout')
+                ):
+                    try:
+                        self.rpc_request('author_unwatchExtrinsic', [subscription_id])
+                    except Exception:
+                        pass
+                    raise SubstrateRequestException(f"Submit extrinsic failed: {raw_result}")
+            elif isinstance(raw_result, str) and raw_result.lower() in (
+                'dropped', 'invalid', 'usurped', 'finalitytimeout'
+            ):
+                try:
+                    self.rpc_request('author_unwatchExtrinsic', [subscription_id])
+                except Exception:
+                    pass
+                raise SubstrateRequestException(f"Submit extrinsic failed: {raw_result}")
 
         if wait_for_inclusion or wait_for_finalization:
             response = self.rpc_request(

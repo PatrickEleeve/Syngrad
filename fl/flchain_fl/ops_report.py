@@ -12,6 +12,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -20,6 +21,8 @@ from typing import Any, Callable, Iterator
 from uuid import uuid4
 
 __all__ = ["OpsReportWriter"]
+
+logger = logging.getLogger(__name__)
 
 
 COUNTER_FIELDS = frozenset(
@@ -50,6 +53,12 @@ COUNTER_FIELDS = frozenset(
         # S6b production fail-closed: the round reached the hard abort cap
         # without an exclusion verdict and was abandoned rather than folded.
         "rounds_abandoned_exclusion_verdict_missing",
+        # S6a/S6b statistical anomaly abort: excluded workers triggered the
+        # hard abort cap rather than unauthorized individual mask recovery.
+        "rounds_abandoned_statistical_anomaly",
+        # S6a policy: cohort was too small or ragged to score, so the round
+        # folded without an outlier check.
+        "rounds_folded_unscored_cohort",
         "reward_accounting_total",
         "slash_accounting_total",
     }
@@ -114,6 +123,14 @@ def _numeric(value: float | int, *, non_negative: bool = True) -> float | int:
     return value
 
 
+def _strict_int(value: int, *, non_negative: bool = True) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError("ops-report counter increments must be integers")
+    if non_negative and value < 0:
+        raise ValueError("ops-report values must be non-negative")
+    return value
+
+
 class OpsReportWriter:
     """Merge one component's observations into the shared M8 report."""
 
@@ -141,13 +158,14 @@ class OpsReportWriter:
     def increment(self, field: str, amount: int = 1) -> None:
         if field not in COUNTER_FIELDS:
             raise ValueError(f"unsupported ops-report counter: {field}")
-        amount = int(_numeric(amount))
+        amount = _strict_int(amount)
 
         def mutate(summary: dict[str, Any]) -> None:
-            try:
-                current = int(summary.get(field, 0))
-            except (TypeError, ValueError):
+            raw_current = summary.get(field, 0)
+            if isinstance(raw_current, bool) or not isinstance(raw_current, int):
                 current = 0
+            else:
+                current = raw_current
             summary[field] = current + amount
 
         self._update(mutate, field=field)
@@ -263,9 +281,39 @@ class OpsReportWriter:
         assert self.path is not None
         try:
             loaded = json.loads(self.path.read_text(encoding="utf-8"))
-        except (FileNotFoundError, json.JSONDecodeError, OSError):
+        except FileNotFoundError:
             return {}
-        return loaded if isinstance(loaded, dict) else {}
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            self._warn_corrupt_report(str(exc))
+            return {}
+        if not isinstance(loaded, dict):
+            self._warn_corrupt_report(
+                f"expected JSON object, got {type(loaded).__name__}"
+            )
+            return {}
+        return loaded
+
+    def _warn_corrupt_report(self, reason: str) -> None:
+        assert self.path is not None
+        summary = reason[:200]
+        logger.warning(
+            "Resetting corrupt ops report %s for component %s: %s",
+            self.path,
+            self.component,
+            summary,
+        )
+        print(
+            json.dumps(
+                {
+                    "event": "ops_report_corrupt_reset",
+                    "component": self.component,
+                    "path": str(self.path),
+                    "error": summary,
+                },
+                sort_keys=True,
+            ),
+            flush=True,
+        )
 
     def _write_atomic(self, report: dict[str, Any]) -> None:
         assert self.path is not None

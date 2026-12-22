@@ -11,7 +11,7 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 try:
     import sr25519  # py-sr25519-bindings
@@ -107,6 +107,9 @@ else:  # pragma: no cover - import guard for environments without grpcio
 # clamp ``limit=0`` to this bounded page size and page explicitly.
 DEFAULT_GLOBAL_MODEL_PAGE_SIZE = int(
     os.getenv("AGGREGATOR_GLOBAL_MODEL_PAGE_SIZE", "65536")
+)
+DEFAULT_MAX_GLOBAL_MODEL_VECTOR_LENGTH = int(
+    os.getenv("FLCHAIN_MAX_GLOBAL_MODEL_VECTOR_LENGTH", str(64 * 1024 * 1024))
 )
 THRESHOLD_UNMASK_PROTOCOL_VERSION = 8
 _THRESHOLD_KEY_BINDING_DOMAIN = b"FLCHAIN-THRESHOLD-KEY-BINDING-V1\x00"
@@ -470,6 +473,10 @@ class AggregatorClient:
             normalize_deployment_mode(os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local"))
             == "production"
         )
+        if production and os.getenv("FLCHAIN_ALLOW_INSECURE_GRPC", "0") == "1":
+            raise RuntimeError(
+                "FLCHAIN_ALLOW_INSECURE_GRPC=1 is forbidden in production"
+            )
         self._production_mode = production
         self._worker_protocol_state = worker_protocol_state
         production_worker = production and worker_protocol_state
@@ -1200,10 +1207,13 @@ class AggregatorClient:
             item["worker_id"] for item in participants
         ):
             raise RuntimeError("threshold participant roster is not canonical")
+        if len({item["worker_id"] for item in participants}) != len(participants):
+            raise RuntimeError("threshold participant roster contains duplicate worker_id")
         if [item["holder_id"] for item in participants] != list(
             range(1, len(participants) + 1)
         ):
             raise RuntimeError("threshold holder identifiers are not canonical")
+        seen_chain_pubkeys: set[bytes] = set()
         for participant in participants:
             for field in (
                 "dh_public_key",
@@ -1216,6 +1226,11 @@ class AggregatorClient:
             chain_pubkey = bytes(participant["chain_pubkey"])
             signature = bytes(participant["key_binding_signature"])
             if len(chain_pubkey) == 32:
+                if chain_pubkey in seen_chain_pubkeys:
+                    raise RuntimeError(
+                        "threshold participant roster contains duplicate chain_pubkey"
+                    )
+                seen_chain_pubkeys.add(chain_pubkey)
                 if len(signature) != 64:
                     raise RuntimeError(
                         "threshold participant key-binding signature is malformed"
@@ -1242,6 +1257,8 @@ class AggregatorClient:
                     raise RuntimeError(
                         "threshold participant key bundle has an invalid chain signature"
                     )
+            elif chain_pubkey:
+                raise RuntimeError("threshold participant chain_pubkey is malformed")
             elif self._production_mode:
                 raise RuntimeError(
                     "threshold participant has no AccountId32 key binding"
@@ -1262,7 +1279,10 @@ class AggregatorClient:
             roster_accounts = {
                 bytes(participant["chain_pubkey"]) for participant in participants
             }
-            if roster_accounts != expected_accounts:
+            if (
+                len(roster_accounts) != len(participants)
+                or roster_accounts != expected_accounts
+            ):
                 raise RuntimeError(
                     "aggregator threshold roster contradicts the finalized shard assignment"
                 )
@@ -1514,11 +1534,14 @@ class AggregatorClient:
                 )
                 dealer_id = str(relayed.dealer_worker_id)
                 proto_kind = int(relayed.secret_kind)
-                transport_kind = (
-                    SecretKind.PAIRWISE_MASK_KEY
-                    if proto_kind == int(worker_pb2.PAIRWISE_DH_SK)
-                    else SecretKind.SELF_MASK_SEED
-                )
+                if proto_kind == int(worker_pb2.PAIRWISE_DH_SK):
+                    transport_kind = SecretKind.PAIRWISE_MASK_KEY
+                elif proto_kind == int(worker_pb2.SELF_MASK_SEED):
+                    transport_kind = SecretKind.SELF_MASK_SEED
+                else:
+                    raise RuntimeError(
+                        f"relay returned an unknown threshold secret_kind: {proto_kind}"
+                    )
                 dealer = participants_by_id.get(dealer_id)
                 if dealer is None:
                     raise RuntimeError("relay returned a dealer outside the cohort")
@@ -2511,7 +2534,16 @@ class AggregatorClient:
                     ),
                     **self._rpc_call_kwargs(),
                 )
+                if status.known and (
+                    bytes(status.payload_root) != bytes(payload_root)
+                    or int(status.protocol_version) != int(protocol_version)
+                ):
+                    raise RuntimeError(
+                        "resume status is bound to another payload root"
+                    )
                 start = int(status.last_sequence) + 1 if status.known else 0
+                if start < 0:
+                    raise RuntimeError("resume status returned a negative sequence")
                 return self._dataplane_stub.StreamGradientChunks(
                     frames(),
                     **self._rpc_call_kwargs(),
@@ -2847,6 +2879,7 @@ class AggregatorClient:
         task_id: int,
         page_size: int = 65_536,
         max_restarts: int = 5,
+        max_vector_length: int = DEFAULT_MAX_GLOBAL_MODEL_VECTOR_LENGTH,
     ) -> tuple[int, list[float]]:
         """Page through the full global mean-delta vector.
 
@@ -2859,13 +2892,23 @@ class AggregatorClient:
         ``max_restarts`` and then fail loudly instead of recursing forever."""
         if page_size <= 0:
             raise ValueError("page_size must be positive")
+        if max_vector_length <= 0:
+            raise ValueError("max_vector_length must be positive")
         for _restart in range(max_restarts + 1):
             first = self.get_global_model(
                 worker_id=worker_id, task_id=task_id, offset=0, limit=page_size
             )
             rounds = int(first.rounds_aggregated)
             total = int(first.vector_length)
+            if total < 0 or total > max_vector_length:
+                raise RuntimeError(
+                    f"global model vector_length {total} exceeds bound {max_vector_length}"
+                )
             delta: list[float] = list(first.accumulated_delta)
+            if len(delta) > total:
+                raise RuntimeError(
+                    "global model response exceeded declared vector_length"
+                )
             while len(delta) < total:
                 page = self.get_global_model(
                     worker_id=worker_id,
@@ -2881,6 +2924,10 @@ class AggregatorClient:
                     break
                 if not page.accumulated_delta:
                     raise RuntimeError("global model page fetch made no progress")
+                if len(delta) + len(page.accumulated_delta) > total:
+                    raise RuntimeError(
+                        "global model page exceeded declared vector_length"
+                    )
                 delta.extend(page.accumulated_delta)
             else:
                 return rounds, delta
@@ -3978,15 +4025,12 @@ class FLWorker:
             return 0
         snapshot = dict(self.audit_reveals)
         prepared_store = getattr(self, "_prepared_audit_reveal_store", None)
+        deletions: list[tuple[tuple[str, int, int, int], bytes]] = []
         if prepared_store is not None:
             for key in removable:
                 digest = self.audit_reveals[key].get(PREPARED_ENVELOPE_DIGEST_FIELD)
                 if digest is not None:
-                    # The finalized snapshot already proved this audit and
-                    # every delayed selection terminal. Delete only the exact
-                    # content-addressed private spool entry; the remote
-                    # janitor has its own chain-gated lifecycle.
-                    prepared_store.delete(key, bytes(digest))
+                    deletions.append((key, bytes(digest)))
         for key in removable:
             self.audit_reveals.pop(key, None)
         try:
@@ -3994,6 +4038,14 @@ class FLWorker:
         except Exception:
             self.audit_reveals = snapshot
             raise
+        if prepared_store is not None:
+            for key, digest in deletions:
+                # The finalized snapshot already proved this audit and
+                # every delayed selection terminal, and the manifest no longer
+                # references this entry. Delete only the exact
+                # content-addressed private spool entry; the remote
+                # janitor has its own chain-gated lifecycle.
+                prepared_store.delete(key, digest)
         return len(removable)
 
     def _finalized_audit_snapshot(
@@ -4478,23 +4530,25 @@ class FLWorker:
         if context is not None and getattr(context, "selected_steps", None):
             return True
         meta_reader = getattr(self.chain_client, "get_commitment_transcript_meta", None)
+        meta_reader_failed = False
         if callable(meta_reader):
             try:
                 if meta_reader(key[1], key[0], key[2], key[3]) is not None:
                     return True
-            except Exception:  # noqa: BLE001 - fall through to the record scan
-                pass
+            except Exception:  # noqa: BLE001 - fall through to record scan, fail closed if inconclusive
+                meta_reader_failed = True
         lister = getattr(self.chain_client, "list_commitments", None)
         if not callable(lister):
-            return False
+            return meta_reader_failed
         try:
             commitments = lister(key[1])
-        except Exception:  # noqa: BLE001 - unknown; keep the local semantics
-            return False
+        except Exception:  # noqa: BLE001 - unknown; fail closed so audit resolves INCONCLUSIVE
+            return True
         try:
             identity = _account_identity_bytes(key[0])
         except ValueError:
-            return False
+            return meta_reader_failed
+        matched_record = False
         for raw in commitments or []:
             try:
                 record = dict(raw)
@@ -4512,10 +4566,11 @@ class FLWorker:
                         continue
                 except ValueError:
                     continue
+            matched_record = True
             meta = record.get("transcript_meta", record.get("transcriptMeta"))
             if meta:
                 return True
-        return False
+        return meta_reader_failed and not matched_record
 
     @staticmethod
     def _audit_disclosure_records(transcript: dict[str, Any] | None) -> int | None:
@@ -5092,8 +5147,13 @@ class FLWorker:
             raise ValueError(
                 "masked_payload cannot be combined with a prepared payload"
             )
+        reveal_key = self._audit_reveal_key(epoch, shard_index)
         self.require_round_submission_safe(epoch, shard_index)
         self._project_privacy_spend(effective_num_steps)
+        # Check audit-reveal queue capacity BEFORE payload_preparer binds
+        # threshold unmask shares on disk/relay so a full queue aborts cleanly
+        # without stranding remote/local threshold state.
+        self._ensure_audit_reveal_capacity(reveal_key)
         if prepared_payload is None and payload_preparer is not None:
             prepared_payload = payload_preparer(
                 quantized_values=list(quantized_values),
@@ -6269,6 +6329,13 @@ def _threshold_share_context(
     round_state: dict[str, Any], dealer_worker_id: str, secret_kind: int
 ) -> dict[str, Any]:
     dealer = round_state["participants_by_id"][dealer_worker_id]
+    kind_value = int(secret_kind)
+    if kind_value == int(worker_pb2.PAIRWISE_DH_SK):
+        secret_kind_label = "pairwise_dh_sk"
+    elif kind_value == int(worker_pb2.SELF_MASK_SEED):
+        secret_kind_label = "self_mask_seed"
+    else:
+        raise ValueError(f"unknown threshold secret_kind: {kind_value}")
     return {
         "protocol_version": THRESHOLD_UNMASK_PROTOCOL_VERSION,
         "genesis_hash": bytes(round_state["context"].genesis_hash),
@@ -6279,11 +6346,7 @@ def _threshold_share_context(
         "attempt": int(round_state["context"].attempt),
         "cohort_hash": bytes(round_state["cohort_hash"]),
         "threshold": int(round_state["threshold"]),
-        "secret_kind": (
-            "pairwise_dh_sk"
-            if int(secret_kind) == int(worker_pb2.PAIRWISE_DH_SK)
-            else "self_mask_seed"
-        ),
+        "secret_kind": secret_kind_label,
         "dealer": {
             "worker_id": dealer_worker_id,
             "account": _threshold_account32(dealer["chain_pubkey"]),
@@ -6376,23 +6439,52 @@ def _normalize_grpc_target(target: str) -> str:
 
 
 def _allow_insecure_grpc_target(target: str) -> bool:
-    host = target.rsplit(":", 1)[0].strip("[]")
-    if host in {"localhost", "127.0.0.1", "::1"}:
-        return True
-    if os.getenv("FLCHAIN_ALLOW_INSECURE_GRPC", "0") == "1":
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
+    deployment_mode = normalize_deployment_mode(
+        os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local")
+    )
+    allow_insecure_override = os.getenv("FLCHAIN_ALLOW_INSECURE_GRPC", "0") == "1"
+    if deployment_mode == "production" and allow_insecure_override:
         return False
+
+    candidate = target.strip()
+    host: str | None = None
+    try:
+        ipaddress.ip_address(candidate)
+        host = candidate
+    except ValueError:
+        try:
+            parsed = urlsplit(candidate if "://" in candidate else f"//{candidate}")
+            host = parsed.hostname
+        except ValueError:
+            host = None
+
+    if host:
+        if host in {"localhost", "127.0.0.1", "::1"}:
+            return True
+        try:
+            if ipaddress.ip_address(host).is_loopback:
+                return True
+        except ValueError:
+            pass
+    if deployment_mode == "production":
+        return False
+    return allow_insecure_override
 
 
 def _select_secure_agg_protocol(protocol: str | None) -> str:
     requested = (protocol or "dh").strip().lower()
     if requested not in {"dh", "simple"}:
         raise ValueError(f"unsupported secure aggregation protocol: {requested}")
+    deployment_mode = normalize_deployment_mode(
+        os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local")
+    )
+    allow_simple = os.getenv("FLCHAIN_ALLOW_SIMPLE_AGG", "0") == "1"
+    if deployment_mode == "production" and allow_simple:
+        raise ValueError("FLCHAIN_ALLOW_SIMPLE_AGG=1 is forbidden in production")
     if requested == "simple":
-        if os.getenv("FLCHAIN_ALLOW_SIMPLE_AGG", "0") != "1":
+        if deployment_mode == "production":
+            raise ValueError("simple secure aggregation is forbidden in production")
+        if not allow_simple:
             raise ValueError(
                 "simple secure aggregation is disabled unless FLCHAIN_ALLOW_SIMPLE_AGG=1"
             )
@@ -8197,6 +8289,7 @@ def main() -> int:
                         # epoch processed, so all workers sitting out
                         # simultaneously keep probing instead of deadlocking
                         # the permissionless epoch advance.
+                        round_watchdog.disarm()
                         time.sleep(max(round_interval_seconds, 3.0))
                         continue
                     raise
@@ -8209,10 +8302,10 @@ def main() -> int:
                         aggregator_client.share_key(config.worker.worker_id, epoch)
                     except Exception as exc:  # noqa: BLE001
                         if _is_dh_rekey_rejection(exc):
+                            round_watchdog.disarm()
                             time.sleep(max(round_interval_seconds, 3.0))
                             continue
                         raise
-                registered_epoch = epoch
 
                 if global_baseline is not None and global_da_fetcher is not None:
                     if not _load_verified_global_model(
@@ -8226,7 +8319,9 @@ def main() -> int:
                     ):
                         # Unverifiable base model: training on it would be
                         # an audit FAIL. Sit the epoch out and retry; like a
-                        # re-key refusal this does NOT mark it processed.
+                        # re-key refusal this does NOT mark it processed or
+                        # mark the epoch registered.
+                        round_watchdog.disarm()
                         time.sleep(max(round_interval_seconds, 3.0))
                         continue
                 elif global_baseline is not None:
@@ -8289,6 +8384,7 @@ def main() -> int:
                             ),
                             flush=True,
                         )
+                registered_epoch = epoch
 
             try:
                 if resumed is not None:

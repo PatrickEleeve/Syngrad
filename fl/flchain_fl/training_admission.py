@@ -133,12 +133,18 @@ class CommunicationBudget:
                 "deadline budget is not calibrated for FSDP; use its existing performance profile"
             )
         m = config["model"]
-        w = m["width"]
-        layers = m["layers"]
+        w = integer(m["width"], "model.width", minimum=1)
+        layers = integer(m["layers"], "model.layers", minimum=1)
+        context = integer(m["context"], "model.context", minimum=1)
+        world_size = integer(
+            config["distributed"]["world_size"], "distributed.world_size", minimum=2
+        )
+        steps = integer(config["training"]["steps"], "training.steps", minimum=1)
+        for name in ["upload_bytes", "download_bytes", "exchanges"]:
+            integer(getattr(self, name), name)
         # Exact ByteLM parameter count; test against the actual model. Float32.
-        parameters = (512 + m["context"]) * w + layers * (12 * w * w + 13 * w) + 2 * w
-        peers = config["distributed"]["world_size"] - 1
-        steps = config["training"]["steps"]
+        parameters = (512 + context) * w + layers * (12 * w * w + 13 * w) + 2 * w
+        peers = world_size - 1
         # Deliberately conservative full-gradient peer exchange, initialization,
         # plus model+momentum checkpoint. No compression/overlap credit.
         minimum_bytes = 4 * parameters * (2 * peers * (steps + 1) + 2)

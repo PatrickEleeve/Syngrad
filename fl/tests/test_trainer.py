@@ -427,3 +427,100 @@ def test_raw_storage_bytes_match_the_values_and_ignore_views():
     start = time.perf_counter()
     assert len(_raw_storage_bytes(big)) == 64 * 1024 * 1024
     assert time.perf_counter() - start < 5.0
+
+
+def test_untyped_optimizer_state_rejects_bool_entries():
+    model = torch.nn.Linear(2, 1)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    param = next(model.parameters())
+    optimizer.state[param] = {"flag": True}
+    with pytest.raises(TypeError, match="bool"):
+        LocalTrainer.flatten_optimizer_state(optimizer, typed=False)
+
+    optimizer.state[param] = {"mask": torch.tensor([True, False])}
+    with pytest.raises(TypeError, match="bool"):
+        LocalTrainer.flatten_optimizer_state(optimizer, typed=False)
+
+
+def test_train_steps_moves_list_and_tuple_batches_to_device():
+    class TrackingTensor(torch.Tensor):
+        moved_to: list[torch.device] = []
+
+        def to(self, *args, **kwargs):
+            if args and isinstance(args[0], torch.device):
+                TrackingTensor.moved_to.append(args[0])
+            return super().to(*args, **kwargs)
+
+    TrackingTensor.moved_to = []
+    model = torch.nn.Linear(2, 1)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    x = torch.ones(2, 2).as_subclass(TrackingTensor)
+    y = torch.zeros(2, 1).as_subclass(TrackingTensor)
+    trainer = LocalTrainer(
+        model=model,
+        optimizer=optimizer,
+        data_loader=[(x, y), [x, y]],
+        loss_fn=lambda out, batch: ((out - batch[1]) ** 2).mean(),
+    )
+    # Use model wrapper that accepts (x, y) tuple/list.
+    trainer.model = torch.nn.Module()
+    trainer.model.linear = model
+    trainer.model.forward = lambda batch: model(batch[0])
+    result = trainer.train_steps(2)
+    assert result.num_steps == 2
+    assert len(TrackingTensor.moved_to) >= 4
+
+
+def test_runtime_profile_self_test_restores_cursor_and_rejects_bool_nan():
+    from flchain_fl.runtime_profile import build_runtime_profile, determinism_self_test
+
+    class CursorLoader:
+        def __init__(self):
+            self.cursor = 0
+
+        def __iter__(self):
+            while True:
+                self.cursor += 1
+                yield (torch.ones(2, 2), torch.zeros(2, 1))
+
+    class TupleLinear(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.linear = torch.nn.Linear(2, 1)
+
+        def forward(self, batch):
+            return self.linear(batch[0])
+
+    model = TupleLinear()
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    loader = CursorLoader()
+    trainer = LocalTrainer(
+        model=model,
+        optimizer=optimizer,
+        data_loader=loader,
+        loss_fn=lambda out, batch: ((out - batch[1]) ** 2).mean(),
+        config=TrainerConfig(max_grad_norm=1.0),
+    )
+    determinism_self_test(trainer)
+    assert loader.cursor == 0
+
+    with pytest.raises(ValueError, match="batch_size"):
+        build_runtime_profile(
+            trainer, model_name="demo", batch_size=True, max_grad_norm=1.0, scale_log2=16
+        )
+    with pytest.raises(ValueError, match="max_grad_norm"):
+        build_runtime_profile(
+            trainer,
+            model_name="demo",
+            batch_size=2,
+            max_grad_norm=float("nan"),
+            scale_log2=16,
+        )
+    with pytest.raises(ValueError, match="max_grad_norm"):
+        build_runtime_profile(
+            trainer, model_name="demo", batch_size=2, max_grad_norm=True, scale_log2=16
+        )
+    with pytest.raises(ValueError, match="scale_log2"):
+        build_runtime_profile(
+            trainer, model_name="demo", batch_size=2, max_grad_norm=1.0, scale_log2=True
+        )

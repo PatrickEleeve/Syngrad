@@ -14,6 +14,7 @@ require torch.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Any, Sequence
 
 
@@ -40,21 +41,40 @@ class VectorManifest:
 def _to_flat_list(tensor: Any) -> tuple[list[float], tuple[int, ...]]:
     # torch.Tensor
     if hasattr(tensor, "detach") and hasattr(tensor, "flatten"):
+        dtype = getattr(tensor, "dtype", None)
+        if dtype is not None and str(dtype) == "torch.bool":
+            raise TypeError("bool tensors are not supported")
         shape = tuple(int(d) for d in tensor.shape)
         flat = [float(x) for x in tensor.detach().cpu().flatten().tolist()]
+        if any(not math.isfinite(x) for x in flat):
+            raise ValueError("tensor contains non-finite values")
         return flat, shape
     # nested lists / plain numbers
+    if isinstance(tensor, bool):
+        raise TypeError("bool values are not supported")
     if isinstance(tensor, (int, float)):
-        return [float(tensor)], ()
-    if isinstance(tensor, Sequence):
+        try:
+            value = float(tensor)
+        except OverflowError as exc:
+            raise ValueError("tensor contains non-finite values") from exc
+        if not math.isfinite(value):
+            raise ValueError("tensor contains non-finite values")
+        return [value], ()
+    if isinstance(tensor, Sequence) and not isinstance(tensor, (str, bytes, bytearray)):
         flat: list[float] = []
         shape_first_dim = len(tensor)
-        inner_shape: tuple[int, ...] = ()
+        inner_shape: tuple[int, ...] | None = None
         for item in tensor:
             sub, sub_shape = _to_flat_list(item)
-            inner_shape = sub_shape
+            if inner_shape is None:
+                inner_shape = sub_shape
+            elif sub_shape != inner_shape:
+                raise ValueError(
+                    f"ragged tensor sequence: expected inner shape {inner_shape}, "
+                    f"got {sub_shape}"
+                )
             flat.extend(sub)
-        return flat, (shape_first_dim, *inner_shape)
+        return flat, (shape_first_dim, *(inner_shape or ()))
     raise TypeError(f"unsupported tensor type: {type(tensor)!r}")
 
 
@@ -137,9 +157,20 @@ def apply_mean_delta(
     ``manifest``. The returned dict has plain-list tensors (suitable for
     reloading into a torch model via ``torch.tensor``)."""
     base, base_manifest = flatten_state(state)
-    if base_manifest.total != manifest.total:
+    if base_manifest != manifest:
         raise ValueError("state layout does not match manifest")
     if len(mean_delta) != manifest.total:
         raise ValueError("mean_delta length does not match manifest")
-    updated = [base[i] + float(mean_delta[i]) for i in range(manifest.total)]
+    updated: list[float] = []
+    for i in range(manifest.total):
+        entry = mean_delta[i]
+        if isinstance(entry, bool) or not isinstance(entry, (int, float)):
+            raise TypeError("mean_delta entries must be numeric")
+        delta_val = float(entry)
+        if not math.isfinite(delta_val):
+            raise ValueError("mean_delta contains non-finite values")
+        merged = base[i] + delta_val
+        if not math.isfinite(merged):
+            raise ValueError("updated state contains non-finite values")
+        updated.append(merged)
     return unflatten(updated, manifest)

@@ -2062,3 +2062,126 @@ def test_continuous_window_result_controls_final_audit_verdict(tmp_path, monkeyp
     else:
         assert result.verdict is AuditVerdict.FAIL
         assert any(f.kind == audit_module.FINDING_ROLLOUT_MISMATCH for f in result.findings)
+
+
+def test_policy_dict_with_explicit_none_epsilon_fails_closed(tmp_path):
+    fixture = _make_round(tmp_path)
+    result = _audit(
+        fixture,
+        epsilon=lambda **_kw: {
+            "policy_id": 7,
+            "epsilon": None,
+            "min_reexecuted_steps": 1,
+        },
+    )
+    assert result.verdict is AuditVerdict.INCONCLUSIVE
+    assert any(f.kind == FINDING_NOT_REEXECUTABLE for f in result.findings)
+
+
+def test_duplicate_step_indices_in_reveal_are_rejected(tmp_path):
+    import copy
+
+    fixture = _make_round(tmp_path)
+    reveal = copy.deepcopy(fixture["reveal"])
+    reveal["steps"].append(copy.deepcopy(reveal["steps"][0]))
+    result = _audit(fixture, reveal=reveal)
+    assert result.verdict is AuditVerdict.FAIL
+    assert any(f.kind == FINDING_MALFORMED for f in result.findings)
+
+
+def test_nonfinite_global_state_abstains_without_crashing(tmp_path):
+    fixture = _make_round(tmp_path)
+    result = _audit(
+        fixture,
+        epsilon=1e-2,
+        global_model=lambda **_kw: [float("nan")] * 16,
+    )
+    assert result.verdict is AuditVerdict.INCONCLUSIVE
+    assert any(f.kind == FINDING_GLOBAL_MODEL_UNAVAILABLE for f in result.findings)
+
+
+def test_execution_profile_mismatch_enforces_dp_sigma():
+    from flchain_fl.transcript_audit import _execution_profile_mismatch
+
+    actual = {"dp_sigma": 0.5, "batch_size": 4, "learning_rate": 0.1}
+    assert _execution_profile_mismatch(actual, {"dp_sigma": 0.5}) is None
+    assert _execution_profile_mismatch(actual, {"dp_sigma": 1.0}) is not None
+    assert _execution_profile_mismatch({"dp_sigma": True}, {"dp_sigma": 1.0}) is not None
+
+
+@pytest.mark.parametrize("dtype_name", ["float16", "bfloat16", "float32"])
+@pytest.mark.parametrize("case", ["tie", "near", "limit"])
+def test_tie_flipper_preserves_pooled_values_and_routes_gradients(dtype_name, case):
+    torch = pytest.importorskip("torch")
+    from flchain_fl.step_reexec import _tie_flipper
+
+    dtype = getattr(torch, dtype_name)
+    pool = torch.nn.MaxPool2d(2)
+    top = torch.finfo(dtype).max if case == "limit" else 1.0
+    second = 1.0 - torch.finfo(dtype).eps / 2 if case == "near" else top
+    h = torch.tensor(
+        [[[[top, second, 1024.0, 0.0], [0.5, 0.5, 0.0, 0.0]]]],
+        dtype=dtype,
+        requires_grad=True,
+    )
+    hook = _tie_flipper(pool, [(0, 1)])
+    (flipped,) = hook(pool, (h,))
+    assert flipped.dtype == dtype
+    assert flipped[0, 0, 0, 1] > flipped[0, 0, 0, 0]
+    assert torch.equal(flipped[..., 2:], h[..., 2:])
+    pooled = pool(flipped)
+    assert torch.equal(pooled, pool(h))
+    pooled.backward(torch.ones_like(pooled))
+    expected = torch.zeros_like(h)
+    expected[0, 0, 0, 1:3] = 1
+    assert torch.equal(h.grad, expected)
+
+
+@pytest.mark.parametrize("dtype_name", ["float16", "bfloat16", "float32"])
+def test_tie_flipper_opens_a_zero_gate_without_changing_the_maximum(dtype_name):
+    torch = pytest.importorskip("torch")
+    from flchain_fl.step_reexec import _tie_flipper, gate_open
+
+    pool = torch.nn.MaxPool2d(2)
+    x = torch.tensor(
+        [[[[-1.0, 0.0], [-1.0, -1.0]]]],
+        dtype=getattr(torch, dtype_name),
+        requires_grad=True,
+    )
+    h = torch.relu(x)
+    hook = _tie_flipper(pool, [(0, gate_open(1))], {id(h): (h, x)})
+    (flipped,) = hook(pool, (h,))
+    pooled = pool(flipped)
+    assert pooled.item() == 0.0
+    pooled.backward()
+    assert x.grad.flatten().tolist() == [0.0, 1.0, 0.0, 0.0]
+
+
+def test_step_reexec_clip_grad_norm_raises_on_nonfinite_grad():
+    torch = pytest.importorskip("torch")
+    from flchain_fl.step_reexec import TorchStepReexecutor
+
+    class _DictLinear(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.linear = torch.nn.Linear(2, 1)
+
+        def forward(self, input, **kwargs):
+            return self.linear(input)
+
+    model = _DictLinear()
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+
+    def exploding_loss(output, _batch):
+        return output.sum() * float("inf")
+
+    with pytest.raises(RuntimeError):
+        TorchStepReexecutor._execute(
+            model,
+            optimizer,
+            exploding_loss,
+            state_before=[0.1, 0.2, 0.3],
+            optimizer_before=[],
+            batch=[{"input": torch.tensor([1.0, 1.0]), "target": torch.tensor([1.0])}],
+            hyper_params={"clip_norm": 1.0, "pott_version": 4},
+        )
