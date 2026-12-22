@@ -15,15 +15,15 @@ The shipped default path clips and noises a scalar norm, binds its declared poli
         \bar{g}_i^{(j)} = g_i^{(j)} \cdot \min\!\left(1, \frac{C}{\|g_i^{(j)}\|_2}\right)
     \end{equation}
 
-    \item \textbf{Calibrated Gaussian noise}: After clipping, isotropic Gaussian noise is added to the average gradient:
+    \item \textbf{Calibrated Gaussian noise}: After clipping, isotropic Gaussian noise scaled to the batch average ($1/B$) is added to the mean gradient:
     \begin{equation}
-        \tilde{g}_i = \frac{1}{B}\sum_{j=1}^{B} \bar{g}_i^{(j)} + \mathcal{N}(0, \sigma^2 C^2 \mathbf{I})
+        \tilde{g}_i = \frac{1}{B}\!\left(\sum_{j=1}^{B} \bar{g}_i^{(j)} + \mathcal{N}(0, \sigma^2 C^2 \mathbf{I})\right) = \frac{1}{B}\sum_{j=1}^{B} \bar{g}_i^{(j)} + \mathcal{N}\!\left(0, \frac{\sigma^2 C^2}{B^2}\mathbf{I}\right)
     \end{equation}
     where $B$ is the mini-batch size and $\sigma$ is the noise multiplier.
 
     \item \textbf{R\'enyi Differential Privacy (RDP) accounting}: We use the RDP accountant~\cite{mironov2017renyi}, with the integer-order binomial bound for the sampled Gaussian mechanism~\cite{mironov2019sgm}, for tight composition, tracking the cumulative privacy budget $(\varepsilon, \delta)$ across all training epochs. The accountant converts between RDP of order $\alpha$ and standard $(\varepsilon, \delta)$-DP via:
     \begin{equation}
-        \varepsilon(\delta) = \min_{\alpha > 1} \left( \varepsilon_{\text{RDP}}(\alpha) + \frac{\log(1/\delta)}{\alpha - 1} \right)
+        \varepsilon(\delta) = \min_{\alpha > 1} \left( \varepsilon_{\text{RDP}}(\alpha) + \frac{\log(1/\delta)}{\alpha - 1} + \log\!\left(1 - \frac{1}{\alpha}\right) \right)
     \end{equation}
 \end{itemize}
 
@@ -31,28 +31,28 @@ The values $C = 1.0$, $\sigma = 1.1$, $\varepsilon = 8.0$, and $\delta = 10^{-5}
 
 \subsection{Layer 2: Secure Aggregation}
 
-The second layer protects individual gradient vectors during aggregation. We implement the Bonawitz et al.\ protocol~\cite{bonawitz2017secure} under the documented semi-honest confidentiality and threshold-collusion assumptions.
+The second layer protects individual gradient vectors during aggregation. We implement a dual-secret v6 Bonawitz et al.\ threshold-unmasking protocol~\cite{bonawitz2017secure} under the documented semi-honest confidentiality and threshold-collusion assumptions, without any scalar VSS dependency (scalar VSS was retired in protocol~9 / ADR~0055).
 
 \subsubsection{Protocol Overview}
 
 The protocol proceeds in four phases per epoch:
 
 \begin{enumerate}
-    \item \textbf{Phase 0 (Advertise)}: Workers register their intent to participate in this epoch's aggregation. Minimum $n \geq 10$ workers required.
+    \item \textbf{Phase 0 (Advertise)}: Workers register their intent to participate in this epoch's aggregation. Minimum \texttt{MinWorkersPerShard} $= 3$ workers ($n \geq 3$) are required per shard.
 
-    \item \textbf{Phase 1 (ShareKeys)}: Each pair of workers $(w_i, w_j)$ performs a Diffie-Hellman key exchange using Curve25519. The shared secret $s_{ij} = \text{DH}(sk_i, pk_j)$ seeds a pseudorandom generator $\text{PRG}(s_{ij})$ that produces a mask vector of the same dimension as the gradient.
+    \item \textbf{Phase 1 (ShareKeys)}: Each pair of workers $(w_i, w_j)$ performs a Diffie-Hellman key exchange using Curve25519 to establish pairwise mask seeds $s_{ij} = \text{DH}(sk_i, pk_j)$, and each worker additionally samples a per-round self-mask seed $b_i$ (\texttt{SELF\_MASK\_SEED}). Workers Shamir secret-share both their pairwise DH key (\texttt{PAIRWISE\_MASK\_KEY}) and their \texttt{SELF\_MASK\_SEED} across the cohort in AEAD-protected envelopes so that a threshold of surviving peers can recover either a dropped worker's pairwise masks or a surviving worker's self-mask.
 
-    \item \textbf{Phase 2 (MaskedInput)}: Each worker $w_i$ submits a masked gradient:
+    \item \textbf{Phase 2 (MaskedInput)}: Each worker $w_i$ submits a double-masked gradient combining its self-mask and anti-symmetric pairwise masks:
     \begin{equation}
-        \hat{g}_i = g_i + \sum_{j > i} \text{PRG}(s_{ij}) - \sum_{j < i} \text{PRG}(s_{ij})
+        \hat{g}_i = g_i + \text{PRG}(b_i) + \sum_{j > i} \text{PRG}(s_{ij}) - \sum_{j < i} \text{PRG}(s_{ij})
     \end{equation}
-    The masks are anti-symmetric: worker $i$'s contribution from the $(i,j)$ pair cancels worker $j$'s contribution.
+    The pairwise masks are anti-symmetric: worker $i$'s contribution from the $(i,j)$ pair cancels worker $j$'s contribution, while the self-mask $\text{PRG}(b_i)$ protects late-arriving submissions from premature unmasking if the aggregator aborts or drops peers selectively.
 
-    \item \textbf{Phase 3 (Unmasking)}: If some workers drop out after Phase~1 but before Phase~2, surviving workers reveal their pairwise seeds for the dropped workers, allowing mask reconstruction and cancellation.
+    \item \textbf{Phase 3 (Unmasking)}: Surviving workers reveal threshold shares of \texttt{SELF\_MASK\_SEED} for surviving contributors and \texttt{PAIRWISE\_MASK\_KEY} for dropped workers, allowing the aggregator to cancel surviving self-masks and reconstruct dropped pairwise masks without learning any individual update.
 
-    \item \textbf{Phase 4 (Aggregate)}: The aggregator sums all masked inputs. Because the masks are anti-symmetric, they cancel in the sum:
+    \item \textbf{Phase 4 (Aggregate)}: The aggregator sums all masked inputs and removes the reconstructed self-masks and dropped pairwise masks, leaving the plaintext sum:
     \begin{equation}
-        \sum_{i} \hat{g}_i = \sum_{i} g_i
+        \sum_{i \in S} \hat{g}_i - \sum_{i \in S} \text{PRG}(b_i) - \Delta_{\text{drop}} = \sum_{i \in S} g_i
     \end{equation}
 \end{enumerate}
 

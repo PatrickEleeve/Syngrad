@@ -242,6 +242,14 @@ def one_trial(config, phase, round_id, case, private_dir):
                     "worker": chain.worker,
                     "data_root": chain.data_root.hex(),
                     "n_records": chain.n_records,
+                    # Replay reads the committed update independently of the reveal.
+                    "update_root": (
+                        chain.update_root.hex()
+                        if chain.update_root is not None
+                        else None
+                    ),
+                    "vector_len": chain.vector_len,
+                    "audit_beacon": chain.audit_beacon.hex(),
                     "metadata": {
                         key: value.hex() if isinstance(value, bytes) else value
                         for key, value in chain.metadata.items()

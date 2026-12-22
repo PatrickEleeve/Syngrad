@@ -52,9 +52,10 @@ def _write(out_name: str, body: str) -> None:
 
 
 def _placeholder(out_name: str, missing_csv: str) -> None:
+    safe_csv = missing_csv.replace("_", "\\_")
     body = (
         "\\begin{center}\\itshape Table pending: run the data-generation command for "
-        f"\\texttt{{{missing_csv}}} and re-run \\texttt{{scripts/make\\_whitepaper\\_tables.py}}.\\end{{center}}"
+        f"\\texttt{{{safe_csv}}} and re-run \\texttt{{scripts/make\\_whitepaper\\_tables.py}}.\\end{{center}}"
     )
     _write(out_name, body)
     print(f"  ! {missing_csv} missing — wrote placeholder {out_name}")
@@ -71,13 +72,13 @@ def gen_consensus() -> None:
     last10 = rt[-10:]
     body = f"""\\begin{{table}}[htbp]
 \\centering
-\\caption{{FL contribution-cycle dynamics (discrete-event \\emph{{simulation}}, \\texttt{{sim\\_consensus.py}}; {len(rows)} epochs). Not a hardware testnet measurement.}}
+\\caption{{FL contribution-cycle dynamics (discrete-event \\emph{{simulation}}, \\texttt{{sim\\_consensus.py}}; {len(rows)} epochs). Models adaptive training difficulty decoupled from Aura/GRANDPA block production; not a hardware testnet measurement.}}
 \\label{{tab:consensus-perf}}
 \\begin{{tabular}}{{@{{}}lr@{{}}}}
 \\toprule
 \\textbf{{Metric}} & \\textbf{{Value}} \\\\
 \\midrule
-Mean FL-PoW round time (s) & {statistics.mean(rt):.2f} \\\\
+Mean FL contribution round time (s) & {statistics.mean(rt):.2f} \\\\
 Median round time (s) & {statistics.median(rt):.2f} \\\\
 Round-time std (s) & {statistics.pstdev(rt):.2f} \\\\
 Final adaptive difficulty $k$ & {k[-1]} \\\\
@@ -139,7 +140,7 @@ def gen_secagg() -> None:
     rows_tex = "\n".join(lines)
     body = f"""\\begin{{table}}[htbp]
 \\centering
-\\caption{{Secure-aggregation control-plane overhead per worker (\\emph{{analytic}} model, \\texttt{{sim\\_secagg\\_overhead.py}}). Excludes the identical masked-vector payload; this measures a semi-honest design tradeoff and does not claim that scalar VSS proves malicious-input validity.}}
+\\caption{{Secure-aggregation control-plane overhead per worker (\\emph{{analytic}} model, \\texttt{{sim\\_secagg\\_overhead.py}}). Both variants send signed shares of two secrets to every peer. The semi-honest variant omits a separate signing key and consistency check. Both exclude the masked vector and use a common 41-byte reveal allowance.}}
 \\label{{tab:secagg-overhead}}
 \\begin{{tabular}}{{@{{}}rrrr@{{}}}}
 \\toprule
@@ -160,6 +161,11 @@ def gen_convergence() -> None:
     losses = [float(r["loss"]) for r in rows]
     filtered = sum(int(r["num_filtered"]) for r in rows)
     accepted = sum(int(r["num_accepted"]) for r in rows)
+    loss_reduction = (
+        f"{100.0 * (losses[0] - losses[-1]) / losses[0]:.1f}\\%"
+        if losses[0] != 0.0
+        else "N/A"
+    )
     body = f"""\\begin{{table}}[htbp]
 \\centering
 \\caption{{Convergence under Byzantine workers (\\emph{{simulation}}, \\texttt{{sim\\_convergence.py}}; scalar quadratic toy objective with DP noise and a synthetic Byzantine filter --- \\emph{{not}} a deployed security proof or 7B-parameter LLM run).}}
@@ -171,9 +177,9 @@ def gen_convergence() -> None:
 Rounds simulated & {len(rows)} \\\\
 Initial loss & {losses[0]:.4f} \\\\
 Final loss & {losses[-1]:.4f} \\\\
-Loss reduction & {100.0 * (losses[0] - losses[-1]) / losses[0]:.1f}\\% \\\\
+Loss reduction & {loss_reduction} \\\\
 Byzantine updates filtered & {filtered} \\\\
-Honest updates accepted & {accepted} \\\\
+Total updates accepted (honest + unfiltered Byzantine) & {accepted} \\\\
 \\bottomrule
 \\end{{tabular}}
 \\end{{table}}"""

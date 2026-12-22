@@ -1,8 +1,11 @@
 # Open issues after the 2026-11-12 math review
 
-Current status: runtime 53 / FL 13; no deployment is claimed. Spec-53 decisions
-are in [ADR 0087](adr/0087-audit-risk-fixes.md). The findings below retain their
-historical spec-52 evidence; the status table supersedes their old next steps.
+The [checkout manifest](../protocol/current-capabilities.json) identifies
+the candidate. Production rewards remain halted under ADR 0088
+(`computeGovernance.rewardsHalted`). Spec-53
+decisions are in [ADR 0087](adr/0087-audit-risk-fixes.md). The findings below
+retain their historical spec-52 evidence; the status table supersedes their old
+next steps.
 Original decisions are in [ADR 0084](adr/0084-math-review-economic-and-statistical-boundaries.md);
 the claim-by-claim check is in [MATH_REVIEW_2026-11-12](MATH_REVIEW_2026-11-12.md).
 Each item says what is known, how it was established, and the proposed next step.
@@ -100,9 +103,9 @@ fixture edits, so they do not establish an independently reproducible flake. Pan
 
 ## 6. Smaller observations from the review
 
-- CLAUDE.md is stale: it says dev uses manual-seal (none exists), that compose
-  runs "4 validators + 10 workers" (default is 1+1+1), and that audits
-  re-execute 3 steps (now 5, of which only 3 are uniform anchors).
+- ~~`CLAUDE.md` is stale~~ (updated to point to `AGENTS.md` and
+  `protocol/current-capabilities.json`, with `m = 5`, live S6b, and
+  `compute-*` pallets; originally noted during the 2026-11-12 review).
 - `derive_round_seed` binds beacon, task, epoch and shard, not the worker key.
   Batch selection differs across workers only through their own `data_root`.
 - With `MinRobustCohort = 5` and exactly 3 workers per shard, MAD scoring never
@@ -114,7 +117,7 @@ fixture edits, so they do not establish an independently reproducible flake. Pan
 ## 7. Findings from the Lean formalization (2026-11-13)
 
 A Lean 4 model of the audit economics lives in [`formal/lean/`](../formal/lean/)
-(untracked; `cd formal/lean && lake build`). It was transcribed by hand from
+(tracked in-repo; `cd formal/lean && lake build`). It was transcribed by hand from
 the Rust at `22d75cf`; nothing links the two mechanically. Each item below says
 how it was established: **read** means the cited code was re-read during
 aggregation, **reported** means a formalization worker cited it and it was not

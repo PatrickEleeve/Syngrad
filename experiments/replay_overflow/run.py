@@ -199,7 +199,11 @@ def summary(paths):
         for observation in result["observations"]:
             if observation["status"] == "inconclusive":
                 reason = observation.get("reason", "")
-                if "branch budget exceeded" in reason or "expansion budget exceeded" in reason:
+                if (
+                    "continuous rollout expansion budget exceeded" in reason
+                    or "expansion budget exceeded" in reason
+                    or "branch budget exceeded" in reason  # legacy pre-expansion-budget artifacts
+                ):
                     round_causes.add("b_rollout_path_budget")
                 elif "continuous rollout unavailable:" in reason and "near-tied" in reason:
                     round_causes.add("c_rollout_step_overflow")

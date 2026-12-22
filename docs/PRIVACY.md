@@ -1,6 +1,8 @@
 # Privacy Architecture
 
-FLChain's privacy stack has four defence layers, each targeting a distinct threat model.
+FLChain's privacy stack currently consists of three active defence layers
+(a historical Layer 3 — scalar Verifiable Secret Sharing — was removed in
+runtime spec 44 / ADR 0055), each targeting a distinct threat model.
 The layers are independent and composable: removing one layer degrades a specific privacy
 guarantee without breaking the others.
 
@@ -8,7 +10,7 @@ guarantee without breaking the others.
 
 ```
 Layer 4 — Probabilistic Audit          (computation integrity)
-Layer 3 — Verifiable Secret Sharing    (scalar binding and range validity)
+Layer 3 — [Removed in spec 44]         (retired scalar VSS — ADR 0055)
 Layer 2 — Secure Aggregation           (individual gradient confidentiality)
 Layer 1 — Optional DP-SGD profile      (conditional data-point confidentiality)
 ```
@@ -106,18 +108,20 @@ COMPLIANCE retention can defer that request with 403, so cleanup stays queued
 and retries after expiry. An unversioned delete marker is not early erasure of
 the locked version. Unselected rounds never publish their seed.
 
-Production uses the role-scoped S3-compatible store. Its names are scoped by
-genesis and an opaque worker prefix; the client requires HTTPS verification,
-the expected bucket owner, conditional create, provider checksum plus exact
-digest metadata, bounded reads and one configured SSE-KMS key. The worker,
-verifier and janitor use distinct writer/reader/delete roles, which bucket and
-IAM policies must independently enforce. This is selected-round disclosure,
-not zero knowledge or end-to-end encryption: SSE-KMS protects provider storage
+Production uses the role-scoped S3-compatible or Google Cloud Storage (GCS)
+store (`FLCHAIN_AUDIT_REVEAL_STORE=s3|gcs`). Names are scoped by genesis and an
+opaque worker prefix; clients require HTTPS verification, explicit bucket-owner
+or GCS project-number pinning, conditional create, provider checksums plus exact
+digest metadata, bounded reads, locked retention, and customer-managed KMS
+encryption (SSE-KMS on S3; CMEK + UBLA on GCS). The worker, verifier and
+janitor use distinct writer/reader/delete roles, which bucket and IAM policies
+must independently enforce. This is selected-round disclosure, not zero
+knowledge or end-to-end encryption: server-side KMS protects provider storage
 but every authorized reader and the trusted storage/KMS control plane can see
-the raw records. Nor does S3 prove which party caused an object to be missing.
-Local POSIX is a trusted single-host rehearsal only; production acceptance
-still requires reviewed IAM/KMS/retention controls and multi-host failure
-evidence.
+the raw records. Nor does S3 or GCS prove which party caused an object to be
+missing. Local POSIX is a trusted single-host rehearsal only; production
+acceptance still requires reviewed IAM/KMS/retention controls and multi-host
+failure evidence.
 
 **On-chain declared-policy budget (conservative ceiling).** Each verified commitment
 charges the `(worker, task)` pair `FlPow::DpBudgetSpentMilli` with a
@@ -320,7 +324,8 @@ training correctness cryptographically (there is no ZK proof of SGD). The
 guarantee is *probabilistic audit + economic security*: every commitment is
 audit-eligible with the probability recorded in the protocol capability
 manifest (currently 25%); a detected fabrication burns
-reserved stake (15% `AuditFailure` tier) and destroys the offender's future
+reserved stake (10% base `AuditFailure` tier, escalating +2.5% per repeat offence
+up to 80%) and destroys the offender's future
 reward stream, so sustained cheating has negative expected value whenever
 `audit_probability × slash ≥ per-round cheating gain`. Parties that need
 stronger guarantees must treat model quality as attested by the attestation
@@ -393,7 +398,7 @@ committee + loss reporting (spec 14), not as a cryptographic fact.
 | Parameter | Value | Rationale |
 |---|---|---|
 | Quantization bits | 16 (V1 norm path; 24 for V2 sketch) | Fixed-point precision (`PrivacyConfig.quantization_bits`) |
-| Audit probability | 25% | Raised from 5% once P2b made an audit cost ~0.6% of a round (S8) |
+| Audit probability | 25% | Raised from 5% once P2b made an audit cost ~1.0% of a round (`m = 5`, `k = 500`; S8) |
 | DP noise multiplier | 0.8 default | Configurable; enforced through RDP accountant with default target ε = 100 and δ = 1e-5 |
 | Audit reveal budget | 256 records / audited round | `pott.MAX_AUDIT_RECORDS_PER_ROUND`; see "The audit reveals raw records" below |
 | Privacy tier | T1 SpotCheck | The only tier `create_task` accepts (S7); T2/T3 are declared but unenforceable |
@@ -420,12 +425,12 @@ available; only "audit fewer steps" is, and that directly weakens detection
 (evasion probability `((k−j)/k)^m` rises with smaller `m`).
 
 **The real bound.** `AuditedStepsPerRound × batch_size` records per audited
-round. With the deployed `m = 3` and a batch of 64 that is **192 records** —
-not the "≤ 64" this document and `FLPOW_SECURITY.md` previously claimed by
-reusing the legacy `AUDIT_SAMPLE_SIZE` constant. The old figure was never
-what the code did. The bound is now enforced rather than asserted:
-`pott.MAX_AUDIT_RECORDS_PER_ROUND = 256` is checked in two places, because
-they do different jobs —
+round. With the deployed `m = 5` (raised from earlier `m = 3` for Protocol 13's
+3-step continuous rollout window), the hard cap
+`pott.MAX_AUDIT_RECORDS_PER_ROUND = 256` bounds `batch_size` to at most 51
+records per step (e.g., 160 records at batch size 32) — not the legacy "≤ 64"
+figure from the unused `AUDIT_SAMPLE_SIZE` constant. The bound is enforced
+rather than asserted in two places, because they do different jobs —
 
 * the **worker refuses to build** an over-budget reveal, which is the only
   point at which the leak can actually be prevented (after publication the

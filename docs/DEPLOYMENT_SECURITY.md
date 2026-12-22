@@ -40,6 +40,11 @@ Production validation also requires:
   any that remain so a stale env file is not mistaken for a current one.
 - A non-zero `flPow.dpBudgetLimitMilli`; the checked-in production genesis
   patch uses `100000` and is gated in CI/release.
+- Confirm the ADR 0088 on-chain reward kill-switch
+  `computeGovernance.rewardsHalted` (`RewardsHalted`) matches the release
+  posture (`true` in the checked-in public-testnet candidate patch until
+  fleet calibration, soak, and independent audit prerequisites in
+  `docs/PRODUCTION_READINESS.md` are satisfied).
 - Durable, private `FLCHAIN_DP_STATE_FILE` and `FLCHAIN_VRF_SEED_FILE` storage.
   The worker derives its bounded pre-selection audit-reveal state path beside
   the DP state (or uses `FLCHAIN_AUDIT_REVEAL_STATE_FILE`) and enforces a 0700
@@ -56,36 +61,45 @@ Production validation also requires:
   explicitly approved stuck-epoch recovery procedure. Deleting the state file
   to clear the alert can destroy the only audit opening and is not a recovery.
 - Durable private `FLCHAIN_PREPARED_AUDIT_REVEAL_DIR` storage on each worker.
-  Protocol 5 fsyncs one exact signed envelope there before committing its
+  Protocol 5+ fsyncs one exact signed envelope there before committing its
   SHA-256 with call 19; losing or rewriting those bytes after an ambiguous
   response is not safe recovery.
-- `FLCHAIN_AUDIT_REVEAL_STORE=s3` for a production multi-host stack, with
-  separate writer (worker), reader (verifier) and janitor (cleanup) IAM
-  principals. Require the 12-digit expected bucket owner, explicit region,
-  HTTPS verification, a customer-managed KMS key ARN in
-  `FLCHAIN_AUDIT_REVEAL_S3_KMS_KEY_ID`, provider checksums, object versioning
-  and `FLCHAIN_AUDIT_REVEAL_S3_MIN_RETENTION_DAYS` in `1..3650` covering the
-  challenge window. A custom endpoint requires HTTPS and an explicit absolute
-  `FLCHAIN_AUDIT_REVEAL_S3_CA_BUNDLE`, but that does not prove production
-  equivalence. Independently accept its conditional-write/current-version
-  semantics and policy-key enforcement; fake-S3/MinIO tests and the current
-  production gate do not certify them. Bucket policy must use both
-  `s3:if-none-match` and `s3:ObjectCreationOperation` to deny non-conditional
-  object creation, and prevent workers from overwrite/delete and readers from
-  write/delete. The reference janitor policy contains only `s3:GetObject` and
-  `s3:DeleteObjectVersion`; `s3:DeleteObject` is deliberately forbidden so it
-  cannot add a delete marker. After terminal chain state it deletes by observed
-  `VersionId`; COMPLIANCE Object Lock is expected to return 403 until
-  retention expires, so the cleanup queue must defer and retry. An unversioned
-  delete marker only makes ordinary GET return 404 and does not erase the
-  locked version. Never place selected records or seeds in logs or a publicly
-  readable bucket.
-- Run `scripts/check_audit_reveal_s3.py` read-only against the provisioned
-  bucket and KMS policy. Its `--offline-template-only` mode validates the
-  checked-in CloudFormation shape, but does not prove live cloud permissions,
-  durability, cleanup or multi-machine behavior. It also does not certify an
-  S3-compatible endpoint's `If-None-Match`, current-version or IAM-policy-key
-  semantics.
+- `FLCHAIN_AUDIT_REVEAL_STORE=s3` or `FLCHAIN_AUDIT_REVEAL_STORE=gcs` for a
+  production multi-host stack, with separate writer (worker), reader (verifier)
+  and janitor (cleanup) IAM principals (do not mix S3 and GCS settings).
+  - **S3**: Require the 12-digit expected bucket owner, explicit region,
+    HTTPS verification, a customer-managed KMS key ARN in
+    `FLCHAIN_AUDIT_REVEAL_S3_KMS_KEY_ID`, provider checksums, object versioning
+    and `FLCHAIN_AUDIT_REVEAL_S3_MIN_RETENTION_DAYS` in `1..3650` covering the
+    challenge window. A custom endpoint requires HTTPS and an explicit absolute
+    `FLCHAIN_AUDIT_REVEAL_S3_CA_BUNDLE`, but that does not prove production
+    equivalence. Independently accept its conditional-write/current-version
+    semantics and policy-key enforcement; fake-S3/MinIO tests and the current
+    production gate do not certify them. Bucket policy must use both
+    `s3:if-none-match` and `s3:ObjectCreationOperation` to deny non-conditional
+    object creation, and prevent workers from overwrite/delete and readers from
+    write/delete. The reference janitor policy contains only `s3:GetObject` and
+    `s3:DeleteObjectVersion`; `s3:DeleteObject` is deliberately forbidden so it
+    cannot add a delete marker. After terminal chain state it deletes by observed
+    `VersionId`; COMPLIANCE Object Lock is expected to return 403 until
+    retention expires, so the cleanup queue must defer and retry. An unversioned
+    delete marker only makes ordinary GET return 404 and does not erase the
+    locked version.
+  - **GCS**: Require `FLCHAIN_AUDIT_REVEAL_GCS_BUCKET`, numeric project owner
+    pin (`FLCHAIN_AUDIT_REVEAL_GCS_PROJECT_NUMBER`), Uniform Bucket-Level Access
+    (UBLA), customer-managed CMEK (`FLCHAIN_AUDIT_REVEAL_GCS_KMS_KEY_NAME` and
+    matching `FLCHAIN_AUDIT_REVEAL_GCS_LOCATION`), locked bucket retention at or
+    above `FLCHAIN_AUDIT_REVEAL_GCS_MIN_RETENTION_DAYS` (`1..3650`), and
+    separate writer/reader/janitor service accounts (prefer workload identity
+    ADC over static key files). Cleanup deletes by generation with
+    `if_generation_match` and retries after locked retention expires.
+  Never place selected records or seeds in logs or a publicly readable bucket.
+- Run `scripts/check_audit_reveal_s3.py` (for S3) or the GCS preflight checks
+  read-only against the provisioned bucket and KMS policy. `--offline-template-only`
+  validates the checked-in CloudFormation shape, but does not prove live cloud
+  permissions, durability, cleanup or multi-machine behavior. It also does not
+  certify an S3-compatible endpoint's `If-None-Match`, current-version or
+  IAM-policy-key semantics.
 - Deploy `scripts/audit-reveal-s3-cloudformation.json` once per chain/region in
   one AWS account, passing the actual `ReaderRoleName` and `JanitorRoleName` so
   their policies are attached; the stack fails closed if those role names are
@@ -108,8 +122,8 @@ Production validation also requires:
   do not disable the reveal reader's byte, JSON structure, mapping, tensor
   rank/element or dtype caps. A signed worker is still an untrusted parser input;
   cap violations are `INCONCLUSIVE`/abstention.
-- Treat S3/IAM/KMS as a trusted control plane, not a cryptographic verifier.
-  SSE-KMS is server-side encryption and every authorized reader can see the raw
+- Treat S3/GCS/IAM/KMS as a trusted control plane, not a cryptographic verifier.
+  Server-side KMS encryption still allows every authorized reader to see the raw
   audit records. Missing, unreadable, malformed, wrong-digest or
   authentication-invalid material is `INCONCLUSIVE`, never PASS or worker FAIL;
   the object store cannot attribute availability failure.
@@ -117,11 +131,16 @@ Production validation also requires:
   `FLCHAIN_DP_AUDIT_REVEAL_DIR` limited to an explicitly acknowledged
   `FLCHAIN_SINGLE_HOST_REHEARSAL=1`; do not export the POSIX mailbox as a
   production multi-host bridge.
-- Run runtime spec 46, FL protocol 10 workers, and a protocol-10 aggregator as
-  one coordinated deployment. The aggregator's unmask-plan provider must read
-  one GRANDPA-finalized chain decision and persist the finality reference,
-  exact survivor/dropped sets and plan hash. Best-head or timeout-local dropout
-  classifications are not production authorization.
+- Deploy the runtime, workers, aggregator and verifiers from the same revision.
+  Check the node's `specVersion` against the Python client range and the
+  network FL protocol against `fl_protocol_version` in the
+  [capability manifest](../protocol/current-capabilities.json). Spec 54 uses
+  FL 13. The spec 55 upgrade requires FL 14 and a spec 55 client. Drain active
+  rounds and openings before that upgrade, or reset the test chain as described
+  in [COMPAT](COMPAT.md). The aggregator's unmask-plan provider
+  must read one GRANDPA-finalized chain decision and persist the finality
+  reference, exact survivor/dropped sets and plan hash. Best-head or
+  timeout-local dropout classifications are not production authorization.
 - Treat the setup bundle's semantic fields, not raw sr25519 signature bytes, as
   the immutable retry boundary. A byte-different valid signature for the same
   tuple is idempotent; retain the first accepted-and-persisted signature, and

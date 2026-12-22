@@ -1,5 +1,11 @@
 # CLAUDE.md — FLChain: Federated Learning Blockchain Compute Network
 
+> **Authoritative coding rules & protocol facts:** Read [`AGENTS.md`](AGENTS.md)
+> first. For exact current runtime `spec_version`, `FL_PROTOCOL_VERSION`, pallet
+> list, slashing rates, and production genesis flags, treat the machine-checked
+> [`protocol/current-capabilities.json`](protocol/current-capabilities.json) and
+> [`docs/COMPAT.md`](docs/COMPAT.md) as authoritative over prose summaries below.
+
 ## Project Overview
 
 FLChain is a decentralized large-scale compute network in which Federated
@@ -118,16 +124,20 @@ flchain/
 │       │   │   └── tests.rs
 │       │   └── Cargo.toml
 │       │
-│       └── aggregation/               # Per-shard round state machine
-│           ├── src/
-│           │   ├── lib.rs             # Rounds, deadlines, leader election, epoch barrier
-│           │   ├── types.rs           # RoundPhase, RoundState, attempt records
-│           │   ├── binding.rs         # V2.1 coordinate-opening Merkle binding (Rust twin of sketch.py)
-│           │   ├── alignment.rs       # Per-worker contribution signal from opened projections
-│           │   ├── robust.rs          # Robust outlier statistic over opened coordinates
-│           │   ├── weights.rs         # Extrinsic weight info
-│           │   └── tests.rs
-│           └── Cargo.toml
+│       ├── aggregation/               # Per-shard round state machine
+│       │   ├── src/
+│       │   │   ├── lib.rs             # Rounds, deadlines, leader election, epoch barrier
+│       │   │   ├── types.rs           # RoundPhase, RoundState, attempt records
+│       │   │   ├── binding.rs         # V2.1 coordinate-opening Merkle binding (Rust twin of sketch.py)
+│       │   │   ├── alignment.rs       # Per-worker contribution signal from opened projections
+│       │   │   ├── robust.rs          # Robust outlier statistic over opened coordinates
+│       │   │   ├── weights.rs         # Extrinsic weight info
+│       │   │   └── tests.rs
+│       │   └── Cargo.toml
+│       │
+│       ├── compute-settlement/        # General-compute job leases, unit receipts, claims & refunds
+│       ├── compute-economics/         # General-compute tier pricing & fee splits
+│       └── compute-governance/        # Compute governance & ADR 0088 RewardsHalted kill-switch
 │
 ├── fl/                                # Federated Learning engine (Python)
 │   ├── pyproject.toml                 # Project config (uv / pip)
@@ -265,11 +275,11 @@ type MaxTrainSteps = ConstU32<500>;                 // Upper bound for k
 pub const AuditProbability: Perbill = Perbill::from_percent(25);
                                                   // 25% (raised in S8: P2b made
                                                   // an audit cost ~0.6% of a round)
-type AuditedStepsPerRound = ConstU32<AUDITED_STEPS_PER_ROUND>; // = 3.
+type AuditedStepsPerRound = ConstU32<AUDITED_STEPS_PER_ROUND>; // = 5 (includes 3-step rollout window).
 // The real T1 leak is `AuditedStepsPerRound * batch_size` records per
-// audited round (~192 deployed) — check 4 re-executes a step and needs the
-// WHOLE batch that produced it, so it cannot be sampled down. The enforced
-// bound is `pott.MAX_AUDIT_RECORDS_PER_ROUND = 256`; see docs/PRIVACY.md.
+// audited round (capped by `pott.MAX_AUDIT_RECORDS_PER_ROUND = 256`); check 4
+// re-executes a step and needs the WHOLE batch that produced it, so it cannot
+// be sampled down. See docs/PRIVACY.md.
 // The legacy `AUDIT_SAMPLE_SIZE = 64` figure never existed in code.
 // The audit re-executes `AuditedStepsPerRound` steps of the worker's
 // committed transcript and compares the recomputed parameter state under an
@@ -405,7 +415,7 @@ Layer 3: Probabilistic Audit (sampled computation evidence)
    └── Verdict fraud proofs (challenge_audit_verdict)          [implemented: S3.3]
    └── Economic safety condition enforced at task creation     [implemented: S8]
    └── Slashing for audit failures                             [implemented]
-   └── Excluding flagged workers from the aggregate            [DEFERRED: S6b]
+   └── S6b whole-cohort evidence gate (fail-closed in prod)    [implemented: S6b]
    └── TEE tier for silos that permit no leak                  [DEFERRED: P6]
 
    ** Sampled PoTT re-execution provides probabilistic evidence of training; it
@@ -418,8 +428,9 @@ Layer 3: Probabilistic Audit (sampled computation evidence)
       That proves the encode/restore path is exact, not the fleet spread.
       Run scripts/calibrate_audit_epsilon.py across heterogeneous hardware
       before production.
-   3. S6a DETECTS Byzantine updates but does not EXCLUDE them — flagged
-      workers still fold into the aggregate until S6b lands.
+   3. S6a+S6b enforces a fail-closed whole-cohort evidence gate in production
+      (rather than silently excluding individual flagged workers in-place);
+      see docs/FLPOW_SECURITY.md for exact exclusion/abort semantics.
    4. S8's economics rest on a creator-declared C_round and a conventional
       lambda = 3, neither derived from a measured attacker model. **
 ```
@@ -452,11 +463,12 @@ these integers.
 ### Secure Aggregation Protocol (Semi-Honest Confidentiality Model)
 
 ```python
-# fl/flchain_fl/secure_agg.py
+# fl/flchain_fl/secure_agg.py (conceptual overview; production uses protocol-6 dual-secret threshold unmasking)
 
 """
 Bonawitz et al. (Google, CCS 2017) secure aggregation protocol,
-adapted for blockchain-aware FL with dropout tolerance.
+adapted for blockchain-aware FL with dual-secret (PAIRWISE_MASK_KEY +
+SELF_MASK_SEED) threshold dropout recovery.
 
 The masking protocol provides confidentiality under its documented semi-honest
 and collusion assumptions. It does not validate the masked model-update vector.
@@ -465,9 +477,9 @@ sampled PoTT evidence are separate controls and remain necessary.
 
 Protocol phases per epoch:
   Phase 0: Advertise — workers register for this epoch
-  Phase 1: ShareKeys — pairwise DH key exchange (Curve25519)
-  Phase 2: MaskedInput — each worker sends g_i + Σ_j PRG(shared_key_ij)
-  Phase 3: Unmasking — surviving workers reveal seeds for dropped peers
+  Phase 1: ShareKeys — pairwise DH key exchange (Curve25519) + dual-secret Shamir envelopes
+  Phase 2: MaskedInput — each worker sends g_i + PRG(b_i) + Σ_j PRG(shared_key_ij)
+  Phase 3: Unmasking — surviving workers reveal threshold shares for dropped peers / survivor self-masks
   Phase 4: Aggregate — aggregator reconstructs Σ g_i (masks cancel)
 
 Dropout tolerance: works as long as ≥ t out of n workers survive
@@ -481,7 +493,7 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import (
 
 @dataclass
 class SecureAggConfig:
-    min_workers: int = 10          # Minimum n for aggregation to proceed
+    min_workers: int = 3           # Matches MinWorkersPerShard = 3
     dropout_threshold: float = 0.67  # t/n ratio
     key_exchange_timeout_s: int = 30
     masked_input_timeout_s: int = 60
@@ -777,20 +789,19 @@ malformed verifier input into worker guilt.
 | Component | Technology | Language |
 |---|---|---|
 | Blockchain framework | Substrate (Polkadot SDK) | Rust |
-| Smart contracts | ink! (native) + EVM pallet (Solidity) | Rust / Solidity |
 | Consensus | Aura slots over DPoS-elected authorities + GRANDPA finality (voter set rotated per session from the DPoS election) | Rust |
 | Update commitments | Salted Merkle payload root + sketch, PoTT transcript root (SHA-256 / blake2) | Rust + Python |
 | Gradient quantization | Fixed-point integer encoding (`quantize_vector`, scale 2^16) | Python |
 | FL framework | Native worker/aggregator path; Flower 1.46 adapter is simulation-only and production-disabled | Python |
-| Training | PyTorch + DeepSpeed ZeRO-3 + Megatron-LM | Python |
+| Training | PyTorch (`torch==2.13.0+cpu` reference CPU / `torch==2.10.0+cu128` reference CUDA) | Python |
 | Differential privacy | Optional Opacus DP-SGD; scalar-policy attestation by default | Python |
-| Secure aggregation | Bonawitz protocol (semi-honest confidentiality model) | Python + Rust |
-| Model storage | IPFS + Filecoin | Go |
+| Secure aggregation | Bonawitz protocol v6 dual-secret threshold unmasking (semi-honest confidentiality model) | Python + Rust |
+| Model / reveal storage | IPFS (checkpoints), S3 / GCS (audit reveals) | Python |
 | P2P networking | libp2p (Substrate built-in) | Rust |
-| Gradient transport | gRPC (tonic) | Rust + Python |
+| Gradient transport | gRPC (`grpcio` / `tonic`) | Rust + Python |
 | Serialization | Protobuf + SCALE (Substrate native) | Cross-language |
-| Monitoring | Prometheus + Grafana + W&B | — |
-| Container | Docker + Docker Compose (dev) + K8s (staging) | — |
+| Monitoring | Prometheus + Grafana (optional profile) | — |
+| Container | Docker + Docker Compose | — |
 
 ---
 
@@ -938,7 +949,7 @@ cd fl && pytest tests/test_dh_secure_agg.py tests/test_byzantine.py \
 ## Coding Conventions
 
 ### Rust (chain/ and privacy/)
-- Edition 2021, `#![forbid(unsafe_code)]` in pallets
+- Edition 2021; avoid `unsafe` in pallet logic
 - All public types derive `Encode, Decode, Clone, TypeInfo, MaxEncodedLen`
 - Pallet errors as enum variants in `Error<T>`
 - Events for every state transition
@@ -987,14 +998,14 @@ cd fl && pytest tests/test_dh_secure_agg.py tests/test_byzantine.py \
 
 7. **Probabilistic audit over full re-execution**: Full re-execution of every gradient is O(n × training_cost) — infeasible. Sampling plus slashing aims to deter cheating while keeping verification cost at O(P_audit · n); negative expected value remains conditional on the documented detection, bond, collusion, and attack-gain assumptions.
 
-   **As implemented**: an audit re-executes `AuditedStepsPerRound` (3) of
-   the worker's `k` committed transcript steps — ~0.6% of the round at
-   k=500. That is what let `AUDIT_PROBABILITY` rise 5% → 25%, which in turn
-   cuts the bond the S8 safety condition demands by 5× for identical
-   deterrence. The inequality `P_audit · f_slash · Bond > λ · C_round` is
-   now enforced at task creation and asserted on production genesis; see
-   docs/TOKENOMICS.md for the worked numbers and the assumptions it rests
-   on.
+   **As implemented**: an audit re-executes `AuditedStepsPerRound` (5) of
+   the worker's `k` committed transcript steps — ~1.0% of the round at
+   k=500 (including a 3-step continuous rollout window). That is what let
+   `AUDIT_PROBABILITY` rise 5% → 25%, which in turn cuts the bond the S8
+   safety condition demands by 5× for identical deterrence. The inequality
+   `P_audit · f_slash · Bond > λ · C_round` is now enforced at task creation
+   and asserted on production genesis; see docs/TOKENOMICS.md for the worked
+   numbers and the assumptions it rests on.
 
 ---
 

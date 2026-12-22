@@ -8,9 +8,11 @@ another driver using the same development accounts.
 
 import argparse
 import json
+import os
 from pathlib import Path
 import signal
 import sys
+import tempfile
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[2] / x) for x in ("fl", "scripts")]
 from compute_cluster_smoke import FinalizingTransport
@@ -44,7 +46,23 @@ report = {
 
 
 def save():
-    a.output.write_text(json.dumps(report, indent=2, default=str) + "\n")
+    a.output.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(report, indent=2, default=str) + "\n"
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{a.output.name}.", suffix=".tmp", dir=str(a.output.parent)
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, a.output)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def timeout(*_):

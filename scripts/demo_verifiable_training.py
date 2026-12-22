@@ -224,7 +224,7 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
             "PyTorch is required for demo_verifiable_training.py. "
             "Install CPU PyTorch with:\n"
             "  pip install numpy==2.3.5\n"
-            "  pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cpu"
+            "  pip install torch==2.13.0 --index-url https://download.pytorch.org/whl/cpu"
         ) from exc
 
     from flchain_fl.chain_client import InMemoryChainClient
@@ -627,9 +627,11 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
                     )
                     if not audit_result.passed:
                         unique_findings = list(dict.fromkeys(finding_kinds))
+                        ev_hash = entry_summary["evidence_hash"]
+                        ev_preview = f"{ev_hash[:12]}..." if ev_hash else "none"
                         detail += (
                             f" finding={','.join(unique_findings)} "
-                            f"evidence={entry_summary['evidence_hash'][:12]}..."
+                            f"evidence={ev_preview}"
                         )
                     print(f"  {worker_id:<15} {role_tag} {badge:<20} {detail}")
 

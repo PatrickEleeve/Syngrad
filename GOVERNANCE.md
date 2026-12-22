@@ -78,7 +78,8 @@ multisig architecture rehearsed in [`docs/RELEASE.md`](docs/RELEASE.md).
 - **Continuity / handoff**: if the Lead Maintainer becomes unreachable for more
   than 90 days or decides to transfer stewardship, active Core/Subsystem
   Maintainers may elect a new Lead Maintainer by simple majority vote in a
-  public governance issue, or fork the Apache-2.0 repository cleanly with full
-  protocol and evidence history intact. Release keys and operator credentials
-  remain separate from GitHub repository administration per
+  public governance issue, or fork the repository cleanly with full protocol
+  and evidence history intact under its dual-license terms (`Apache-2.0` across
+  the workspace and `GPL-3.0-or-later` for `chain/node/`). Release keys and
+  operator credentials remain separate from GitHub repository administration per
   [`docs/RELEASE.md`](docs/RELEASE.md).
