@@ -13,6 +13,9 @@ from flchain_fl.chain_client import (
 GOVERNANCE = "ComputeGovernance"
 SETTLEMENT = "ComputeSettlement"
 DELAY = 10
+RECOVERY_THRESHOLD = 3
+COUNCIL_SIZE = RECOVERY_THRESHOLD + 2  # Separate proposer and executor.
+SAFETY_SIZE = 4
 BALANCE = 10**15
 DEPOSIT = 10**12
 
@@ -37,6 +40,10 @@ def governed_spec(document, council, safety):
         "trackPolicies": [
             ["Ordinary", {"threshold": 2, "delay": DELAY, "lifetime": 120}],
             ["Emergency", {"threshold": 2, "delay": 0, "lifetime": 120}],
+            [
+                "Recovery",
+                {"threshold": RECOVERY_THRESHOLD, "delay": 2 * DELAY, "lifetime": 120},
+            ],
         ],
         "rewardsHalted": patch.get("computeGovernance", {}).get("rewardsHalted", True),
     }

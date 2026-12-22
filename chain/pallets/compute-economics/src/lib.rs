@@ -287,6 +287,7 @@ pub mod pallet {
         pub fn fund(origin: OriginFor<T>, pool: u8, amount: u128) -> DispatchResult {
             let who = ensure_signed(origin)?;
             ensure!(pool <= PROTOCOL_REVENUE, Error::<T>::InvalidPool);
+            ensure!(amount > 0, Error::<T>::ZeroAllocation);
             T::Currency::transfer(
                 &who,
                 &Self::account(pool),
@@ -332,8 +333,10 @@ pub mod pallet {
             milestone: [u8; 32],
         ) -> DispatchResult {
             T::GovernanceOrigin::ensure_origin(origin)?;
+            ensure!(T::RewardsActive::get(), Error::<T>::RewardsHalted);
             Self::require_commitment_ledger()?;
             ensure!(Self::now() >= PauseUntil::<T>::get(), Error::<T>::Paused);
+            ensure!(amount > 0, Error::<T>::ZeroAllocation);
             ensure!(milestone != [0; 32], Error::<T>::InvalidEvidence);
             ensure!(
                 matches!(pool, TREASURY | RESEARCH | ONBOARDING | PROTOCOL_REVENUE),
@@ -384,6 +387,7 @@ pub mod pallet {
         #[pallet::weight(Weight::from_parts(40_000_000, 8_000))]
         #[frame_support::transactional]
         pub fn execute_grant(origin: OriginFor<T>, id: [u8; 32]) -> DispatchResult {
+            ensure!(T::RewardsActive::get(), Error::<T>::RewardsHalted);
             ensure_signed(origin)?;
             let g = Grants::<T>::get(id).ok_or(Error::<T>::Missing)?;
             ensure!(!Executed::<T>::get(id), Error::<T>::Duplicate);
@@ -419,7 +423,11 @@ pub mod pallet {
         /// Privileged service attestation binds evidence and bounded amounts to
         /// runtime-recorded, completed-session authorities. No self-report path.
         #[pallet::call_index(9)]
-        #[pallet::weight(Weight::from_parts(30_000_000, 8_000).saturating_mul(recipients.len() as u64))]
+        #[pallet::weight(
+            Weight::from_parts(30_000_000, 8_000).saturating_add(
+                Weight::from_parts(30_000_000, 8_000).saturating_mul(recipients.len() as u64)
+            )
+        )]
         pub fn attest_session(
             origin: OriginFor<T>,
             session: u32,
@@ -450,6 +458,7 @@ pub mod pallet {
             let mut seen = Vec::new();
             let mut total = 0u128;
             for (who, amount) in &recipients {
+                ensure!(*amount > 0, Error::<T>::ZeroAllocation);
                 ensure!(
                     authorities.contains(who) && !seen.contains(who),
                     Error::<T>::InvalidRecipients
@@ -480,7 +489,13 @@ pub mod pallet {
             Ok(())
         }
         #[pallet::call_index(10)]
-        #[pallet::weight(Weight::from_parts(80_000_000, 12_000))]
+        #[pallet::weight(
+            Weight::from_parts(80_000_000, 12_000).saturating_add(
+                Weight::from_parts(40_000_000, 4_000)
+                    .saturating_add(T::DbWeight::get().reads_writes(1, 1))
+                    .saturating_mul(T::MaxRecipients::get() as u64)
+            )
+        )]
         #[frame_support::transactional]
         pub fn settle_session(origin: OriginFor<T>, session: u32) -> DispatchResult {
             ensure!(T::RewardsActive::get(), Error::<T>::RewardsHalted);
@@ -506,7 +521,17 @@ pub mod pallet {
         /// Anyone may advance final eligible jobs, but cannot supply fee/quality
         /// or reward amounts. All evidence comes from the runtime settlement reader.
         #[pallet::call_index(6)]
-        #[pallet::weight(Weight::from_parts(50_000_000, 12_000).saturating_mul(jobs.len() as u64))]
+        #[pallet::weight(
+            Weight::from_parts(30_000_000, 8_000).saturating_add(
+                Weight::from_parts(50_000_000, 12_000)
+                    .saturating_add(
+                        Weight::from_parts(40_000_000, 4_000)
+                            .saturating_add(T::DbWeight::get().reads_writes(1, 1))
+                            .saturating_mul(T::MaxRecipients::get() as u64)
+                    )
+                    .saturating_mul(jobs.len() as u64)
+            )
+        )]
         pub fn settle_delivery(
             origin: OriginFor<T>,
             jobs: BoundedVec<[u8; 32], T::MaxRecipients>,
@@ -518,7 +543,11 @@ pub mod pallet {
         /// Governance attests the COMPLETE eligible set for this closed fiscal
         /// year. The fixed budget and every role's allocation are immutable.
         #[pallet::call_index(11)]
-        #[pallet::weight(Weight::from_parts(60_000_000,16_000).saturating_mul(jobs.len() as u64))]
+        #[pallet::weight(
+            Weight::from_parts(40_000_000, 12_000).saturating_add(
+                Weight::from_parts(60_000_000, 16_000).saturating_mul(jobs.len() as u64)
+            )
+        )]
         #[frame_support::transactional]
         pub fn seal_delivery_period(
             origin: OriginFor<T>,
@@ -739,7 +768,10 @@ pub mod pallet {
             amount: u128,
         ) -> DispatchResult {
             T::GovernanceOrigin::ensure_origin(origin)?;
+            ensure!(T::RewardsActive::get(), Error::<T>::RewardsHalted);
+            Self::require_commitment_ledger()?;
             ensure!(Self::now() >= PauseUntil::<T>::get(), Error::<T>::Paused);
+            ensure!(amount > 0, Error::<T>::ZeroAllocation);
             ensure!(
                 !TeamAllocations::<T>::contains_key(&beneficiary),
                 Error::<T>::Duplicate
@@ -770,6 +802,7 @@ pub mod pallet {
         #[pallet::weight(Weight::from_parts(35_000_000, 6_000))]
         #[frame_support::transactional]
         pub fn claim_team(origin: OriginFor<T>) -> DispatchResult {
+            ensure!(T::RewardsActive::get(), Error::<T>::RewardsHalted);
             let beneficiary = ensure_signed(origin)?;
             let principal = TeamAllocations::<T>::get(&beneficiary).ok_or(Error::<T>::Missing)?;
             ensure!(T::BlocksPerYear::get() > 0, Error::<T>::InvalidPolicy);

@@ -25,12 +25,30 @@ thread_local! {
         const { RefCell::new(crate::TaskRuntimeRequirement::Unrestricted) };
 }
 
-/// ADR 0050 mock: every task resolves to `RUNTIME_REQUIREMENT`.
+fn mock_policy_pin_key(task_id: crate::TaskId) -> Vec<u8> {
+    let mut key = b"mock-task-audit-policy-pin:".to_vec();
+    key.extend_from_slice(&task_id.to_le_bytes());
+    key
+}
+
+fn mock_pinned_fingerprint(task_id: crate::TaskId) -> Option<[u8; 32]> {
+    frame_support::storage::unhashed::get::<[u8; 32]>(&mock_policy_pin_key(task_id))
+}
+
+/// ADR 0050 mock: mirrors `fl-pow`'s `TaskAuditPolicies` pin semantics using
+/// on-chain storage so transactional rollbacks on failed assignment are tested.
 pub struct MockRuntimeFingerprint;
 
 impl crate::TaskRuntimeFingerprint for MockRuntimeFingerprint {
-    fn pin_task_runtime_fingerprint(_task_id: crate::TaskId) -> crate::TaskRuntimeRequirement {
-        RUNTIME_REQUIREMENT.with(|value| *value.borrow())
+    fn pin_task_runtime_fingerprint(task_id: crate::TaskId) -> crate::TaskRuntimeRequirement {
+        if let Some(pinned) = mock_pinned_fingerprint(task_id) {
+            return crate::TaskRuntimeRequirement::Fingerprint(pinned);
+        }
+        let requirement = RUNTIME_REQUIREMENT.with(|value| *value.borrow());
+        if let crate::TaskRuntimeRequirement::Fingerprint(fingerprint) = requirement {
+            frame_support::storage::unhashed::put(&mock_policy_pin_key(task_id), &fingerprint);
+        }
+        requirement
     }
 }
 
@@ -3305,6 +3323,156 @@ fn reward_only_cheating_is_rejected_and_overflow_fails_closed() {
                 BUDGET
             ),
             crate::Error::<Test>::InsufficientBondForRoundCost
+        );
+    });
+}
+
+#[test]
+fn underbonded_workers_are_excluded_from_assignment_and_cannot_reactivate() {
+    new_test_ext().execute_with(|| {
+        register_single_shard_worker(1);
+        register_single_shard_worker(2);
+
+        // Slash worker 1 below MinWorkerBond without deregistering it.
+        TaskRegistry::slash_worker_bond(&1, 5_000);
+        assert!(!TaskRegistry::worker_bond_is_sufficient(&1));
+
+        create_two_shard_task();
+
+        // Both manual and epoch auto-assignment exclude the underbonded worker.
+        assert_noop!(
+            TaskRegistry::assign_task(RuntimeOrigin::root(), 0),
+            crate::Error::<Test>::NotEnoughWorkers
+        );
+        assert_eq!(TaskRegistry::auto_assign_pending_tasks_bounded(5, 8), 0);
+        assert_eq!(
+            TaskRegistry::tasks(0).expect("task").status,
+            TaskStatus::Pending
+        );
+
+        // Deactivating is still allowed, but reactivating without replenishing
+        // the slashed bond must fail closed.
+        assert_ok!(TaskRegistry::set_worker_active(
+            RuntimeOrigin::signed(1),
+            false
+        ));
+        assert_noop!(
+            TaskRegistry::set_worker_active(RuntimeOrigin::signed(1), true),
+            crate::Error::<Test>::InsufficientBond
+        );
+
+        // Replenishing via re-registration restores eligibility and lets the
+        // task schedule cleanly.
+        register_single_shard_worker(1);
+        assert!(TaskRegistry::worker_bond_is_sufficient(&1));
+        assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
+        assert_eq!(TaskRegistry::task_assignments(0).len(), 2);
+    });
+}
+
+#[test]
+fn failed_assign_and_auto_assign_do_not_leak_policy_pin() {
+    new_test_ext().execute_with(|| {
+        register_single_shard_worker(1);
+        register_single_shard_worker(2);
+        assert_ok!(TaskRegistry::set_worker_runtime_fingerprints(
+            RuntimeOrigin::signed(1),
+            fingerprints(&[FINGERPRINT_A]),
+        ));
+        set_runtime_requirement(crate::TaskRuntimeRequirement::Fingerprint(FINGERPRINT_A));
+        create_two_shard_task();
+
+        // Both manual assign_task and auto_assign_pending_tasks_bounded fail
+        // with only 1 matching worker for 2 shards and must roll back any
+        // policy pin.
+        assert_noop!(
+            TaskRegistry::assign_task(RuntimeOrigin::root(), 0),
+            crate::Error::<Test>::NotEnoughWorkers
+        );
+        assert_eq!(mock_pinned_fingerprint(0), None);
+
+        assert_eq!(TaskRegistry::auto_assign_pending_tasks_bounded(5, 8), 0);
+        assert_eq!(mock_pinned_fingerprint(0), None);
+
+        // Once the default policy changes to FINGERPRINT_B and workers declare
+        // it, the still-unpinned task pins FINGERPRINT_B on successful assign.
+        set_runtime_requirement(crate::TaskRuntimeRequirement::Fingerprint(FINGERPRINT_B));
+        for who in [1, 2] {
+            assert_ok!(TaskRegistry::set_worker_runtime_fingerprints(
+                RuntimeOrigin::signed(who),
+                fingerprints(&[FINGERPRINT_B]),
+            ));
+        }
+        assert_eq!(TaskRegistry::auto_assign_pending_tasks_bounded(5, 8), 1);
+        assert_eq!(mock_pinned_fingerprint(0), Some(FINGERPRINT_B));
+        assert_eq!(TaskRegistry::task_assignments(0).len(), 2);
+    });
+}
+
+#[test]
+fn complete_task_clears_worker_dataset_commitments() {
+    new_test_ext().execute_with(|| {
+        register_single_shard_worker(1);
+        register_single_shard_worker(2);
+        create_two_shard_task();
+        assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
+
+        assert_ok!(TaskRegistry::commit_task_dataset(
+            RuntimeOrigin::signed(1),
+            0,
+            [1u8; 32],
+            100,
+        ));
+        assert_ok!(TaskRegistry::commit_task_dataset(
+            RuntimeOrigin::signed(2),
+            0,
+            [2u8; 32],
+            200,
+        ));
+        assert!(TaskRegistry::worker_dataset_commitment(0, 1).is_some());
+        assert!(TaskRegistry::worker_dataset_commitment(0, 2).is_some());
+
+        request_and_complete_task(RuntimeOrigin::root(), 0);
+        assert!(TaskRegistry::worker_dataset_commitment(0, 1).is_none());
+        assert!(TaskRegistry::worker_dataset_commitment(0, 2).is_none());
+    });
+}
+
+#[test]
+fn set_aggregator_endpoint_rejects_unbonding_and_evicted_accounts() {
+    new_test_ext().execute_with(|| {
+        crate::UnbondingDelay::<Test>::put(10u64);
+        assert_ok!(TaskRegistry::bond_aggregator(
+            RuntimeOrigin::signed(9),
+            Some(b"agg-9:8080".to_vec()),
+        ));
+        assert_ok!(TaskRegistry::bond_aggregator(
+            RuntimeOrigin::signed(10),
+            Some(b"agg-10:8080".to_vec()),
+        ));
+
+        // Unbonding aggregator keeps AggregatorBonds for slashing but must not
+        // advertise a new endpoint.
+        assert_ok!(TaskRegistry::unbond_aggregator(RuntimeOrigin::signed(9)));
+        assert!(TaskRegistry::aggregator_bonds(9).is_some());
+        assert_noop!(
+            TaskRegistry::set_aggregator_endpoint(
+                RuntimeOrigin::signed(9),
+                b"agg-9-new:9090".to_vec(),
+            ),
+            crate::Error::<Test>::NotBondedAggregator
+        );
+
+        // Evicted aggregator keeps AggregatorBonds for slashing but must not
+        // advertise a new endpoint.
+        TaskRegistry::evict_aggregator(&10);
+        assert!(TaskRegistry::aggregator_bonds(10).is_some());
+        assert_noop!(
+            TaskRegistry::set_aggregator_endpoint(
+                RuntimeOrigin::signed(10),
+                b"agg-10-new:9090".to_vec(),
+            ),
+            crate::Error::<Test>::NotBondedAggregator
         );
     });
 }

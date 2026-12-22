@@ -11,7 +11,13 @@ import sys
 import time
 import uuid
 
-from testnet_governance_rehearsal import GovernanceChecks, governed_spec, new_signer
+from testnet_governance_rehearsal import (
+    COUNCIL_SIZE,
+    SAFETY_SIZE,
+    GovernanceChecks,
+    governed_spec,
+    new_signer,
+)
 
 
 def docker(*args, data=None, check=True):
@@ -438,8 +444,8 @@ if __name__ == "__main__":
             options.image,
             evidence / "governed-genesis",
             sudo,
-            council=[new_signer() for _ in range(4)],
-            safety=[new_signer() for _ in range(4)],
+            council=[new_signer() for _ in range(COUNCIL_SIZE)],
+            safety=[new_signer() for _ in range(SAFETY_SIZE)],
         )
     except subprocess.CalledProcessError as exc:
         # Subcommand output can contain key material.

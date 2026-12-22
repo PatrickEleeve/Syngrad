@@ -1571,3 +1571,204 @@ fn lifetime_boundary_and_expired_or_cancelled_offer_consent_preserve_role_exit()
         invariant();
     });
 }
+
+#[test]
+fn success_only_child_enforces_parent_deadline_and_rejects_refunded_parent() {
+    ext().execute_with(|| {
+        setup();
+        let fee_key = sr25519::Pair::from_seed(&[61; 32]);
+        let revenue = Compute::revenue_account();
+        assert_ok!(Compute::register_provider(
+            origin(6),
+            fee_key.public().0,
+            revenue.clone(),
+            h(30),
+            h(31),
+            fee_key.sign(&Compute::registration_payload(
+                &a(6),
+                &revenue,
+                h(30),
+                h(31)
+            ))
+        ));
+        assert_ok!(Compute::bond(origin(6), 100));
+
+        // SuccessOnly child with arbitrate_by < parent.arbitrate_by (30) is rejected.
+        let mut fee = terms();
+        fee.service = ServiceKind::ProtocolFee;
+        fee.maturity = Maturity::SuccessOnly;
+        fee.provider = a(6);
+        fee.signing_key = fee_key.public().0;
+        fee.beneficiary = revenue.clone();
+        fee.price = 10;
+        fee.liability = 1;
+        fee.parent_unit = Some(h(3));
+        fee.audit_scope = h(20);
+        fee.arbitrate_by = 29;
+        assert_noop!(
+            reserve(origin(1), h(1), h(40), fee.clone()),
+            Error::<Test>::InvalidTerms
+        );
+
+        // SuccessOnly child with arbitrate_by >= parent.arbitrate_by (30) succeeds.
+        fee.arbitrate_by = 30;
+        assert_ok!(reserve(origin(1), h(1), h(40), fee.clone()));
+
+        // Once parent is Refunded, reserving any new child against it is rejected.
+        System::set_block_number(11);
+        assert_ok!(Compute::finalize(origin(8), h(1), h(3)));
+        assert_eq!(
+            Units::<Test>::get(h(1), h(3)).unwrap().state,
+            State::Refunded
+        );
+        fee.submit_by = 20;
+        fee.verify_by = 30;
+        fee.arbitrate_by = 40;
+        assert_noop!(
+            reserve(origin(1), h(1), h(41), fee),
+            Error::<Test>::InvalidState
+        );
+        invariant();
+    });
+}
+
+#[test]
+fn role_separation_rejects_beneficiary_verifier_arbitrator_and_sovereign_pots() {
+    ext().execute_with(|| {
+        setup();
+        // Register provider with verifier (a(4)) as beneficiary; reserve must reject role conflict.
+        let p6 = sr25519::Pair::from_seed(&[62; 32]);
+        assert_ok!(Compute::register_provider(
+            origin(6),
+            p6.public().0,
+            a(4),
+            h(30),
+            h(31),
+            p6.sign(&Compute::registration_payload(&a(6), &a(4), h(30), h(31)))
+        ));
+        let mut t = terms();
+        t.provider = a(6);
+        t.signing_key = p6.public().0;
+        t.beneficiary = a(4);
+        assert_noop!(
+            reserve(origin(1), h(1), h(40), t),
+            Error::<Test>::InvalidTerms
+        );
+
+        // Register provider with arbitrator (a(5)) as beneficiary; reserve must reject role conflict.
+        let p7 = sr25519::Pair::from_seed(&[63; 32]);
+        assert_ok!(Compute::register_provider(
+            origin(7),
+            p7.public().0,
+            a(5),
+            h(32),
+            h(33),
+            p7.sign(&Compute::registration_payload(&a(7), &a(5), h(32), h(33)))
+        ));
+        let mut t = terms();
+        t.provider = a(7);
+        t.signing_key = p7.public().0;
+        t.beneficiary = a(5);
+        assert_noop!(
+            reserve(origin(1), h(1), h(41), t),
+            Error::<Test>::InvalidTerms
+        );
+
+        // Sovereign pots (escrow, bond, dispute) cannot be registered as provider beneficiaries.
+        let p8 = sr25519::Pair::from_seed(&[64; 32]);
+        for pot in [
+            Compute::escrow_account(),
+            Compute::bond_account(),
+            Compute::dispute_account(),
+        ] {
+            assert_noop!(
+                Compute::register_provider(
+                    origin(8),
+                    p8.public().0,
+                    pot.clone(),
+                    h(34),
+                    h(35),
+                    p8.sign(&Compute::registration_payload(&a(8), &pot, h(34), h(35)))
+                ),
+                Error::<Test>::InvalidTerms
+            );
+        }
+        invariant();
+    });
+}
+
+#[test]
+fn optional_audit_child_does_not_block_accept_when_required_audits_is_zero() {
+    ext().execute_with(|| {
+        setup();
+        assert_ok!(Compute::bond(origin(2), 100));
+        let audit_key = sr25519::Pair::from_seed(&[65; 32]);
+        assert_ok!(Compute::register_provider(
+            origin(6),
+            audit_key.public().0,
+            a(7),
+            h(30),
+            h(31),
+            audit_key.sign(&Compute::registration_payload(&a(6), &a(7), h(30), h(31)))
+        ));
+        let mut main = terms();
+        main.required_audits = 0;
+        assert_ok!(reserve(origin(1), h(1), h(40), main));
+        let mut opt_audit = terms();
+        opt_audit.service = ServiceKind::Audit;
+        opt_audit.provider = a(6);
+        opt_audit.signing_key = audit_key.public().0;
+        opt_audit.beneficiary = a(7);
+        opt_audit.parent_unit = Some(h(40));
+        opt_audit.audit_scope = h(20);
+        assert_ok!(reserve(origin(1), h(1), h(41), opt_audit));
+        // Optional audit is still Offered, yet main unit with required_audits == 0 can accept.
+        assert_ok!(accept(origin(2), h(1), h(40)));
+        assert_eq!(
+            Units::<Test>::get(h(1), h(40)).unwrap().state,
+            State::Reserved
+        );
+        invariant();
+    });
+}
+
+#[test]
+fn equivocation_clears_stale_pass_outcome_and_hygiene_checks_hold() {
+    use frame_support::dispatch::GetDispatchInfo;
+    ext().execute_with(|| {
+        setup();
+        // Zero-amount bond and unbond are rejected.
+        assert_noop!(Compute::bond(origin(2), 0), Error::<Test>::InvalidTerms);
+        assert_noop!(Compute::unbond(origin(2), 0), Error::<Test>::InvalidTerms);
+
+        // reserve_bundle has a non-zero base weight even on an empty vec.
+        let empty_call = Call::<Test>::reserve_bundle {
+            job: h(1),
+            contracts: BoundedVec::default(),
+        };
+        let weight = empty_call.get_dispatch_info().call_weight;
+        assert!(weight.ref_time() > 0 && weight.proof_size() > 0);
+
+        // Proving equivocation after a Verified(Pass) verdict overwrites stale Pass outcome.
+        deliver();
+        assert_ok!(Compute::verify(origin(4), h(1), h(3), Outcome::Pass, h(11)));
+        assert_eq!(
+            Units::<Test>::get(h(1), h(3)).unwrap().outcome,
+            Outcome::Pass
+        );
+        let first = receipt();
+        let mut second = first.clone();
+        second.output_manifest_hash = h(88);
+        assert_ok!(Compute::prove_equivocation(
+            origin(8),
+            first.clone(),
+            pair().sign(&first.signing_payload()),
+            second.clone(),
+            pair().sign(&second.signing_payload()),
+        ));
+        let u = Units::<Test>::get(h(1), h(3)).unwrap();
+        assert_eq!(u.state, State::Refunded);
+        assert_eq!(u.outcome, Outcome::Fail);
+        invariant();
+    });
+}

@@ -19,7 +19,7 @@ use frame_support::genesis_builder_helper;
 use frame_support::{
     PalletId, construct_runtime, derive_impl, parameter_types,
     traits::{ConstBool, ConstU8, ConstU16, ConstU32, ConstU64, ConstU128, KeyOwnerProofSystem},
-    weights::{ConstantMultiplier, IdentityFee},
+    weights::{Weight, WeightToFee, constants::WEIGHT_REF_TIME_PER_MILLIS},
 };
 use pallet_transaction_payment::{self, FungibleAdapter};
 use sp_api::impl_runtime_apis;
@@ -150,7 +150,8 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // silence rather than free abstention (ADR 0058): `close_audit_vote`
     // counts it in the new per-worker `MissedAuditReveals` map, feeds the
     // chain-maintained reliability score a failed-audit observation, and
-    // slashes `MissedAuditRevealSlashBps` (500 bps) of the worker's
+    // slashes `MissedAuditRevealSlashBps` (500 bps in spec 47; raised to 1000 bps
+    // in spec 52) of the worker's
     // `WORKER_RESERVE_ID` bond via task-registry's new `slash_worker_bond`.
     // The "digest committed but unreachable/undecodable" inconclusive
     // subpath stays penalty-free — off-chain fetch is infrastructure,
@@ -181,7 +182,13 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // 54: FL_PROTOCOL_VERSION 13 (unchanged). On-chain reward kill switch (ADR 0088):
     // ComputeGovernance.RewardsHalted, HaltRewards/ResumeRewards actions;
     // upgrading from <54 halts rewards until governance explicitly resumes them.
-    spec_version: 54,
+    // 55: FL_PROTOCOL_VERSION 14. Unblocks `SelectiveOmissionV3` completion receipts
+    // at current FL protocol versions (v14 completion receipts), scales `WeightToFee`
+    // to 1 planck / ms and `LengthToFee` to 1 planck / 16 encoded bytes, aligns
+    // `ComputeEconomics::BlocksPerYear` to 3 s Aura slots (10_512_000), and raises
+    // `AnomalyAuditTimeoutBlocks` from 1600 to 2000 (> 1805 worst-case retryable
+    // challenge horizon). No call-index or SCALE storage-layout changes.
+    spec_version: 55,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 2,
@@ -240,9 +247,22 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
 /// the shard (ADR 0056). A v9 verifier verifying the raw hash would accept
 /// replayed receipt signatures as equivocation proof, so v9 and v10 peers
 /// must refuse each other on the evidence plane.
-/// Protocol 11 adds genesis-bound worker signatures to vector preparation
-/// (ADR 0061). Payload, threshold and receipt subprotocols stay at version 8.
-pub const FL_PROTOCOL_VERSION: u32 = 13;
+///
+/// v11: genesis-bound worker signatures on vector preparation (ADR 0061).
+///
+/// v12: isolated native compute settlement and funded economic budgets (spec 51).
+///
+/// v13: 5-step audit sampling (3 uniform anchors + 3-step continuous window)
+/// and shared audit-miss sanctions (ADR 0084); RoundContext bindings and step
+/// selection change while separate subprotocol envelopes (payload v5,
+/// threshold-unmask v8, audit-reveal v5/8) stay at their subprotocol versions.
+///
+/// v14: unblocks `SelectiveOmissionV3` completion receipts at current
+/// `FL_PROTOCOL_VERSION` (completion receipts now sign `protocol_version = 14`
+/// using the V3 completion layout; on-chain verification rejects any stale or
+/// mismatched `protocol_version != FL_PROTOCOL_VERSION`). Separate subprotocol
+/// envelopes (payload v5, threshold-unmask v8, audit-reveal v5/8) remain unchanged.
+pub const FL_PROTOCOL_VERSION: u32 = 14;
 
 /// A one-block post-settlement boundary keeps reward settlement and maturity
 /// independently observable. Audit/challenge finality is enforced before
@@ -358,16 +378,34 @@ impl pallet_balances::Config for Runtime {
     type RuntimeFreezeReason = RuntimeFreezeReason;
 }
 
-parameter_types! {
-    pub const TransactionByteFee: Balance = 1;
+/// Charge one planck per started millisecond of reference time.
+pub struct ScaledWeightToFee;
+impl WeightToFee for ScaledWeightToFee {
+    type Balance = Balance;
+
+    fn weight_to_fee(weight: &Weight) -> Self::Balance {
+        u128::from(weight.ref_time().div_ceil(WEIGHT_REF_TIME_PER_MILLIS))
+    }
+}
+
+/// TransactionPayment passes the signed SCALE length in `ref_time` here.
+/// Price each started 16-byte unit so a normal commitment can cover both
+/// length and execution fees within the base reward, even with all metadata.
+pub struct ScaledLengthToFee;
+impl WeightToFee for ScaledLengthToFee {
+    type Balance = Balance;
+
+    fn weight_to_fee(length: &Weight) -> Self::Balance {
+        u128::from(length.ref_time().div_ceil(16))
+    }
 }
 
 impl pallet_transaction_payment::Config for Runtime {
     type RuntimeEvent = RuntimeEvent;
     type OnChargeTransaction = FungibleAdapter<Balances, ()>;
     type OperationalFeeMultiplier = ConstU8<5>;
-    type WeightToFee = IdentityFee<Balance>;
-    type LengthToFee = ConstantMultiplier<Balance, TransactionByteFee>;
+    type WeightToFee = ScaledWeightToFee;
+    type LengthToFee = ScaledLengthToFee;
     type FeeMultiplierUpdate = ();
     type WeightInfo = ();
 }
@@ -648,12 +686,9 @@ impl pallet_task_registry::Config for Runtime {
     // DEPRECATED (M2): rotation moved to the aggregation pallet's
     // PhaseTimeoutBlocks; kept only for Config source-compatibility.
     type RoundLeaderTimeoutBlocks = ConstU32<40>;
-    // LOW-7 (deferred): task-registry extrinsics carry HARDCODED weights
-    // (`#[pallet::weight(Weight::from_parts(...))]`), and no `WeightInfo`
-    // is wired here. This is a benchmark/weight-accuracy debt, not a
-    // functional gap — the fixed budgets are large enough to be safe but
-    // over-charge heavy calls. A dedicated benchmark pass should generate
-    // `pallet_task_registry::weights::SubstrateWeight` and wire it here.
+    // `WeightInfo` is wired above to `pallet_task_registry::weights::SubstrateWeight<Runtime>`;
+    // dedicated PoV benchmarking remains tracked separately to refine the
+    // conservative weight estimates.
 }
 
 /// M3 adapter: the aggregation pallet's view of fl-pow's verified V2
@@ -766,8 +801,9 @@ impl frame_support::traits::Contains<(pallet_task_registry::TaskId, u32)>
 impl pallet_aggregation::Config for Runtime {
     type RewardAlignmentRetention = RewardAlignmentRetention;
     type AnomalyAudit = EvidenceDrivenAudit;
-    // Includes delayed entropy, base vote, challenge window and second vote.
-    type AnomalyAuditTimeoutBlocks = ConstU32<1600>;
+    // Includes delayed entropy (5), base vote (200), challenge window (600),
+    // and two retryable challenge rounds (up to 1000) -> 1805 blocks worst case.
+    type AnomalyAuditTimeoutBlocks = ConstU32<2000>;
     // The FL application-protocol version is part of every RoundContext
     // domain separator.
     type FlProtocolVersion = ConstU32<FL_PROTOCOL_VERSION>;
@@ -933,8 +969,9 @@ impl pallet_fl_pow::Config for Runtime {
     // First half of the 200-block window is commit-only; reveals are accepted
     // only during the second half, after every member's choice is sealed.
     type AuditCommitPhaseBlocks = ConstU32<100>;
-    /// P2b: `m` = 3 of `k` steps re-executed per audit — 0.6% of a k=500
-    /// round, which is what makes a high audit rate affordable.
+    /// P2b / ADR 0084: `m` = 5 of `k` steps re-executed per audit (3 uniform
+    /// anchors plus a 3-step contiguous window) — 1.0% of a k=500 round,
+    /// which keeps a high audit rate affordable.
     type AuditedStepsPerRound = ConstU32<AUDITED_STEPS_PER_ROUND>;
     // Legacy S4 cohort telemetry constants, inert since runtime spec 39.
     // Retained in metadata/configuration compatibility only.
@@ -1562,10 +1599,125 @@ mod tests {
             ));
             assert_ok!(Dpos::run_election(RuntimeOrigin::root()));
 
+            // `run_election` stages into `PlannedDelegates` without mutating
+            // `ActiveDelegates` mid-session; `do_start_session(1)` promotes it.
+            let planned = Dpos::planned_delegates().expect("election stages planned delegates");
+            assert_eq!(planned.len(), 3);
+            assert_eq!(planned[0], carol);
+            assert!(Dpos::active_delegates().is_empty());
+
+            Dpos::do_start_session(1);
+
             let delegates = Dpos::active_delegates();
             assert_eq!(delegates.len(), 3);
             assert_eq!(delegates[0], carol);
             assert_eq!(Dpos::delegate_for_slot(4), Some(bob));
+        });
+    }
+
+    #[test]
+    fn spec_55_runtime_constants_and_scaled_weight_to_fee() {
+        use frame_support::weights::{Weight, WeightToFee, constants::WEIGHT_REF_TIME_PER_SECOND};
+
+        assert_eq!(super::VERSION.spec_version, 55);
+        assert_eq!(super::FL_PROTOCOL_VERSION, 14);
+        let blocks_per_year: u64 =
+            <Runtime as super::pallet_compute_economics::Config>::BlocksPerYear::get();
+        let anomaly_timeout: u32 =
+            <Runtime as pallet_aggregation::Config>::AnomalyAuditTimeoutBlocks::get();
+        assert_eq!(blocks_per_year, 10_512_000);
+        assert_eq!(anomaly_timeout, 2_000);
+        assert!(anomaly_timeout > 1_805);
+
+        assert_eq!(super::ScaledWeightToFee::weight_to_fee(&Weight::zero()), 0);
+        assert_eq!(
+            super::ScaledWeightToFee::weight_to_fee(&Weight::from_parts(1, 0)),
+            1,
+        );
+        for (bytes, fee) in [(0, 0), (1, 1), (16, 1), (17, 2)] {
+            assert_eq!(super::TransactionPayment::length_to_fee(bytes), fee);
+        }
+        assert_eq!(
+            super::ScaledWeightToFee::weight_to_fee(&Weight::from_parts(
+                WEIGHT_REF_TIME_PER_SECOND,
+                0
+            )),
+            1_000,
+        );
+    }
+
+    #[test]
+    fn signed_commitment_inclusion_fee_fits_base_reward() {
+        use super::{Address, RuntimeCall, SignedExtra, TransactionPayment, UncheckedExtrinsic};
+        use codec::Encode;
+        use sp_core::{Pair, sr25519};
+        use sp_runtime::generic::{Era, SignedPayload};
+
+        new_test_ext().execute_with(|| {
+            // Include every optional metadata field. The transaction is signed
+            // for fee calculation only, without dispatching a training round.
+            let pair = sr25519::Pair::from_seed(&[42; 32]);
+            let worker = AccountId::from(pair.public().0);
+            let commitment = flchain_fl_pow::GradientCommitmentData {
+                worker: worker.clone(),
+                task_id: 1,
+                shard_index: 0,
+                epoch: 1,
+                num_samples: 128,
+                num_steps: 50,
+                dp_sigma_quantized: 800_000,
+                dp_noise_commitment: [1; 32],
+                vrf_output: Default::default(),
+                submitted_at: 1,
+                model_hash: [2; 32],
+                verification_profile: VerificationProfile::V2Sketch,
+                update_root: [3; 32],
+                masked_payload_hash: [4; 32],
+                params_id: [5; 32],
+                vector_meta: Some(flchain_fl_pow::VectorCommitmentMetaData {
+                    vector_len: 1_048_576,
+                    chunk_count: 64,
+                    quantization_version: flchain_fl_pow::V21_QUANTIZATION_VERSION,
+                    payload_root: Some([6; 32]),
+                }),
+                dp_policy: Some(flchain_fl_pow::DpPolicyData {
+                    sample_rate_milli: 1_000,
+                    clip_norm_quantized: 1_000_000,
+                    accountant_id: flchain_fl_pow::DP_ACCOUNTANT_ID_RDP,
+                }),
+                transcript_meta: Some(flchain_fl_pow::TrainingTranscriptMetaData {
+                    training_commitment: [7; 32],
+                    transcript_root: [8; 32],
+                    num_leaves: 50,
+                    scale_log2: 16,
+                }),
+            };
+            let call = RuntimeCall::FlPow(flchain_fl_pow::Call::submit_commitment { commitment });
+            let extra: SignedExtra = (
+                frame_system::CheckNonZeroSender::new(),
+                frame_system::CheckSpecVersion::new(),
+                frame_system::CheckTxVersion::new(),
+                frame_system::CheckGenesis::new(),
+                frame_system::CheckEra::from(Era::Immortal),
+                frame_system::CheckNonce::from(0),
+                frame_system::CheckWeight::new(),
+                pallet_transaction_payment::ChargeTransactionPayment::from(0),
+            );
+            let payload = SignedPayload::<RuntimeCall, _>::new(call, extra).unwrap();
+            let signature = payload.using_encoded(|data| pair.sign(data));
+            let (call, extra, _) = payload.deconstruct();
+            let xt =
+                UncheckedExtrinsic::new_signed(call, Address::Id(worker), signature.into(), extra);
+            let len = u32::try_from(xt.encoded_size()).unwrap();
+            // query_fee_details includes the base fee and the declared dispatch
+            // and extension weights as well as the actual signed length.
+            let details = TransactionPayment::query_fee_details(xt, len);
+            let fee = details.final_fee();
+            let inclusion = details.inclusion_fee.unwrap();
+            assert_eq!(inclusion.len_fee, u128::from(len.div_ceil(16)));
+            assert!(inclusion.adjusted_weight_fee >= 20);
+            let reward: u128 = <Runtime as pallet_rewards::Config>::BaseRewardPerCommitment::get();
+            assert!(fee < reward, "{len} bytes cost {fee}, base reward {reward}");
         });
     }
 
@@ -2198,7 +2350,8 @@ impl pallet_compute_economics::Config for Runtime {
     type Policy = compute_governance::ComputeBudgetPolicy;
     type GovernanceOrigin = frame_system::EnsureRoot<AccountId>;
     type PalletId = ComputeBudgetId;
-    type BlocksPerYear = ConstU64<5_256_000>;
+    // 365 * 86_400 / 3 = 10_512_000 blocks/year at 3 s Aura slots.
+    type BlocksPerYear = ConstU64<10_512_000>;
     type GrantDelay = ConstU64<100_800>;
     type MaxRecipients = ConstU32<64>;
     type Eta = ComputeEta;

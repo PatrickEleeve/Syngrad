@@ -330,7 +330,7 @@ pub mod pallet {
     use frame_system::pallet_prelude::*;
     use sp_runtime::{
         Perbill,
-        traits::{One, SaturatedConversion, Saturating},
+        traits::{One, SaturatedConversion, Saturating, Zero},
     };
     use sp_std::vec::Vec;
 
@@ -1546,6 +1546,8 @@ pub mod pallet {
         /// The worker's free balance cannot earmark this commitment's audit
         /// collateral, or the task's collateral is unknown or overflows.
         InsufficientCommitmentCollateral,
+        /// The revealed `audit_score_bps` exceeds the 10_000 bps (100%) cap.
+        InvalidAuditScore,
     }
 
     #[pallet::genesis_config]
@@ -1619,9 +1621,8 @@ pub mod pallet {
     impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
         fn on_initialize(_n: BlockNumberFor<T>) -> Weight {
             let resolve_at = frame_system::Pallet::<T>::block_number().saturated_into::<u64>();
-            let count = PendingAuditSelections::<T>::decode_len(resolve_at).unwrap_or(0) as u32;
-            Self::resolve_audit_selections(resolve_at);
-            <T as Config>::WeightInfo::on_initialize(count)
+            let processed = Self::resolve_audit_selections(resolve_at);
+            <T as Config>::WeightInfo::on_initialize(processed)
         }
     }
 
@@ -1741,9 +1742,16 @@ pub mod pallet {
                 &who,
                 commitment.epoch,
             );
+            let resolved_policy_id = Self::policy_id_for_task(commitment.task_id);
+            if let Some(policy_id) = resolved_policy_id {
+                ensure!(
+                    AuditPolicies::<T>::contains_key(policy_id),
+                    Error::<T>::AuditPolicyNotFound
+                );
+            }
             if RequireTranscript::<T>::get() {
                 ensure!(
-                    Self::policy_id_for_task(commitment.task_id).is_some(),
+                    resolved_policy_id.is_some(),
                     Error::<T>::AuditPolicyNotFound
                 );
                 ensure!(
@@ -2332,6 +2340,7 @@ pub mod pallet {
                 AuditPolicySnapshots::<T>::get(key).ok_or(Error::<T>::AuditPolicyNotFound)?;
             let committed =
                 AuditVoteCommits::<T>::get(key, &voter).ok_or(Error::<T>::AuditVoteNotCommitted)?;
+            ensure!(audit_score_bps <= 10_000, Error::<T>::InvalidAuditScore);
             let expected = super::audit_vote_commitment(
                 &voter,
                 &key,
@@ -2734,17 +2743,17 @@ pub mod pallet {
                     .iter()
                     .map(|(voter, passed, _)| (voter.clone(), *passed))
                     .collect();
-                if let Ok(bounded) = BoundedVec::try_from(voted) {
-                    SettledAuditVotes::<T>::insert(
-                        key,
-                        (
-                            settled,
-                            bounded,
-                            frame_system::Pallet::<T>::block_number()
-                                .saturating_add(T::ChallengeWindowBlocks::get().into()),
-                        ),
-                    );
-                }
+                let bounded =
+                    BoundedVec::try_from(voted).map_err(|_| Error::<T>::TooManyAuditVotes)?;
+                SettledAuditVotes::<T>::insert(
+                    key,
+                    (
+                        settled,
+                        bounded,
+                        frame_system::Pallet::<T>::block_number()
+                            .saturating_add(T::ChallengeWindowBlocks::get().into()),
+                    ),
+                );
 
                 // Preserve the complete base committee, not just revealers.
                 // The latter would let a withholding base member sit on the
@@ -3045,6 +3054,7 @@ pub mod pallet {
             ensure!(committee.contains(&voter), Error::<T>::NotCommitteeMember);
             let committed = AuditVoteCommits::<T>::get(challenge, &voter)
                 .ok_or(Error::<T>::AuditVoteNotCommitted)?;
+            ensure!(audit_score_bps <= 10_000, Error::<T>::InvalidAuditScore);
             let expected = super::audit_vote_commitment(
                 &voter,
                 &challenge,
@@ -3256,8 +3266,16 @@ pub mod pallet {
         }
 
         fn audit_policy_is_valid(policy: &AuditExecutionPolicyData) -> bool {
+            // `verification.rs` bounds transcript `scale_log2` to `8..=40`, so
+            // no valid commitment can resolve deviations below `2^-40`. Reject
+            // policies whose `epsilon = epsilon_quantized / 10^epsilon_scale`
+            // falls below that finest quantization floor (`types.rs`).
+            const MAX_TRANSCRIPT_SCALE_LOG2: u32 = 40;
+            let epsilon_above_quant_floor = policy.epsilon_scale <= 18
+                && (u128::from(policy.epsilon_quantized) << MAX_TRANSCRIPT_SCALE_LOG2)
+                    >= 10u128.pow(policy.epsilon_scale);
             policy.epsilon_quantized > 0
-                && policy.epsilon_scale <= 18
+                && epsilon_above_quant_floor
                 && policy.min_reexecuted_steps > 0
                 && u32::from(policy.min_reexecuted_steps) <= T::AuditedStepsPerRound::get()
                 && policy
@@ -3624,23 +3642,30 @@ pub mod pallet {
             };
             let id = &flchain_task_registry::COMMITMENT_COLLATERAL_ID;
             if forfeit {
-                let _ = <T as flchain_task_registry::Config>::Currency::slash_reserved_named(
-                    id, &worker, amount,
-                );
-                Self::deposit_event(Event::CommitmentCollateralForfeited {
-                    worker,
-                    key,
-                    amount,
-                });
+                let (_imbalance, remainder) =
+                    <T as flchain_task_registry::Config>::Currency::slash_reserved_named(
+                        id, &worker, amount,
+                    );
+                let burned = amount.saturating_sub(remainder);
+                if !burned.is_zero() {
+                    Self::deposit_event(Event::CommitmentCollateralForfeited {
+                        worker,
+                        key,
+                        amount: burned,
+                    });
+                }
             } else {
-                let _ = <T as flchain_task_registry::Config>::Currency::unreserve_named(
+                let remainder = <T as flchain_task_registry::Config>::Currency::unreserve_named(
                     id, &worker, amount,
                 );
-                Self::deposit_event(Event::CommitmentCollateralReleased {
-                    worker,
-                    key,
-                    amount,
-                });
+                let released = amount.saturating_sub(remainder);
+                if !released.is_zero() {
+                    Self::deposit_event(Event::CommitmentCollateralReleased {
+                        worker,
+                        key,
+                        amount: released,
+                    });
+                }
             }
         }
 
@@ -3725,18 +3750,65 @@ pub mod pallet {
                 || PendingAudits::<T>::decode_len(task_id).unwrap_or_default() > 0
         }
 
-        fn resolve_audit_selections(resolve_at: u64) {
-            let selections = PendingAuditSelections::<T>::take(resolve_at);
+        /// Per-block cap on delayed audit selections resolved inside
+        /// `on_initialize`. With `MaxVerifiers = 64`, 4 worst-case selections
+        /// stay under both the 5 MiB PoV ceiling and the 2 s block budget;
+        /// overflow selections roll forward to the next block bucket.
+        pub(crate) const MAX_AUDIT_SELECTIONS_PER_BLOCK: u32 = 4;
+
+        /// Whether an audit score falls within the configured audit
+        /// probability. Explicitly requires `audit_probability > 0` so a zero
+        /// probability never triggers `0 <= 0`.
+        pub(crate) fn should_select_audit(
+            audit_score: Perbill,
+            audit_probability: Perbill,
+        ) -> bool {
+            audit_probability.deconstruct() > 0 && audit_score <= audit_probability
+        }
+
+        fn resolve_audit_selections(resolve_at: u64) -> u32 {
+            let mut selections = PendingAuditSelections::<T>::take(resolve_at).into_inner();
             if selections.is_empty() {
-                return;
+                return 0;
+            }
+
+            let cap = Self::MAX_AUDIT_SELECTIONS_PER_BLOCK as usize;
+            let remaining = if selections.len() > cap {
+                selections.split_off(cap)
+            } else {
+                Vec::new()
+            };
+            let processed = selections.len() as u32;
+
+            if !remaining.is_empty() {
+                // Roll overflow forward to the earliest future block bucket
+                // with capacity so no queued selection or its counters/
+                // collateral is ever dropped.
+                let mut pending = remaining.into_iter().peekable();
+                let mut maybe_target = resolve_at.checked_add(1);
+                while pending.peek().is_some()
+                    && let Some(target_block) = maybe_target
+                {
+                    PendingAuditSelections::<T>::mutate(target_block, |bucket| {
+                        while let Some(next) = pending.peek() {
+                            if bucket.try_push(next.clone()).is_ok() {
+                                pending.next();
+                            } else {
+                                break;
+                            }
+                        }
+                    });
+                    maybe_target = target_block.checked_add(1);
+                }
             }
 
             let entropy = Self::audit_entropy();
+            let audit_probability = T::AuditProbability::get();
 
             for selection in selections {
                 let audit_output = derive_delayed_audit_output(&selection, &entropy);
                 let audit_score = evaluate(&audit_output);
-                let selected = audit_score <= T::AuditProbability::get();
+                let selected = Self::should_select_audit(audit_score, audit_probability);
                 if selected
                     && !Self::schedule_audit(
                         selection.task_id,
@@ -3798,6 +3870,7 @@ pub mod pallet {
                 // commitment becomes eligible for settlement here.
                 Self::finish_audit_selection(selection.task_id, selection.epoch, &selection.worker);
             }
+            processed
         }
 
         /// Drain legacy cohort telemetry for one finished training epoch.
@@ -3928,15 +4001,21 @@ pub mod pallet {
             };
 
             let pool = flchain_task_registry::VerifierList::<T>::get();
+            let prior_liable = AuditLiableVerifiers::<T>::get(audit);
             let mut candidates: Vec<T::AccountId> = pool
                 .into_inner()
                 .into_iter()
                 // The second opinion is disjoint from the complete base
-                // committee and from both interested parties. In particular,
-                // the challenger cannot vote on whether its own challenge was
-                // justified.
+                // committee, prior challenge attempts (prior challengers and
+                // prior challenge committees tracked in `AuditLiableVerifiers`),
+                // and both interested parties. In particular, neither the
+                // current challenger nor a prior-attempt challenger can vote on
+                // whether a challenge was justified.
                 .filter(|account| {
-                    account != worker && account != challenger && !original.contains(account)
+                    account != worker
+                        && account != challenger
+                        && !original.contains(account)
+                        && !prior_liable.contains(account)
                 })
                 // ADR 0050: the second opinion must replay on the same
                 // runtime fingerprint as the first.
@@ -4059,14 +4138,14 @@ pub mod pallet {
             // Role overlap is allowed by task-registry, so eligibility must be
             // computed AFTER excluding the audited worker. With a raw pool of
             // seven that includes the worker, opening a six-member committee
-            // would silently weaken the runtime's advertised exact 7/7
-            // threshold and close the bootstrap latch too early.
+            // would silently weaken the runtime's advertised ceil(2n/3)
+            // threshold (5/7) and close the bootstrap latch too early.
             //
             // ADR 0050: only verifiers that declared the snapshotted policy's
             // runtime fingerprint can replay this audit; any other member
-            // abstains and makes the 7/7 vote INCONCLUSIVE. The latch below
-            // also counts matching verifiers only, so a large pool on one
-            // platform cannot close the bootstrap for another.
+            // abstains and can push the ceil(2n/3) vote (5/7) to INCONCLUSIVE.
+            // The latch below also counts matching verifiers only, so a large
+            // pool on one platform cannot close the bootstrap for another.
             let mut candidates: Vec<T::AccountId> = pool
                 .into_inner()
                 .into_iter()

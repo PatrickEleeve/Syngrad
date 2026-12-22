@@ -3440,3 +3440,137 @@ fn neutral_reliable_settlement_does_not_burn_base_funding() {
         assert_eq!(Rewards::reward_pot_balance(), Rewards::backed_liability());
     });
 }
+
+#[test]
+fn overflow_cannot_evade_sketch_failure_slash() {
+    new_test_ext().execute_with(|| {
+        fund_backed_reward(7, 10_000);
+        let tasks: Vec<u64> = (0..17).map(|_| create_funded_task(10_000)).collect();
+        for task in &tasks {
+            note_commitment(*task, 1, 7, 0, 256, 50, true);
+        }
+        assert!(Rewards::epoch_worker_tasks_overflow(1, 7));
+        assert!(Rewards::epoch_sketch_tasks_overflow(1, 7));
+
+        for task in &tasks[..16] {
+            mark_round_finalized(*task, 1);
+            Rewards::note_epoch_sketch_verified(*task, 1, &7);
+        }
+        // Overwrite one tracked task with a 30% PayloadInconsistency failure.
+        crate::EpochSketchStatus::<Test>::insert(
+            (tasks[0], 1, 7),
+            SketchVerificationStatus::PayloadInconsistency,
+        );
+
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8
+        ));
+        assert_eq!(Rewards::slash_count(7), 1);
+        let history = Rewards::slash_history(7);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].reason, SlashReason::PayloadInconsistency);
+        assert_eq!(history[0].applied_bps, 3_000);
+        // 30% slashed from 10_000 backed balance and 0 payout for the overflowed epoch.
+        assert_eq!(Rewards::reward_balances(7), 7_000);
+    });
+}
+
+#[test]
+fn sketch_overflow_with_audit_failure_fails_closed_at_max_severity() {
+    new_test_ext().execute_with(|| {
+        fund_backed_reward(7, 10_000);
+        let tasks: Vec<u64> = (0..17).map(|_| create_funded_task(10_000)).collect();
+        for task in &tasks {
+            note_commitment(*task, 1, 7, 0, 256, 50, true);
+        }
+        for task in &tasks[..16] {
+            mark_round_finalized(*task, 1);
+            Rewards::note_epoch_sketch_verified(*task, 1, &7);
+        }
+        crate::EpochSketchStatus::<Test>::insert(
+            (tasks[0], 1, 7),
+            SketchVerificationStatus::SketchMismatch,
+        );
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(tasks[1], 1, &7, false);
+
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8
+        ));
+        assert_eq!(Rewards::slash_count(7), 1);
+        let history = Rewards::slash_history(7);
+        assert_eq!(history[0].reason, SlashReason::SketchMismatch);
+        assert_eq!(history[0].applied_bps, 2_500);
+        // 25% slashed, zero payout despite clean sibling tasks.
+        assert_eq!(Rewards::reward_balances(7), 7_500);
+    });
+}
+
+#[test]
+fn audit_failure_cannot_downgrade_higher_severity_sketch_slash() {
+    new_test_ext().execute_with(|| {
+        fund_backed_reward(7, 10_000);
+        let task_a = create_funded_task(10_000);
+        let task_b = create_funded_task(10_000);
+        note_commitment(task_a, 1, 7, 0, 256, 50, true);
+        note_commitment(task_b, 1, 7, 0, 256, 50, true);
+        mark_round_finalized(task_a, 1);
+        mark_round_finalized(task_b, 1);
+        Rewards::note_epoch_sketch_verified(task_a, 1, &7);
+        crate::EpochSketchStatus::<Test>::insert(
+            (task_b, 1, 7),
+            SketchVerificationStatus::PayloadInconsistency,
+        );
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(task_a, 1, &7, false);
+
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8
+        ));
+        assert_eq!(Rewards::slash_count(7), 1);
+        let history = Rewards::slash_history(7);
+        assert_eq!(history[0].reason, SlashReason::PayloadInconsistency);
+        assert_eq!(history[0].applied_bps, 3_000);
+        assert_eq!(Rewards::reward_balances(7), 7_000);
+
+        // Late duplicate audit verdict for task_a must stay idempotent.
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(task_a, 1, &7, false);
+        assert_eq!(Rewards::slash_count(7), 1);
+    });
+}
+
+#[test]
+fn on_verified_commitment_ignores_epoch_zero_without_drawing_escrow() {
+    new_test_ext().execute_with(|| {
+        let task = create_funded_task(10_000);
+        let escrow_before = TaskRegistry::task_reward_escrow(task);
+        note_commitment(task, 0, 7, 0, 256, 50, false);
+
+        assert_eq!(TaskRegistry::task_reward_escrow(task), escrow_before);
+        assert!(Rewards::epoch_contributions(0, 7).is_none());
+        assert_eq!(Rewards::epoch_reward_pool(0), 0);
+        assert!(!Rewards::has_unsettled_contributions(&7));
+    });
+}
+
+#[test]
+fn empty_eligible_settlement_clears_settlement_cursor() {
+    new_test_ext().execute_with(|| {
+        let task = create_funded_task(10_000);
+        note_commitment(task, 1, 7, 0, 256, 50, false);
+        <Rewards as FlPowObserver<u64>>::on_audit_inconclusive(task, 1, &7);
+
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8
+        ));
+        assert!(Rewards::epoch_contributions(1, 7).is_none());
+        assert!(crate::EpochSettlementCursor::<Test>::get(1).is_none());
+        assert!(Rewards::settled_epoch(1));
+    });
+}

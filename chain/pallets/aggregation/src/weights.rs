@@ -97,10 +97,19 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 
     fn finalize_unattested() -> Weight {
         // Worst case includes completion-snapshot reads, barrier progress,
-        // and the O(1) drain frontier/status update.
+        // the O(1) drain frontier/status update, and `note_sketch_verified`
+        // for every frozen participant (up to MAX_ASSUMED_OPENERS).
         T::DbWeight::get()
-            .reads_writes(12, 10)
-            .saturating_add(Weight::from_parts(60_000_000, 16 * 1024))
+            .reads_writes(
+                13u64.saturating_add(MAX_ASSUMED_OPENERS.saturating_mul(2)),
+                10u64.saturating_add(MAX_ASSUMED_OPENERS.saturating_mul(2)),
+            )
+            .saturating_add(Weight::from_parts(
+                60_000_000u64.saturating_add(MAX_ASSUMED_OPENERS.saturating_mul(2_000_000)),
+                16u64
+                    .saturating_mul(1024)
+                    .saturating_add(MAX_ASSUMED_OPENERS.saturating_mul(256)),
+            ))
     }
 
     fn settle_round() -> Weight {
@@ -124,13 +133,17 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 
     fn submit_openings(openings: u32) -> Weight {
         let n = openings as u64;
-        // Reads: round, commitment info, dedup key; writes: openings, dedup.
+        // Reads: round, audit-pending, task, commitment info, dedup key, plus
+        // the `RoundOpenings::iter_prefix` scan for vector-length uniformity
+        // (up to MAX_ASSUMED_OPENERS); writes: openings.
         // Per opening: Merkle inclusion proof + signed-coordinate check.
         T::DbWeight::get()
-            .reads_writes(4, 2)
+            .reads_writes(6u64.saturating_add(MAX_ASSUMED_OPENERS), 2)
             .saturating_add(Weight::from_parts(
                 n.saturating_mul(OPENING_VERIFY_REF_TIME),
-                32 * 1024,
+                32u64
+                    .saturating_mul(1024)
+                    .saturating_add(MAX_ASSUMED_OPENERS.saturating_mul(512)),
             ))
     }
 
@@ -148,11 +161,20 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 
     fn attest_round() -> Weight {
         // Committee membership read + vote write + quorum evaluation. At
-        // quorum this includes the same barrier and completion-cache writes
-        // as `finalize_unattested`.
+        // quorum this includes the same barrier, completion-cache, and
+        // per-participant `note_sketch_verified` reads/writes as
+        // `finalize_unattested`.
         T::DbWeight::get()
-            .reads_writes(13, 10)
-            .saturating_add(Weight::from_parts(80_000_000, 16 * 1024))
+            .reads_writes(
+                14u64.saturating_add(MAX_ASSUMED_OPENERS.saturating_mul(2)),
+                10u64.saturating_add(MAX_ASSUMED_OPENERS.saturating_mul(2)),
+            )
+            .saturating_add(Weight::from_parts(
+                80_000_000u64.saturating_add(MAX_ASSUMED_OPENERS.saturating_mul(2_000_000)),
+                16u64
+                    .saturating_mul(1024)
+                    .saturating_add(MAX_ASSUMED_OPENERS.saturating_mul(256)),
+            ))
     }
 
     fn submit_round_challenge() -> Weight {

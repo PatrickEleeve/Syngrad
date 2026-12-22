@@ -139,17 +139,15 @@ const WELL_KNOWN_BIP39: &[&str] = &[
     "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong",
 ];
 
-/// Mnemonic (or whole URI) with whitespace collapsed, used to match published
-/// BIP39 fixtures even when a derivation path is appended.
+/// Mnemonic (or whole URI) with whitespace collapsed and lowercased, used to
+/// match `DEV_PHRASE` and published BIP39 fixtures even when a derivation path
+/// or irregular whitespace is supplied.
 fn normalized_mnemonic_prefix(uri: &str) -> String {
-    let stem = if let Some(idx) = uri.find("//") {
-        &uri[..idx]
-    } else if uri.contains(' ') {
-        uri.split('/').next().unwrap_or(uri)
-    } else {
-        uri
-    };
-    stem.split_whitespace().collect::<Vec<_>>().join(" ")
+    let stem = uri.split('/').next().unwrap_or(uri);
+    stem.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
 }
 
 /// Decode a `0x<64 hex>` raw seed into its 32 bytes; `None` when malformed.
@@ -169,16 +167,17 @@ fn decode_hex_seed(seed: &str) -> Option<[u8; 32]> {
 /// guessable seed and must never govern a `ChainType::Live` chain.
 ///
 /// The rule is broader than the named dev accounts: Substrate treats ANY
-/// `//<path>` SURI without a mnemonic as derived from the well-known empty
-/// dev phrase, so `//ci-sudo-…`, `//prod-signer` or `//Alice//stash` all have
-/// publicly reproducible private keys. Reject every `//`-prefixed SURI, not
-/// just the canonical names. Published BIP39 test vectors are rejected for
-/// the same reason. A raw `0x<32-byte>` seed whose bytes are all identical
+/// `/<path>` or `//<path>` SURI without a mnemonic as derived from the
+/// well-known empty dev phrase, so `/0`, `//ci-sudo-…`, `//prod-signer` or
+/// `//Alice//stash` all have publicly reproducible private keys. Reject every
+/// `/`-prefixed SURI, not just `//` or the canonical names. Published BIP39
+/// test vectors and normalized forms of `DEV_PHRASE` are rejected for the same
+/// reason. A raw `0x<32-byte>` seed whose bytes are all identical
 /// (`0x00..00`, `0x11..11`, …) is no better: its private key is guessable in
 /// a single try, so it is Live-illegal as well.
 fn is_dev_seed_uri(uri: &str) -> bool {
     let uri = uri.trim();
-    if uri.starts_with("//") {
+    if uri.starts_with('/') {
         return true;
     }
     // Belt-and-suspenders: a bare well-known dev name is not a valid mnemonic
@@ -186,21 +185,16 @@ fn is_dev_seed_uri(uri: &str) -> bool {
     if DEV_SEED_NAMES.contains(&uri) {
         return true;
     }
-    // Canonical public development mnemonic, with or without a derivation
-    // path (`DEV_PHRASE//Alice`). `Pair::from_string` accepts both.
-    if uri == DEV_PHRASE || uri.starts_with(&format!("{DEV_PHRASE}/")) {
-        return true;
-    }
-    // Degenerate raw hex seeds. The check reads only the seed stem so a
-    // derivation path (`0x11..11//stash`, `0x11..11/0`) cannot slip the same
+    // Degenerate raw hex seeds. The check reads only the trimmed seed stem so
+    // a derivation path (`0x11..11//stash`, `0x11..11/0`) cannot slip the same
     // publicly reproducible key past this gate.
-    if let Some(seed) = decode_hex_seed(uri.split('/').next().unwrap_or(uri))
+    if let Some(seed) = decode_hex_seed(uri.split('/').next().unwrap_or(uri).trim())
         && seed.iter().all(|byte| *byte == seed[0])
     {
         return true;
     }
     let prefix = normalized_mnemonic_prefix(uri);
-    WELL_KNOWN_BIP39.contains(&prefix.as_str())
+    prefix == DEV_PHRASE || WELL_KNOWN_BIP39.contains(&prefix.as_str())
 }
 
 /// Reject a missing or publicly reproducible Live-chain seed without ever
@@ -443,6 +437,23 @@ fn decode_public_hex_32(value: &str, context: &str) -> Result<[u8; 32], String> 
     Ok(decoded)
 }
 
+/// Matches `pallet_dpos::Config::MaxActiveDelegates` in `flchain-runtime` (21)
+/// and stays strictly within `pallet_dpos::Config::MaxCandidates` (128), so
+/// live genesis never silently truncates validators or panics DPoS genesis.
+const MAX_PUBLIC_TESTNET_VALIDATORS: usize = 21;
+
+fn validate_public_testnet_validator_count(count: usize, context: &str) -> Result<(), String> {
+    if count == 0 {
+        return Err(format!("{context} must contain at least one validator"));
+    }
+    if count > MAX_PUBLIC_TESTNET_VALIDATORS {
+        return Err(format!(
+            "{context} may contain at most {MAX_PUBLIC_TESTNET_VALIDATORS} validators (got {count})"
+        ));
+    }
+    Ok(())
+}
+
 fn parse_public_testnet_validators(document: &str) -> Result<Vec<PublicTestnetValidator>, String> {
     let value: serde_json::Value = serde_json::from_str(document).map_err(|_| {
         format!("{PUBLIC_TESTNET_VALIDATORS_ENV} must be valid JSON (input not echoed)")
@@ -450,11 +461,7 @@ fn parse_public_testnet_validators(document: &str) -> Result<Vec<PublicTestnetVa
     let entries = value.as_array().ok_or_else(|| {
         format!("{PUBLIC_TESTNET_VALIDATORS_ENV} must be a JSON array (input not echoed)")
     })?;
-    if entries.is_empty() {
-        return Err(format!(
-            "{PUBLIC_TESTNET_VALIDATORS_ENV} must contain at least one validator"
-        ));
-    }
+    validate_public_testnet_validator_count(entries.len(), PUBLIC_TESTNET_VALIDATORS_ENV)?;
 
     const FIELDS: [&str; 3] = ["account_id", "aura_public_key", "grandpa_public_key"];
     let mut validators = Vec::with_capacity(entries.len());
@@ -501,6 +508,16 @@ fn parse_public_testnet_validators(document: &str) -> Result<Vec<PublicTestnetVa
                 "{PUBLIC_TESTNET_VALIDATORS_ENV} entries {first_index} and {index} contain the same grandpa_public_key"
             ));
         }
+        if let Some(&other_index) = aura_keys.get(&account_id) {
+            return Err(format!(
+                "{PUBLIC_TESTNET_VALIDATORS_ENV} entry {index} account_id overlaps entry {other_index} aura_public_key"
+            ));
+        }
+        if let Some(&other_index) = accounts.get(&aura_public_key) {
+            return Err(format!(
+                "{PUBLIC_TESTNET_VALIDATORS_ENV} entry {index} aura_public_key overlaps entry {other_index} account_id"
+            ));
+        }
 
         validators.push(PublicTestnetValidator {
             account_id: account_id.into(),
@@ -515,10 +532,16 @@ fn reject_sudo_validator_overlap(
     sudo_account_id: &flchain_runtime::AccountId,
     validators: &[PublicTestnetValidator],
 ) -> Result<(), String> {
+    let sudo_bytes: &[u8; 32] = sudo_account_id.as_ref();
     for (index, validator) in validators.iter().enumerate() {
         if &validator.account_id == sudo_account_id {
             return Err(format!(
                 "sudo account must be role-separated from validator entry {index} account_id"
+            ));
+        }
+        if validator.aura_public_key.0 == *sudo_bytes {
+            return Err(format!(
+                "sudo account must be role-separated from validator entry {index} aura_public_key"
             ));
         }
     }
@@ -620,10 +643,8 @@ fn legacy_public_testnet_authorities() -> Result<(String, Vec<String>), String> 
         )?;
         validators.push(entry.to_string());
     }
+    validate_public_testnet_validator_count(validators.len(), "FLCHAIN_TESTNET_VALIDATOR_SEEDS")?;
     reject_duplicate_validator_accounts(&validators)?;
-    if validators.is_empty() {
-        return Err("FLCHAIN_TESTNET_VALIDATOR_SEEDS has no validator entries".to_string());
-    }
     Ok((sudo, validators))
 }
 
@@ -647,7 +668,7 @@ fn public_testnet_seed_audit_policy() -> serde_json::Value {
     serde_json::json!({
         "epsilonQuantized": 8_000_000,
         "epsilonScale": 6,
-        "minReexecutedSteps": 3,
+        "minReexecutedSteps": flchain_runtime::AUDITED_STEPS_PER_ROUND,
         "modelRuntimeFingerprint": (vec![1u8; 32]),
         "calibrationManifestHash": (vec![2u8; 32]),
     })
@@ -805,6 +826,10 @@ fn public_testnet_genesis_patch(
     validator_seeds: &[String],
     default_audit_policy: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    validate_public_testnet_validator_count(
+        validator_seeds.len(),
+        "FLCHAIN_TESTNET_VALIDATOR_SEEDS",
+    )?;
     let sudo_account_id = account_id_from_uri(sudo_seed)?;
     let validators = validator_seeds
         .iter()
@@ -1163,7 +1188,10 @@ mod tests {
             .expect("public-testnet default audit policy is present");
         assert_eq!(policy.epsilon_quantized, 8_000_000);
         assert_eq!(policy.epsilon_scale, 6);
-        assert_eq!(policy.min_reexecuted_steps, 3);
+        assert_eq!(
+            u32::from(policy.min_reexecuted_steps),
+            flchain_runtime::AUDITED_STEPS_PER_ROUND
+        );
         assert!(genesis.fl_pow.require_payload_root);
         assert!(genesis.compute_governance.rewards_halted);
 
@@ -1419,5 +1447,92 @@ mod tests {
                 .expect_err("malformed hash must fail closed");
             assert!(err.contains(expected), "unexpected hash error: {err}");
         }
+    }
+
+    #[test]
+    fn rejects_single_slash_and_unnormalized_dev_phrase_uris() {
+        use super::is_dev_seed_uri;
+        use sp_core::crypto::DEV_PHRASE;
+
+        assert!(is_dev_seed_uri("/Alice"));
+        assert!(is_dev_seed_uri("/0"));
+        assert!(is_dev_seed_uri("/prod-signer"));
+        assert!(is_dev_seed_uri("///password"));
+
+        let spaced_dev = DEV_PHRASE.replace(' ', "  ");
+        assert!(is_dev_seed_uri(&spaced_dev));
+        assert!(is_dev_seed_uri(&format!("{spaced_dev} //Alice")));
+        assert!(is_dev_seed_uri(&format!("{DEV_PHRASE}/0//Alice")));
+        assert!(is_dev_seed_uri(&DEV_PHRASE.to_ascii_uppercase()));
+        assert!(is_dev_seed_uri(&format!("{MNEMONIC_A}/0//Alice")));
+    }
+
+    #[test]
+    fn public_sudo_validator_aura_key_overlap_is_rejected() {
+        let validator_document =
+            serde_json::json!([public_validator(1, 2, 3), public_validator(4, 5, 6)]).to_string();
+        let validators = parse_public_testnet_validators(&validator_document)
+            .expect("valid public validator identities");
+        let sudo: flchain_runtime::AccountId = decode_public_hex_32(&public_key(5), "sudo")
+            .expect("valid sudo account")
+            .into();
+        let err = reject_sudo_validator_overlap(&sudo, &validators)
+            .expect_err("sudo key must not overlap a validator Aura key");
+        assert!(err.contains("validator entry 1"), "unexpected error: {err}");
+        assert!(err.contains("aura_public_key"), "unexpected error: {err}");
+        assert!(
+            !err.contains(&public_key(5)),
+            "error echoed public identity: {err}"
+        );
+    }
+
+    #[test]
+    fn public_validator_parser_rejects_account_and_aura_key_overlap() {
+        for document in [
+            serde_json::json!([public_validator(1, 2, 3), public_validator(4, 1, 6)]).to_string(),
+            serde_json::json!([public_validator(1, 2, 3), public_validator(2, 5, 6)]).to_string(),
+            serde_json::json!([public_validator(1, 1, 3)]).to_string(),
+        ] {
+            let err = parse_public_testnet_validators(&document)
+                .expect_err("account_id/aura_public_key overlap must fail closed");
+            assert!(err.contains("overlaps"), "unexpected error: {err}");
+            assert!(
+                !err.contains(&document),
+                "error echoed validator JSON: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn validator_count_upper_bounds_are_enforced_for_public_and_legacy_modes() {
+        let max_valid: Vec<_> = (0..21u8)
+            .map(|i| public_validator(i + 1, i + 40, i + 80))
+            .collect();
+        let parsed = parse_public_testnet_validators(&serde_json::json!(max_valid).to_string())
+            .expect("21 distinct validators fit MaxActiveDelegates");
+        assert_eq!(parsed.len(), 21);
+
+        for count in [22usize, 129usize] {
+            let too_many: Vec<_> = (0..count).map(|_| public_validator(1, 2, 3)).collect();
+            let err = parse_public_testnet_validators(&serde_json::json!(too_many).to_string())
+                .expect_err("validator count above MaxActiveDelegates must fail closed");
+            assert!(err.contains("at most 21"), "unexpected error: {err}");
+
+            let sudo = format!("0x{}", "11".repeat(32));
+            let legacy_seeds: Vec<String> =
+                (0..count).map(|i| format!("0x{:064x}", i + 1)).collect();
+            let err = public_testnet_genesis_patch(
+                &sudo,
+                &legacy_seeds,
+                public_testnet_seed_audit_policy(),
+            )
+            .expect_err("legacy validator count above MaxActiveDelegates must fail closed");
+            assert!(err.contains("at most 21"), "unexpected error: {err}");
+        }
+
+        let sudo = format!("0x{}", "11".repeat(32));
+        let err = public_testnet_genesis_patch(&sudo, &[], public_testnet_seed_audit_policy())
+            .expect_err("empty legacy validator set must fail closed");
+        assert!(err.contains("at least one"), "unexpected error: {err}");
     }
 }

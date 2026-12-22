@@ -357,6 +357,10 @@ pub mod pallet {
 
             for candidate in &self.candidates {
                 assert!(
+                    !Candidates::<T>::contains_key(&candidate.delegate_id),
+                    "duplicate DPoS genesis candidate configured"
+                );
+                assert!(
                     candidate.stake >= T::MinCandidateStake::get(),
                     "DPoS genesis candidate stake is below MinCandidateStake"
                 );
@@ -421,7 +425,7 @@ pub mod pallet {
 
             let who = delegate_id;
             let existing = Candidates::<T>::get(&who);
-            let is_new = !Candidates::<T>::contains_key(&who);
+            let is_new = existing.is_none();
             if is_new {
                 ensure!(
                     !Self::has_pending_cleanup(&who),
@@ -442,19 +446,27 @@ pub mod pallet {
                 Self::queue_unbond(&who, old_stake - stake)?;
             }
 
+            // Signed callers must pass `reputation == 0` (no self-reported
+            // reputation), so preserve an existing candidate's stored
+            // reputation on signed stake updates instead of resetting it to 0.
+            let stored_reputation = match (&maybe_signer, &existing) {
+                (Some(_), Some(candidate)) => candidate.reputation,
+                _ => reputation,
+            };
+
             Candidates::<T>::insert(
                 &who,
                 DelegateCandidate {
                     delegate_id: who.clone(),
                     stake,
-                    reputation,
+                    reputation: stored_reputation,
                 },
             );
 
             Self::deposit_event(Event::CandidateRegistered {
                 account: who.clone(),
                 stake,
-                reputation,
+                reputation: stored_reputation,
             });
             Ok(())
         }
@@ -567,22 +579,13 @@ pub mod pallet {
             ensure_root(origin)?;
 
             // Route through the same key-filtered election the session
-            // planner uses, and record the result as planned too, so this
-            // manual election cannot diverge from (or be silently overwritten
-            // by) the next session boundary.
-            let delegate_ids = Self::plan_election().ok_or(Error::<T>::NoCandidates)?;
-
-            let delegate_count = delegate_ids.len() as u32;
-            let active =
-                BoundedVec::<T::AccountId, T::MaxActiveDelegates>::truncate_from(delegate_ids);
-            ActiveDelegates::<T>::put(active);
-
-            let round = ElectionRound::<T>::get().saturating_add(1);
-            ElectionRound::<T>::put(round);
-            Self::deposit_event(Event::ElectionExecuted {
-                round,
-                delegate_count,
-            });
+            // planner uses and stage the result in `PlannedDelegates` for the
+            // next session boundary. Do not overwrite `ActiveDelegates` or
+            // increment `ElectionRound` immediately: `ActiveDelegates` must
+            // stay in sync with `Session::validators()`, and `do_start_session`
+            // promotes `PlannedDelegates` and advances `ElectionRound` once
+            // when the session activates.
+            let _delegate_ids = Self::plan_election().ok_or(Error::<T>::NoCandidates)?;
             Ok(())
         }
 
@@ -915,8 +918,9 @@ pub mod pallet {
             }
             let slash_amount = fraction * slashable;
             if slash_amount > 0 {
-                let (_imbalance, _remainder) =
+                let (_imbalance, remainder) =
                     T::StakeCurrency::slash_reserved(offender, slash_amount);
+                let actual_slashed = slash_amount.saturating_sub(remainder);
                 // Burn proportionally out of the unbonding chunks so a
                 // withdrawn queue cannot release already-slashed funds.
                 UnbondingQueue::<T>::mutate(offender, |chunks| {
@@ -950,10 +954,12 @@ pub mod pallet {
                         );
                     }
                 }
-                Self::deposit_event(Event::CandidateSlashed {
-                    account: offender.clone(),
-                    amount: slash_amount,
-                });
+                if actual_slashed > 0 {
+                    Self::deposit_event(Event::CandidateSlashed {
+                        account: offender.clone(),
+                        amount: actual_slashed,
+                    });
+                }
             }
             // Evict from candidacy: the offender leaves the set at the next
             // planning boundary. Remaining stake enters the unbonding queue.
@@ -968,6 +974,19 @@ pub mod pallet {
                     account: offender.clone(),
                 });
             }
+            // Also evict the offender from `PlannedDelegates` if already
+            // scheduled for the upcoming session. Drop `PlannedDelegates` to
+            // `None` if eviction would leave it empty so `do_start_session`
+            // retains the current active set rather than installing an empty
+            // validator list.
+            PlannedDelegates::<T>::mutate(|maybe_planned| {
+                if let Some(planned) = maybe_planned {
+                    planned.retain(|delegate| delegate != offender);
+                    if planned.is_empty() {
+                        *maybe_planned = None;
+                    }
+                }
+            });
         }
     }
 }

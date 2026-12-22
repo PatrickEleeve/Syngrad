@@ -107,13 +107,16 @@ network removes the genesis Sudo key and initializes the existing typed
 `ComputeGovernance` pallet. The former Sudo signer is funded on both sides so
 its rejection on the replacement chain tests dispatch permissions.
 
-The rehearsal uses four distinct council accounts and four separate safety
+The rehearsal uses five distinct council accounts and four separate safety
 accounts. A routine proposal requires two approvals from accounts other than
 the proposer, then ten blocks of delay. A separate signer executes it. An
 emergency proposal also needs two independent approvals, drawn from the safety
-roster, with zero extra block delay. Anyone eligible to relay a fully approved
-action can execute it once the timing gate is satisfied. The permission to
-relay is distinct from the authority to propose or approve.
+roster, with zero extra block delay. Activating Emergency also requires a
+Recovery policy at genesis. Recovery requires three council approvals and
+a twenty-block delay, leaving distinct accounts for the proposer and executor.
+Anyone eligible to relay a fully approved action can execute it once the
+timing gate is satisfied. The permission to relay is distinct from the
+authority to propose or approve.
 
 The emergency track temporarily pauses new compute-market work and can resume
 it for the matching incident. The rehearsal verifies that refunding existing

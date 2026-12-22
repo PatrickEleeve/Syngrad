@@ -7,7 +7,9 @@ use sc_executor::WasmExecutor;
 use sc_network::{
     Litep2pNetworkBackend, config::FullNetworkConfiguration, service::NotificationMetrics,
 };
-use sc_service::{Configuration, PartialComponents, TFullBackend, TFullClient, TaskManager};
+use sc_service::{
+    ChainType, Configuration, PartialComponents, TFullBackend, TFullClient, TaskManager,
+};
 use sc_telemetry::{Telemetry, TelemetryWorker};
 use sc_transaction_pool_api::OffchainTransactionPoolFactory;
 use sp_consensus_aura::sr25519::AuthorityPair as AuraPair;
@@ -134,7 +136,16 @@ pub fn new_partial(
 
 #[allow(clippy::result_large_err)]
 pub fn new_full(config: Configuration) -> Result<TaskManager, sc_service::Error> {
+    if config.dev_key_seed.is_some() && config.chain_spec.chain_type() == ChainType::Live {
+        return Err(sc_service::Error::Other(
+            "dev_key_seed injection is forbidden on ChainType::Live chains".into(),
+        ));
+    }
     let role = config.role;
+    let prometheus_registry = config
+        .prometheus_config
+        .as_ref()
+        .map(|cfg| cfg.registry.clone());
     let PartialComponents {
         client,
         backend,
@@ -178,16 +189,12 @@ pub fn new_full(config: Configuration) -> Result<TaskManager, sc_service::Error>
             })?;
     }
 
-    let mut net_config =
-        FullNetworkConfiguration::<Block, <Block as BlockT>::Hash, Litep2pNetworkBackend>::new(
-            &config.network,
-            config
-                .prometheus_config
-                .as_ref()
-                .map(|cfg| cfg.registry.clone()),
-        );
-    let metrics =
-        NotificationMetrics::new(config.prometheus_config.as_ref().map(|cfg| &cfg.registry));
+    let mut net_config = FullNetworkConfiguration::<
+        Block,
+        <Block as BlockT>::Hash,
+        Litep2pNetworkBackend,
+    >::new(&config.network, prometheus_registry.clone());
+    let metrics = NotificationMetrics::new(prometheus_registry.as_ref());
     let peer_store_handle = net_config.peer_store_handle();
 
     // Register the GRANDPA gossip protocol before the network is built —
@@ -239,7 +246,7 @@ pub fn new_full(config: Configuration) -> Result<TaskManager, sc_service::Error>
             task_manager.spawn_handle(),
             client.clone(),
             transaction_pool.clone(),
-            None,
+            prometheus_registry.as_ref(),
             telemetry.as_ref().map(|telemetry| telemetry.handle()),
         );
 
@@ -305,7 +312,7 @@ pub fn new_full(config: Configuration) -> Result<TaskManager, sc_service::Error>
             sync: Arc::new(sync_service.clone()),
             notification_service: grandpa_notification_service,
             voting_rule: sc_consensus_grandpa::VotingRulesBuilder::default().build(),
-            prometheus_registry: None,
+            prometheus_registry,
             shared_voter_state: sc_consensus_grandpa::SharedVoterState::empty(),
             telemetry: telemetry.as_ref().map(|telemetry| telemetry.handle()),
             offchain_tx_pool_factory: OffchainTransactionPoolFactory::new(transaction_pool.clone()),
