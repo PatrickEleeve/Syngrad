@@ -53,6 +53,7 @@ from flchain_fl.pott import (  # noqa: E402
     derive_round_seed,
 )
 from flchain_fl.runtime_profile import (  # noqa: E402
+    CUDA_NUMERICS_ENV,
     NUMERIC_ENV_KEYS,
     PORTABLE_NUMERICS_ENV,
     apply_numeric_profile,
@@ -145,9 +146,20 @@ PORTABLE_PRODUCTION_NUMERIC_ENVIRONMENT = {
     **PORTABLE_NUMERICS_ENV,
     "FLCHAIN_PORTABLE_NUMERICS": "1",
 }
+#: Deterministic CUDA profile (runtime_profile.CUDA_NUMERICS_ENV).
+CUDA_PRODUCTION_NUMERIC_ENVIRONMENT = {
+    **PRODUCTION_NUMERIC_ENVIRONMENT,
+    **CUDA_NUMERICS_ENV,
+}
+PORTABLE_CUDA_PRODUCTION_NUMERIC_ENVIRONMENT = {
+    **PORTABLE_PRODUCTION_NUMERIC_ENVIRONMENT,
+    **CUDA_NUMERICS_ENV,
+}
 PRODUCTION_NUMERIC_ENVIRONMENTS = (
     PRODUCTION_NUMERIC_ENVIRONMENT,
     PORTABLE_PRODUCTION_NUMERIC_ENVIRONMENT,
+    CUDA_PRODUCTION_NUMERIC_ENVIRONMENT,
+    PORTABLE_CUDA_PRODUCTION_NUMERIC_ENVIRONMENT,
 )
 
 
@@ -1357,8 +1369,14 @@ def _audit_with_context(
                         _decode_record(record) for record in entries[step]["batch"]
                     ]) for step in window]
                     rollout = continuous_rollout_search(reexecutor, decoded, decoded[0]["hyper_params"])
-                    target["deviation"] = max(float(target["deviation"]), rollout.deviation)
-                    target["rollout_deviation"] = rollout.deviation
+                    rollout_deviation = float(rollout.deviation)
+                    if not math.isfinite(rollout_deviation) or rollout_deviation < 0:
+                        target["status"] = "inconclusive"
+                        target["deviation"] = None
+                        target["reason"] = "continuous rollout produced a non-finite deviation"
+                        continue
+                    target["deviation"] = max(float(target["deviation"]), rollout_deviation)
+                    target["rollout_deviation"] = rollout_deviation
                     target["rollout_guided"] = rollout.guided
                     target["rollout_expansions"] = rollout.expansions
                     target["rollout_replays"] = rollout.replays
@@ -2278,6 +2296,80 @@ def validate_candidate(candidate: dict[str, Any]) -> None:
     _validate_candidate_plan(candidate)
 
 
+def _calibration_corpus_blockers(
+    calibration_reports: Sequence[dict[str, Any]],
+) -> list[str]:
+    """Validate uniform selection margin and shard completeness across calibration reports."""
+    blockers: list[str] = []
+    if not calibration_reports:
+        return blockers
+
+    margins: set[float] = set()
+    series_counts: dict[tuple[str, str, str, str, int, int], set[int]] = defaultdict(set)
+    series_shards: dict[tuple[str, str, str, str, int, int, int], set[int]] = defaultdict(
+        set
+    )
+    for report in calibration_reports:
+        selection = report.get("calibration_selection")
+        if isinstance(selection, dict):
+            margin = selection.get("margin")
+            if not isinstance(margin, bool) and isinstance(margin, (int, float)):
+                margins.add(float(margin))
+        emit_id, emit_env = _host_environment(report.get("emit_host"), field="emit_host")
+        audit_id, audit_env = _host_environment(
+            report.get("audit_host"), field="audit_host"
+        )
+        round_offset = int(report["round_offset"])
+        total_rounds = int(report["total_rounds"])
+        shard = report["shard"]
+        shard_index = int(shard["index"])
+        shard_count = int(shard["count"])
+        base_key = (emit_id, audit_id, emit_env, audit_env, round_offset, total_rounds)
+        series_counts[base_key].add(shard_count)
+        full_key = (*base_key, shard_count)
+        if shard_index in series_shards[full_key]:
+            blockers.append(
+                f"duplicate calibration shard {shard_index}/{shard_count} for "
+                f"{emit_id}->{audit_id} (offset={round_offset}, rounds={total_rounds})"
+            )
+        series_shards[full_key].add(shard_index)
+
+    if len(margins) > 1:
+        blockers.append("calibration reports use inconsistent selection margins")
+
+    for base_key, counts in sorted(series_counts.items()):
+        if len(counts) > 1:
+            emit_id, audit_id, _emit_env, _audit_env, round_offset, total_rounds = (
+                base_key
+            )
+            blockers.append(
+                f"calibration shard series {emit_id}->{audit_id} "
+                f"(offset={round_offset}, rounds={total_rounds}) mixes shard counts "
+                f"{sorted(counts)}"
+            )
+
+    for full_key, seen_shards in sorted(series_shards.items()):
+        (
+            emit_id,
+            audit_id,
+            _emit_env,
+            _audit_env,
+            round_offset,
+            total_rounds,
+            shard_count,
+        ) = full_key
+        expected_shards = set(range(min(shard_count, total_rounds)))
+        missing_shards = sorted(expected_shards - seen_shards)
+        if missing_shards:
+            blockers.append(
+                f"calibration shard series {emit_id}->{audit_id} "
+                f"(offset={round_offset}, rounds={total_rounds}, count={shard_count}) "
+                f"is missing shard(s): {missing_shards}"
+            )
+
+    return blockers
+
+
 def fit_calibration_candidate(
     reports: Sequence[dict[str, Any]],
     *,
@@ -2325,6 +2417,11 @@ def fit_calibration_candidate(
     report_hashes = [report["report_sha256"] for report in reports]
     if len(report_hashes) != len(set(report_hashes)):
         blockers.append("duplicate calibration report hash")
+    blockers.extend(
+        _calibration_corpus_blockers(
+            [report for report in reports if report.get("phase") == "calibration"]
+        )
+    )
 
     campaigns = {report.get("campaign_id") for report in reports}
     models = {report.get("model") for report in reports}
@@ -2489,6 +2586,7 @@ def finalize_reports(
         blockers.append("no calibration reports")
     if not validation:
         blockers.append("no held-out validation reports")
+    blockers.extend(_calibration_corpus_blockers(calibration))
 
     campaigns = {report.get("campaign_id") for report in reports}
     models = {report.get("model") for report in reports}

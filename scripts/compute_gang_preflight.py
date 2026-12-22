@@ -7,12 +7,32 @@ No package installation, funding, network changes, or numerical tolerance change
 
 import argparse
 import json
+import os
 import re
 import shlex
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+# Accepts either a bare content digest (`sha256:<64 hex>`) or a canonical
+# immutable OCI image reference (`[registry[:port]/]name[/name...]@sha256:<64 hex>`),
+# rejecting mutable tags, traversal segments, leading dashes, and stray colons.
+IMAGE_DIGEST_RE = re.compile(
+    r"^(?:"
+    r"sha256:[0-9a-f]{64}"
+    r"|"
+    r"(?:[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?(?::[0-9]{1,5})?/)*"
+    r"[a-z0-9]+(?:[._-][a-z0-9]+)*"
+    r"(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*"
+    r"@sha256:[0-9a-f]{64}"
+    r")$"
+)
+_USER_HOST_RE = re.compile(
+    r"^[A-Za-z0-9_][A-Za-z0-9_.-]*@[A-Za-z0-9][A-Za-z0-9_.:-]*$"
+)
+_DOCKER_BIN_RE = re.compile(r"^/[A-Za-z0-9_./+-]+$")
+_STRIPPED_DOCKER_ENV_VARS = frozenset({"DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH"})
 
 PROFILE = {
     "system": "Linux",
@@ -45,6 +65,12 @@ print(json.dumps({'system':platform.system(),'machine':platform.machine(),
 """
 
 
+def validate_image_digest(image: object) -> str:
+    if not isinstance(image, str) or not IMAGE_DIGEST_RE.fullmatch(image):
+        raise ValueError("immutable image digest reference (repo@sha256:...) required")
+    return image
+
+
 def validate_report(report, image, source):
     for key, expected in PROFILE.items():
         if (
@@ -60,7 +86,8 @@ def validate_report(report, image, source):
 
 
 def ssh_command(node, command):
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+@[A-Za-z0-9_.:-]+", node["host"]):
+    host = node.get("host")
+    if not isinstance(host, str) or not _USER_HOST_RE.fullmatch(host):
         raise ValueError("explicit user@host required")
     known = Path(node["known_hosts"]).expanduser().resolve(strict=True)
     if (
@@ -79,25 +106,42 @@ def ssh_command(node, command):
         "ConnectTimeout=8",
         "-o",
         "UserKnownHostsFile=" + str(known),
+        "-o",
+        "SetEnv=DOCKER_TLS_VERIFY=",
+        "-o",
+        "SetEnv=DOCKER_CERT_PATH=",
         "-p",
         str(node.get("port", 22)),
-        node["host"],
+        "--",
+        host,
         shlex.join(command),
     ]
 
 
+def _sanitized_subprocess_env() -> dict[str, str]:
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if key not in _STRIPPED_DOCKER_ENV_VARS
+    }
+
+
 def probe(node, *, runner=subprocess.run, funded=False):
     docker = node["docker"]
-    if not docker.startswith("/") or not re.fullmatch(
-        r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", node["container"]
+    if (
+        not isinstance(docker, str)
+        or not _DOCKER_BIN_RE.fullmatch(docker)
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", node["container"])
     ):
         raise ValueError(
             "installed absolute Docker path and exact container name required"
         )
+    validate_image_digest(node["image"])
 
     # Funded rank agents always address the local Unix socket. A Docker CLI
     # context can otherwise inspect a different daemon from the executor.
     client = [docker, "--host=unix:///var/run/docker.sock"] if funded else [docker]
+    clean_env = _sanitized_subprocess_env()
 
     def call(args):
         p = runner(
@@ -106,6 +150,7 @@ def probe(node, *, runner=subprocess.run, funded=False):
             text=True,
             timeout=35,
             check=True,
+            env=clean_env,
         )
         if len(p.stdout) > 65536:
             raise ValueError("preflight response exceeds bound")
@@ -187,9 +232,9 @@ def preflight(config, *, funded=False):
         raise ValueError("this acceptance profile requires two distinct node IDs")
     image = config["image"]
     source = config["implementation_sha256"]
-    if not re.fullmatch(
-        r"(?:[a-z0-9][a-z0-9._:/-]*@)?sha256:[0-9a-f]{64}", image
-    ) or not re.fullmatch(r"[0-9a-f]{64}", source):
+    if not isinstance(image, str) or not IMAGE_DIGEST_RE.fullmatch(
+        image
+    ) or not isinstance(source, str) or not re.fullmatch(r"[0-9a-f]{64}", source):
         raise ValueError("immutable image and source pins required")
     if len(
         {(n["host"], n.get("port", 22), n["container"]) for n in nodes.values()}
@@ -235,6 +280,7 @@ def main():
             gang = json.loads(args.gang_config.read_text())
             if set(gang["nodes"]) != set(config["nodes"]):
                 raise ValueError("runtime probes must cover every funded gang node")
+            validate_image_digest(gang.get("image"))
             if gang["image"].split("@")[-1] != config["image"].split("@")[-1]:
                 raise ValueError("funded gang image differs from preflight image")
             if gang.get("native_development"):

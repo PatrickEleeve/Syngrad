@@ -142,31 +142,39 @@ def rehearse(image, evidence, old_sudo, *, council=(), safety=()):
             "FLCHAIN_DEPLOYMENT_MODE=production",
             "-e",
             "FLCHAIN_UMASK=077",
-            "-v",
-            f"{volume}:/data",
-            "-v",
-            spec_mount,
-            image,
-            "--chain",
-            "/spec/chain-raw.json",
-            "--base-path",
-            "/data",
-            "--node-key-file",
-            "/data/p2p.key",
-            "--name",
-            container,
-            "--listen-addr",
-            "/ip4/0.0.0.0/tcp/30333",
-            "--rpc-methods",
-            "Safe",
-            "--rpc-port",
-            "9944",
-            "--no-telemetry",
-            "--no-prometheus",
-            "--no-mdns",
-            "--allow-private-ip",
-            "--discover-local",
         ]
+        if not authority:
+            # Bootnode exposes RPC only inside the isolated --internal Docker
+            # network so GovernanceChecks can reach ws://<container-ip>:9944.
+            args.extend(["-e", "FLCHAIN_ALLOW_PUBLIC_BIND=1"])
+        args.extend(
+            [
+                "-v",
+                f"{volume}:/data",
+                "-v",
+                spec_mount,
+                image,
+                "--chain",
+                "/spec/chain-raw.json",
+                "--base-path",
+                "/data",
+                "--node-key-file",
+                "/data/p2p.key",
+                "--name",
+                container,
+                "--listen-addr",
+                "/ip4/0.0.0.0/tcp/30333",
+                "--rpc-methods",
+                "Safe",
+                "--rpc-port",
+                "9944",
+                "--no-telemetry",
+                "--no-prometheus",
+                "--no-mdns",
+                "--allow-private-ip",
+                "--discover-local",
+            ]
+        )
         if authority:
             args.append("--validator")
         else:

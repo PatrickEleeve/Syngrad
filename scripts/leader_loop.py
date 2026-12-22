@@ -100,9 +100,41 @@ class AggregatorAnchor:
         )
 
 
-def build_leaders() -> dict[int, RoundLeader]:
+def _is_transport_error(exc: BaseException) -> bool:
+    """True when *exc* indicates a broken WS/gRPC connection that needs reconnect."""
+    if isinstance(exc, (OSError, ConnectionError, TimeoutError)):
+        return True
+    cls_name = type(exc).__name__.lower()
+    mod_name = type(exc).__module__.lower()
+    if "grpc" in mod_name or "websocket" in mod_name or "websocket" in cls_name:
+        return True
+    message = str(exc).lower()
+    return any(
+        marker in message
+        for marker in (
+            "connection closed",
+            "connection reset",
+            "broken pipe",
+            "statuscode.unavailable",
+            "channel closed",
+            "socket is already closed",
+            "eof",
+        )
+    )
+
+
+def build_leaders() -> dict[tuple[int, int], RoundLeader]:
     from flchain_fl.object_store import build_object_store
 
+    if DEPLOYMENT_MODE == "production" and os.getenv("CHAIN_ALLOW_DEV_KEYS", "0").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }:
+        raise RuntimeError(
+            "CHAIN_ALLOW_DEV_KEYS=1 is forbidden in FLCHAIN_DEPLOYMENT_MODE=production"
+        )
     signer_uri = os.getenv("CHAIN_SIGNER_URI")
     if not signer_uri:
         raise SystemExit(
@@ -144,7 +176,7 @@ def build_leaders() -> dict[int, RoundLeader]:
     }
 
 
-def _build_leaders_with_retry() -> dict[int, RoundLeader]:
+def _build_leaders_with_retry() -> dict[tuple[int, int], RoundLeader]:
     while True:
         try:
             return build_leaders()
@@ -177,12 +209,15 @@ def main() -> None:
                         print(json.dumps(event), flush=True)
                 except Exception as exc:
                     message = str(exc)
-                    if not any(marker in message for marker in _TOLERATED_MARKERS):
-                        traceback.print_exc()
+                    if any(marker in message for marker in _TOLERATED_MARKERS):
+                        continue
+                    if _is_transport_error(exc):
+                        raise
+                    traceback.print_exc()
         except Exception:
             traceback.print_exc()
-            # A node restart leaves the websocket permanently broken;
-            # rebuild the clients (and the leaders holding them).
+            # A node or aggregator restart leaves the websocket / gRPC channel
+            # permanently broken; rebuild the clients and leaders holding them.
             try:
                 leaders = build_leaders()
                 print("leader clients reconnected", flush=True)

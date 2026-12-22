@@ -66,6 +66,36 @@ def _actions(policy: Mapping[str, Any]) -> set[str]:
     return actions
 
 
+def _index_statements_strict(
+    statements: Any, label: str, findings: list[str]
+) -> dict[str, Mapping[str, Any]]:
+    by_sid: dict[str, Mapping[str, Any]] = {}
+    if not isinstance(statements, list):
+        findings.append(f"{label} Statement must be a list")
+        return by_sid
+    for statement in statements:
+        if not isinstance(statement, Mapping):
+            findings.append(f"{label} contains a non-object statement")
+            continue
+        sid = statement.get("Sid")
+        if not isinstance(sid, str) or not sid:
+            findings.append(f"{label} statement is missing a string Sid")
+            continue
+        if sid in by_sid:
+            findings.append(f"{label} contains duplicate Sid {sid}")
+            continue
+        by_sid[sid] = statement
+    return by_sid
+
+
+def _same_json_multiset(actual: Any, expected: list[Any]) -> bool:
+    if not isinstance(actual, list) or len(actual) != len(expected):
+        return False
+    actual_serialized = sorted(json.dumps(item, sort_keys=True) for item in actual)
+    expected_serialized = sorted(json.dumps(item, sort_keys=True) for item in expected)
+    return actual_serialized == expected_serialized
+
+
 def cloudformation_template_findings(template: Mapping[str, Any]) -> list[str]:
     """Check the shared bucket/KMS base template without cloud access."""
 
@@ -263,12 +293,16 @@ def cloudformation_template_findings(template: Mapping[str, Any]) -> list[str]:
         if isinstance(bucket_policy, Mapping)
         else {}
     )
-    statements = bucket_document.get("Statement", [])
-    statements_by_sid = {
-        statement.get("Sid"): statement
-        for statement in statements
-        if isinstance(statement, Mapping) and isinstance(statement.get("Sid"), str)
-    }
+    statements = bucket_document.get("Statement")
+    statements_by_sid = _index_statements_strict(
+        statements, "audit reveal bucket policy", findings
+    )
+    if isinstance(statements, list):
+        for statement in statements:
+            if isinstance(statement, Mapping) and statement.get("Effect") != "Deny":
+                findings.append(
+                    "audit reveal bucket policy must not contain Allow or non-Deny statements"
+                )
     expected_template_conditions: dict[str, Mapping[str, Any]] = {
         "DenyInsecureTransport": {"Bool": {"aws:SecureTransport": "false"}},
         "DenyMissingKmsKeyHeader": {
@@ -289,6 +323,16 @@ def cloudformation_template_findings(template: Mapping[str, Any]) -> list[str]:
             }
         },
     }
+    extra_bucket_sids = sorted(set(statements_by_sid) - set(expected_template_conditions))
+    if extra_bucket_sids:
+        findings.append(
+            "audit reveal bucket policy contains unexpected statements: "
+            + ", ".join(extra_bucket_sids)
+        )
+    expected_tls_resources = [
+        {"Fn::GetAtt": ["AuditRevealBucket", "Arn"]},
+        {"Fn::Sub": "${AuditRevealBucket.Arn}/*"},
+    ]
     for sid, expected_condition in expected_template_conditions.items():
         statement = statements_by_sid.get(sid)
         expected_action = "s3:*" if sid == "DenyInsecureTransport" else "s3:PutObject"
@@ -302,7 +346,15 @@ def cloudformation_template_findings(template: Mapping[str, Any]) -> list[str]:
                 f"audit reveal bucket policy {sid} is absent or weaker than required"
             )
             continue
-        if sid != "DenyInsecureTransport" and "${AuditRevealPrefix}" not in json.dumps(
+        if sid == "DenyInsecureTransport":
+            if not _same_json_multiset(
+                statement.get("Resource"), expected_tls_resources
+            ):
+                findings.append(
+                    "audit reveal bucket policy DenyInsecureTransport must cover both "
+                    "the bucket ARN and all bucket objects"
+                )
+        elif "${AuditRevealPrefix}" not in json.dumps(
             statement.get("Resource"), sort_keys=True
         ):
             findings.append(
@@ -317,6 +369,19 @@ def cloudformation_template_findings(template: Mapping[str, Any]) -> list[str]:
         "JanitorPolicy": {
             "s3:DeleteObjectVersion",
             "s3:GetObject",
+        },
+    }
+    expected_reader_kms_resource = {"Fn::GetAtt": ["AuditRevealKey", "Arn"]}
+    expected_reader_kms_condition = {
+        "StringEquals": {
+            "kms:ViaService": {
+                "Fn::Sub": "s3.${AWS::Region}.${AWS::URLSuffix}"
+            }
+        },
+        "StringLike": {
+            "kms:EncryptionContext:aws:s3:arn": {
+                "Fn::Sub": "arn:${AWS::Partition}:s3:::${BucketName}/${AuditRevealPrefix}/${GenesisHash}/workers/*"
+            }
         },
     }
     for policy_name, expected in expected_actions.items():
@@ -343,10 +408,14 @@ def cloudformation_template_findings(template: Mapping[str, Any]) -> list[str]:
             findings.append(
                 f"{policy_name} must attach to the explicit {role_parameter}"
             )
-        policy_statements = document.get("Statement", [])
-        for statement in policy_statements:
+        policy_statements = document.get("Statement")
+        _index_statements_strict(policy_statements, policy_name, findings)
+        kms_statements_checked = 0
+        for statement in policy_statements if isinstance(policy_statements, list) else []:
             if not isinstance(statement, Mapping):
                 continue
+            if statement.get("Effect") != "Allow":
+                findings.append(f"{policy_name} statements must be explicit Allows")
             if statement.get("Resource") == "*":
                 findings.append(f"{policy_name} must not use wildcard resources")
             statement_actions = _actions({"Statement": [statement]})
@@ -356,6 +425,23 @@ def cloudformation_template_findings(template: Mapping[str, Any]) -> list[str]:
                     findings.append(
                         f"{policy_name} S3 access must be scoped to the chain and workers"
                     )
+            if policy_name == "ReaderPolicy" and any(
+                action.startswith("kms:") for action in statement_actions
+            ):
+                kms_statements_checked += 1
+                if statement.get("Resource") != expected_reader_kms_resource:
+                    findings.append(
+                        "ReaderPolicy KMS decrypt must pin AuditRevealKey ARN"
+                    )
+                if statement.get("Condition") != expected_reader_kms_condition:
+                    findings.append(
+                        "ReaderPolicy KMS decrypt condition must bind kms:ViaService "
+                        "and kms:EncryptionContext:aws:s3:arn to the chain worker prefix"
+                    )
+        if policy_name == "ReaderPolicy" and kms_statements_checked != 1:
+            findings.append(
+                "ReaderPolicy must contain exactly one scoped KMS decrypt statement"
+            )
         serialized = json.dumps(document, sort_keys=True)
         if "${WorkerPrefix}" in serialized:
             findings.append(f"{policy_name} must not depend on one writer prefix")
@@ -460,11 +546,7 @@ def writer_cloudformation_template_findings(
     if not isinstance(statements, list):
         findings.append("WriterPolicy Statement must be a list")
         return findings
-    by_sid = {
-        statement.get("Sid"): statement
-        for statement in statements
-        if isinstance(statement, Mapping) and isinstance(statement.get("Sid"), str)
-    }
+    by_sid = _index_statements_strict(statements, "WriterPolicy", findings)
     if set(by_sid) != {
         "ReadBackOwnReveal",
         "PutOwnConditionalKmsReveal",
@@ -594,18 +676,30 @@ def bucket_policy_findings(
     raw_statements = document.get("Statement")
     if not isinstance(raw_statements, list):
         return ["audit reveal bucket policy Statement must be a list"]
-    by_sid = {
-        statement.get("Sid"): statement
-        for statement in raw_statements
-        if isinstance(statement, Mapping) and isinstance(statement.get("Sid"), str)
-    }
+    by_sid = _index_statements_strict(
+        raw_statements, "audit reveal bucket policy", findings
+    )
+    for statement in raw_statements:
+        if isinstance(statement, Mapping) and statement.get("Effect") != "Deny":
+            findings.append(
+                "audit reveal bucket policy must not contain Allow or non-Deny statements"
+            )
+    bucket_arn = f"arn:{partition}:s3:::{bucket}"
+    all_objects_arn = f"arn:{partition}:s3:::{bucket}/*"
     object_arn = f"arn:{partition}:s3:::{bucket}/{prefix}/*"
 
     tls = by_sid.get("DenyInsecureTransport")
+    tls_resource = tls.get("Resource") if isinstance(tls, Mapping) else None
+    tls_resource_ok = (
+        isinstance(tls_resource, list)
+        and len(tls_resource) == 2
+        and set(tls_resource) == {bucket_arn, all_objects_arn}
+    )
     if not isinstance(tls, Mapping) or not (
         tls.get("Effect") == "Deny"
         and tls.get("Principal") == "*"
         and tls.get("Action") == "s3:*"
+        and tls_resource_ok
         and tls.get("Condition") == {"Bool": {"aws:SecureTransport": "false"}}
     ):
         findings.append("bucket policy must deny all insecure transport")

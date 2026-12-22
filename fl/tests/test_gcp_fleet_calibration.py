@@ -142,10 +142,37 @@ def test_image_build_machine_type_is_opt_in(tmp_path):
 
 def test_a_rerun_phase_skips_completed_shards_and_reports(tmp_path):
     # The tool refuses to overwrite an artifact, so a phase resumed after a
-    # dropped operator connection must skip what already exists.
+    # dropped operator connection must skip what already exists, passing
+    # shard/bundle values via positional $1 rather than unsafe xargs -I{}.
     out = _run("calibrate", tmp_path).stdout.replace("\\", "")
-    assert "test -s /home/flchain-cal/cpu-v1/private/calibration-a/host-a-{}.json.gz || exec" in out
-    assert "test -s /home/flchain-cal/cpu-v1/reports/calibration/$name.report.json || exec" in out
+    assert 'test -s /home/flchain-cal/cpu-v1/private/calibration-a/host-a-"$shard".json.gz || exec' in out
+    assert 'test -s /home/flchain-cal/cpu-v1/reports/calibration/"$name".report.json || exec' in out
+    assert "-I{} sh -c" not in out
+
+
+@pytest.mark.parametrize("bad_id", ["bad;id", "../escape", "UPPER", "-leading", "a b"])
+def test_invalid_campaign_id_is_rejected(tmp_path, bad_id):
+    result = _run("plan", tmp_path, CAMPAIGN_ID=bad_id)
+    assert result.returncode == 2
+    assert "invalid CAMPAIGN_ID" in result.stderr
+
+
+def test_same_machine_family_warns_without_cpu_model_and_honors_distinct_cpu_models(tmp_path):
+    warn_out = _run(
+        "plan", tmp_path, MACHINE_A="n2-standard-8", MACHINE_B="n2-standard-16"
+    ).stdout
+    assert "warning" in warn_out and "cpu_model" in warn_out
+
+    distinct_cpu = _run(
+        "plan",
+        tmp_path,
+        MACHINE_A="n2-standard-8",
+        MACHINE_B="n2-standard-16",
+        CPU_MODEL_A="Intel Cascade Lake",
+        CPU_MODEL_B="Intel Ice Lake",
+    ).stdout
+    assert "3688 rounds x 2 directions" in distinct_cpu
+    assert "2 directed (different cpu_model" in distinct_cpu
 
 
 def test_plan_estimate_uses_the_smaller_hosts_vcpus(tmp_path):

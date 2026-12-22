@@ -350,7 +350,7 @@ def terraform_template_findings(
         expected_id = (
             "flchainAudit_"
             + role
-            + '_${substr(var.genesis_hash, 0, 12)}_${replace(var.location, "-", "_")}'
+            + "_${substr(var.genesis_hash, 0, 12)}_${substr(sha256(var.location), 0, 12)}"
         )
         if (
             not isinstance(actual, Mapping)
@@ -407,6 +407,7 @@ def _policy_findings(
     *,
     bucket: str,
     project_number: str,
+    project_id: str | None = None,
     prefix: str,
     genesis_hash: str,
 ) -> list[str]:
@@ -418,6 +419,9 @@ def _policy_findings(
     identities: dict[str, set[str]] = {role: set() for role in PERMISSIONS}
     workers: set[str] = set()
     role_cache: dict[str, str | None] = {}
+    allowed_projects = {project_number}
+    if project_id:
+        allowed_projects.add(project_id)
     for binding in _bindings(policy):
         role = binding.get("role", "")
         members = binding.get("members")
@@ -430,11 +434,19 @@ def _policy_findings(
             continue
         if any(m in {"allUsers", "allAuthenticatedUsers"} for m in members):
             findings.append("bucket IAM must not grant public access")
-        if not isinstance(role, str) or not re.fullmatch(
-            r"projects/[^/]+/roles/[A-Za-z0-9_.]+", role
-        ):
+        role_match = (
+            re.fullmatch(r"projects/([^/]+)/roles/[A-Za-z0-9_.]{3,64}", role)
+            if isinstance(role, str)
+            else None
+        )
+        if role_match is None:
             findings.append(
                 f"bucket must not grant basic/legacy/predefined or unknown role {role}"
+            )
+            continue
+        if role_match.group(1) not in allowed_projects:
+            findings.append(
+                f"custom role {role} must belong to the pinned owning project"
             )
             continue
         if role not in role_cache:
@@ -442,9 +454,11 @@ def _policy_findings(
                 session, "https://iam.googleapis.com/v1/" + quote(role, safe="/")
             )
             permissions = definition.get("includedPermissions")
+            definition_name = definition.get("name")
             kind = None
             if (
-                isinstance(permissions, list)
+                (definition_name is None or definition_name == role)
+                and isinstance(permissions, list)
                 and all(isinstance(p, str) for p in permissions)
                 and len(permissions) == len(set(permissions))
                 and not definition.get("deleted")
@@ -528,12 +542,19 @@ def audit_reveal_bucket_findings(
     prefix: str,
     genesis_hash: str,
     min_retention_days: int,
+    project_id: str | None = None,
 ) -> list[str]:
     """Read bucket, key and actual custom-role definitions; errors are findings."""
     findings: list[str] = []
     try:
         _validate_gcs_bucket(bucket)
         key_match = _validate_gcs_kms_key_name(kms_key_name)
+        kms_project = kms_key_name.split("/")[1]
+        if project_id is not None:
+            if not re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", project_id):
+                raise ValueError("project_id must be a valid GCP project ID")
+            if kms_project not in {project_id, project_number}:
+                raise ValueError("KMS key project must match the pinned owning project")
         if not re.fullmatch(r"[0-9]+", project_number):
             raise ValueError("project number must be numeric")
         if not re.fullmatch(r"[0-9a-f]{64}", genesis_hash):
@@ -581,6 +602,7 @@ def audit_reveal_bucket_findings(
                 policy,
                 bucket=bucket,
                 project_number=project_number,
+                project_id=project_id or kms_project,
                 prefix=prefix,
                 genesis_hash=genesis_hash,
             )

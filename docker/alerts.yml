@@ -1,0 +1,103 @@
+# Prometheus alerting rules for FLChain operations and consensus health.
+# Metric names match scripts/monitor.py (flchain-monitor) and Substrate node (substrate-node).
+
+groups:
+  - name: flchain-economics
+    rules:
+      - alert: FLChainRewardPotInsolvent
+        expr: flchain_reward_solvency_margin < 0
+        for: 1m
+        labels:
+          severity: critical
+          component: rewards
+        annotations:
+          summary: "FLChain reward pot is insolvent (negative solvency margin)"
+          description: "flchain_reward_solvency_margin is {{ $value }}; reward pot balance is below total pending + claimable + epoch pool liability."
+
+  - name: flchain-audits
+    rules:
+      # The monitor exports cumulative chain counts as gauges. A recovery
+      # stops their growth but does not erase the events already recorded.
+      - alert: FLChainAuditsWithoutCommittee
+        expr: delta(flchain_audits_without_committee[15m]) > 0
+        for: 2m
+        labels:
+          severity: critical
+          component: fl-pow
+        annotations:
+          summary: "Committee assignment failed for a recent PoTT audit"
+          description: "The count rose in the past 15 minutes. Check the verifier pool size and runtime fingerprints."
+
+      - alert: FLChainInconclusiveAuditsSpike
+        expr: delta(flchain_inconclusive_audits[15m]) >= 3
+        for: 5m
+        labels:
+          severity: warning
+          component: fl-pow
+        annotations:
+          summary: "Spike in inconclusive PoTT audits"
+          description: "The estimated increase over 15 minutes is {{ $value }}. Check verifier infrastructure, reveal storage and runtime profiles."
+
+  - name: flchain-consensus
+    rules:
+      - alert: FLChainFinalityLagHigh
+        expr: (substrate_block_height{job="substrate-node",status="best"} - on(instance) substrate_block_height{job="substrate-node",status="finalized"}) > 20
+        for: 2m
+        labels:
+          severity: warning
+          component: consensus
+        annotations:
+          summary: "GRANDPA finality lag exceeds 20 blocks"
+          description: "Best block is {{ $value }} blocks ahead of finalized head on {{ $labels.instance }}."
+
+      - alert: FLChainBlockProductionStalled
+        expr: changes(substrate_block_height{job="substrate-node",status="best"}[2m]) == 0
+        for: 2m
+        labels:
+          severity: critical
+          component: consensus
+        annotations:
+          summary: "Substrate block production stalled"
+          description: "Best block height on {{ $labels.instance }} has not advanced for over 2 minutes."
+
+      - alert: FLChainMonitorChainDisconnected
+        expr: flchain_chain_connected == 0
+        for: 1m
+        labels:
+          severity: critical
+          component: monitor
+        annotations:
+          summary: "FLChain monitor lost RPC connection to chain node"
+          description: "flchain_chain_connected is 0 for over 1 minute."
+
+  - name: flchain-storage
+    rules:
+      - alert: FLChainObjectStoreUnavailable
+        expr: flchain_object_store_available == 0
+        for: 2m
+        labels:
+          severity: critical
+          component: storage
+        annotations:
+          summary: "Object store health probe failing ({{ $labels.backend }})"
+          description: "flchain_object_store_available for backend={{ $labels.backend }} has been 0 for over 2 minutes."
+
+      - alert: FLChainDAManifestUnreadable
+        expr: flchain_da_manifest_readable == 0
+        for: 2m
+        labels:
+          severity: critical
+          component: storage
+        annotations:
+          summary: "DA manifest is unreadable"
+          description: "flchain_da_manifest_readable has been 0 for over 2 minutes."
+
+      - alert: FLChainDAManifestHashMismatch
+        expr: flchain_da_manifest_hash_match == 0
+        for: 1m
+        labels:
+          severity: critical
+          component: storage
+        annotations:
+          summary: "DA manifest hash mismatch detected"
+          description: "flchain_da_manifest_hash_match is 0; investigate potential DA corruption or tampering."

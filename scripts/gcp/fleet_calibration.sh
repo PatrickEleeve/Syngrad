@@ -50,6 +50,12 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 : "${GCP_SUBNET:=default}"
 : "${MACHINE_A:=n2-standard-16}"
 : "${MACHINE_B:=n2d-standard-16}"
+# Optional explicit CPU model/platform pins for the two hosts (e.g.
+# "Intel Cascade Lake" vs "Intel Ice Lake"). When unset on the same GCE
+# machine family, plan warns because different zones may serve different
+# cpu_model values (causing calibrate_audit_epsilon.py to form 2 strata).
+: "${CPU_MODEL_A:=}"
+: "${CPU_MODEL_B:=}"
 : "${AR_REPO:=flchain}"
 # Cloud Build worker pool machine type. Empty = the default pool; new projects
 # often have no quota for the larger types (FAILED_PRECONDITION). The build
@@ -100,6 +106,29 @@ PUBLIC_ARTIFACTS=(reports epsilon-candidate.json calibration-manifest.json audit
 
 die() { echo "fleet_calibration: $*" >&2; exit 2; }
 
+validate_identifier() {
+  local label="$1" value="$2" pattern="$3"
+  [[ "$value" =~ $pattern ]] || die "invalid $label: $value"
+}
+
+validate_config() {
+  validate_identifier "CAMPAIGN_ID" "$CAMPAIGN_ID" '^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$'
+  validate_identifier "GCP_REGION" "$GCP_REGION" '^[a-z][a-z0-9-]{1,30}$'
+  validate_identifier "GCP_ZONE_A" "$GCP_ZONE_A" '^[a-z][a-z0-9-]{1,34}$'
+  validate_identifier "GCP_ZONE_B" "$GCP_ZONE_B" '^[a-z][a-z0-9-]{1,34}$'
+  validate_identifier "AR_REPO" "$AR_REPO" '^[a-z0-9][a-z0-9._-]{0,62}$'
+  validate_identifier "CAL_MODEL" "$CAL_MODEL" '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
+  validate_identifier "BUILD_TARGETARCH" "$BUILD_TARGETARCH" '^(amd64|arm64)$'
+  if [[ -n "$BUILD_MACHINE_TYPE" ]]; then
+    validate_identifier "BUILD_MACHINE_TYPE" "$BUILD_MACHINE_TYPE" '^[A-Z0-9_]{2,40}$'
+  fi
+  if [[ -n "$FLCHAIN_REF" ]]; then
+    validate_identifier "FLCHAIN_REF" "$FLCHAIN_REF" '^[A-Za-z0-9._/-]{1,128}$'
+  fi
+}
+
+validate_config
+
 run() {
   if [[ "$DRY_RUN" == "1" ]]; then
     printf '+'; printf ' %q' "$@"; printf '\n'
@@ -110,15 +139,25 @@ run() {
 
 require_project() {
   [[ -n "$GCP_PROJECT" ]] || die "set GCP_PROJECT"
+  validate_identifier "GCP_PROJECT" "$GCP_PROJECT" '^[a-z][a-z0-9-]{4,28}[a-z0-9]$'
 }
 
-# Distinct machine families give distinct runtime environments, hence two
-# directed strata, each needing the Bonferroni-adjusted 3,688 held-out rounds.
-# Identical families collapse to one stratum at 2,995 rounds (§ Evidence model).
+# Distinct CPU models (or distinct machine families when cpu_model is unset)
+# give distinct runtime environments, hence two directed strata, each needing
+# the Bonferroni-adjusted 3,688 held-out rounds. Identical CPU models collapse
+# to one stratum at 2,995 rounds (§ Evidence model).
+same_stratum() {
+  if [[ -n "$CPU_MODEL_A" || -n "$CPU_MODEL_B" ]]; then
+    [[ -n "$CPU_MODEL_A" && -n "$CPU_MODEL_B" && "$CPU_MODEL_A" == "$CPU_MODEL_B" ]]
+    return
+  fi
+  [[ "${MACHINE_A%%-*}" == "${MACHINE_B%%-*}" ]]
+}
+
 validation_rounds() {
   if [[ -n "$VALIDATION_ROUNDS" ]]; then
     echo "$VALIDATION_ROUNDS"
-  elif [[ "${MACHINE_A%%-*}" == "${MACHINE_B%%-*}" ]]; then
+  elif same_stratum; then
     echo 2995
   else
     echo 3688
@@ -196,65 +235,92 @@ zone_of() { [[ "$1" == "$VM_A" ]] && echo "$GCP_ZONE_A" || echo "$GCP_ZONE_B"; }
 # Remote helper: one shard per vCPU, each single-threaded as the profile requires.
 remote_calibrate() {
   local vm="$1"; shift
-  local image
+  local image q_remote q_image q_region
   image="$(image_ref)"
+  q_remote="$(printf '%q' "$REMOTE_DIR")"
+  q_image="$(printf '%q' "$image")"
+  q_region="$(printf '%q' "$GCP_REGION")"
   ssh_vm "$vm" "$(zone_of "$vm")" \
-    "sudo mkdir -p $REMOTE_DIR && sudo chown -R 10001:10001 $REMOTE_DIR && \
-     docker-credential-gcr configure-docker --registries=${GCP_REGION}-docker.pkg.dev >/dev/null 2>&1; \
+    "sudo mkdir -p $q_remote && sudo chown -R 10001:10001 $q_remote && \
+     docker-credential-gcr configure-docker --registries=${q_region}-docker.pkg.dev >/dev/null 2>&1; \
      docker run --rm --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev \
        --user 10001:10001 \
        -e OMP_NUM_THREADS=1 -e MKL_NUM_THREADS=1 -e OPENBLAS_NUM_THREADS=1 \
-       -e FLCHAIN_CAL_IMAGE=$image \
+       -e FLCHAIN_CAL_IMAGE=$q_image \
        $(numeric_env) \
-       -v $REMOTE_DIR:$REMOTE_DIR --entrypoint python $image \
+       -v $q_remote:$q_remote --entrypoint python $q_image \
        /app/scripts/calibrate_audit_epsilon.py $*"
 }
 
 # Run shards 0..N-1 of one emit phase concurrently (xargs -P nproc).
+# Shard indices are passed as positional $1 (never interpolated via -I{}).
 remote_emit() {
   local vm="$1" host_id="$2" phase="$3" rounds="$4" offset="$5" shards="$6" out="$7"
-  local image
+  validate_identifier "host_id" "$host_id" '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
+  validate_identifier "phase" "$phase" '^[a-z0-9_-]{1,32}$'
+  validate_identifier "out" "$out" '^[A-Za-z0-9._-]{1,64}$'
+  local image q_remote q_image q_region q_host q_phase q_campaign q_model q_out
   image="$(image_ref)"
+  q_remote="$(printf '%q' "$REMOTE_DIR")"
+  q_image="$(printf '%q' "$image")"
+  q_region="$(printf '%q' "$GCP_REGION")"
+  q_host="$(printf '%q' "$host_id")"
+  q_phase="$(printf '%q' "$phase")"
+  q_campaign="$(printf '%q' "$CAMPAIGN_ID")"
+  q_model="$(printf '%q' "$CAL_MODEL")"
+  q_out="$(printf '%q' "$out")"
   ssh_vm "$vm" "$(zone_of "$vm")" \
-    "sudo mkdir -p $REMOTE_DIR/private/$out && sudo chown -R 10001:10001 $REMOTE_DIR && \
-     docker-credential-gcr configure-docker --registries=${GCP_REGION}-docker.pkg.dev >/dev/null 2>&1; \
-     seq 0 $((shards - 1)) | xargs -P \$(nproc) -I{} sh -c '\
-       test -s $REMOTE_DIR/private/$out/${host_id}-{}.json.gz || exec \
+    "sudo mkdir -p $q_remote/private/$q_out && sudo chown -R 10001:10001 $q_remote && \
+     docker-credential-gcr configure-docker --registries=${q_region}-docker.pkg.dev >/dev/null 2>&1; \
+     seq 0 $((shards - 1)) | xargs -P \$(nproc) -n 1 sh -c '\
+       shard=\"\$1\"; \
+       test -s $q_remote/private/$q_out/${q_host}-\"\$shard\".json.gz || exec \
        docker run --rm --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev \
          --user 10001:10001 \
          -e OMP_NUM_THREADS=1 -e MKL_NUM_THREADS=1 -e OPENBLAS_NUM_THREADS=1 \
-         -e FLCHAIN_CAL_IMAGE=$image \
+         -e FLCHAIN_CAL_IMAGE=$q_image \
          $(numeric_env) \
-         -v $REMOTE_DIR:$REMOTE_DIR --entrypoint python $image \
+         -v $q_remote:$q_remote --entrypoint python $q_image \
          /app/scripts/calibrate_audit_epsilon.py \
-           --phase $phase --campaign-id $CAMPAIGN_ID --host-id $host_id \
-           --model $CAL_MODEL --rounds $rounds --round-offset $offset \
+           --phase $q_phase --campaign-id $q_campaign --host-id $q_host \
+           --model $q_model --rounds $rounds --round-offset $offset \
            --steps $CAL_STEPS --audited-steps $CAL_AUDITED_STEPS \
-           --shard-count $shards --shard-index {} \
-           --emit-reveals $REMOTE_DIR/private/$out/${host_id}-{}.json.gz'"
+           --shard-count $shards --shard-index \"\$shard\" \
+           --emit-reveals $q_remote/private/$q_out/${q_host}-\"\$shard\".json.gz' _"
 }
 
 # Audit every bundle in a directory concurrently; extra args bind the candidate.
+# Bundle paths are NUL-delimited and passed as positional $1 (never via -I{}).
 remote_audit() {
   local vm="$1" host_id="$2" in="$3" out="$4"; shift 4
-  local image
+  validate_identifier "host_id" "$host_id" '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
+  validate_identifier "in" "$in" '^[A-Za-z0-9._-]{1,64}$'
+  validate_identifier "out" "$out" '^[A-Za-z0-9._-]{1,64}$'
+  local image q_remote q_image q_region q_host q_in q_out
   image="$(image_ref)"
+  q_remote="$(printf '%q' "$REMOTE_DIR")"
+  q_image="$(printf '%q' "$image")"
+  q_region="$(printf '%q' "$GCP_REGION")"
+  q_host="$(printf '%q' "$host_id")"
+  q_in="$(printf '%q' "$in")"
+  q_out="$(printf '%q' "$out")"
   ssh_vm "$vm" "$(zone_of "$vm")" \
-    "sudo mkdir -p $REMOTE_DIR/reports/$out && sudo chown -R 10001:10001 $REMOTE_DIR && \
-     docker-credential-gcr configure-docker --registries=${GCP_REGION}-docker.pkg.dev >/dev/null 2>&1; \
-     sudo find $REMOTE_DIR/private/$in -maxdepth 1 -name '*.json.gz' | sort \
-     | xargs -P \$(nproc) -I{} sh -c '\
-       name=\$(basename {} .json.gz); \
-       test -s $REMOTE_DIR/reports/$out/\$name.report.json || exec \
+    "sudo mkdir -p $q_remote/reports/$q_out && sudo chown -R 10001:10001 $q_remote && \
+     docker-credential-gcr configure-docker --registries=${q_region}-docker.pkg.dev >/dev/null 2>&1; \
+     sudo find $q_remote/private/$q_in -maxdepth 1 -name '*.json.gz' -print0 | sort -z \
+     | xargs -0 -P \$(nproc) -n 1 sh -c '\
+       bundle=\"\$1\"; \
+       name=\$(basename -- \"\$bundle\" .json.gz); \
+       test -s $q_remote/reports/$q_out/\"\$name\".report.json || exec \
        docker run --rm --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev \
          --user 10001:10001 \
          -e OMP_NUM_THREADS=1 -e MKL_NUM_THREADS=1 -e OPENBLAS_NUM_THREADS=1 \
-         -e FLCHAIN_CAL_IMAGE=$image \
+         -e FLCHAIN_CAL_IMAGE=$q_image \
          $(numeric_env) \
-         -v $REMOTE_DIR:$REMOTE_DIR --entrypoint python $image \
-         /app/scripts/calibrate_audit_epsilon.py --host-id $host_id $* \
-           --audit-reveals {} \
-           --report-out $REMOTE_DIR/reports/$out/\$name.report.json'"
+         -v $q_remote:$q_remote --entrypoint python $q_image \
+         /app/scripts/calibrate_audit_epsilon.py --host-id $q_host $* \
+           --audit-reveals \"\$bundle\" \
+           --report-out $q_remote/reports/$q_out/\"\$name\".report.json' _"
 }
 
 bucket() { echo "gs://${GCP_PROJECT}-flchain-cal-${CAMPAIGN_ID}"; }
@@ -376,23 +442,38 @@ vcpus() {
 }
 
 cmd_plan() {
-  local vrounds directions=2
+  local vrounds directions=2 strata_desc strata_warn=""
   vrounds="$(validation_rounds)"
+  if [[ -n "$CPU_MODEL_A" || -n "$CPU_MODEL_B" ]]; then
+    if same_stratum; then
+      strata_desc="1 (same cpu_model: $CPU_MODEL_A)"
+    else
+      strata_desc="2 directed (different cpu_model: ${CPU_MODEL_A:-<unset>} vs ${CPU_MODEL_B:-<unset>}; Bonferroni)"
+    fi
+  elif same_stratum; then
+    strata_desc="1 (same machine family)"
+    strata_warn="warning         same machine family (${MACHINE_A%%-*}) without CPU_MODEL_A/CPU_MODEL_B pins; GCE zones may serve different cpu_model platforms (2 strata / 3688 rounds needed if cpu_model differs)"
+  else
+    strata_desc="2 directed (different machine families; Bonferroni)"
+  fi
   cat <<EOF
 campaign        $CAMPAIGN_ID  (project=${GCP_PROJECT:-<unset>}, region=$GCP_REGION)
-host a          $VM_A  $MACHINE_A  $GCP_ZONE_A
-host b          $VM_B  $MACHINE_B  $GCP_ZONE_B
+host a          $VM_A  $MACHINE_A  $GCP_ZONE_A${CPU_MODEL_A:+  cpu_model=$CPU_MODEL_A}
+host b          $VM_B  $MACHINE_B  $GCP_ZONE_B${CPU_MODEL_B:+  cpu_model=$CPU_MODEL_B}
 disk            ${BOOT_DISK_GB} GB boot disk per host
 image           ${FLCHAIN_CAL_IMAGE:-build from ${FLCHAIN_REF:-<FLCHAIN_REF unset>} via Cloud Build}
 profile         model=$CAL_MODEL k=$CAL_STEPS m=$CAL_AUDITED_STEPS
 calibration     $CAL_ROUNDS rounds x $directions directions ($CAL_SHARDS shards each)
 validation      $vrounds rounds x $directions directions, offset $VALIDATION_OFFSET ($VALIDATION_SHARDS shards each)
-strata          $([[ "${MACHINE_A%%-*}" == "${MACHINE_B%%-*}" ]] && echo "1 (same machine family)" || echo "2 directed (different machine families; Bonferroni)")
+strata          $strata_desc
 gate            confidence=$CONFIDENCE max_fp=$MAX_FP epsilon_scale=$EPSILON_SCALE ceiling=${EPSILON_CEILING:-<unset: required by fit>}
 estimate        ~$(( (CAL_ROUNDS + vrounds) * directions )) emitted rounds; at ~10 CPU-s/round on
                 $(vcpus) vCPUs per host that is roughly $(( (CAL_ROUNDS + vrounds) * 10 / $(vcpus) / 60 + 1 )) min of emit per direction,
                 plus audit and transfer. Check current GCE pricing for your region.
 EOF
+  if [[ -n "$strata_warn" ]]; then
+    echo "$strata_warn"
+  fi
 }
 
 cmd_image() {

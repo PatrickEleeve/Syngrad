@@ -318,6 +318,7 @@ services:
     read_only: true
     environment:
       <<: *storage-env
+      FLCHAIN_DEPLOYMENT_MODE: ${FLCHAIN_DEPLOYMENT_MODE:-production}
       AGGREGATOR_HOST: ${FLCHAIN_AGGREGATOR_HOST:-0.0.0.0}
       # Fixed container port (healthcheck and aggregator:8080 clients rely on
       # it); FLCHAIN_AGGREGATOR_PORT chooses only the host-published port.
@@ -793,6 +794,7 @@ services:
       - no-new-privileges:true
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./alerts.yml:/etc/prometheus/alerts.yml:ro
       - prometheus-data:/prometheus
     ports:
       - "${FLCHAIN_PROMETHEUS_BIND_HOST:-127.0.0.1}:${FLCHAIN_PROMETHEUS_PORT:-9090}:9090"

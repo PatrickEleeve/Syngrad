@@ -320,6 +320,7 @@ class FaucetService:
         self._substrate = substrate
         self._signer = signer
         self._nonce_lock = threading.Lock()
+        self._conn_lock = threading.Lock()
         self._limiter = limiter or FaucetRateLimiter(
             cooldown_seconds=config.cooldown_seconds,
             global_limit=config.global_limit,
@@ -332,29 +333,32 @@ class FaucetService:
     def _ensure_connected(self) -> None:
         if self._substrate is not None and self._signer is not None:
             return
-        try:
-            from flchain_fl._substrate import (  # type: ignore[import-untyped]
-                Keypair,
-                SubstrateInterface,
-            )
-        except ImportError as exc:  # pragma: no cover - exercised only w/o dep
-            raise ImportError(
-                "The 'substrate' extra is required to run the faucet. "
-                "Install it with: pip install './fl[substrate]'"
-            ) from exc
-        if self._signer is None:
-            if not self._config.signer_uri:
-                raise RuntimeError(
-                    "faucet signer URI is required (set FAUCET_SIGNER_URI)"
-                )
-            self._signer = Keypair.create_from_uri(self._config.signer_uri)
-        if self._substrate is None:
+        with self._conn_lock:
+            if self._substrate is not None and self._signer is not None:
+                return
             try:
-                self._substrate = SubstrateInterface(
-                    url=self._config.rpc_url, ws_options=self._config.ws_options
+                from flchain_fl._substrate import (  # type: ignore[import-untyped]
+                    Keypair,
+                    SubstrateInterface,
                 )
-            except TypeError:
-                self._substrate = SubstrateInterface(url=self._config.rpc_url)
+            except ImportError as exc:  # pragma: no cover - exercised only w/o dep
+                raise ImportError(
+                    "The 'substrate' extra is required to run the faucet. "
+                    "Install it with: pip install './fl[substrate]'"
+                ) from exc
+            if self._signer is None:
+                if not self._config.signer_uri:
+                    raise RuntimeError(
+                        "faucet signer URI is required (set FAUCET_SIGNER_URI)"
+                    )
+                self._signer = Keypair.create_from_uri(self._config.signer_uri)
+            if self._substrate is None:
+                try:
+                    self._substrate = SubstrateInterface(
+                        url=self._config.rpc_url, ws_options=self._config.ws_options
+                    )
+                except TypeError:
+                    self._substrate = SubstrateInterface(url=self._config.rpc_url)
 
     def _transfer(self, dest: str, attempted: dict[str, int | None] | None = None) -> str:
         """Compose, sign, and submit a Balances transfer; return the tx hash.
@@ -462,24 +466,35 @@ class FaucetService:
 
 # --- HTTP surface -----------------------------------------------------------
 
+#: Socket timeout applied to each incoming HTTP request connection so a
+#: slowloris client cannot pin worker threads indefinitely.
+REQUEST_TIMEOUT_SECONDS = 10.0
+
 
 def _make_handler(service: FaucetService) -> type[BaseHTTPRequestHandler]:
     class FaucetHandler(BaseHTTPRequestHandler):
         server_version = "flchain-faucet/1"
+        timeout = REQUEST_TIMEOUT_SECONDS
 
-        def _send(self, status: HTTPStatus, payload: dict[str, Any]) -> None:
+        def _send(
+            self,
+            status: HTTPStatus,
+            payload: dict[str, Any],
+            *,
+            extra_headers: dict[str, str] | None = None,
+        ) -> None:
             body = json.dumps(payload).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            for header, value in (extra_headers or {}).items():
+                self.send_header(header, value)
             self.end_headers()
             self.wfile.write(body)
 
         def _address_from_request(self) -> str | None:
-            parsed = urlparse(self.path)
-            qs = parse_qs(parsed.query)
-            if "address" in qs and qs["address"]:
-                return qs["address"][0]
             raw_length = self.headers.get("Content-Length")
             if raw_length:
                 try:
@@ -492,14 +507,19 @@ def _make_handler(service: FaucetService) -> type[BaseHTTPRequestHandler]:
                     return None
                 if length:
                     try:
-                        data = json.loads(self.rfile.read(length).decode("utf-8"))
+                        raw_body = self.rfile.read(length)
+                        data = json.loads(raw_body.decode("utf-8"))
                         if isinstance(data, dict) and isinstance(data.get("address"), str):
                             return data["address"]
-                    except ValueError:
+                    except (ValueError, UnicodeDecodeError, TimeoutError, OSError):
                         return None
+            parsed = urlparse(self.path)
+            qs = parse_qs(parsed.query)
+            if "address" in qs and qs["address"]:
+                return qs["address"][0]
             return None
 
-        def _handle(self) -> None:
+        def _handle_post(self) -> None:
             parsed = urlparse(self.path)
             if parsed.path in ("/healthz", "/readyz"):
                 self._send(HTTPStatus.OK, {"status": "ok"})
@@ -533,23 +553,77 @@ def _make_handler(service: FaucetService) -> type[BaseHTTPRequestHandler]:
                 )
                 return
             except Exception as exc:  # pragma: no cover - transport failures
+                print(
+                    f"faucet: upstream transfer failed ({type(exc).__name__})",
+                    file=sys.stderr,
+                )
                 self._send(
                     HTTPStatus.BAD_GATEWAY,
-                    {"ok": False, "error": "transfer_failed", "message": str(exc)},
+                    {
+                        "ok": False,
+                        "error": "transfer_failed",
+                        "message": "upstream chain transfer failed",
+                    },
                 )
                 return
             self._send(HTTPStatus.OK, result)
 
         def do_GET(self) -> None:  # noqa: N802 - stdlib naming
-            self._handle()
+            parsed = urlparse(self.path)
+            if parsed.path in ("/healthz", "/readyz"):
+                self._send(HTTPStatus.OK, {"status": "ok"})
+                return
+            if parsed.path in ("/", "/drip", "/request"):
+                self._send(
+                    HTTPStatus.METHOD_NOT_ALLOWED,
+                    {
+                        "ok": False,
+                        "error": "method_not_allowed",
+                        "message": "use POST /drip with JSON body",
+                    },
+                    extra_headers={"Allow": "POST"},
+                )
+                return
+            self._send(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found"})
 
         def do_POST(self) -> None:  # noqa: N802 - stdlib naming
-            self._handle()
+            self._handle_post()
 
         def log_message(self, *_args: Any) -> None:  # silence default logging
             pass
 
     return FaucetHandler
+
+
+def _ensure_fl_on_sys_path() -> None:
+    fl_dir = str(Path(__file__).resolve().parents[1] / "fl")
+    if fl_dir not in sys.path:
+        sys.path.insert(0, fl_dir)
+
+
+def validate_faucet_startup(
+    config: FaucetConfig, env: dict[str, str] | None = None
+) -> None:
+    """Enforce non-production deployment posture and signer validation fail-closed."""
+    resolved_env = dict(os.environ) if env is None else dict(env)
+    raw_mode = resolved_env.get("FLCHAIN_DEPLOYMENT_MODE", "").strip().lower()
+    if raw_mode == "production":
+        raise RuntimeError(
+            "testnet faucet must not run with FLCHAIN_DEPLOYMENT_MODE=production"
+        )
+    if raw_mode and raw_mode not in {"local", "devnet"}:
+        raise RuntimeError(
+            f"unsupported FLCHAIN_DEPLOYMENT_MODE for testnet faucet: {raw_mode!r}"
+        )
+    if config.signer_uri:
+        _ensure_fl_on_sys_path()
+        try:
+            from flchain_fl.chain_client import _validate_signer_uri
+        except ImportError as exc:
+            raise RuntimeError(
+                "cannot validate FAUCET_SIGNER_URI: flchain_fl.chain_client is unavailable"
+            ) from exc
+        _validate_signer_uri("FAUCET_SIGNER_URI", config.signer_uri)
 
 
 def serve_forever(service: FaucetService, host: str, port: int) -> None:  # pragma: no cover
@@ -578,14 +652,7 @@ def main(argv: list[str] | None = None) -> int:  # pragma: no cover - CLI glue
     if args.port:
         config.port = args.port
 
-    # Reuse chain_client's dev-key guard on the funded faucet account.
-    if config.signer_uri:
-        try:
-            from flchain_fl.chain_client import _validate_signer_uri
-
-            _validate_signer_uri("FAUCET_SIGNER_URI", config.signer_uri)
-        except ImportError:
-            pass
+    validate_faucet_startup(config)
 
     service = FaucetService(config)
     if args.drip:

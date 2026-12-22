@@ -73,6 +73,38 @@ except ImportError:  # pragma: no cover - direct script execution
 
 
 PUBLIC_DEV_KEYS = {"//Alice", "//Bob", "//Charlie", "//Dave", "//Eve", "//Ferdie"}
+DEV_SEED_NAMES = frozenset(
+    {
+        "alice",
+        "bob",
+        "charlie",
+        "dave",
+        "eve",
+        "ferdie",
+        "one",
+        "two",
+        "three",
+        "four",
+        "five",
+        "six",
+        "seven",
+        "eight",
+        "nine",
+        "ten",
+    }
+)
+DEV_PHRASE = (
+    "bottom drive obey lake curtain smoke basket hold race lonely fit walk"
+)
+WELL_KNOWN_BIP39 = frozenset(
+    {
+        "test test test test test test test test test test test junk",
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+        "legal winner thank year wave sausage worth useful legal winner thank yellow",
+        "letter advice cage absurd amount doctor acoustic avoid letter advice cage above",
+        "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong",
+    }
+)
 DEV_NODE_FLAGS = {
     "--alice",
     "--bob",
@@ -80,6 +112,8 @@ DEV_NODE_FLAGS = {
     "--dave",
     "--eve",
     "--ferdie",
+    "--dev",
+    "--unsafe-rpc-external",
     "--unsafe-force-node-key-generation",
 }
 #: Settings that configured the VSS proof path removed in FL protocol 9 /
@@ -107,6 +141,16 @@ PUBLIC_BIND_VARS = {
     "FLCHAIN_PROMETHEUS_BIND_HOST",
     "FLCHAIN_GRAFANA_BIND_HOST",
 }
+# Admin/RPC/metrics endpoints that must stay loopback-bound in production even
+# when FLCHAIN_ALLOW_PUBLIC_BIND=1 is set for P2P or TLS-protected aggregator.
+INTERNAL_ONLY_BIND_VARS = {
+    "FLCHAIN_RPC_BIND_HOST",
+    "FLCHAIN_NODE_PROMETHEUS_BIND_HOST",
+    "FLCHAIN_MONITOR_BIND_HOST",
+    "FLCHAIN_PROMETHEUS_BIND_HOST",
+    "FLCHAIN_GRAFANA_BIND_HOST",
+}
+WILDCARD_BIND_HOSTS = frozenset({"0.0.0.0", "::", "::0", "0:0:0:0:0:0:0:0", "*"})
 CALIBRATED_IMAGE_RE = re.compile(r"^[^\s@]+@sha256:[0-9a-f]{64}$")
 CALIBRATED_MODEL_FAMILIES = {"demo", "demo-v2", "mnist-cnn"}
 MAX_DEPLOYMENT_MANIFEST_BYTES = 16 * 1024 * 1024
@@ -617,8 +661,111 @@ def calibrated_profile_findings(
     return findings
 
 
-def load_env(path: Path) -> dict[str, str]:
+def _is_truthy(value: str | None) -> bool:
+    return (value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _normalized_mnemonic_prefix(uri: str) -> str:
+    idx = uri.find("//")
+    if idx != -1:
+        stem = uri[:idx]
+    elif " " in uri:
+        stem = uri.split("/", 1)[0]
+    else:
+        stem = uri
+    return " ".join(stem.split()).lower()
+
+
+def _is_degenerate_hex_seed(uri: str) -> bool:
+    stem = uri.strip().split("/", 1)[0].strip()
+    if not stem.lower().startswith("0x"):
+        return False
+    hex_body = stem[2:]
+    if len(hex_body) != 64:
+        return False
+    try:
+        raw = bytes.fromhex(hex_body)
+    except ValueError:
+        return False
+    if len(raw) != 32:
+        return False
+    # All identical bytes (0x00..00, 0x11..11, ...) or the well-known dev
+    # node key 0x00..01.
+    return all(b == raw[0] for b in raw) or raw == (b"\x00" * 31 + b"\x01")
+
+
+def _dev_seed_reason(uri: str) -> str | None:
+    """Return a reason if *uri* is a public dev key, BIP39 vector, or degenerate hex seed."""
+    trimmed = uri.strip()
+    if not trimmed:
+        return None
+    if trimmed.startswith("//") or trimmed.lower() in {k.lower() for k in PUBLIC_DEV_KEYS}:
+        return "public_dev_key"
+    if trimmed.lower() in DEV_SEED_NAMES:
+        return "public_dev_seed_name"
+    mnemonic = _normalized_mnemonic_prefix(trimmed)
+    if mnemonic == DEV_PHRASE:
+        return "dev_phrase"
+    if mnemonic in WELL_KNOWN_BIP39:
+        return "bip39_test_vector"
+    if _is_degenerate_hex_seed(trimmed):
+        return "degenerate_hex_seed"
+    return None
+
+
+def _parse_env_value(raw_value: str, *, path: Path, line_no: int, key: str) -> str:
+    val = raw_value.strip()
+    if not val:
+        return ""
+    if val[0] in {'"', "'"}:
+        quote = val[0]
+        if quote == "'":
+            end_idx = val.find("'", 1)
+            if end_idx == -1:
+                raise SystemExit(
+                    f"{path}:{line_no}: unterminated or mixed quotes for {key}"
+                )
+            content = val[1:end_idx]
+            rest = val[end_idx + 1 :].strip()
+        else:
+            chars: list[str] = []
+            idx = 1
+            end_idx = -1
+            while idx < len(val):
+                ch = val[idx]
+                if ch == "\\" and idx + 1 < len(val) and val[idx + 1] in {'"', "\\"}:
+                    chars.append(val[idx + 1])
+                    idx += 2
+                    continue
+                if ch == '"':
+                    end_idx = idx
+                    break
+                chars.append(ch)
+                idx += 1
+            if end_idx == -1:
+                raise SystemExit(
+                    f"{path}:{line_no}: unterminated or mixed quotes for {key}"
+                )
+            content = "".join(chars)
+            rest = val[end_idx + 1 :].strip()
+        if rest and not rest.startswith("#"):
+            raise SystemExit(
+                f"{path}:{line_no}: trailing characters or mixed quotes for {key}"
+            )
+        return content
+
+    if val.startswith("#"):
+        return ""
+    # Strip unquoted inline comments preceded by whitespace (docker-compose/.env semantics).
+    unquoted = re.split(r"\s+#", val, maxsplit=1)[0].rstrip()
+    if unquoted.endswith('"') or unquoted.endswith("'"):
+        raise SystemExit(f"{path}:{line_no}: mixed or unbalanced quotes for {key}")
+    return unquoted
+
+
+def _load_env_with_duplicates(path: Path) -> tuple[dict[str, str], list[tuple[int, str]]]:
     values: dict[str, str] = {}
+    identical_duplicates: list[tuple[int, str]] = []
     for line_no, raw_line in enumerate(
         path.read_text(encoding="utf-8").splitlines(), start=1
     ):
@@ -627,8 +774,21 @@ def load_env(path: Path) -> dict[str, str]:
             continue
         if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", line):
             raise SystemExit(f"{path}:{line_no}: expected KEY=value")
-        key, value = line.split("=", 1)
-        values[key] = value.strip().strip('"').strip("'")
+        key, raw_value = line.split("=", 1)
+        parsed = _parse_env_value(raw_value, path=path, line_no=line_no, key=key)
+        if key in values:
+            if values[key] != parsed:
+                raise SystemExit(
+                    f"{path}:{line_no}: duplicate key {key} shadows previous value"
+                )
+            identical_duplicates.append((line_no, key))
+            continue
+        values[key] = parsed
+    return values, identical_duplicates
+
+
+def load_env(path: Path) -> dict[str, str]:
+    values, _duplicates = _load_env_with_duplicates(path)
     return values
 
 
@@ -900,7 +1060,7 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    env = load_env(args.env_file)
+    env, identical_duplicates = _load_env_with_duplicates(args.env_file)
     findings: list[str] = []
     declared_mode = env.get("FLCHAIN_DEPLOYMENT_MODE")
     if declared_mode is not None and declared_mode not in {
@@ -926,15 +1086,19 @@ def main() -> int:
         )
     mode = args.mode or declared_mode or "local"
 
-    if env.get("DEBIAN_MIRROR", "").startswith("http://"):
+    if env.get("DEBIAN_MIRROR", "").strip().lower().startswith("http://"):
         findings.append("DEBIAN_MIRROR must use HTTPS")
-    if env.get("DEBIAN_SECURITY_MIRROR", "").startswith("http://"):
+    if env.get("DEBIAN_SECURITY_MIRROR", "").strip().lower().startswith("http://"):
         findings.append("DEBIAN_SECURITY_MIRROR must use HTTPS")
 
     if mode != "production":
         findings.extend(audit_reveal_store_findings(env, mode=mode, enabled_roles=None))
 
     if mode == "production":
+        for line_no, dup_key in identical_duplicates:
+            findings.append(
+                f"production env file must not repeat key {dup_key} (line {line_no})"
+            )
         profiles_declared = "COMPOSE_PROFILES" in env
         compose_profiles = {
             profile.strip()
@@ -962,33 +1126,45 @@ def main() -> int:
                 enabled_roles=enabled_roles,
             )
         )
-        node_args = set(env.get("FLCHAIN_NODE_EXTRA_ARGS", "").split())
-        bad_flags = sorted(node_args & DEV_NODE_FLAGS)
+        raw_node_args = env.get("FLCHAIN_NODE_EXTRA_ARGS", "").split()
+        node_args_lower = {arg.lower() for arg in raw_node_args}
+        bad_flags = sorted(node_args_lower & DEV_NODE_FLAGS)
         if bad_flags:
             findings.append(
                 f"production mode rejects local node flags: {', '.join(bad_flags)}"
             )
+        for idx, token in enumerate(raw_node_args):
+            lower_tok = token.lower()
+            if lower_tok in {"--rpc-cors=all", "--rpc-cors=*"} or (
+                lower_tok == "--rpc-cors"
+                and idx + 1 < len(raw_node_args)
+                and raw_node_args[idx + 1].lower() in {"all", "*"}
+            ):
+                findings.append(
+                    "production mode rejects permissive --rpc-cors in FLCHAIN_NODE_EXTRA_ARGS"
+                )
         if env.get("FLCHAIN_CHAIN_SPEC", "").strip() != "/spec/chain-raw.json":
             findings.append(
                 "production mode requires "
                 "FLCHAIN_CHAIN_SPEC=/spec/chain-raw.json exactly"
             )
-        if env.get("FLCHAIN_RPC_METHODS", "Safe") == "Unsafe":
+        if env.get("FLCHAIN_RPC_METHODS", "Safe").strip().lower() == "unsafe":
             findings.append("production mode rejects FLCHAIN_RPC_METHODS=Unsafe")
         rpc_cors = env.get("FLCHAIN_RPC_CORS", "").strip()
+        cors_parts = {part.strip().lower() for part in rpc_cors.split(",") if part.strip()}
         if not rpc_cors:
             findings.append(
                 "production mode requires an explicit trusted FLCHAIN_RPC_CORS origin"
             )
-        elif rpc_cors.lower() == "all":
+        elif rpc_cors.lower() == "all" or "all" in cors_parts or "*" in cors_parts:
             findings.append("production mode rejects FLCHAIN_RPC_CORS=all")
-        if env.get("CHAIN_ALLOW_DEV_KEYS") == "1":
+        if _is_truthy(env.get("CHAIN_ALLOW_DEV_KEYS")):
             findings.append("production mode rejects CHAIN_ALLOW_DEV_KEYS=1")
-        if env.get("FLCHAIN_ALLOW_INSECURE_GRPC") == "1":
+        if _is_truthy(env.get("FLCHAIN_ALLOW_INSECURE_GRPC")):
             findings.append("production mode rejects plaintext gRPC opt-in")
-        if env.get("FLCHAIN_ALLOW_INSECURE_UNMASK") == "1":
+        if _is_truthy(env.get("FLCHAIN_ALLOW_INSECURE_UNMASK")):
             findings.append("production mode rejects insecure DH unmask shares")
-        if env.get("FLCHAIN_TRUST_WORKER_SHARD") == "1":
+        if _is_truthy(env.get("FLCHAIN_TRUST_WORKER_SHARD")):
             findings.append(
                 "production mode rejects worker-declared shard override "
                 "(FLCHAIN_TRUST_WORKER_SHARD)"
@@ -1005,36 +1181,32 @@ def main() -> int:
         for key in worker_state_keys:
             if not env.get(key):
                 findings.append(f"production mode requires {key}")
-        # Production is fail-closed (Codex P1): the dev-key escape hatch itself
-        # must not be set — CHAIN_ALLOW_DEV_KEYS=1 would disable every
-        # `//`-derived-key finding below. Mirror chain_client._validate_signer_uri:
-        # ANY bare `//path` URI is derived from the well-known public substrate
-        # dev phrase, not just the six named accounts (`//Alice//stash`,
-        # `//prod-signer`, ...).
-        if env.get("CHAIN_ALLOW_DEV_KEYS") == "1":
-            findings.append("production mode must not set CHAIN_ALLOW_DEV_KEYS=1")
         for key in (
             "CHAIN_SIGNER_URI",
             "CHAIN_SUDO_URI",
             "VERIFIER_SIGNER_URI",
             "AGGREGATOR_SIGNER_URI",
             "OPERATOR_SIGNER_URI",
+            "FAUCET_SIGNER_URI",
         ):
             uri = env.get(key)
-            if uri and (uri.startswith("//") or uri in PUBLIC_DEV_KEYS):
+            if not uri:
+                continue
+            reason = _dev_seed_reason(uri)
+            if reason == "public_dev_key":
                 findings.append(f"production mode rejects public dev key {key}={uri}")
+            elif reason is not None:
+                findings.append(
+                    f"production mode rejects public/degenerate seed ({reason}) for {key} "
+                    "(value redacted)"
+                )
 
         if compose_profiles & {"multi-worker", "multiworker"}:
             findings.append(
                 "production mode rejects the dev-only multi-worker profile; "
                 "deploy one production worker service per generated host"
             )
-        if env.get("OPERATOR_RESOLVE_AUDITS", "").strip().lower() in {
-            "1",
-            "true",
-            "yes",
-            "on",
-        }:
+        if _is_truthy(env.get("OPERATOR_RESOLVE_AUDITS")):
             findings.append(
                 "production operator must not consume the verifier committee reveal"
             )
@@ -1133,12 +1305,17 @@ def main() -> int:
             ):
                 require_absolute_host_file(key)
         findings.extend(calibrated_profile_findings(env, base_dir=args.env_file.parent))
-        if env.get("FLCHAIN_ALLOW_PUBLIC_BIND") != "1":
-            for key in sorted(PUBLIC_BIND_VARS):
-                if env.get(key) in {"0.0.0.0", "::"}:
-                    findings.append(
-                        f"production mode rejects public bind {key}={env[key]}"
-                    )
+        # FLCHAIN_ALLOW_PUBLIC_BIND=1 only permits multi-host P2P and TLS-protected
+        # aggregator binds; internal RPC, Prometheus, monitor, and Grafana ports
+        # must remain loopback-bound in production.
+        allow_public_bind = env.get("FLCHAIN_ALLOW_PUBLIC_BIND", "").strip() == "1"
+        checked_bind_vars = INTERNAL_ONLY_BIND_VARS if allow_public_bind else PUBLIC_BIND_VARS
+        for key in sorted(checked_bind_vars):
+            bind_val = env.get(key, "").strip().strip("[]").lower()
+            if bind_val in WILDCARD_BIND_HOSTS:
+                findings.append(
+                    f"production mode rejects public bind {key}={env[key]}"
+                )
         if env.get("FLCHAIN_GRAFANA_ADMIN_PASSWORD"):
             findings.append(
                 "do not store FLCHAIN_GRAFANA_ADMIN_PASSWORD in a tracked production env file"

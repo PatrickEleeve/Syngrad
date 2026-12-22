@@ -82,6 +82,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from flchain_fl.pott import DEFAULT_SCALE_LOG2  # noqa: E402
 from flchain_fl.runtime_profile import (  # noqa: E402
+    CUDA_NUMERICS_ENV,
     PORTABLE_NUMERICS_ENV,
     validate_runtime_profile,
 )
@@ -212,25 +213,37 @@ PRODUCTION_NUMERIC_ENVIRONMENT = {
     "MKL_NUM_THREADS": "1",
     "OPENBLAS_NUM_THREADS": "1",
 }
+PORTABLE_PRODUCTION_NUMERIC_ENVIRONMENT = {
+    **PRODUCTION_NUMERIC_ENVIRONMENT,
+    **PORTABLE_NUMERICS_ENV,
+    "FLCHAIN_PORTABLE_NUMERICS": "1",
+}
+CUDA_PRODUCTION_NUMERIC_ENVIRONMENT = {
+    **PRODUCTION_NUMERIC_ENVIRONMENT,
+    **CUDA_NUMERICS_ENV,
+}
+PORTABLE_CUDA_PRODUCTION_NUMERIC_ENVIRONMENT = {
+    **PORTABLE_PRODUCTION_NUMERIC_ENVIRONMENT,
+    **CUDA_NUMERICS_ENV,
+}
 PRODUCTION_NUMERIC_ENVIRONMENTS = (
     PRODUCTION_NUMERIC_ENVIRONMENT,
-    # The opt-in portable-numerics profile (runtime_profile.PORTABLE_NUMERICS_ENV).
-    {
-        **PRODUCTION_NUMERIC_ENVIRONMENT,
-        **PORTABLE_NUMERICS_ENV,
-        "FLCHAIN_PORTABLE_NUMERICS": "1",
-    },
+    PORTABLE_PRODUCTION_NUMERIC_ENVIRONMENT,
+    CUDA_PRODUCTION_NUMERIC_ENVIRONMENT,
+    PORTABLE_CUDA_PRODUCTION_NUMERIC_ENVIRONMENT,
 )
 
 # The well-known Substrate development accounts — every name
-# ``chain_spec.rs``'s ``account_id_from_seed`` accepts — keyed by the
-# sr25519 public key their ``//name`` SURI derives. Those derivations are
-# public, so any of these pubkeys holding sudo, a session stash/controller
-# seat, or an endowed balance means the chain is governed by the world.
+# ``chain_spec.rs``'s ``DEV_SEED_NAMES`` / ``dev_public_keys`` covers — keyed by
+# both the sr25519 (account / Aura) and ed25519 (GRANDPA) public keys their
+# ``//name`` SURI derives. Those derivations are public, so any of these pubkeys
+# holding sudo, a session stash/controller/authority seat, or an endowed balance
+# means the chain is governed by the world.
 # Keyed by pubkey bytes (not SS58 form) so the check is network-prefix
 # independent: re-encoding ``//Alice`` under a different prefix still
 # resolves to the same 32 bytes.
 DEV_ACCOUNT_NAMES: dict[str, str] = {
+    # sr25519 (AccountId / Aura)
     "d43593c715fdd31c61141abd04a99fd6822c8558854ccde39a5684e7a56da27d": "//Alice",
     "8eaf04151687736326c9fea17e25fc5287613693c912909cb226aa4794f26a48": "//Bob",
     "90b5ab205c6974c9ea841be688864633dc9ca8a357843eeacf2314649965fe22": "//Charlie",
@@ -247,6 +260,23 @@ DEV_ACCOUNT_NAMES: dict[str, str] = {
     "d4ddd1cfdcd4c2a2de4b0c19d9cb38ff3e1e176da6470d7c1deb06e9c0e36139": "//Eight",
     "e48db39501cb149ea25cb6f27a6fb3d9dabceafa4de28c225c2f02754ba12900": "//Nine",
     "ceb44a05328a768f30ced973a2195173fde68a19b3a0433a452426693c89fb77": "//Ten",
+    # ed25519 (GRANDPA)
+    "88dc3417d5058ec4b4503e0c12ea1a0a89be200fe98922423d4334014fa6b0ee": "//Alice (ed25519)",
+    "d17c2d7823ebf260fd138f2d7e27d114c0145d968b5ff5006125f2414fadae69": "//Bob (ed25519)",
+    "439660b36c6c03afafca027b910b4fecf99801834c62a5e6006f27d978de234f": "//Charlie (ed25519)",
+    "5e639b43e0052c47447dac87d6fd2b6ec50bdd4d0f614e4299c665249bbd09d9": "//Dave (ed25519)",
+    "1dfe3e22cc0d45c70779c1095f7489a8ef3cf52d62fbd8c2fa38c9f1723502b5": "//Eve (ed25519)",
+    "568cb4a574c6d178feb39c27dfc8b3f789e5f5423e19c71633c748b9acf086b5": "//Ferdie (ed25519)",
+    "16f97016bbea8f7b45ae6757b49efc1080accc175d8f018f9ba719b60b0815e4": "//One (ed25519)",
+    "5079bcd20fd97d7d2f752c4607012600b401950260a91821f73e692071c82bf5": "//Two (ed25519)",
+    "ecccf9cddf1b329b7c6554e78b0a34ba760de390e351b0ee450a42955fb18470": "//Three (ed25519)",
+    "98bf054a827193b21d7127e4ee53ba9a4992aa09c0acced93cf5ca5da1ff7468": "//Four (ed25519)",
+    "3f7f2fc8829c649501a0fb72a79abf885aa89e6c4ee2d00c6041dfa85e320980": "//Five (ed25519)",
+    "11e6cb467a7528e861732c473b3a66c6701f38d35b894da8a1337f68708aa0eb": "//Six (ed25519)",
+    "26a1ee0c10b459633ba360d7dcc0b09c1edb510b2451289d9513227cfd4acaba": "//Seven (ed25519)",
+    "9614f0c2b59322cccde38be9ed6ad4b96b3a149e2bceb1813d6cbf57cf531ce0": "//Eight (ed25519)",
+    "2baef7683f27a1f9891122a43cc326eca20e5a4f11c7b351603e0864f1f6a2fa": "//Nine (ed25519)",
+    "0d019dc808608c7bc80f3111e2b020d4b2e8c77ae5438c293e3da7e805d6a433": "//Ten (ed25519)",
 }
 
 
@@ -584,6 +614,15 @@ def _check_patch_identity_fields(
                         f"account {name}; production identities must be "
                         "operator-supplied"
                     )
+            if len(entry) > 2 and isinstance(entry[2], dict):
+                for key_kind, key_value in sorted(entry[2].items()):
+                    name = _dev_account_name(key_value)
+                    if name is not None:
+                        violations.append(
+                            f"session.keys[{index}] {key_kind} is the well-known dev "
+                            f"key {name}; production identities must be "
+                            "operator-supplied"
+                        )
     balances = patch.get("balances")
     endowed = balances.get("balances") if isinstance(balances, dict) else None
     if isinstance(endowed, list):
@@ -605,8 +644,9 @@ def _check_raw_identity_fields(
     """Reject well-known dev accounts in raw genesis authority storage.
 
     ``Sudo.Key`` stores the bare SCALE ``AccountId``; ``System.Account`` (the
-    endowed balances), ``Session.NextKeys`` (stash/controller validator ids)
-    and ``Session.KeyOwner`` are maps whose storage keys end with the account
+    endowed balances), ``Session.NextKeys`` (stash/controller validator ids
+    plus concatenated 32-byte Aura/GRANDPA session keys) and
+    ``Session.KeyOwner`` are maps whose storage keys end with the account
     or session public key under a concat hasher, so each key's trailing 32
     bytes identify the account.
     """
@@ -641,6 +681,23 @@ def _check_raw_identity_fields(
                     f"account {name}; production identities must be "
                     "operator-supplied"
                 )
+            if pallet_item == ("Session", "NextKeys"):
+                raw_val = raw_top[key].removeprefix("0x")
+                try:
+                    val_bytes = bytes.fromhex(raw_val)
+                except ValueError:
+                    val_bytes = b""
+                if len(val_bytes) >= 32 and len(val_bytes) % 32 == 0:
+                    for offset in range(0, len(val_bytes), 32):
+                        key_name = DEV_ACCOUNT_NAMES.get(
+                            val_bytes[offset : offset + 32].hex()
+                        )
+                        if key_name is not None:
+                            violations.append(
+                                "raw Session.NextKeys value contains the well-known "
+                                f"dev key {key_name}; production identities must be "
+                                "operator-supplied"
+                            )
 
 
 def check_spec(

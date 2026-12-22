@@ -234,6 +234,8 @@ def declare_verifier_runtime_fingerprints(
     batch_size: int,
     max_grad_norm: float,
     scale_log2s: tuple[int, ...],
+    lora_base: str | None = None,
+    lora_revision: str | None = None,
 ) -> dict:
     """ADR 0050: declare the runtimes this verifier can replay, or refuse.
 
@@ -249,7 +251,12 @@ def declare_verifier_runtime_fingerprints(
     try:
         fingerprints = [
             _derive_local_runtime_fingerprint(
-                model_name, batch_size, max_grad_norm, scale_log2
+                model_name,
+                batch_size,
+                max_grad_norm,
+                scale_log2,
+                lora_base,
+                lora_revision,
             )
             for scale_log2 in scale_log2s
         ]
@@ -303,6 +310,42 @@ def _build_global_model_provider(chain, trainer, *, deployment_mode):
     return provider
 
 
+def _current_deployment_mode() -> str:
+    from flchain_fl.config import normalize_deployment_mode
+
+    return normalize_deployment_mode(os.getenv("FLCHAIN_DEPLOYMENT_MODE", "production"))
+
+
+def _reject_production_dev_keys(deployment_mode: str) -> None:
+    if deployment_mode == "production" and os.getenv(
+        "CHAIN_ALLOW_DEV_KEYS", "0"
+    ).strip().lower() in {"1", "true", "yes", "on"}:
+        raise RuntimeError(
+            "CHAIN_ALLOW_DEV_KEYS=1 is forbidden in FLCHAIN_DEPLOYMENT_MODE=production"
+        )
+
+
+def _is_transport_error(exc: BaseException) -> bool:
+    """True when *exc* indicates a broken WS/transport connection that needs reconnect."""
+    if isinstance(exc, (OSError, ConnectionError, TimeoutError)):
+        return True
+    cls_name = type(exc).__name__.lower()
+    mod_name = type(exc).__module__.lower()
+    if "websocket" in mod_name or "websocket" in cls_name:
+        return True
+    message = str(exc).lower()
+    return any(
+        marker in message
+        for marker in (
+            "connection closed",
+            "connection reset",
+            "broken pipe",
+            "socket is already closed",
+            "eof",
+        )
+    )
+
+
 def build_audit_voter(chain):
     """This account's commit-reveal audit voter, or `None` if PoTT is off.
 
@@ -317,7 +360,8 @@ def build_audit_voter(chain):
     from flchain_fl.step_reexec import TorchStepReexecutor
     from flchain_fl.transcript_audit import TranscriptAuditor
 
-    deployment_mode = os.getenv("FLCHAIN_DEPLOYMENT_MODE", "production").strip().lower()
+    deployment_mode = _current_deployment_mode()
+    _reject_production_dev_keys(deployment_mode)
     reveal_store = _build_verifier_audit_reveal_store(
         chain,
         deployment_mode=deployment_mode,
@@ -332,6 +376,8 @@ def build_audit_voter(chain):
 
     verifier_batch_size = int(os.getenv("VERIFIER_EVAL_BATCH_SIZE", "8"))
     verifier_max_grad_norm = float(os.getenv("MAX_GRADIENT_NORM", "10.0"))
+    lora_base = os.getenv("FLCHAIN_LORA_BASE", "").strip() or None
+    lora_revision = os.getenv("FLCHAIN_LORA_REVISION", "").strip() or None
 
     def build_verifier_trainer():
         from flchain_fl.model_zoo import build_trainer
@@ -340,6 +386,8 @@ def build_audit_voter(chain):
             model_name,
             batch_size=verifier_batch_size,
             max_grad_norm=verifier_max_grad_norm,
+            lora_base=lora_base,
+            lora_revision=lora_revision,
         )
 
     profile_trainer = build_verifier_trainer()
@@ -351,6 +399,8 @@ def build_audit_voter(chain):
                 batch_size=verifier_batch_size,
                 max_grad_norm=verifier_max_grad_norm,
                 scale_log2s=_declared_scale_log2s(),
+                lora_base=lora_base,
+                lora_revision=lora_revision,
             )
         ),
         flush=True,
@@ -440,8 +490,8 @@ def build_audit_voter(chain):
                 verifier_batch_size,
                 verifier_max_grad_norm,
                 scale_log2,
-                os.getenv("FLCHAIN_LORA_BASE", "").strip() or None,
-                os.getenv("FLCHAIN_LORA_REVISION", "").strip() or None,
+                lora_base,
+                lora_revision,
             )
         except Exception as exc:  # noqa: BLE001 - abstain, never worker FAIL
             raise AuditPolicyIncompatible(
@@ -497,6 +547,8 @@ def build_audit_voter(chain):
 
 
 def build_chain() -> SubstrateRPCClient:
+    deployment_mode = _current_deployment_mode()
+    _reject_production_dev_keys(deployment_mode)
     signer_uri = os.getenv("CHAIN_SIGNER_URI")
     if not signer_uri:
         raise SystemExit(
@@ -556,9 +608,9 @@ def main() -> None:
                         print(verdict.to_json(), flush=True)
                 except Exception as exc:
                     # Deterministic "nothing to do"/"already voted" outcomes
-                    # are expected; anything else is worth a traceback.
+                    # are expected; transport errors propagate to reconnect.
                     message = str(exc)
-                    if not any(
+                    if any(
                         marker in message
                         for marker in (
                             "DuplicateAttestation",
@@ -567,7 +619,10 @@ def main() -> None:
                             "ProposalHashMismatch",
                         )
                     ):
-                        traceback.print_exc()
+                        continue
+                    if _is_transport_error(exc):
+                        raise
+                    traceback.print_exc()
             # Audit voting is task-scoped, not shard-scoped. Running it inside
             # the loop above let a multi-shard verifier commit for the first
             # shard and reveal during the second shard in the SAME outer pass.
@@ -579,7 +634,7 @@ def main() -> None:
                             print(json.dumps(event), flush=True)
                     except Exception as exc:
                         message = str(exc)
-                        if not any(
+                        if any(
                             marker in message
                             for marker in (
                                 "AuditVoteClosed",
@@ -587,7 +642,10 @@ def main() -> None:
                                 "NotCommitteeMember",
                             )
                         ):
-                            traceback.print_exc()
+                            continue
+                        if _is_transport_error(exc):
+                            raise
+                        traceback.print_exc()
         except Exception:
             traceback.print_exc()
             # A node restart leaves the websocket permanently broken;

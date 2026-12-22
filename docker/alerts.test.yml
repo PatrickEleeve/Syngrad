@@ -1,0 +1,25 @@
+# Run from docker/ with promtool test rules alerts.test.yml
+rule_files:
+  - alerts.yml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: flchain_audits_without_committee
+        values: '7+0x15 8+0x20'
+      - series: flchain_inconclusive_audits
+        values: '12+0x15 15+0x20'
+    promql_expr_test:
+      - expr: ALERTS{component="fl-pow"}
+        eval_time: 15m
+        exp_samples: []
+      - expr: ALERTS{component="fl-pow",alertstate="firing"}
+        eval_time: 23m
+        exp_samples:
+          - labels: 'ALERTS{alertname="FLChainAuditsWithoutCommittee",alertstate="firing",component="fl-pow",severity="critical"}'
+            value: 1
+          - labels: 'ALERTS{alertname="FLChainInconclusiveAuditsSpike",alertstate="firing",component="fl-pow",severity="warning"}'
+            value: 1
+      - expr: ALERTS{component="fl-pow"}
+        eval_time: 35m
+        exp_samples: []

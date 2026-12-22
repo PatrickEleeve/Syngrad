@@ -204,7 +204,7 @@
     "google_project_iam_custom_role": {
       "reader": {
         "project": "${var.project_id}",
-        "role_id": "flchainAudit_reader_${substr(var.genesis_hash, 0, 12)}_${replace(var.location, \"-\", \"_\")}",
+        "role_id": "flchainAudit_reader_${substr(var.genesis_hash, 0, 12)}_${substr(sha256(var.location), 0, 12)}",
         "title": "FLChain audit reveal reader",
         "description": "Least-privilege FLChain audit reveal access.",
         "permissions": [
@@ -213,7 +213,7 @@
       },
       "janitor": {
         "project": "${var.project_id}",
-        "role_id": "flchainAudit_janitor_${substr(var.genesis_hash, 0, 12)}_${replace(var.location, \"-\", \"_\")}",
+        "role_id": "flchainAudit_janitor_${substr(var.genesis_hash, 0, 12)}_${substr(sha256(var.location), 0, 12)}",
         "title": "FLChain audit reveal janitor",
         "description": "Least-privilege FLChain audit reveal access.",
         "permissions": [
@@ -223,7 +223,7 @@
       },
       "writer": {
         "project": "${var.project_id}",
-        "role_id": "flchainAudit_writer_${substr(var.genesis_hash, 0, 12)}_${replace(var.location, \"-\", \"_\")}",
+        "role_id": "flchainAudit_writer_${substr(var.genesis_hash, 0, 12)}_${substr(sha256(var.location), 0, 12)}",
         "title": "FLChain audit reveal writer",
         "description": "Create and read own immutable reveals; no delete: GCS overwrites require delete permission.",
         "permissions": [
@@ -233,7 +233,7 @@
       },
       "bucket_metadata": {
         "project": "${var.project_id}",
-        "role_id": "flchainAudit_bucket_metadata_${substr(var.genesis_hash, 0, 12)}_${replace(var.location, \"-\", \"_\")}",
+        "role_id": "flchainAudit_bucket_metadata_${substr(var.genesis_hash, 0, 12)}_${substr(sha256(var.location), 0, 12)}",
         "title": "FLChain audit reveal bucket_metadata",
         "description": "Least-privilege FLChain audit reveal access.",
         "permissions": [
