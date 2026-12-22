@@ -570,3 +570,108 @@ def test_commit_window_never_closes_on_an_empty_committer_set(tmp_path):
     now[0] += 10_000.0
     assert leader.run_once() is None
     assert client.get_round(0)["phase"] == "Open"
+
+
+def test_leader_defers_close_openings_on_list_commitments_rpc_error(tmp_path):
+    client, anchor, store, leader = _setup(tmp_path)
+    epoch = client.get_task_epoch(0)
+    _commit(client, WORKER, epoch)
+    _commit(client, "honest-worker-2", epoch)
+    client.crank_round(0)
+    anchor.ready = True
+    assert leader.run_once()["event"] == "leader_commits_closed"
+    assert leader.run_once()["event"] == "leader_seed_finalized"
+
+    submitter = ChainOpeningsSubmitter(client, 0, sketch_dim=SKETCH_DIM)
+    submitter.retain(epoch, _v2_update())
+    assert submitter.poll() is not None
+
+    original_list = client.list_commitments
+    client.list_commitments = lambda _tid: (_ for _ in ()).throw(
+        ConnectionError("rpc hiccup")
+    )
+    # Must defer instead of treating commitments as empty and dropping honest-worker-2.
+    assert leader.run_once() is None
+    assert client.get_round(0)["phase"] == "SeedFinalized"
+
+    client.list_commitments = original_list
+    assert leader._expected_openers(epoch) == {WORKER, "honest-worker-2"}
+
+
+def test_promote_pending_delta_preserves_baseline_on_transient_rpc_error(tmp_path):
+    client, _anchor, _store, leader = _setup(tmp_path)
+    accepted = [0.5, -0.25]
+    leader._pending_delta = ((1, 1), list(accepted))
+    leader._previous_delta = None
+    client.round_outcomes[(0, 0, 1)] = {"phase": "Finalized"}
+
+    original_outcome = client.get_round_outcome
+    client.get_round_outcome = lambda *args, **kwargs: (_ for _ in ()).throw(
+        ConnectionError("transient rpc error")
+    )
+    leader._promote_pending_delta({"round_id": 2, "attempt": 1, "phase": "Open"})
+    # Must preserve _pending_delta rather than dropping it on transient error.
+    assert leader._pending_delta == ((1, 1), accepted)
+    assert leader._previous_delta is None
+
+    # Once RPC recovers, the preserved pending delta promotes cleanly.
+    client.get_round_outcome = original_outcome
+    leader._promote_pending_delta({"round_id": 2, "attempt": 1, "phase": "Open"})
+    assert leader._previous_delta == accepted
+    assert leader._pending_delta is None
+
+
+def test_leader_forwards_shard_round_attempt_to_get_round_anchor(tmp_path):
+    from flchain_fl.chain_client import ShardScopedChain
+
+    client, _anchor, store, _ = _setup(tmp_path, num_shards=2)
+    seen_calls: list[dict] = []
+
+    class _ShardAwareAnchor(_Anchor):
+        def get_round_anchor(
+            self,
+            task_id: int,
+            epoch: int,
+            *,
+            shard_index: int = 0,
+            round_id: int | None = None,
+            attempt: int | None = None,
+        ):
+            seen_calls.append(
+                {
+                    "task_id": task_id,
+                    "epoch": epoch,
+                    "shard_index": shard_index,
+                    "round_id": round_id,
+                    "attempt": attempt,
+                }
+            )
+            return super().get_round_anchor(task_id, epoch)
+
+    anchor = _ShardAwareAnchor()
+    anchor.ready = True
+    leader = RoundLeader(
+        client,
+        0,
+        anchor=anchor,
+        store=store,
+        commit_grace_seconds=0.0,
+        openings_grace_seconds=0.0,
+        shard_index=1,
+    )
+    epoch = client.get_task_epoch(0)
+    _commit(client, WORKER, epoch, shard_index=1)
+    client.crank_round(0, shard_index=1)
+    assert leader.run_once()["event"] == "leader_commits_closed"
+    assert leader.run_once()["event"] == "leader_seed_finalized"
+    submitter = ChainOpeningsSubmitter(
+        ShardScopedChain(client, 1), 0, sketch_dim=SKETCH_DIM
+    )
+    submitter.retain(epoch, _v2_update())
+    assert submitter.poll() is not None
+    assert leader.run_once()["event"] == "leader_openings_closed"
+    assert leader.run_once()["event"] == "leader_proposed"
+    assert len(seen_calls) == 1
+    assert seen_calls[0]["shard_index"] == 1
+    assert seen_calls[0]["round_id"] == 1
+    assert seen_calls[0]["attempt"] == 1

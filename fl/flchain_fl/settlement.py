@@ -161,37 +161,11 @@ class AuditorDaemon:
                         False,
                         "matching verified on-chain commitment not found",
                     )
-                elif not self._chain.validate_dp_noise_beacon(
-                    worker,
-                    reveal.beacon_block,
-                    bytes(reveal.chain_beacon),
-                    int(commitment.get("submitted_at", reveal.beacon_block)),
-                ):
-                    passed, reason = (
-                        False,
-                        "DP reveal uses a stale or non-canonical chain beacon",
-                    )
                 else:
-                    try:
-                        vrf_ok = self._chain.verify_dp_vrf(
-                            worker,
-                            task_id=task_id,
-                            epoch=epoch,
-                            shard_index=shard_index,
-                            chain_beacon=bytes(reveal.chain_beacon),
-                            pre_output=bytes(reveal.dp_vrf_pre_output),
-                            proof=bytes(reveal.dp_vrf_proof),
-                            expected_output=bytes(reveal.local_entropy),
-                        )
-                    except (
-                        AttributeError,
-                        TypeError,
-                        RuntimeError,
-                        ImportError,
-                    ) as exc:
-                        # Verifier implementation/deployment failure: leave
-                        # the audit pending instead of voting fail/slash
-                        # (Codex P1).
+                    if (
+                        "submitted_at" not in commitment
+                        or commitment["submitted_at"] is None
+                    ):
                         outcomes.append(
                             AuditOutcome(
                                 worker=worker,
@@ -199,36 +173,106 @@ class AuditorDaemon:
                                 epoch=epoch,
                                 shard_index=shard_index,
                                 passed=False,
-                                reason=f"DP VRF verifier unavailable ({exc})",
+                                reason="verified commitment is missing submitted_at (audit pending)",
                                 resolved=False,
                             )
                         )
                         continue
-                    if not vrf_ok:
+                    try:
+                        submitted_at = int(commitment["submitted_at"])
+                        beacon_ok = bool(
+                            self._chain.validate_dp_noise_beacon(
+                                worker,
+                                reveal.beacon_block,
+                                bytes(reveal.chain_beacon),
+                                submitted_at,
+                            )
+                        )
+                    except Exception as exc:  # noqa: BLE001 - infra/RPC failure defers audit
+                        outcomes.append(
+                            AuditOutcome(
+                                worker=worker,
+                                task_id=task_id,
+                                epoch=epoch,
+                                shard_index=shard_index,
+                                passed=False,
+                                reason=f"DP beacon verifier unavailable ({exc})",
+                                resolved=False,
+                            )
+                        )
+                        continue
+                    if not beacon_ok:
                         passed, reason = (
                             False,
-                            "DP reveal has an invalid registered-key VRF proof",
+                            "DP reveal uses a stale or non-canonical chain beacon",
                         )
                     else:
-                        onchain_commitment = commitment.get("dp_noise_commitment", b"")
-                        if isinstance(onchain_commitment, str):
-                            onchain_commitment = onchain_commitment.removeprefix("0x")
+                        try:
+                            vrf_ok = self._chain.verify_dp_vrf(
+                                worker,
+                                task_id=task_id,
+                                epoch=epoch,
+                                shard_index=shard_index,
+                                chain_beacon=bytes(reveal.chain_beacon),
+                                pre_output=bytes(reveal.dp_vrf_pre_output),
+                                proof=bytes(reveal.dp_vrf_proof),
+                                expected_output=bytes(reveal.local_entropy),
+                            )
+                        except (
+                            AttributeError,
+                            TypeError,
+                            RuntimeError,
+                            ImportError,
+                            ConnectionError,
+                            ValueError,
+                            OSError,
+                        ) as exc:
+                            # Verifier implementation/deployment/RPC failure: leave
+                            # the audit pending instead of voting fail/slash
+                            # (Codex P1).
+                            outcomes.append(
+                                AuditOutcome(
+                                    worker=worker,
+                                    task_id=task_id,
+                                    epoch=epoch,
+                                    shard_index=shard_index,
+                                    passed=False,
+                                    reason=f"DP VRF verifier unavailable ({exc})",
+                                    resolved=False,
+                                )
+                            )
+                            continue
+                        if not vrf_ok:
+                            passed, reason = (
+                                False,
+                                "DP reveal has an invalid registered-key VRF proof",
+                            )
                         else:
-                            onchain_commitment = bytes(onchain_commitment)
-                        result = audit_dp_attestation(
-                            dp_noise_seed=reveal.dp_noise_seed,
-                            dp_sigma=reveal.dp_sigma,
-                            dp_noise_commitment=onchain_commitment,
-                            dp_sigma_quantized=int(commitment["dp_sigma_quantized"]),
-                            min_dp_sigma_quantized=self._min_dp_sigma_quantized,
-                            dp_policy=_as_dp_policy(commitment.get("dp_policy")),
-                            local_entropy=reveal.local_entropy,
-                            chain_beacon=reveal.chain_beacon,
-                            task_id=task_id,
-                            epoch=epoch,
-                            shard_index=shard_index,
-                        )
-                        passed, reason = result.passed, result.reason
+                            onchain_commitment = commitment.get(
+                                "dp_noise_commitment", b""
+                            )
+                            if isinstance(onchain_commitment, str):
+                                onchain_commitment = onchain_commitment.removeprefix(
+                                    "0x"
+                                )
+                            else:
+                                onchain_commitment = bytes(onchain_commitment)
+                            result = audit_dp_attestation(
+                                dp_noise_seed=reveal.dp_noise_seed,
+                                dp_sigma=reveal.dp_sigma,
+                                dp_noise_commitment=onchain_commitment,
+                                dp_sigma_quantized=int(
+                                    commitment["dp_sigma_quantized"]
+                                ),
+                                min_dp_sigma_quantized=self._min_dp_sigma_quantized,
+                                dp_policy=_as_dp_policy(commitment.get("dp_policy")),
+                                local_entropy=reveal.local_entropy,
+                                chain_beacon=reveal.chain_beacon,
+                                task_id=task_id,
+                                epoch=epoch,
+                                shard_index=shard_index,
+                            )
+                            passed, reason = result.passed, result.reason
 
             self._chain.resolve_audit(
                 task_id=task_id,

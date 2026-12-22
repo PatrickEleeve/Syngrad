@@ -246,3 +246,184 @@ def test_settlement_yields_after_per_tick_batch_budget_without_pruning():
     third = driver.settle(2, task_id=7, max_recipients=32, max_batches=1)
     assert third.complete is True
     assert chain.pruned == [(7, 3)]
+
+
+def test_auditor_defers_on_vrf_connection_and_value_error():
+    for exc in (ConnectionError("rpc timeout"), ValueError("malformed vrf input")):
+        class _VrfErrChain(_FakeChain):
+            def verify_dp_vrf(self, worker, **kwargs):
+                raise exc
+
+        chain = _VrfErrChain(pending=[_pending()], commitments=[_commitment()])
+        outcomes = AuditorDaemon(chain).resolve_pending(
+            7, {("alice", 7, 1, 0): _reveal()}
+        )
+        assert len(outcomes) == 1
+        assert outcomes[0].resolved is False
+        assert chain.resolved == []
+
+
+def test_auditor_defers_on_missing_submitted_at_and_beacon_infra_error():
+    no_submitted = _commitment()
+    del no_submitted["submitted_at"]
+    chain = _FakeChain(pending=[_pending()], commitments=[no_submitted])
+    outcomes = AuditorDaemon(chain).resolve_pending(
+        7, {("alice", 7, 1, 0): _reveal()}
+    )
+    assert len(outcomes) == 1
+    assert outcomes[0].resolved is False
+    assert "submitted_at" in outcomes[0].reason
+    assert chain.resolved == []
+
+    class _BeaconErrChain(_FakeChain):
+        def validate_dp_noise_beacon(self, worker, block_number, block_hash, submitted_at):
+            raise ConnectionError("finalized head unavailable")
+
+    err_chain = _BeaconErrChain(pending=[_pending()], commitments=[_commitment()])
+    err_outcomes = AuditorDaemon(err_chain).resolve_pending(
+        7, {("alice", 7, 1, 0): _reveal()}
+    )
+    assert len(err_outcomes) == 1
+    assert err_outcomes[0].resolved is False
+    assert "beacon verifier unavailable" in err_outcomes[0].reason
+    assert err_chain.resolved == []
+
+
+def test_substrate_is_epoch_settled_propagates_rpc_errors():
+    import pytest
+    from flchain_fl.chain_client import SubstrateRPCClient
+
+    client = object.__new__(SubstrateRPCClient)
+    client._query_value = lambda *args, **kwargs: (_ for _ in ()).throw(
+        ConnectionError("node unreachable")
+    )
+    with pytest.raises(ConnectionError, match="node unreachable"):
+        client.is_epoch_settled(4)
+
+
+def test_chain_client_audit_vote_nonce_and_resolve_audit_hardening():
+    import pytest
+    from flchain_fl.audit_committee import vote_commitment
+    from flchain_fl.chain_client import SubstrateRPCClient
+
+    class _PubOnlyKeypair:
+        public_key = b"\x11" * 32
+        private_key = None
+
+    with pytest.raises(RuntimeError, match="private_key"):
+        SubstrateRPCClient._audit_vote_nonce(_PubOnlyKeypair(), b"\x22" * 32)
+
+    class _FullKeypair:
+        public_key = b"\x33" * 32
+        private_key = b"\x44" * 64
+        ss58_address = "5Verifier"
+
+    kp = _FullKeypair()
+    key = b"\x55" * 32
+    nonce = SubstrateRPCClient._audit_vote_nonce(kp, key)
+    expected = vote_commitment(kp.public_key, key, 0, True, 10_000, None, nonce)
+
+    client = object.__new__(SubstrateRPCClient)
+    client._audit_key = lambda *args: key
+    client.audit_vote_deadline = lambda k: 20
+    client.audit_vote_commit_deadline = lambda k: 10
+    client.audit_committee = lambda k: ["5Verifier"]
+    client.audit_execution_policy = lambda *args: {"policy_id": 0}
+    client._committee_keypairs = lambda uris: [kp]
+    client._account_pubkey_bytes = lambda acc: kp.public_key
+    finalized_calls = []
+    client.get_finalized_block_number = lambda: finalized_calls.append(1) or 5
+    client.get_block_number = lambda: (_ for _ in ()).throw(
+        AssertionError("should read finalized block height")
+    )
+    client.commit_audit_vote = lambda *args, **kwargs: (_ for _ in ()).throw(
+        RuntimeError("DuplicateAuditVote")
+    )
+    # Matching commit bytes succeed.
+    client.audit_vote_commit = lambda k, account_id=None: expected
+    client.resolve_audit(
+        task_id=1, worker="5Worker", epoch=2, shard_index=0, passed=True, audit_score_bps=10_000
+    )
+    assert finalized_calls == [1]
+
+    # Mismatched commit bytes on DuplicateAuditVote must fail closed.
+    client.audit_vote_commit = lambda k, account_id=None: b"\xff" * 32
+    with pytest.raises(RuntimeError, match="does not match"):
+        client.resolve_audit(
+            task_id=1, worker="5Worker", epoch=2, shard_index=0, passed=True, audit_score_bps=10_000
+        )
+
+
+def test_chain_client_openings_decode_and_submit_scan_and_nonce_preservation():
+    import threading
+    import pytest
+    from flchain_fl.chain_client import InclusionTimeout, SubstrateRPCClient
+
+    # 1. get_round_openings passes ignore_decoding_errors=False.
+    client = object.__new__(SubstrateRPCClient)
+    seen_kwargs = {}
+
+    class _Sub:
+        def query_map(self, **kwargs):
+            seen_kwargs.update(kwargs)
+            return []
+
+    client._substrate = _Sub()
+    client._retry_rpc = lambda _label, fn: fn()
+    assert client.get_round_openings(3, shard_index=1) == {}
+    assert seen_kwargs["ignore_decoding_errors"] is False
+
+    # 2. _submit_call scans >= 128 blocks on InclusionTimeout reconciliation.
+    scan_calls = []
+    client._max_retries = 0
+    client._nonce_lock = threading.Lock()
+    client._cached_nonces = {"5Signer": 7}
+    client._submit_call_once = lambda *args, **kwargs: (_ for _ in ()).throw(
+        InclusionTimeout("Timed out waiting for extrinsic 0xaa inclusion", "0xaa")
+    )
+    client._extrinsic_still_pending = lambda _h: False
+    client._substrate = type("_S", (), {"get_chain_head": staticmethod(lambda: "0xhead")})()
+
+    def _scan(**kwargs):
+        scan_calls.append(kwargs)
+        return True  # already executed -> refuse resubmit
+
+    client._scan_back_for_extrinsic = _scan
+    signer = type("_KP", (), {"ss58_address": "5Signer"})()
+    with pytest.raises(InclusionTimeout):
+        client._submit_call({"call": 1}, keypair=signer)
+    assert scan_calls and scan_calls[0]["max_blocks"] >= 128
+    # Ambiguous/executed timeout did not destructively pop cached nonce.
+    assert client._cached_nonces == {"5Signer": 7}
+
+    # 3. _retry_rpc holds _connection_lock while invoking substrate.
+    lock = threading.RLock()
+    lock_held = []
+    client2 = object.__new__(SubstrateRPCClient)
+    client2._connection_lock = lock
+    client2._max_retries = 0
+    client2._initial_backoff_seconds = 0.0
+    client2._max_backoff_seconds = 0.0
+    client2._backoff_multiplier = 1.0
+    client2._sleep = lambda _d: None
+    client2._substrate = object()
+
+    def _check_locked():
+        # Verify the current thread holds the RLock (non-blocking acquire by
+        # another thread must fail).
+        other_acquired = []
+
+        def _probe():
+            got = lock.acquire(blocking=False)
+            other_acquired.append(got)
+            if got:
+                lock.release()
+
+        t = threading.Thread(target=_probe)
+        t.start()
+        t.join()
+        lock_held.append(not other_acquired[0])
+        return "ok"
+
+    assert client2._retry_rpc("op", _check_locked) == "ok"
+    assert lock_held == [True]

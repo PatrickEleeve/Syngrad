@@ -510,3 +510,437 @@ def test_client_stream_helper_persists_receipts(tmp_path, monkeypatch):
     finally:
         client.close()
         server.stop(0)
+
+
+def test_stream_rejects_malformed_frames_without_evicting_honest_sessions():
+    server, channel, stub, client = _start()
+    try:
+        server._dataplane_service._max_sessions = 1
+        client.register_worker("worker-honest", 2)
+        batch = _v4_batch(
+            client,
+            "worker-honest",
+            30,
+            2,
+            [b"chunk-0", b"chunk-1"],
+        )
+        ack = stub.StreamGradientChunks(iter([_frame(batch, 0)]))
+        assert ack.last_sequence == 0
+        assert len(server._dataplane_service._sessions) == 1
+
+        # Malformed frames (missing chunk, empty masked_chunk, bad payload_root,
+        # wrong protocol_version, unregistered worker) must NOT evict the honest session.
+        bad_empty = worker_pb2.ChunkFrame(idempotency_token="bad-1", sequence=0)
+        with pytest.raises(grpc.RpcError) as excinfo:
+            stub.StreamGradientChunks(iter([bad_empty]))
+        assert excinfo.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+
+        bad_root = _frame(batch, 0)
+        bad_root.idempotency_token = "bad-2"
+        bad_root.chunk.worker_id = "attacker"
+        bad_root.chunk.payload_root = b"\x00" * 5
+        with pytest.raises(grpc.RpcError) as excinfo:
+            stub.StreamGradientChunks(iter([bad_root]))
+        assert excinfo.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+
+        bad_ver = _frame(batch, 0)
+        bad_ver.idempotency_token = "bad-3"
+        bad_ver.chunk.worker_id = "attacker"
+        bad_ver.chunk.protocol_version = 999
+        with pytest.raises(grpc.RpcError) as excinfo:
+            stub.StreamGradientChunks(iter([bad_ver]))
+        assert excinfo.value.code() == grpc.StatusCode.FAILED_PRECONDITION
+
+        # Honest session is still intact and resumes at sequence 1.
+        status = _query(stub, batch)
+        assert status.known is True and status.last_sequence == 0
+    finally:
+        client.close()
+        channel.close()
+        server.stop(0)
+
+
+@pytest.fixture
+def legacy_round_db(tmp_path):
+    import sqlite3
+    from flchain_fl.aggregator_round_state import AggregatorRoundStateStore
+
+    v2_path = tmp_path / "private-v2" / "rounds.sqlite3"
+    v2_path.parent.mkdir(mode=0o700, parents=True)
+    conn = sqlite3.connect(v2_path)
+    conn.executescript(
+        """
+        CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+        CREATE TABLE rounds (
+            task_id BLOB NOT NULL CHECK(length(task_id)=8),
+            epoch INTEGER NOT NULL CHECK(epoch>=0 AND epoch<4294967296),
+            status TEXT NOT NULL CHECK(status IN ('active','finalizing','complete')),
+            round_seed BLOB, survivors TEXT, dropped TEXT,
+            first_chunk_at REAL, seed_fixed_at REAL, reveal_phase_at REAL,
+            phase_hash BLOB, result BLOB, result_hash BLOB,
+            PRIMARY KEY(task_id, epoch)
+        ) WITHOUT ROWID;
+        CREATE TABLE records (
+            kind TEXT NOT NULL CHECK(kind IN ('submission','chunk','opening','completion')),
+            task_id BLOB NOT NULL, epoch INTEGER NOT NULL,
+            worker_id TEXT NOT NULL, item_index INTEGER NOT NULL,
+            payload BLOB NOT NULL, payload_hash BLOB NOT NULL CHECK(length(payload_hash)=32),
+            PRIMARY KEY(kind, task_id, epoch, worker_id, item_index),
+            FOREIGN KEY(task_id, epoch) REFERENCES rounds(task_id, epoch) ON DELETE CASCADE
+        ) WITHOUT ROWID;
+        CREATE TABLE settled_rounds (
+            task_id BLOB NOT NULL CHECK(length(task_id)=8),
+            epoch INTEGER NOT NULL CHECK(epoch>=0 AND epoch<4294967296),
+            applied INTEGER NOT NULL CHECK(applied IN (0,1)),
+            settled_hash BLOB NOT NULL CHECK(length(settled_hash)=32),
+            PRIMARY KEY(task_id, epoch)
+        ) WITHOUT ROWID;
+        INSERT INTO metadata(key, value) VALUES ('schema_version', '2');
+        """
+    )
+    task_bytes = (42).to_bytes(8, "big")
+    phase_hash = AggregatorRoundStateStore._phase_hash(
+        task_bytes, 3, None, None, None, 1_800_000_000.0, None, None, shard_index=0
+    )
+    conn.execute(
+        "INSERT INTO rounds(task_id, epoch, status, first_chunk_at, phase_hash) "
+        "VALUES (?, 3, 'active', ?, ?)",
+        (task_bytes, 1_800_000_000.0, phase_hash),
+    )
+    conn.commit()
+    v2_path.chmod(0o600)
+
+    def insert(kind, worker, index, payload):
+        conn.execute(
+            "INSERT INTO records VALUES (?, ?, 3, ?, ?, ?, ?)",
+            (kind, task_bytes, worker, index, payload, hashlib.sha256(payload).digest()),
+        )
+        conn.commit()
+
+    try:
+        yield v2_path, conn, insert
+    finally:
+        conn.close()
+
+
+def test_v2_migration_splits_phase_and_preserves_retries(legacy_round_db):
+    from flchain_fl.aggregator_round_state import AggregatorRoundStateStore
+
+    path, conn, insert = legacy_round_db
+    chunks = {}
+    for shard in (0, 7):
+        worker = f"worker-{shard}"
+        chunks[shard] = worker_pb2.GradientChunkRequest(
+            task_id=42, epoch=3, worker_id=worker, shard_index=shard, masked_chunk=b"abc"
+        ).SerializeToString()
+        insert("chunk", worker, 0, chunks[shard])
+    message = worker_pb2.MaskedGradientRequest(task_id=42, epoch=3, worker_id="w")
+    message.commitment.shard_index = 7
+    insert("submission", "w", -1, message.SerializeToString())
+    conn.close()
+    store = AggregatorRoundStateStore(path)
+    rows = store.load()
+    assert [(r.shard_index, r.chunks) for r in rows] == [(0, (chunks[0],)), (7, (chunks[7],))]
+    assert rows[1].submissions == (message.SerializeToString(),)
+    assert rows[0].first_chunk_at == rows[1].first_chunk_at == 1_800_000_000.0
+    assert not store.put_chunk(
+        42, 3, "worker-7", 0, chunks[7], first_chunk_at=1_800_000_001.0, shard_index=7
+    )
+    store.close()
+    store = AggregatorRoundStateStore(path)
+    assert store.load() == rows
+    store.delete_round(42, 3, shard_index=7)
+    store.close()
+    store = AggregatorRoundStateStore(path)
+    assert store.load() == (rows[0],)
+    store.close()
+
+
+@pytest.mark.parametrize("complete", [False, True])
+def test_v2_completion_identifies_nonzero_shard(legacy_round_db, complete):
+    from flchain_fl.aggregator import _encode_completion_record
+    from flchain_fl.receipts import COMPLETION_RECEIPT_PROTOCOL_VERSION
+    from flchain_fl.aggregator_round_state import (
+        AggregatorRoundStateStore, _encode_result, _RESULT_HASH_DOMAIN,
+    )
+
+    path, conn, insert = legacy_round_db
+    request = worker_pb2.SketchOpeningRequest(task_id=42, epoch=3, worker_id="w")
+    request.opening.task_id = 42
+    request.opening.epoch = 3
+    request.opening.worker_id = "w"
+    request.opening.shard_index = 5
+    response = worker_pb2.SketchOpeningResponse(
+        accepted=True, completion_receipt=True, receipt_shard_index=5,
+        receipt_signature=b"s" * 64, receipt_signer=b"k" * 32,
+        receipt_protocol_version=COMPLETION_RECEIPT_PROTOCOL_VERSION,
+        payload_root=b"p" * 32, masked_payload_hash=b"h" * 32,
+    )
+    framed = _encode_completion_record(request, response, b"w" * 32)
+    insert("completion", "w", 0, framed)
+    if complete:
+        result = _encode_result(dict(
+            task_id=42, epoch=3, num_workers=1, vector_length=4,
+            shard_ranges=True, round_seed=b"s" * 32, survivors=["w"], dropped=[],
+            participant_set_hash=b"p" * 32, transcript_hash=b"t" * 32,
+            aggregate_sketch_hash=b"a" * 32,
+        ))
+        conn.execute(
+            "UPDATE rounds SET status='complete', result=?, result_hash=?",
+            (result, hashlib.sha256(_RESULT_HASH_DOMAIN + result).digest()),
+        )
+        conn.commit()
+    else:
+        insert("opening", "w", -1, request.SerializeToString())
+    conn.close()
+    store = AggregatorRoundStateStore(path)
+    row, = store.load()
+    assert row.shard_index == 5 and row.completions == (framed,)
+    assert row.openings == (() if complete else (request.SerializeToString(),))
+    assert (row.result is not None) == complete
+    store.close()
+
+
+@pytest.mark.parametrize("problem", ["empty", "malformed", "wrong-key", "bad-phase"])
+def test_v2_ambiguous_records_roll_back(legacy_round_db, problem):
+    import sqlite3
+    from flchain_fl.aggregator_round_state import (
+        AggregatorRoundStateError, AggregatorRoundStateStore,
+    )
+
+    path, conn, insert = legacy_round_db
+    if problem != "empty":
+        payload = worker_pb2.GradientChunkRequest(
+            task_id=42, epoch=3, worker_id="w", shard_index=4
+        ).SerializeToString()
+        insert("chunk", "w", 0, payload)
+        if problem == "bad-phase":
+            conn.execute("UPDATE rounds SET phase_hash=zeroblob(32)")
+            conn.commit()
+        else:
+            insert("chunk", "x", 0, payload if problem == "wrong-key" else b"invalid")
+    original = conn.execute("SELECT * FROM records").fetchall()
+    conn.close()
+    with pytest.raises(AggregatorRoundStateError, match="v2"):
+        AggregatorRoundStateStore(path)
+    conn = sqlite3.connect(path)
+    assert conn.execute("SELECT value FROM metadata").fetchone() == ("2",)
+    assert conn.execute("SELECT * FROM records").fetchall() == original
+    assert not conn.execute("SELECT name FROM sqlite_master WHERE name LIKE '%_v3'").fetchall()
+    conn.close()
+
+
+def test_round_state_multi_shard_isolation_and_abandon_purge(tmp_path, monkeypatch):
+    from flchain_fl.aggregator import AggregatorWorkerService
+    from flchain_fl.aggregator_round_state import AggregatorRoundStateStore
+
+    # Multi-shard isolation in schema v3: same (task, epoch, worker) on
+    #    different shards never collide.
+    store_path = tmp_path / "private-ms" / "rounds.sqlite3"
+    store = AggregatorRoundStateStore(store_path)
+    assert store.put_chunk(
+        7, 5, "w1", 0, b"shard-0-chunk", first_chunk_at=1_800_000_000.0, shard_index=0
+    )
+    assert store.put_chunk(
+        7, 5, "w1", 0, b"shard-1-chunk", first_chunk_at=1_800_000_001.0, shard_index=1
+    )
+    loaded = store.load()
+    assert [(r.task_id, r.epoch, r.shard_index) for r in loaded] == [(7, 5, 0), (7, 5, 1)]
+    assert loaded[0].chunks == (b"shard-0-chunk",)
+    assert loaded[1].chunks == (b"shard-1-chunk",)
+    store.close()
+
+    # _abandon_round_locked purges prior-attempt SQLite rows and *_wall_at
+    #    entries so retries with different bytes do not trip _round_state_fault.
+    monkeypatch.setenv("FLCHAIN_DEPLOYMENT_MODE", "local")
+    monkeypatch.setenv("FLCHAIN_THRESHOLD_UNMASK", "1")
+    rs_path = tmp_path / "svc-rounds" / "rounds.sqlite3"
+    svc = AggregatorWorkerService(
+        min_steps=1,
+        secure_agg_protocol="dh",
+        state_file=str(tmp_path / "svc-model" / "global.json"),
+        round_state_file=str(rs_path),
+    )
+    try:
+        svc._round_state_store.put_chunk(
+            9, 2, "w1", 0, b"attempt-1-bytes", first_chunk_at=1_800_000_000.0, shard_index=1
+        )
+        svc._v2_seed_fixed_wall_at[(9, 2)] = 1_800_000_010.0
+        svc._v2_reveal_phase_wall_at[(9, 2)] = 1_800_000_020.0
+        with svc._lock:
+            svc._abandon_round_locked((9, 2), 2, {}, shard_index=1)
+        assert (9, 2) not in svc._v2_seed_fixed_wall_at
+        assert (9, 2) not in svc._v2_reveal_phase_wall_at
+        assert svc._round_state_store.load() == ()
+        # Retry with different bytes succeeds cleanly without tripping _round_state_fault.
+        svc._round_state_store.put_chunk(
+            9, 2, "w1", 0, b"attempt-2-different-bytes", first_chunk_at=1_800_000_030.0, shard_index=1
+        )
+        assert svc._round_state_fault is None
+    finally:
+        svc.close()
+
+
+def test_aggregator_caps_merkle_proof_exchange_payload_and_wraps_i128():
+    from flchain_fl.aggregator import (
+        MAX_THRESHOLD_EXCHANGE_BYTES,
+        THRESHOLD_UNMASK_PROTOCOL_VERSION,
+        AggregatorWorkerService,
+    )
+    from flchain_fl.proto import flchain_pb2
+    from flchain_fl.sketch import derive_signed_coordinates, wrap_i128
+
+    class _Abort(RuntimeError):
+        def __init__(self, code, details):
+            super().__init__(details)
+            self.code = code
+
+    class _Ctx:
+        def abort(self, code, details):
+            raise _Abort(code, details)
+
+        @staticmethod
+        def invocation_metadata():
+            return []
+
+    svc = AggregatorWorkerService(min_steps=1, secure_agg_protocol="dh")
+    # 1. _verify_sketch_opening_or_abort rejects oversized merkle_proof pre-parse.
+    seed = b"\x05" * 32
+    coords = derive_signed_coordinates(seed, 4, min(svc._v2_sketch_dim, 4))
+    opening = flchain_pb2.SketchOpening(
+        worker_id="w1",
+        task_id=1,
+        epoch=1,
+        shard_index=0,
+        update_root=b"\xaa" * 32,
+        sketch_seed=seed,
+        vector_length=4,
+        sketch_values=[c.sign * 1 for c in coords],
+        openings=[
+            flchain_pb2.SketchCoordinateOpening(
+                coordinate_index=c.index,
+                quantized_value=1,
+                chunk_salt=b"salt",
+                merkle_proof=[b"\x11" * 32] * 100,  # exceeds depth 2
+            )
+            for c in coords
+        ],
+    )
+    with pytest.raises(_Abort) as exc:
+        svc._verify_sketch_opening_or_abort(opening, _Ctx())
+    assert exc.value.code == grpc.StatusCode.INVALID_ARGUMENT
+    assert "merkle proof length" in str(exc.value)
+
+    # 2. ExchangeThresholdShares caps serialized request payload under 4 MiB.
+    oversized = worker_pb2.ExchangeThresholdSharesRequest(
+        worker_id="w1",
+        task_id=1,
+        epoch=1,
+        shard_index=0,
+        context_id=1,
+        protocol_version=THRESHOLD_UNMASK_PROTOCOL_VERSION,
+        uploads=[
+            worker_pb2.EncryptedThresholdShare(
+                dealer_worker_id="w1",
+                holder_worker_id="w2",
+                holder_id=2,
+                secret_kind=worker_pb2.PAIRWISE_DH_SK,
+                nonce=b"\x01" * 12,
+                ciphertext=b"\x02" * (MAX_THRESHOLD_EXCHANGE_BYTES // 2),
+                envelope_hash=b"\x03" * 32,
+            ),
+            worker_pb2.EncryptedThresholdShare(
+                dealer_worker_id="w1",
+                holder_worker_id="w3",
+                holder_id=3,
+                secret_kind=worker_pb2.SELF_MASK_SEED,
+                nonce=b"\x01" * 12,
+                ciphertext=b"\x02" * (MAX_THRESHOLD_EXCHANGE_BYTES // 2),
+                envelope_hash=b"\x03" * 32,
+            ),
+        ],
+    )
+    with pytest.raises(_Abort) as exc:
+        svc.ExchangeThresholdShares(oversized, _Ctx())
+    assert exc.value.code == grpc.StatusCode.RESOURCE_EXHAUSTED
+    assert "4 MiB" in str(exc.value)
+
+    # 3. aggregate_sketch_for uses wrapping i128 arithmetic (no overflow).
+    max_i128 = (1 << 127) - 1
+    svc._sketch_openings_by_round[(99, 1)] = {
+        "w1": {"sketch_values": [max_i128]},
+        "w2": {"sketch_values": [1]},
+    }
+    assert svc.aggregate_sketch_for(99, 1) == [wrap_i128(max_i128 + 1)]
+
+    # 4. Stale protocol version error strings report THRESHOLD_UNMASK_PROTOCOL_VERSION.
+    wrong_ver = worker_pb2.ExchangeThresholdSharesRequest(
+        worker_id="w1",
+        task_id=1,
+        epoch=1,
+        shard_index=0,
+        context_id=1,
+        protocol_version=1,
+    )
+    with pytest.raises(_Abort) as exc:
+        svc.ExchangeThresholdShares(wrong_ver, _Ctx())
+    assert f"FL protocol {THRESHOLD_UNMASK_PROTOCOL_VERSION}" in str(exc.value)
+
+    # 5. RevealThresholdShares rejects malformed non-empty chain_key even in local mode.
+    import flchain_fl.aggregator as agg_mod
+
+    if agg_mod._rust_privacy is not None and all(
+        hasattr(agg_mod._rust_privacy, name)
+        for name in (
+            "verify_key_share_v2",
+            "reconstruct_threshold_secret_v2",
+            "x25519_public_key_from_private",
+        )
+    ):
+        svc._threshold_contexts[77] = {
+            "context_id": 77,
+            "round_key": (1, 1, 0, 1, 1),
+            "cohort_hash": b"\x11" * 32,
+            "threshold": 2,
+            "participants_by_id": {
+                "w1": {
+                    "worker_id": "w1",
+                    "holder_id": 1,
+                    "chain_pubkey": b"\x99" * 16,  # malformed (not 0 or 32 bytes)
+                    "self_mask_commitment": b"\x22" * 32,
+                }
+            },
+            "envelopes": {},
+            "persisted": {"w1": set()},
+            "plan": {
+                "plan_hash": b"\x33" * 32,
+                "survivors": ["w1"],
+                "dropped": [],
+            },
+            "reveals": {},
+            "recovered_self": {},
+            "recovered_pairwise": {},
+            "recovery_complete": False,
+        }
+        reveal_req = worker_pb2.RevealThresholdSharesRequest(
+            worker_id="w1",
+            task_id=1,
+            epoch=1,
+            shard_index=0,
+            context_id=77,
+            plan_hash=b"\x33" * 32,
+            protocol_version=THRESHOLD_UNMASK_PROTOCOL_VERSION,
+            reveals=[
+                worker_pb2.ThresholdShareReveal(
+                    dealer_worker_id="w1",
+                    holder_worker_id="w1",
+                    holder_id=1,
+                    secret_kind=worker_pb2.SELF_MASK_SEED,
+                    direct_self_seed=b"\x44" * 32,
+                )
+            ],
+        )
+        with pytest.raises(_Abort) as exc:
+            svc.RevealThresholdShares(reveal_req, _Ctx())
+        assert exc.value.code == grpc.StatusCode.FAILED_PRECONDITION
+        assert "32-byte account key" in str(exc.value)

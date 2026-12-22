@@ -26,6 +26,11 @@ from flchain_fl.settlement import AuditReveal
 from flchain_fl.transcript_audit import AuditVerdict
 
 
+@pytest.fixture(autouse=True)
+def explicit_local_audit_mode(monkeypatch):
+    monkeypatch.setenv("FLCHAIN_DEPLOYMENT_MODE", "local")
+
+
 class _FakeChain:
     def __init__(self, *, committee, deadline=100, commit_deadline=90, block=1):
         self.pending = [{"worker": "w1", "epoch": 1, "shard_index": 0}]
@@ -1145,3 +1150,125 @@ def test_challenge_vote_abstains_on_unreadable_attempt_value(
     assert events[0]["event"] == "audit_vote_abstained"
     assert events[0]["reason"] == reason
     assert chain.challenge_commits == []
+
+
+def test_dp_envelope_evaluator_maps_commitment_schema_keyerror_to_inconclusive():
+    for missing_field in ("dp_noise_commitment", "dp_sigma_quantized"):
+        commitment, reveal = _dp_fixture()
+        del commitment[missing_field]
+        outcome = DpEnvelopeEvaluator(_DpChain(commitment)).evaluate(
+            worker="w1", task_id=0, epoch=1, shard_index=0, reveal=reveal
+        )
+        assert outcome[3] is AuditVerdict.INCONCLUSIVE
+        assert outcome[0] is False
+
+    bad_policy_commitment, reveal = _dp_fixture()
+    bad_policy_commitment["dp_policy"] = {"unexpected": "schema"}
+    outcome = DpEnvelopeEvaluator(_DpChain(bad_policy_commitment)).evaluate(
+        worker="w1", task_id=0, epoch=1, shard_index=0, reveal=reveal
+    )
+    assert outcome[3] is AuditVerdict.INCONCLUSIVE
+
+
+def test_pending_votes_pruned_when_vanished_from_work_and_closed_or_expired(tmp_path):
+    chain = _FakeChain(committee=[ME.hex()], commit_deadline=50, deadline=100, block=1)
+    state = str(tmp_path / "prune.json")
+    voter = AuditCommitteeVoter(
+        chain,
+        account_pubkey=ME,
+        reveal_store=_Store(present=True),
+        auditor=_Auditor(passed=True),
+        state_path=state,
+        grace_blocks=0,
+    )
+    assert voter.run_once(0)[0]["event"] == "audit_vote_committed"
+    assert len(voter._pending) == 1
+
+    # Audit vanishes from work while deadline is still in the future -> keep nonce.
+    chain.pending = []
+    chain.block = 20
+    voter.run_once(0)
+    assert len(voter._pending) == 1
+
+    # Once the reveal deadline passes (or on-chain deadline becomes None), prune.
+    chain.block = 100
+    events = voter.run_once(0)
+    assert voter._pending == {}
+    assert any(
+        e["event"] == "audit_vote_dropped" and e["reason"] == "audit_closed_or_expired"
+        for e in events
+    )
+    reloaded = AuditCommitteeVoter(chain, account_pubkey=ME, state_path=state)
+    assert reloaded._pending == {}
+
+
+def test_peek_reveal_fails_closed_when_deployment_mode_unset_or_non_local(monkeypatch):
+    chain = _FakeChain(committee=[ME.hex()], deadline=100, block=1)
+    store = _Store(present=True)
+    voter = AuditCommitteeVoter(chain, account_pubkey=ME, reveal_store=store)
+
+    monkeypatch.delenv("FLCHAIN_DEPLOYMENT_MODE", raising=False)
+    assert voter._peek_reveal("w1", 0, 1, 0) is None
+
+    for mode in ("production", "devnet", "invalid-mode"):
+        monkeypatch.setenv("FLCHAIN_DEPLOYMENT_MODE", mode)
+        assert voter._peek_reveal("w1", 0, 1, 0) is None
+
+    monkeypatch.setenv("FLCHAIN_DEPLOYMENT_MODE", "local")
+    assert voter._peek_reveal("w1", 0, 1, 0) == {"seed": "abc"}
+
+
+def test_run_once_isolates_per_audit_rpc_error_and_still_reveals_urgent_pending(tmp_path):
+    chain = _FakeChain(committee=[ME.hex()], commit_deadline=50, deadline=100, block=1)
+    chain.pending = [
+        {"worker": "w-good", "epoch": 1, "shard_index": 0},
+    ]
+    voter = AuditCommitteeVoter(
+        chain,
+        account_pubkey=ME,
+        reveal_store=_Store(present=True),
+        auditor=_Auditor(passed=True),
+        state_path=str(tmp_path / "iso.json"),
+        grace_blocks=0,
+    )
+    assert voter.run_once(0)[0]["event"] == "audit_vote_committed"
+
+    # Now enter reveal phase and put a broken audit FIRST in work.
+    chain.block = 50
+    bad_key = audit_key(0, chain.account_pubkey("w-bad"), 2, 0)
+    chain.pending = [
+        {"worker": "w-bad", "epoch": 2, "shard_index": 0},
+        {"worker": "w-good", "epoch": 1, "shard_index": 0},
+    ]
+    original_committee = chain.audit_committee
+
+    def flaky_committee(key):
+        if key == bad_key:
+            raise ConnectionError("single-audit rpc timeout")
+        return original_committee(key)
+
+    chain.audit_committee = flaky_committee
+    with pytest.raises(ConnectionError, match="single-audit rpc timeout"):
+        voter.run_once(0)
+    # Urgent reveal for w-good MUST still have been submitted and cleared!
+    assert len(chain.reveals) == 1
+    assert chain.reveals[0][1] == "w-good"
+    assert voter._pending == {}
+
+
+def test_commit_normalizes_error_tokens_consistently_with_reveal():
+    class _SpacedClosedChain(_FakeChain):
+        def commit_audit_vote(self, *args, **kwargs):
+            raise RuntimeError("Audit_Vote-Closed: window elapsed")
+
+    chain = _SpacedClosedChain(committee=[ME.hex()], deadline=100, block=80)
+    voter = AuditCommitteeVoter(
+        chain,
+        account_pubkey=ME,
+        reveal_store=_Store(present=True),
+        auditor=_Auditor(passed=True),
+        grace_blocks=0,
+    )
+    events = voter.run_once(0)
+    assert events[0]["event"] == "audit_vote_dropped"
+    assert voter._pending == {}

@@ -61,6 +61,14 @@ _MAX_AUDIT_VOTE_STATE_BYTES = 2 * 1024 * 1024
 class AuditVoteStateError(RuntimeError):
     """Durable verifier vote state is missing, corrupt, or unsafe."""
 
+
+def _normalize_error_token(exc: BaseException) -> str:
+    """Fold pallet/RPC error text into a compact alphanumeric token."""
+    return "".join(
+        character for character in str(exc).casefold() if character.isalnum()
+    )
+
+
 #: Mirrors `flchain_fl_pow::audit_key` (blake2b-256 over a SCALE-ish tuple).
 AUDIT_KEY_DOMAIN = b"FLCHAIN-AUDIT-KEY-V1"
 CHALLENGE_KEY_DOMAIN = b"FLCHAIN-AUDIT-CHALLENGE-V1"
@@ -427,32 +435,49 @@ class DpEnvelopeEvaluator:
         try:
             from .dp_audit import audit_dp_attestation
             from .settlement import _as_dp_policy
+        except (ImportError, RuntimeError):
+            return self._inconclusive(
+                "DP attestation verifier is unavailable", policy_id=policy_id
+            )
 
+        try:
             raw_commitment = commitment["dp_noise_commitment"]
             if isinstance(raw_commitment, str):
                 raw_commitment = raw_commitment.removeprefix("0x")
+                bytes.fromhex(raw_commitment)
             else:
                 raw_commitment = bytes(raw_commitment)
+            dp_sigma_quantized = int(commitment["dp_sigma_quantized"])
+            dp_policy = _as_dp_policy(commitment.get("dp_policy"))
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            # Chain commitment schema/RPC decoding failure is infrastructure,
+            # never attributable worker misbehavior.
+            return self._inconclusive(
+                f"verified commitment schema is malformed: {exc}",
+                policy_id=policy_id,
+            )
+
+        try:
             result = audit_dp_attestation(
                 dp_noise_seed=bytes(material["dp_noise_seed"]),
                 dp_sigma=float(material["dp_sigma"]),
                 dp_noise_commitment=raw_commitment,
-                dp_sigma_quantized=int(commitment["dp_sigma_quantized"]),
+                dp_sigma_quantized=dp_sigma_quantized,
                 # The runtime already gates the committed quantized sigma
                 # against its authoritative minimum/maximum. Here we verify
                 # that the revealed float opens that exact committed value.
                 min_dp_sigma_quantized=0,
-                dp_policy=_as_dp_policy(commitment.get("dp_policy")),
+                dp_policy=dp_policy,
                 local_entropy=bytes(material["local_entropy"]),
                 chain_beacon=bytes(material["chain_beacon"]),
                 task_id=int(task_id),
                 epoch=int(epoch),
                 shard_index=int(shard_index),
             )
-        except (KeyError, TypeError, ValueError, OverflowError) as exc:
-            # All chain fields were fetched successfully and the envelope was
-            # authenticated. An invalid preimage/encoding is attributable to
-            # that reveal rather than the transport.
+        except (TypeError, ValueError, OverflowError) as exc:
+            # All chain fields were fetched and decoded cleanly and the
+            # envelope was authenticated. An invalid preimage/encoding is
+            # attributable to that reveal rather than the transport.
             return self._fail(f"malformed DP attestation: {exc}", policy_id)
         except (ImportError, RuntimeError):
             return self._inconclusive(
@@ -719,17 +744,39 @@ class AuditCommitteeVoter:
         """One idempotent pass over original and challenge committee work."""
         events: list[dict[str, Any]] = []
         now = int(self._chain.get_block_number())
+        first_error: Exception | None = None
 
-        work: list[tuple[dict[str, Any], bool]] = [
-            (dict(entry), False)
-            for entry in self._chain.list_pending_audits(task_id)
-        ]
+        base_loaded = False
+        work: list[tuple[dict[str, Any], bool]] = []
+        try:
+            work.extend(
+                (dict(entry), False)
+                for entry in self._chain.list_pending_audits(task_id)
+            )
+            base_loaded = True
+        except AuditVoteStateError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - isolate list failure from challenges
+            first_error = exc
+
+        challenges_loaded = False
         challenge_reader = getattr(self._chain, "list_open_audit_challenges", None)
         if callable(challenge_reader):
-            work.extend(
-                (dict(entry), True) for entry in challenge_reader(task_id)
-            )
+            try:
+                work.extend(
+                    (dict(entry), True) for entry in challenge_reader(task_id)
+                )
+                challenges_loaded = True
+            except AuditVoteStateError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - isolate challenge list failure
+                if first_error is None:
+                    first_error = exc
 
+        resolved_work: list[
+            tuple[dict[str, Any], bool, str, int, int, bytes, bytes, str]
+        ] = []
+        live_keys: set[str] = set()
         for entry, is_challenge in work:
             worker = str(entry.get("worker", ""))
             epoch = int(entry.get("epoch", 0))
@@ -751,220 +798,310 @@ class AuditCommitteeVoter:
             base_key = audit_key(task_id, worker_pubkey, epoch, shard_index)
             key = challenge_key(base_key) if is_challenge else base_key
             key_hex = key.hex()
-
-            # Only vote on committees we were actually sampled onto.
-            committee = self._chain.audit_committee(key) or []
-            if not committee:
-                events.append(
-                    {
-                        "event": "audit_vote_abstained",
-                        "audit_key": key_hex,
-                        "challenge": is_challenge,
-                        "worker": worker,
-                        "reason": "audit_committee_unavailable",
-                    }
+            live_keys.add(key_hex)
+            resolved_work.append(
+                (
+                    entry,
+                    is_challenge,
+                    worker,
+                    epoch,
+                    shard_index,
+                    base_key,
+                    key,
+                    key_hex,
                 )
-                continue
-            if not self._committee_contains_me(committee):
-                continue
+            )
 
-            window, window_error = self._vote_window(key)
-            if window is None:
-                events.append(
-                    {
-                        "event": "audit_vote_abstained",
-                        "audit_key": key_hex,
-                        "challenge": is_challenge,
-                        "worker": worker,
-                        "reason": window_error,
-                    }
-                )
-                continue
+        # Process already-pending commitments/reveals BEFORE evaluating new
+        # audits so urgent reveals are never starved behind slow evaluations or
+        # transient RPC faults on unrelated audits.
+        resolved_work.sort(key=lambda item: (0 if item[7] in self._pending else 1))
 
-            pending = self._pending.get(key_hex)
-            if is_challenge:
-                challenge_attempt, attempt_error = self._challenge_attempt(base_key)
-                if challenge_attempt is None:
-                    # The attempt counter keys the pre-counter-state adoption
-                    # and the nonce rotation below. Using a fabricated 0 for
-                    # "unreadable" could rotate a live nonce or bind a commit
-                    # to the wrong attempt, so an unknown attempt abstains
-                    # the whole entry; the durable pending vote survives for
-                    # the next pass.
+        for (
+            _entry,
+            is_challenge,
+            worker,
+            epoch,
+            shard_index,
+            base_key,
+            key,
+            key_hex,
+        ) in resolved_work:
+            try:
+                # Only vote on committees we were actually sampled onto.
+                committee = self._chain.audit_committee(key) or []
+                if not committee:
                     events.append(
                         {
                             "event": "audit_vote_abstained",
                             "audit_key": key_hex,
-                            "challenge": True,
+                            "challenge": is_challenge,
                             "worker": worker,
-                            "reason": attempt_error,
+                            "reason": "audit_committee_unavailable",
                         }
                     )
                     continue
-            else:
-                challenge_attempt = 0
-            if (
-                pending is not None
-                and pending.challenge
-                and pending.challenge_attempt == 0
-                and challenge_attempt == 1
-            ):
-                # State written before the attempt counter was persisted can
-                # only be adopted unambiguously for the first live attempt.
-                # Preserve its already-committed nonce instead of rotating it
-                # and falsely treating DuplicateAuditVote as the new commit.
-                pending.challenge_attempt = challenge_attempt
-                self._pending[key_hex] = pending
-                self._save_state()
-            if (
-                pending is not None
-                and pending.challenge
-                and pending.challenge_attempt > 0
-                and challenge_attempt > max(0, pending.challenge_attempt)
-                and now < window.commit_deadline
-            ):
-                # A reopened challenge reuses the key after clearing its old
-                # commits. Rotate the now-public nonce before recommitting in
-                # the new attempt's commit phase.
-                pending.challenge_attempt = challenge_attempt
-                pending.committed = False
-                pending.commit_may_be_on_chain = False
-                pending.nonce = secrets.token_bytes(32)
-                pending.committed_at = now
-                self._pending[key_hex] = pending
-                self._save_state()
+                if not self._committee_contains_me(committee):
+                    continue
 
-            if pending is not None:
-                if now >= window.reveal_deadline:
-                    self._pending.pop(key_hex, None)
-                    self._save_state()
+                window, window_error = self._vote_window(key)
+                if window is None:
                     events.append(
                         {
-                            "event": "audit_vote_dropped",
+                            "event": "audit_vote_abstained",
                             "audit_key": key_hex,
-                            "challenge": pending.challenge,
-                            "reason": "reveal_window_closed",
+                            "challenge": is_challenge,
+                            "worker": worker,
+                            "reason": window_error,
                         }
                     )
-                elif not pending.committed:
-                    if now >= window.commit_deadline:
-                        if pending.commit_may_be_on_chain:
-                            # The submit response may have been lost after
-                            # inclusion. Reveal with the durably retained
-                            # nonce; the pallet can authoritatively distinguish
-                            # an included commit from AuditVoteNotCommitted.
-                            events.append(self._reveal(key_hex, pending))
-                        else:
-                            self._pending.pop(key_hex, None)
-                            self._save_state()
-                            events.append(
-                                {
-                                    "event": "audit_vote_dropped",
-                                    "audit_key": key_hex,
-                                    "challenge": pending.challenge,
-                                    "reason": "commit_phase_missed",
-                                }
-                            )
-                    else:
-                        events.append(self._commit(key_hex, pending))
-                elif now < window.commit_deadline:
-                    events.append(
-                        {
-                            "event": "audit_vote_reveal_deferred",
-                            "audit_key": key_hex,
-                            "challenge": pending.challenge,
-                            "reason": "commit_phase_open",
-                            "commit_deadline": window.commit_deadline,
-                        }
-                    )
+                    continue
+
+                pending = self._pending.get(key_hex)
+                if is_challenge:
+                    challenge_attempt, attempt_error = self._challenge_attempt(base_key)
+                    if challenge_attempt is None:
+                        # The attempt counter keys the pre-counter-state adoption
+                        # and the nonce rotation below. Using a fabricated 0 for
+                        # "unreadable" could rotate a live nonce or bind a commit
+                        # to the wrong attempt, so an unknown attempt abstains
+                        # the whole entry; the durable pending vote survives for
+                        # the next pass.
+                        events.append(
+                            {
+                                "event": "audit_vote_abstained",
+                                "audit_key": key_hex,
+                                "challenge": True,
+                                "worker": worker,
+                                "reason": attempt_error,
+                            }
+                        )
+                        continue
                 else:
-                    events.append(self._reveal(key_hex, pending))
-                continue
+                    challenge_attempt = 0
+                if (
+                    pending is not None
+                    and pending.challenge
+                    and pending.challenge_attempt == 0
+                    and challenge_attempt == 1
+                ):
+                    # State written before the attempt counter was persisted can
+                    # only be adopted unambiguously for the first live attempt.
+                    # Preserve its already-committed nonce instead of rotating it
+                    # and falsely treating DuplicateAuditVote as the new commit.
+                    pending.challenge_attempt = challenge_attempt
+                    self._pending[key_hex] = pending
+                    self._save_state()
+                if (
+                    pending is not None
+                    and pending.challenge
+                    and pending.challenge_attempt > 0
+                    and challenge_attempt > max(0, pending.challenge_attempt)
+                    and now < window.commit_deadline
+                ):
+                    # A reopened challenge reuses the key after clearing its old
+                    # commits. Rotate the now-public nonce before recommitting in
+                    # the new attempt's commit phase.
+                    pending.challenge_attempt = challenge_attempt
+                    pending.committed = False
+                    pending.commit_may_be_on_chain = False
+                    pending.nonce = secrets.token_bytes(32)
+                    pending.committed_at = now
+                    self._pending[key_hex] = pending
+                    self._save_state()
 
-            if now >= window.reveal_deadline:
-                continue
-            if now >= window.commit_deadline:
+                if pending is not None:
+                    if now >= window.reveal_deadline:
+                        self._pending.pop(key_hex, None)
+                        self._save_state()
+                        events.append(
+                            {
+                                "event": "audit_vote_dropped",
+                                "audit_key": key_hex,
+                                "challenge": pending.challenge,
+                                "reason": "reveal_window_closed",
+                            }
+                        )
+                    elif not pending.committed:
+                        if now >= window.commit_deadline:
+                            if pending.commit_may_be_on_chain:
+                                # The submit response may have been lost after
+                                # inclusion. Reveal with the durably retained
+                                # nonce; the pallet can authoritatively distinguish
+                                # an included commit from AuditVoteNotCommitted.
+                                events.append(self._reveal(key_hex, pending))
+                            else:
+                                self._pending.pop(key_hex, None)
+                                self._save_state()
+                                events.append(
+                                    {
+                                        "event": "audit_vote_dropped",
+                                        "audit_key": key_hex,
+                                        "challenge": pending.challenge,
+                                        "reason": "commit_phase_missed",
+                                    }
+                                )
+                        else:
+                            events.append(self._commit(key_hex, pending))
+                    elif now < window.commit_deadline:
+                        events.append(
+                            {
+                                "event": "audit_vote_reveal_deferred",
+                                "audit_key": key_hex,
+                                "challenge": pending.challenge,
+                                "reason": "commit_phase_open",
+                                "commit_deadline": window.commit_deadline,
+                            }
+                        )
+                    else:
+                        events.append(self._reveal(key_hex, pending))
+                    continue
+
+                if now >= window.reveal_deadline:
+                    continue
+                if now >= window.commit_deadline:
+                    events.append(
+                        {
+                            "event": "audit_vote_abstained",
+                            "audit_key": key_hex,
+                            "challenge": is_challenge,
+                            "worker": worker,
+                            "reason": "commit_phase_missed",
+                        }
+                    )
+                    continue
+
+                reveal = self._peek_reveal(worker, task_id, epoch, shard_index)
+                grace_expires = window.commit_deadline - self._grace_blocks
+                if reveal is None and now < grace_expires:
+                    # NORMAL early state: the worker publishes only after seeing
+                    # itself in PendingAudits. Committing FAIL here would seal a
+                    # verdict the reveal is about to refute — and a commitment is
+                    # by construction irrevocable.
+                    events.append(
+                        {
+                            "event": "audit_vote_deferred",
+                            "audit_key": key_hex,
+                            "challenge": is_challenge,
+                            "reason": "awaiting_worker_reveal",
+                            "grace_expires_at": grace_expires,
+                        }
+                    )
+                    continue
+
+                if self._evaluator is None and self._auditor is None:
+                    # MED-7: without an evaluator or TranscriptAuditor this
+                    # verifier cannot tell real training from a fabrication.
+                    # Abstain rather than rubber-stamp a PASS or slash an honest
+                    # worker with an unsubstantiated FAIL.
+                    events.append(
+                        {
+                            "event": "audit_vote_abstained",
+                            "audit_key": key_hex,
+                            "challenge": is_challenge,
+                            "worker": worker,
+                            "reason": "no_auditor_configured",
+                        }
+                    )
+                    continue
+
+                passed, score_bps, evidence, verdict, policy_id = self._evaluate(
+                    worker, task_id, epoch, shard_index, reveal
+                )
+                if verdict is AuditVerdict.INCONCLUSIVE:
+                    # FL-002: inability to determine is an abstention, never a
+                    # worker FAIL and never a rubber-stamped PASS.
+                    events.append(
+                        {
+                            "event": "audit_vote_abstained",
+                            "audit_key": key_hex,
+                            "challenge": is_challenge,
+                            "worker": worker,
+                            "reason": "audit_inconclusive",
+                            "evidence": evidence.hex() if evidence else None,
+                        }
+                    )
+                    continue
+                events.append(
+                    self._commit(
+                        key_hex,
+                        PendingVote(
+                            task_id=task_id,
+                            worker=worker,
+                            epoch=epoch,
+                            shard_index=shard_index,
+                            policy_id=policy_id,
+                            passed=passed,
+                            audit_score_bps=score_bps,
+                            evidence_hash=evidence,
+                            nonce=secrets.token_bytes(32),
+                            challenge=is_challenge,
+                            challenge_attempt=challenge_attempt,
+                            committed_at=now,
+                        ),
+                    )
+                )
+            except AuditVoteStateError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - isolate per-audit RPC faults
+                if first_error is None:
+                    first_error = exc
                 events.append(
                     {
-                        "event": "audit_vote_abstained",
+                        "event": "audit_vote_error",
                         "audit_key": key_hex,
                         "challenge": is_challenge,
                         "worker": worker,
-                        "reason": "commit_phase_missed",
+                        "error": str(exc),
                     }
                 )
-                continue
 
-            reveal = self._peek_reveal(worker, task_id, epoch, shard_index)
-            grace_expires = window.commit_deadline - self._grace_blocks
-            if reveal is None and now < grace_expires:
-                # NORMAL early state: the worker publishes only after seeing
-                # itself in PendingAudits. Committing FAIL here would seal a
-                # verdict the reveal is about to refute — and a commitment is
-                # by construction irrevocable.
+        # Prune pending votes whose audit vanished from active work once the
+        # chain confirms the reveal deadline is absent (closed/removed) or has
+        # elapsed, preventing unbounded state-file growth toward the 2 MiB cap.
+        reveal_reader = getattr(self._chain, "audit_vote_deadline", None)
+        pruned_any = False
+        for key_hex, pending in list(self._pending.items()):
+            if pending.task_id != task_id or key_hex in live_keys:
+                continue
+            if pending.challenge and not challenges_loaded:
+                continue
+            if not pending.challenge and not base_loaded:
+                continue
+            if not pending.committed and not pending.commit_may_be_on_chain:
+                self._pending.pop(key_hex, None)
+                pruned_any = True
                 events.append(
                     {
-                        "event": "audit_vote_deferred",
+                        "event": "audit_vote_dropped",
                         "audit_key": key_hex,
-                        "challenge": is_challenge,
-                        "reason": "awaiting_worker_reveal",
-                        "grace_expires_at": grace_expires,
+                        "challenge": pending.challenge,
+                        "reason": "audit_closed_or_expired",
                     }
                 )
                 continue
-
-            if self._evaluator is None and self._auditor is None:
-                # MED-7: without an evaluator or TranscriptAuditor this
-                # verifier cannot tell real training from a fabrication.
-                # Abstain rather than rubber-stamp a PASS or slash an honest
-                # worker with an unsubstantiated FAIL.
+            if not callable(reveal_reader):
+                continue
+            try:
+                reveal_deadline = reveal_reader(bytes.fromhex(key_hex))
+            except Exception:  # noqa: BLE001 - keep pending nonce on transient read error
+                continue
+            if reveal_deadline is None or now >= int(reveal_deadline):
+                self._pending.pop(key_hex, None)
+                pruned_any = True
                 events.append(
                     {
-                        "event": "audit_vote_abstained",
+                        "event": "audit_vote_dropped",
                         "audit_key": key_hex,
-                        "challenge": is_challenge,
-                        "worker": worker,
-                        "reason": "no_auditor_configured",
+                        "challenge": pending.challenge,
+                        "reason": "audit_closed_or_expired",
                     }
                 )
-                continue
+        if pruned_any:
+            self._save_state()
 
-            passed, score_bps, evidence, verdict, policy_id = self._evaluate(
-                worker, task_id, epoch, shard_index, reveal
-            )
-            if verdict is AuditVerdict.INCONCLUSIVE:
-                # FL-002: inability to determine is an abstention, never a
-                # worker FAIL and never a rubber-stamped PASS.
-                events.append(
-                    {
-                        "event": "audit_vote_abstained",
-                        "audit_key": key_hex,
-                        "challenge": is_challenge,
-                        "worker": worker,
-                        "reason": "audit_inconclusive",
-                        "evidence": evidence.hex() if evidence else None,
-                    }
-                )
-                continue
-            events.append(
-                self._commit(
-                    key_hex,
-                    PendingVote(
-                        task_id=task_id,
-                        worker=worker,
-                        epoch=epoch,
-                        shard_index=shard_index,
-                        policy_id=policy_id,
-                        passed=passed,
-                        audit_score_bps=score_bps,
-                        evidence_hash=evidence,
-                        nonce=secrets.token_bytes(32),
-                        challenge=is_challenge,
-                        challenge_attempt=challenge_attempt,
-                        committed_at=now,
-                    ),
-                )
-            )
+        if first_error is not None:
+            raise first_error
         return events
 
     def _vote_window(self, key: bytes) -> tuple[AuditVoteWindow | None, str]:
@@ -1052,7 +1189,7 @@ class AuditCommitteeVoter:
                 commitment,
             )
         except Exception as exc:  # noqa: BLE001
-            message = str(exc).lower()
+            message = _normalize_error_token(exc)
             if "duplicateauditvote" in message:
                 # Duplicate means only that this verifier already owns the
                 # `(vote_key, voter)` slot. If the durable nonce journal was
@@ -1129,9 +1266,7 @@ class AuditCommitteeVoter:
             # pallet error with spaces, underscores or hyphens. Compare a
             # compact token so all of those forms take the same deterministic
             # recovery path.
-            message = "".join(
-                character for character in str(exc).casefold() if character.isalnum()
-            )
+            message = _normalize_error_token(exc)
             if "auditvotenotcommitted" in message:
                 # An inconclusive challenge close clears its challenge-domain
                 # commits but deliberately permits a later retry under the same
@@ -1406,9 +1541,12 @@ class AuditCommitteeVoter:
             # production there is no excuse for accepting them: abstain.
             from .config import normalize_deployment_mode
 
-            if normalize_deployment_mode(
-                os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local")
-            ) == "production":
+            if (
+                normalize_deployment_mode(
+                    os.getenv("FLCHAIN_DEPLOYMENT_MODE", "production")
+                )
+                != "local"
+            ):
                 return None
             return self._reveal_store.peek(worker, task_id, epoch, shard_index)
         except Exception:  # noqa: BLE001 - tamper/transport failure means abstain

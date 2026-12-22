@@ -54,8 +54,11 @@ object store are injected by the caller.
 
 from __future__ import annotations
 
+import inspect
 import time
 from typing import Any
+
+_PRIOR_PHASE_UNREADABLE = object()
 
 from .da_publisher import (
     TRANSCRIPT_BINDING,
@@ -248,6 +251,8 @@ class RoundLeader:
         if not opened:
             return None  # never close a round nobody opened
         expected = self._expected_openers(epoch)
+        if expected is None:
+            return None  # RPC error reading commitments — defer rather than drop honest workers
         missing = expected - opened
         key = (round_id, attempt)
         if missing:
@@ -268,6 +273,33 @@ class RoundLeader:
         event["dropped"] = sorted(missing)
         return event
 
+    def _fetch_round_anchor(self, epoch: int, round_id: int, attempt: int) -> Any:
+        """Query the aggregator anchor, forwarding shard/round/attempt when supported."""
+        getter = self._anchor.get_round_anchor
+        extra: dict[str, int] = {
+            "shard_index": self._shard_index,
+            "round_id": round_id,
+            "attempt": attempt,
+        }
+        try:
+            params = inspect.signature(getter).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            kwargs = extra
+        else:
+            kwargs = {
+                name: value
+                for name, value in extra.items()
+                if name in params
+                and params[name].kind
+                in (
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.KEYWORD_ONLY,
+                )
+            }
+        return getter(self._task_id, epoch, **kwargs)
+
     def _propose(
         self, round_id: int, attempt: int, epoch: int
     ) -> dict[str, Any] | None:
@@ -277,7 +309,7 @@ class RoundLeader:
         # published an aggregate the data plane had not actually produced.
         # Gating here is both where the requirement really is and what lets
         # the exclusion be computed before the fold.
-        anchor = self._anchor.get_round_anchor(self._task_id, epoch)
+        anchor = self._fetch_round_anchor(epoch, round_id, attempt)
         if not anchor or not _field(anchor, "ready", False):
             return None  # data-plane aggregation still running
         participants = [
@@ -418,18 +450,18 @@ class RoundLeader:
             and int(record.get("attempt", attempt)) == attempt
         }
 
-    def _expected_openers(self, epoch: int) -> set[str]:
+    def _expected_openers(self, epoch: int) -> set[str] | None:
         """Accounts of the epoch's verified V2.1 commitments FOR THIS SHARD
         (the set ``close_openings`` requires to be opened-or-dropped —
         spec 21 scopes a shard round's participants to commitments with the
         matching ``shard_index``, so listing another shard's worker in
         ``dropped`` would be rejected as ``UnknownDroppedWorker``).
-        Best-effort: an unreadable commitment list yields the empty set, so
-        closing falls back to grace-then-close over whoever opened."""
+        Returns ``None`` on an RPC error so callers defer instead of closing
+        openings prematurely and excluding honest workers."""
         try:
             commitments = self._chain.list_commitments(self._task_id)
-        except Exception:
-            return set()
+        except Exception:  # noqa: BLE001 - transient RPC failure must defer
+            return None
         expected: set[str] = set()
         for raw in commitments or []:
             entry = dict(raw)
@@ -476,7 +508,8 @@ class RoundLeader:
         Discards it when the chain moved past that attempt WITHOUT
         finalizing it (challenge / timeout / leader rotation), so the next
         proposal re-derives its round_delta from the last ACCEPTED
-        aggregate."""
+        aggregate. Preserves ``_pending_delta`` across transient RPC errors
+        so a later pass can still confirm finalization."""
         if self._pending_delta is None:
             return
         (pending_round, pending_attempt), delta = self._pending_delta
@@ -492,8 +525,12 @@ class RoundLeader:
             # Missed the Finalized/Settled window: a permissionless crank
             # already opened the next round. Promote only if THAT round's
             # outcome actually finalized (Codex P2). A Closed prior round
-            # is a rejection — keep the last accepted baseline.
+            # is a rejection — keep the last accepted baseline. On a transient
+            # RPC error reading the outcome, retain _pending_delta and retry
+            # on the next pass.
             prior = self._prior_round_phase(int(pending_round))
+            if prior is _PRIOR_PHASE_UNREADABLE:
+                return
             if prior in ("Finalized", "Settled"):
                 self._previous_delta = delta
             self._pending_delta = None
@@ -503,8 +540,9 @@ class RoundLeader:
         # round_delta from the last ACCEPTED aggregate.
         self._pending_delta = None
 
-    def _prior_round_phase(self, round_id: int) -> str | None:
-        """Phase of an archived round outcome, if the chain client exposes it."""
+    def _prior_round_phase(self, round_id: int) -> Any:
+        """Phase of an archived round outcome, ``None`` if absent, or
+        ``_PRIOR_PHASE_UNREADABLE`` on a transient RPC error."""
         getter = getattr(self._chain, "get_round_outcome", None)
         if getter is None:
             return None
@@ -514,8 +552,8 @@ class RoundLeader:
             except TypeError:
                 # ShardScopedChain already binds shard_index.
                 outcome = getter(self._task_id, round_id)
-        except Exception:  # noqa: BLE001 — a missing/pruned outcome is not fatal
-            return None
+        except Exception:  # noqa: BLE001 - transient RPC error: preserve pending baseline
+            return _PRIOR_PHASE_UNREADABLE
         if not outcome:
             return None
         if isinstance(outcome, dict):

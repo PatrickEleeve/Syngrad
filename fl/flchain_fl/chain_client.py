@@ -1852,9 +1852,9 @@ class SubstrateRPCClient:
 
         self._nonce_lock = threading.Lock()
         self._cached_nonces: dict[str, int] = {}
-        # Serializes connection swaps so concurrent ``_retry_rpc`` callers do
-        # not close each other's freshly rebuilt socket (LOW-1).
-        self._connection_lock = threading.Lock()
+        # Serializes socket access and connection swaps so concurrent
+        # ``_retry_rpc`` callers do not race ``_reconnect`` (LOW-1).
+        self._connection_lock = threading.RLock()
 
         # Keep the interface class + ws options so a wedged connection can be
         # rebuilt in-process by ``_reconnect`` (see ``_retry_rpc``) without
@@ -2524,9 +2524,13 @@ class SubstrateRPCClient:
             identities=identities,
         )
 
-    def get_task_epoch(self, task_id: int) -> int:
+    def get_task_epoch(
+        self, task_id: int, *, block_hash: str | None = None
+    ) -> int:
         """Return the task's current on-chain training epoch."""
-        task = self._query_value("TaskRegistry", "Tasks", [task_id])
+        task = self._query_value(
+            "TaskRegistry", "Tasks", [task_id], block_hash=block_hash
+        )
         if task is None:
             raise ConnectionError(f"task {task_id} not found on chain")
         return int(task.get("epoch", 0)) if isinstance(task, dict) else 0
@@ -3168,6 +3172,7 @@ class SubstrateRPCClient:
                 module="Aggregation",
                 storage_function="RoundOpenings",
                 params=[task_id, int(shard_index)],
+                ignore_decoding_errors=False,
             )
 
         result = self._retry_rpc("query_map RoundOpenings", _query)
@@ -3492,7 +3497,9 @@ class SubstrateRPCClient:
         record["finalized_head"] = finalized_hash
         return record
 
-    def get_round_context_hash(self, task_id: int, shard_id: int = 0) -> bytes:
+    def get_round_context_hash(
+        self, task_id: int, shard_id: int = 0, *, block_hash: str | None = None
+    ) -> bytes:
         """Reconstruct the aggregation pallet's `RoundContext::hash` for the
         task's CURRENT round attempt (spec 12 / M3).
 
@@ -3500,19 +3507,36 @@ class SubstrateRPCClient:
         `flchain_aggregation::Pallet::round_context(task_id, shard_id).hash()`
         — see `flchain_fl.round_context`. Since spec 21 ``shard_id`` selects
         that shard's OWN round (the V2.1 opening-coordinate seed of a shard
-        round folds its shard-bound context)."""
+        round folds its shard-bound context). All reads are pinned to one
+        GRANDPA-finalized head (or ``block_hash`` when supplied)."""
         from .round_context import RoundContext
 
-        state = self.get_round(task_id, shard_index=shard_id)
+        pinned_hash = (
+            block_hash if block_hash is not None else self._get_finalized_head_hash()
+        )
+        state = self._query_value(
+            "Aggregation",
+            "Rounds",
+            [int(task_id), int(shard_id)],
+            block_hash=pinned_hash,
+        )
         if state is None:
             raise LookupError(
                 f"no aggregation round exists for task {task_id} shard {shard_id}"
             )
-        task = self._query_value("TaskRegistry", "Tasks", [task_id])
+        state = dict(state)
+        task = self._query_value(
+            "TaskRegistry", "Tasks", [int(task_id)], block_hash=pinned_hash
+        )
         if task is None:
             raise LookupError(f"task {task_id} not found on chain")
         task = dict(task)
-        sketch_config = task.get("sketch_config") or {}
+        raw_sketch_config = task.get("sketch_config")
+        if isinstance(raw_sketch_config, dict) and "Some" in raw_sketch_config:
+            raw_sketch_config = raw_sketch_config["Some"]
+        sketch_config = (
+            raw_sketch_config if isinstance(raw_sketch_config, dict) else {}
+        )
         params_id = (
             bytes(_normalize_hash32(sketch_config["params_id"]))
             if sketch_config.get("params_id") is not None
@@ -3522,7 +3546,12 @@ class SubstrateRPCClient:
             "get_block_hash", lambda: self._substrate.get_block_hash(0)
         )
         protocol_version = int(
-            self._substrate.get_constant("Aggregation", "FlProtocolVersion").value
+            self._retry_rpc(
+                "get_constant Aggregation.FlProtocolVersion",
+                lambda: self._substrate.get_constant(
+                    "Aggregation", "FlProtocolVersion", block_hash=pinned_hash
+                ).value,
+            )
         )
         ctx = RoundContext(
             protocol_version=protocol_version,
@@ -4080,14 +4109,15 @@ class SubstrateRPCClient:
     def _audit_vote_nonce(keypair: Any, key: bytes) -> bytes:
         # Deterministic per (secret key, audit): a retry after a transient RPC
         # failure recomputes the same commitment and can still reveal it.
+        # Never fall back to public_key: a public nonce lets any observer
+        # brute-force the committed verdict before reveal.
         private = getattr(keypair, "private_key", None)
-        secret = (
-            bytes(private)
-            if private
-            else SubstrateRPCClient._keypair_public_bytes(keypair)
-        )
+        if not private:
+            raise RuntimeError(
+                "audit vote nonce requires a signing keypair with private_key"
+            )
         return hashlib.blake2b(
-            b"FLCHAIN-AUDIT-VOTE-NONCE-V1" + secret + bytes(key), digest_size=32
+            b"FLCHAIN-AUDIT-VOTE-NONCE-V1" + bytes(private) + bytes(key), digest_size=32
         ).digest()
 
     def _account_pubkey_bytes(self, account: Any) -> bytes:
@@ -4122,8 +4152,10 @@ class SubstrateRPCClient:
         raw = self._query_value("FlPow", "AuditVoteCommitDeadlines", ["0x" + key.hex()])
         return int(raw) if raw is not None else None
 
-    def audit_vote_commit(self, key: bytes) -> bytes | None:
-        """This signer's exact on-chain commitment under an audit vote key.
+    def audit_vote_commit(
+        self, key: bytes, *, account_id: str | None = None
+    ) -> bytes | None:
+        """One signer's exact on-chain commitment under an audit vote key.
 
         A ``DuplicateAuditVote`` dispatch error proves only that *some*
         commitment already exists for this verifier and key. Recovery may
@@ -4133,7 +4165,7 @@ class SubstrateRPCClient:
         raw = self._query_value(
             "FlPow",
             "AuditVoteCommits",
-            ["0x" + bytes(key).hex(), self._resolve_account_id(None)],
+            ["0x" + bytes(key).hex(), self._resolve_account_id(account_id)],
         )
         if raw is None:
             return None
@@ -4418,7 +4450,13 @@ class SubstrateRPCClient:
         result = ""
         last_error: Exception | None = None
         submitted = 0
-        now = self.get_block_number()
+        if (
+            "get_finalized_block_number" in self.__dict__
+            or getattr(self, "_substrate", None) is not None
+        ):
+            now = self.get_finalized_block_number()
+        else:
+            now = self.get_block_number()
         for keypair in keypairs:
             voter_pubkey = self._keypair_public_bytes(keypair)
             if voter_pubkey not in {
@@ -4449,6 +4487,21 @@ class SubstrateRPCClient:
                 except Exception as exc:
                     message = str(exc)
                     if "DuplicateAuditVote" in message:
+                        voter_account = getattr(keypair, "ss58_address", None)
+                        try:
+                            if voter_account is not None:
+                                on_chain = self.audit_vote_commit(
+                                    key, account_id=voter_account
+                                )
+                            else:
+                                on_chain = self.audit_vote_commit(key)
+                        except TypeError:
+                            on_chain = self.audit_vote_commit(key)
+                        if on_chain is None or bytes(on_chain) != commitment:
+                            raise RuntimeError(
+                                "DuplicateAuditVote commitment on chain does not "
+                                "match the locally derived commitment"
+                            ) from exc
                         submitted += 1
                     elif "AuditVoteClosed" in message or "AuditNotFound" in message:
                         last_error = exc
@@ -4551,11 +4604,10 @@ class SubstrateRPCClient:
         The settlement driver drains the pallet's GLOBAL ``EpochContributions``
         map, so a multi-task epoch has more recipients than any single task's
         commitment list — this query lets the driver keep going until the epoch
-        is actually drained (Codex P1)."""
-        try:
-            return bool(self._query_value("Rewards", "SettledEpochs", [int(epoch)]))
-        except Exception:  # noqa: BLE001 - read-only; assume not settled on error
-            return False
+        is actually drained (Codex P1). RPC errors propagate rather than
+        returning ``False`` so callers never fire up to 1,024 no-op fee-paying
+        batches during an RPC outage."""
+        return bool(self._query_value("Rewards", "SettledEpochs", [int(epoch)]))
 
     def is_task_epoch_settled(self, task_id: int, epoch: int) -> bool:
         """True once this task's contribution state for ``epoch`` was drained.
@@ -4631,7 +4683,10 @@ class SubstrateRPCClient:
         finalized_hash = response.get("result") if isinstance(response, dict) else None
         if not finalized_hash:
             return 0
-        block = self._substrate.get_block_number(finalized_hash)
+        block = self._retry_rpc(
+            "get_block_number",
+            lambda: self._substrate.get_block_number(finalized_hash),
+        )
         return int(block or 0)
 
     def _get_finalized_head_hash(self) -> str:
@@ -5068,6 +5123,7 @@ class SubstrateRPCClient:
                         head=head,
                         stop_at="",
                         extrinsic_hash=exc.extrinsic_hash,
+                        max_blocks=max(128, int(_EXTRINSIC_MORTALITY_PERIOD)),
                     )
                 except _ExtrinsicDispatchFailure:
                     # The timeout reconciliation found the exact extrinsic in
@@ -5079,6 +5135,14 @@ class SubstrateRPCClient:
                     executed = True
                 if executed:
                     raise
+                # Proven absent from both the tx pool and the full mortality
+                # window: safe to reset the cached nonce before rebuilding.
+                signing_key = self._require_sudo() if sudo else keypair
+                nonce_lock = getattr(self, "_nonce_lock", None)
+                cached = getattr(self, "_cached_nonces", None)
+                if nonce_lock is not None and cached is not None:
+                    with nonce_lock:
+                        cached.pop(signing_key.ss58_address, None)
             except ConnectionError as exc:
                 last_exc = exc
                 if not _submission_retryable(exc):
@@ -5119,6 +5183,9 @@ class SubstrateRPCClient:
 
     def _submit_call_once(self, call: Any, *, keypair: Any, sudo: bool = False) -> str:
         signing_keypair = keypair
+        nonce_allocated = False
+        allocated_nonce = -1
+        submitted_to_pool = False
         try:
             previous_head = self._retry_rpc(
                 "get_chain_head",
@@ -5142,6 +5209,8 @@ class SubstrateRPCClient:
                     )
                 nonce = self._cached_nonces[addr]
                 self._cached_nonces[addr] = nonce + 1
+                nonce_allocated = True
+                allocated_nonce = nonce
 
             extrinsic = self._substrate.create_signed_extrinsic(
                 call=extrinsic_call,
@@ -5156,6 +5225,7 @@ class SubstrateRPCClient:
                 # that a resurrected tx cannot replay a later epoch.
                 era={"period": _EXTRINSIC_MORTALITY_PERIOD},
             )
+            submitted_to_pool = True
             receipt = self._retry_rpc(
                 "submit_extrinsic",
                 lambda: self._substrate.submit_extrinsic(
@@ -5183,9 +5253,29 @@ class SubstrateRPCClient:
                 )
             return str(receipt.extrinsic_hash)
         except Exception as exc:
-            # Reset nonce cache so the next attempt re-fetches from chain.
-            with self._nonce_lock:
-                self._cached_nonces.pop(signing_keypair.ss58_address, None)
+            is_inclusion_timeout = _INCLUSION_TIMEOUT_MARKER in str(exc).lower()
+            is_ambiguous = (
+                is_inclusion_timeout
+                or isinstance(exc, TimeoutError)
+                or _is_stale_connection_error(exc)
+            )
+            if nonce_allocated:
+                with self._nonce_lock:
+                    addr = signing_keypair.ss58_address
+                    if not submitted_to_pool:
+                        # Failed before submit_extrinsic was ever invoked: roll
+                        # back only if no concurrent caller advanced the nonce.
+                        if self._cached_nonces.get(addr) == allocated_nonce + 1:
+                            self._cached_nonces[addr] = allocated_nonce
+                    elif isinstance(exc, _ExtrinsicDispatchFailure) or (
+                        not is_ambiguous and _submission_retryable(exc)
+                    ):
+                        # Definite execution or definite pool rejection: refresh
+                        # nonce from chain on the next submission. On ambiguous
+                        # transport/timeout errors keep the cached high-water
+                        # mark so concurrent/subsequent calls do not collide
+                        # with a tx that may still be live in the pool.
+                        self._cached_nonces.pop(addr, None)
             # The extrinsic definitely executed and rolled back. Preserve its
             # structured pallet/error identity so a higher-level caller may
             # apply a narrowly scoped recovery rule (currently only a freshly
@@ -5195,7 +5285,7 @@ class SubstrateRPCClient:
             if isinstance(exc, _ExtrinsicDispatchFailure):
                 raise
             message = f"Extrinsic submission failed: {exc}"
-            if _INCLUSION_TIMEOUT_MARKER in str(exc).lower():
+            if is_inclusion_timeout:
                 # Carry the hash: only the pool can say whether resubmitting
                 # this call is safe (see `_submit_call`).
                 raise InclusionTimeout(
@@ -5485,7 +5575,7 @@ class SubstrateRPCClient:
         except TypeError:
             return self._substrate_interface_cls(url=self._rpc_url)
 
-    def _reconnect(self) -> None:
+    def _reconnect(self, *, expected_substrate: Any = None) -> None:
         """Tear down the wedged websocket and rebuild the connection.
 
         Retrying on the SAME half-open socket would just time out (or re-raise)
@@ -5495,8 +5585,12 @@ class SubstrateRPCClient:
         Serialized by ``_connection_lock`` so concurrent ``_retry_rpc`` callers
         cannot close each other's freshly rebuilt socket (LOW-1).
         """
-        with self._connection_lock:
+        lock = getattr(self, "_connection_lock", None)
+
+        def _swap() -> None:
             old = getattr(self, "_substrate", None)
+            if expected_substrate is not None and old is not expected_substrate:
+                return
             if old is not None:
                 close = getattr(old, "close", None)
                 if callable(close):
@@ -5505,6 +5599,12 @@ class SubstrateRPCClient:
                     except Exception:  # noqa: BLE001 - a dead socket may fail to close
                         pass
             self._substrate = self._connect_substrate()
+
+        if lock is not None:
+            with lock:
+                _swap()
+        else:
+            _swap()
 
     def _retry_rpc(
         self,
@@ -5515,8 +5615,15 @@ class SubstrateRPCClient:
     ):
         attempt = 0
         delay = self._initial_backoff_seconds
+        lock = getattr(self, "_connection_lock", None)
         while True:
+            before = None
             try:
+                if lock is not None:
+                    with lock:
+                        before = getattr(self, "_substrate", None)
+                        return invoke()
+                before = getattr(self, "_substrate", None)
                 return invoke()
             except Exception as exc:
                 if attempt >= self._max_retries:
@@ -5535,7 +5642,13 @@ class SubstrateRPCClient:
                 # before.
                 if _is_stale_connection_error(exc):
                     try:
-                        self._reconnect()
+                        self._reconnect(expected_substrate=before)
+                    except TypeError:
+                        # Test doubles that monkeypatch ``_reconnect`` as 0-arg.
+                        try:
+                            self._reconnect()
+                        except Exception:  # noqa: BLE001 - retried on the next loop
+                            pass
                     except Exception:  # noqa: BLE001 - retried on the next loop
                         pass
                 if delay > 0:
@@ -6339,7 +6452,10 @@ class ShardScopedChain:
         "submit_round_challenge": "shard_index",
         "report_round_loss": "shard_index",
         "get_round": "shard_index",
+        "get_finalized_round": "shard_index",
         "get_round_outcome": "shard_index",
+        "get_finalized_round_outcome": "shard_index",
+        "get_finalized_receipt_authority": "shard_index",
         "get_round_participants": "shard_index",
         "get_round_openings": "shard_index",
         "get_canonical_checkpoint": "shard_index",
