@@ -248,6 +248,10 @@ def _validate_runtime_context(state: Any) -> dict[str, Any]:
                 raise ThresholdUnmaskRelayStateError(
                     f"relay participant {field} must be 32 bytes"
                 )
+            if not any(value):
+                raise ThresholdUnmaskRelayStateError(
+                    f"relay participant {field} must not be all-zero"
+                )
             normalized[field] = value
         chain_pubkey = participant.get("chain_pubkey")
         if not isinstance(chain_pubkey, bytes) or len(chain_pubkey) not in (0, 32):
@@ -1127,9 +1131,8 @@ class ThresholdUnmaskRelayStateStore:
         with self._exclusive():
             if not os.path.lexists(self.path):
                 document = self._document(generation=0, contexts=[])
-                self._write_document(document)
-            document = self._read_document()
-            snapshot = self._decode_document(document)
+                self._write_document(document, validate=False)
+            document, snapshot = self._read_document_with_snapshot()
             self._loaded = True
             self._generation = snapshot.generation
             self._payload_hash = self._contexts_hash(document["contexts"])
@@ -1195,7 +1198,7 @@ class ThresholdUnmaskRelayStateStore:
                 generation=generation,
                 contexts=encoded_contexts,
             )
-            self._write_document(document)
+            self._write_document(document, validate=False)
             self._generation = generation
             self._payload_hash = payload_hash
             return True
@@ -1265,7 +1268,9 @@ class ThresholdUnmaskRelayStateStore:
             contributions.add(contribution_key)
         return ThresholdUnmaskRelaySnapshot(generation=generation, contexts=restored)
 
-    def _read_document(self) -> dict[str, Any]:
+    def _read_document_with_snapshot(
+        self,
+    ) -> tuple[dict[str, Any], ThresholdUnmaskRelaySnapshot]:
         self._validate_directory()
         self._validate_file(self.path)
         flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
@@ -1295,11 +1300,18 @@ class ThresholdUnmaskRelayStateStore:
             )
         # Validate the hash and every nested context before returning a live
         # document to generation/concurrency checks.
-        self._decode_document(document)
+        snapshot = self._decode_document(document)
+        return document, snapshot
+
+    def _read_document(self) -> dict[str, Any]:
+        document, _snapshot = self._read_document_with_snapshot()
         return document
 
-    def _write_document(self, document: dict[str, Any]) -> None:
-        self._decode_document(document)
+    def _write_document(
+        self, document: dict[str, Any], *, validate: bool = True
+    ) -> None:
+        if validate:
+            self._decode_document(document)
         encoded = _canonical_json(document)
         if len(encoded) > self.max_bytes:
             raise ThresholdUnmaskRelayStateError(

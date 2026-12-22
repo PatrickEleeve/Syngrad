@@ -37,6 +37,7 @@ from .audit_transport import (
     load_bounded_audit_reveal_payload,
     normalize_audit_reveal_key,
 )
+from .config import normalize_deployment_mode
 from .settlement import AuditReveal
 
 if TYPE_CHECKING:
@@ -65,6 +66,9 @@ _WORKER_PREFIX_DOMAIN = b"FLCHAIN-AUDIT-REVEAL-WORKER-PREFIX-V1\x00"
 _DIGEST_METADATA_KEY = "flchain-sha256"
 _FORMAT_METADATA_KEY = "flchain-format"
 _FORMAT_METADATA_VALUE = "canonical-json"
+_S3_CONNECT_TIMEOUT_SECONDS = 10
+_S3_READ_TIMEOUT_SECONDS = 30
+_S3_MAX_ATTEMPTS = 3
 
 
 class AuditRevealStoreRole(str, Enum):
@@ -180,6 +184,12 @@ class S3AuditRevealStore:
                     # override AWS endpoint resolution. Ignore global SDK
                     # endpoint env/config that could silently select HTTP.
                     ignore_configured_endpoint_urls=True,
+                    connect_timeout=_S3_CONNECT_TIMEOUT_SECONDS,
+                    read_timeout=_S3_READ_TIMEOUT_SECONDS,
+                    retries={
+                        "max_attempts": _S3_MAX_ATTEMPTS,
+                        "mode": "standard",
+                    },
                 ),
             )
         self._client = client
@@ -240,9 +250,12 @@ class S3AuditRevealStore:
         """
         self._require_role(AuditRevealStoreRole.WRITER)
         key = normalize_audit_reveal_key(worker, task_id, epoch, shard_index)
-        raw = bytes(encoded)
-        if len(raw) > self.max_reveal_bytes:
+        if not isinstance(encoded, (bytes, bytearray, memoryview)):
+            raise AuditRevealStoreError("audit reveal entry must be bytes")
+        size = encoded.nbytes if isinstance(encoded, memoryview) else len(encoded)
+        if size > self.max_reveal_bytes:
             raise AuditRevealStoreError("audit reveal entry exceeds size limit")
+        raw = bytes(encoded)
         # The repository is schema-neutral; the v2 or V5 codec performs its
         # own key/signature validation. We still enforce the shared JSON
         # resource contract before any remote side effect.
@@ -286,8 +299,19 @@ class S3AuditRevealStore:
         self._validate_security_metadata(response)
         if response.get("ChecksumSHA256") != checksum:
             raise AuditRevealIntegrityError("S3 put checksum confirmation is missing")
+        put_version_id = response.get("VersionId")
+        if put_version_id is not None and (
+            not isinstance(put_version_id, str) or not put_version_id
+        ):
+            raise AuditRevealIntegrityError("S3 put version id is malformed")
 
-        observed, reference = self._get_encoded(object_key)
+        observed, reference = self._get_encoded(
+            object_key, version_id=put_version_id
+        )
+        if put_version_id is not None and reference.version_id != put_version_id:
+            raise AuditRevealIntegrityError(
+                "S3 post-publish version id differs from put confirmation"
+            )
         if observed != raw:
             raise AuditRevealIntegrityError(
                 "S3 post-publish bytes differ from the signed reveal"
@@ -397,14 +421,19 @@ class S3AuditRevealStore:
             "immutable audit reveal key already contains different bytes"
         )
 
-    def _get_encoded(self, object_key: str) -> tuple[bytes, AuditRevealObjectRef]:
+    def _get_encoded(
+        self, object_key: str, *, version_id: str | None = None
+    ) -> tuple[bytes, AuditRevealObjectRef]:
+        request: dict[str, Any] = {
+            "Bucket": self.bucket,
+            "Key": object_key,
+            "ExpectedBucketOwner": self.expected_bucket_owner,
+            "ChecksumMode": "ENABLED",
+        }
+        if version_id is not None:
+            request["VersionId"] = version_id
         try:
-            response = self._client.get_object(
-                Bucket=self.bucket,
-                Key=object_key,
-                ExpectedBucketOwner=self.expected_bucket_owner,
-                ChecksumMode="ENABLED",
-            )
+            response = self._client.get_object(**request)
         except Exception as exc:
             if _is_not_found(exc):
                 raise AuditRevealNotFoundError(
@@ -453,13 +482,13 @@ class S3AuditRevealStore:
             raise AuditRevealIntegrityError("S3 audit reveal format metadata differs")
         if response.get("ChecksumSHA256") != checksum:
             raise AuditRevealIntegrityError("S3 audit reveal checksum differs")
-        version_id = response.get("VersionId")
-        if version_id is not None and not isinstance(version_id, str):
+        response_version_id = response.get("VersionId")
+        if response_version_id is not None and not isinstance(response_version_id, str):
             raise AuditRevealIntegrityError("S3 object version is malformed")
         return encoded, AuditRevealObjectRef(
             object_key=object_key,
             sha256=digest_hex,
-            version_id=version_id or None,
+            version_id=response_version_id or None,
             reused=False,
         )
 
@@ -490,14 +519,13 @@ def build_audit_reveal_store(
     backend = environ.get("FLCHAIN_AUDIT_REVEAL_STORE", "").strip().lower()
     chosen_role = role or environ.get("FLCHAIN_AUDIT_REVEAL_ROLE", "")
     if backend == "local":
-        if (
-            environ.get("FLCHAIN_DEPLOYMENT_MODE", "").strip().lower()
-            == "production"
-            and not _env_bool(
-                environ,
-                "FLCHAIN_SINGLE_HOST_REHEARSAL",
-                default=False,
-            )
+        deployment_mode = normalize_deployment_mode(
+            environ.get("FLCHAIN_DEPLOYMENT_MODE", "local")
+        )
+        if deployment_mode == "production" and not _env_bool(
+            environ,
+            "FLCHAIN_SINGLE_HOST_REHEARSAL",
+            default=False,
         ):
             raise ValueError(
                 "production local audit reveal storage is permitted only for "
@@ -512,8 +540,7 @@ def build_audit_reveal_store(
         require_auth = _env_bool(
             environ,
             "FLCHAIN_AUDIT_REVEAL_REQUIRE_AUTH",
-            default=environ.get("FLCHAIN_DEPLOYMENT_MODE", "").strip().lower()
-            == "production",
+            default=deployment_mode == "production",
         )
         return AuditRevealStore(
             directory,

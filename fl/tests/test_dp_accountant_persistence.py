@@ -258,3 +258,27 @@ def test_save_state_rejects_non_private_parent_directory(tmp_path):
 
     with pytest.raises(RuntimeError, match="owner-only"):
         RDPAccountant().save_state(directory / "dp_state.json")
+
+
+def test_load_state_dict_rejects_missing_schema_unless_legacy_opt_in():
+    accountant = RDPAccountant()
+    _spend(accountant, 1)
+    unversioned = accountant.state_dict()
+    unversioned.pop("schema")
+    unversioned.pop("audit_disclosure")
+
+    fresh = RDPAccountant()
+    with pytest.raises(ValueError, match="missing required schema"):
+        fresh.load_state_dict(unversioned)
+
+    fresh.load_state_dict(unversioned, allow_unversioned_legacy=True)
+    assert fresh.steps == 1
+
+
+def test_load_state_rejects_oversized_file(tmp_path, monkeypatch):
+    path = tmp_path / "dp_state.json"
+    accountant = RDPAccountant()
+    accountant.save_state(path)
+    monkeypatch.setattr(RDPAccountant, "MAX_STATE_BYTES", 16)
+    with pytest.raises(ValueError, match="byte limit"):
+        RDPAccountant.load_state(path)

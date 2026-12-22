@@ -537,3 +537,93 @@ def test_checkpoint_over_the_size_cap_makes_da_unverified_without_fetch(
     assert verdict.dimensions["da"] == "unverified"
     assert verdict.approve is None
     assert not any("checkpoint.json" in key for key in fetched)
+
+
+def test_da_publisher_rejects_nan_and_validates_checkpoint():
+    with pytest.raises(ValueError):
+        canonical_json_bytes({"loss": float("nan")})
+    with pytest.raises(ValueError, match="finite"):
+        _checkpoint([float("nan")])
+
+
+def test_object_store_rejects_negative_retention_bad_endpoint_and_oversized_s3_get(
+    tmp_path,
+):
+    from flchain_fl.object_store import (
+        LocalDirObjectStore,
+        S3ObjectStore,
+        _validate_s3_endpoint,
+    )
+
+    with pytest.raises(ValueError, match="non-negative"):
+        LocalDirObjectStore(tmp_path, retention_seconds=-1)
+    with pytest.raises(ValueError, match="http:// or https://"):
+        _validate_s3_endpoint("file:///etc/passwd")
+    with pytest.raises(ValueError, match="credentials"):
+        _validate_s3_endpoint("https://user:pass@s3.example.com")
+    assert _validate_s3_endpoint("https://s3.example.com") == "https://s3.example.com"
+
+    class _StreamBody:
+        def __init__(self, payload: bytes) -> None:
+            self._payload = payload
+            self._pos = 0
+            self.closed = False
+
+        def read(self, n: int = -1) -> bytes:
+            if n < 0:
+                out = self._payload[self._pos :]
+                self._pos = len(self._payload)
+                return out
+            out = self._payload[self._pos : self._pos + n]
+            self._pos += len(out)
+            return out
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakeNoSuchKey(Exception):
+        pass
+
+    class _FakeClient:
+        exceptions = type("_Exc", (), {"NoSuchKey": _FakeNoSuchKey})
+
+        def __init__(self, payload: bytes) -> None:
+            self.body = _StreamBody(payload)
+
+        def get_object(self, **_kwargs):
+            return {"Body": self.body}
+
+    s3 = object.__new__(S3ObjectStore)
+    s3.bucket = "test"
+    s3.prefix = ""
+    s3.max_object_bytes = 16
+    s3._client = _FakeClient(b"x" * 64)
+    with pytest.raises(ValueError, match="exceeds maximum size"):
+        s3.get("k")
+    assert s3._client.body.closed
+
+
+def test_ipfs_client_fail_closed_and_local_integrity_and_size_cap(
+    tmp_path, monkeypatch
+):
+    from flchain_fl import ipfs_client
+    from flchain_fl.ipfs_client import IPFSClient, LocalFileStorage
+
+    monkeypatch.setenv("CHECKPOINT_BACKEND", "ipfs")
+    with pytest.raises(RuntimeError, match="CHECKPOINT_BACKEND=ipfs"):
+        IPFSClient(api_url="/ip4/127.0.0.1/tcp/1", fallback_path=str(tmp_path))
+
+    storage = LocalFileStorage(str(tmp_path / "local-ckpts"))
+    cid = storage.upload_checkpoint({"step": 1})
+    assert storage.download_checkpoint(cid) == {"step": 1}
+
+    # Tampering with stored bytes fails sha256 verification against CID.
+    digest = cid.removeprefix("sha256:")
+    (tmp_path / "local-ckpts" / digest).write_bytes(b'{"step":2}')
+    with pytest.raises(ValueError, match="sha256 does not match"):
+        storage.download_checkpoint(cid)
+
+    # Pre-read size check rejects oversized files before reading full bytes.
+    monkeypatch.setattr(ipfs_client, "MAX_CHECKPOINT_BYTES", 4)
+    with pytest.raises(ValueError, match="byte limit"):
+        storage.download_checkpoint(cid)

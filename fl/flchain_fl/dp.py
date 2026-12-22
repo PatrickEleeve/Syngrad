@@ -452,7 +452,13 @@ class DPConfig:
 
 
 def attach_dp_to_model(
-    model, optimizer, data_loader, config: DPConfig, *, epochs: int = 1
+    model,
+    optimizer,
+    data_loader,
+    config: DPConfig,
+    *,
+    epochs: int = 1,
+    secure_mode: bool = False,
 ):
     """Wrap a PyTorch ``model``/``optimizer``/``data_loader`` with Opacus DP-SGD.
 
@@ -461,15 +467,31 @@ def attach_dp_to_model(
     commitment attests). Opacus is imported lazily so this module stays free of
     a hard torch/opacus dependency for the lightweight code paths.
 
+    Only ``accountant_type == "rdp"`` is accepted here so the local Opacus
+    accountant matches FLChain's on-chain RDP DP policy (``DP_ACCOUNTANT_ID_RDP``).
+    Pass ``secure_mode=True`` when ``torchcsprng`` is installed for CSPRNG-backed
+    noise generation; the default is ``False`` because ``torchcsprng`` is an
+    optional dependency.
+
     Returns ``(model, optimizer, data_loader, privacy_engine)``. Use
     ``privacy_engine.get_epsilon(delta)`` to read the spent budget.
     """
     if isinstance(epochs, bool) or not isinstance(epochs, int) or epochs <= 0:
         raise ValueError("epochs must be a positive integer")
+    if config.accountant_type != "rdp":
+        raise ValueError(
+            "attach_dp_to_model requires accountant_type='rdp' to match "
+            "on-chain DP policy accounting"
+        )
+    if not isinstance(secure_mode, bool):
+        raise ValueError("secure_mode must be a boolean")
 
     from opacus import PrivacyEngine  # lazy: heavy optional dependency
 
-    privacy_engine = PrivacyEngine(accountant=config.accountant_type)
+    privacy_engine = PrivacyEngine(
+        accountant=config.accountant_type,
+        secure_mode=secure_mode,
+    )
     if config.target_epsilon is not None:
         model, optimizer, data_loader = privacy_engine.make_private_with_epsilon(
             module=model,
@@ -898,6 +920,7 @@ class RDPAccountant:
     #: than being rejected, since a worker upgrading mid-task must not lose
     #: its epsilon history over a field that did not exist yet.
     LEGACY_STATE_SCHEMAS = ("flchain-rdp-accountant-state-v1",)
+    MAX_STATE_BYTES = 1 * 1024 * 1024
 
     def state_dict(self) -> dict:
         """JSON-serializable snapshot of the accountant state."""
@@ -935,7 +958,12 @@ class RDPAccountant:
             "audit_disclosure_covered_by_epsilon": False,
         }
 
-    def load_state_dict(self, state: dict) -> None:
+    def load_state_dict(
+        self,
+        state: dict,
+        *,
+        allow_unversioned_legacy: bool = False,
+    ) -> None:
         """Restore accountant state, enforcing monotonicity.
 
         Within a running process, loading a state whose cumulative RDP values
@@ -946,7 +974,10 @@ class RDPAccountant:
         if not isinstance(state, dict):
             raise ValueError("accountant state must be an object")
         schema = state.get("schema")
-        if schema not in (None, self.STATE_SCHEMA, *self.LEGACY_STATE_SCHEMAS):
+        if schema is None:
+            if not allow_unversioned_legacy:
+                raise ValueError("accountant state is missing required schema")
+        elif schema not in (self.STATE_SCHEMA, *self.LEGACY_STATE_SCHEMAS):
             raise ValueError(f"unsupported accountant state schema: {schema!r}")
         try:
             alphas = self._validate_alphas(state["alphas"])
@@ -1111,8 +1142,30 @@ class RDPAccountant:
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
         descriptor = os.open(state_path, flags)
-        with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
-            accountant.load_state_dict(json.load(handle))
+        try:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode):
+                raise RuntimeError("accountant state path must be a regular file")
+            if os.name == "posix":
+                if stat.S_IMODE(info.st_mode) & 0o077:
+                    raise RuntimeError("accountant state file must be private (0600)")
+                if hasattr(os, "geteuid") and info.st_uid != os.geteuid():
+                    raise RuntimeError("accountant state file must be owned by the worker")
+            if info.st_size > cls.MAX_STATE_BYTES:
+                raise ValueError(
+                    f"accountant state exceeds {cls.MAX_STATE_BYTES} byte limit"
+                )
+            with os.fdopen(descriptor, "rb") as handle:
+                descriptor = -1
+                raw = handle.read(cls.MAX_STATE_BYTES + 1)
+            if len(raw) > cls.MAX_STATE_BYTES:
+                raise ValueError(
+                    f"accountant state exceeds {cls.MAX_STATE_BYTES} byte limit"
+                )
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+        accountant.load_state_dict(json.loads(raw.decode("utf-8")))
         return accountant
 
     def remaining_budget(self, target_epsilon: float, delta: float) -> float:

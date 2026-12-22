@@ -204,3 +204,13 @@ def test_truncated_or_corrupt_gzip_is_a_value_error():
         RoundCheckpoint.from_json(data[:-12])
     with pytest.raises(ValueError):
         RoundCheckpoint.from_json(data[:10] + b"\xff" * (len(data) - 10))
+
+
+@pytest.mark.parametrize("bad_max", [0, -1, True, False])
+def test_decompress_checkpoint_bytes_guards_max_bytes(bad_max):
+    import gzip
+    from flchain_fl.da_checkpoint import decompress_checkpoint_bytes
+
+    data = gzip.compress(b"{}", mtime=0)
+    with pytest.raises(ValueError, match="max_bytes"):
+        decompress_checkpoint_bytes(data, max_bytes=bad_max)

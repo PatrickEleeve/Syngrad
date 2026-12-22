@@ -43,17 +43,27 @@ class Forbidden(Exception):
 
 
 class Blob:
-    def __init__(self, bucket, name, kms_key_name=None, encryption_key=None):
+    def __init__(
+        self, bucket, name, kms_key_name=None, encryption_key=None, generation=None
+    ):
         self.bucket, self.name = bucket, name
         self.kms_key_name = kms_key_name
         self.csek = encryption_key is not None
+        self.requested_generation = generation
         self.metadata = None
         self._properties = {}
 
-    def reload(self):
+    def reload(self, **kwargs):
+        assert set(kwargs) <= {"timeout", "retry"}
         if self.name not in self.bucket.state.objects:
             raise Forbidden(404)
-        self.__dict__.update(self.bucket.state.objects[self.name])
+        stored = self.bucket.state.objects[self.name]
+        if (
+            self.requested_generation is not None
+            and stored.get("generation") != self.requested_generation
+        ):
+            raise Forbidden(404)
+        self.__dict__.update(stored)
 
     def upload_from_string(self, raw, **kwargs):
         state, label = self.bucket.state, self.bucket.label
@@ -100,15 +110,17 @@ class Bucket:
             uniform_bucket_level_access_enabled=True
         )
 
-    def reload(self):
-        pass
+    def reload(self, **kwargs):
+        assert set(kwargs) <= {"timeout", "retry"}
 
     def blob(self, name, **kwargs):
         return Blob(self, name, **kwargs)
 
     def delete_blob(self, name, **kwargs):
         generation = self.state.objects[name]["generation"]
-        assert kwargs == {"generation": generation, "if_generation_match": generation}
+        assert kwargs["generation"] == generation
+        assert kwargs["if_generation_match"] == generation
+        assert set(kwargs) <= {"generation", "if_generation_match", "timeout", "retry"}
         self.state.deletes.append((self.label, name, kwargs))
         raise Forbidden(
             reason="retentionPolicyNotMet"

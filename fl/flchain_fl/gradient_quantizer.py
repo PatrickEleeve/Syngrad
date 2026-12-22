@@ -61,12 +61,20 @@ class GradientQuantizer:
         return quantized_norm / self.scale
 
 
+MAX_VECTOR_SCALE = 1 << MAX_QUANTIZATION_BITS
+
+
 def _l2_norm(values: Sequence[float]) -> float:
     try:
         normalized = [_finite_real(value, "vector value") for value in values]
     except ValueError as exc:
         raise ValueError("vector values must all be finite") from exc
-    norm = math.sqrt(sum(value * value for value in normalized))
+    if not normalized:
+        return 0.0
+    peak = max(abs(value) for value in normalized)
+    if peak == 0.0:
+        return 0.0
+    norm = peak * math.sqrt(math.fsum((value / peak) ** 2 for value in normalized))
     if not math.isfinite(norm):
         raise ValueError("vector L2 norm overflowed")
     return norm
@@ -92,6 +100,16 @@ def clip_vector(values: Sequence[float], max_norm: float) -> list[float]:
     return [value * factor for value in normalized]
 
 
+def _validate_vector_scale(scale: int) -> int:
+    if isinstance(scale, bool) or not isinstance(scale, int) or scale <= 0:
+        raise ValueError("scale must be a positive integer")
+    if scale > MAX_VECTOR_SCALE:
+        raise ValueError(
+            f"scale overflowed maximum supported bound (2^{MAX_QUANTIZATION_BITS})"
+        )
+    return scale
+
+
 def quantize_vector(
     values: Sequence[float],
     *,
@@ -104,8 +122,7 @@ def quantize_vector(
     round-to-nearest and deterministic so an auditor re-quantizing the same delta
     obtains identical integers.
     """
-    if isinstance(scale, bool) or not isinstance(scale, int) or scale <= 0:
-        raise ValueError("scale must be a positive integer")
+    scale = _validate_vector_scale(scale)
     try:
         vec = [_finite_real(value, "vector value") for value in values]
     except ValueError as exc:
@@ -133,8 +150,7 @@ def quantize_vector(
 
 
 def dequantize_vector(values: Sequence[int], *, scale: int = 1 << 16) -> list[float]:
-    if isinstance(scale, bool) or not isinstance(scale, int) or scale <= 0:
-        raise ValueError("scale must be a positive integer")
+    scale = _validate_vector_scale(scale)
     normalized: list[float] = []
     coordinate_min = -(1 << 127)
     coordinate_max = (1 << 127) - 1

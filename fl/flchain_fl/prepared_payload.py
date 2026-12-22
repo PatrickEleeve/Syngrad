@@ -29,7 +29,7 @@ elif os.name == "nt":  # pragma: no cover - exercised on Windows workers
     import msvcrt
 
 from .payload_manifest import PAYLOAD_PROTOCOL_VERSION, build_payload_manifest
-from .sketch import decode_int_vector, encode_int_vector
+from .sketch import DEFAULT_VECTOR_INT_BYTES, decode_int_vector, encode_int_vector
 
 _PAYLOAD_STATE_VERSION = 2
 _REPLAY_SCHEMA = "flchain-prepared-payload-replay-v1"
@@ -188,7 +188,20 @@ def _validate_private_file_descriptor(descriptor: int, *, label: str) -> None:
             raise PreparedPayloadRecoveryError(f"{label} must be worker-owned")
 
 
-def _read_binary(path: str) -> bytes:
+_MAX_BINARY_READ_BYTES = 512 * 1024 * 1024
+_MAX_JSON_READ_BYTES = 64 * 1024 * 1024
+
+
+def _check_write_size(name: str, size: int, maximum: int) -> None:
+    if size > maximum:
+        raise ValueError(
+            f"prepared payload {name} exceeds maximum size ({size} > {maximum} bytes)"
+        )
+
+
+def _read_binary(path: str, *, max_bytes: int | None = None) -> bytes:
+    if max_bytes is None:
+        max_bytes = _MAX_BINARY_READ_BYTES
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
@@ -197,9 +210,19 @@ def _read_binary(path: str) -> bytes:
         _validate_private_file_descriptor(
             descriptor, label="prepared payload file"
         )
+        info = os.fstat(descriptor)
+        if info.st_size > max_bytes:
+            raise PreparedPayloadRecoveryError(
+                "prepared payload file exceeds maximum size"
+            )
         with os.fdopen(descriptor, "rb") as handle:
             descriptor = -1
-            return handle.read()
+            data = handle.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise PreparedPayloadRecoveryError(
+                "prepared payload file exceeds maximum size"
+            )
+        return data
     except PreparedPayloadRecoveryError:
         raise
     except OSError as exc:
@@ -254,13 +277,15 @@ def _encode_replay(metadata: dict[str, Any]) -> bytes:
     body = dict(metadata)
     body.pop("journal_digest", None)
     body["journal_digest"] = hashlib.sha256(_canonical_json(body)).hexdigest()
-    return _canonical_json(body)
+    data = _canonical_json(body)
+    _check_write_size("replay.json", len(data), _MAX_JSON_READ_BYTES)
+    return data
 
 
 def _decode_replay(path: str) -> dict[str, Any]:
     try:
         raw = json.loads(
-            _read_binary(path).decode("utf-8"),
+            _read_binary(path, max_bytes=_MAX_JSON_READ_BYTES).decode("utf-8"),
             object_pairs_hook=_reject_duplicate_json_fields,
         )
     except (
@@ -519,14 +544,19 @@ class PreparedPayloadStore:
 
     @staticmethod
     def _key(worker_id: str, task_id: int, epoch: int, shard_index: int) -> str:
+        task_i = _strict_nonnegative_int(
+            "task_id", task_id, maximum=0xFFFF_FFFF_FFFF_FFFF
+        )
+        epoch_i = _strict_nonnegative_int("epoch", epoch, maximum=0xFFFF_FFFF)
+        shard_i = _strict_nonnegative_int("shard_index", shard_index, maximum=0xFFFF)
         worker = worker_id.encode("utf-8")
         material = (
             b"FLCHAIN-PREPARED-PAYLOAD-V1"
             + len(worker).to_bytes(2, "big")
             + worker
-            + int(task_id).to_bytes(8, "big")
-            + int(epoch).to_bytes(4, "big")
-            + int(shard_index).to_bytes(2, "big")
+            + task_i.to_bytes(8, "big")
+            + epoch_i.to_bytes(4, "big")
+            + shard_i.to_bytes(2, "big")
         )
         return hashlib.sha256(material).hexdigest()
 
@@ -566,7 +596,39 @@ class PreparedPayloadStore:
         salts: list[bytes],
         prepared_payload: dict[str, Any],
     ) -> str:
+        task_id = _strict_nonnegative_int(
+            "task_id", task_id, maximum=0xFFFF_FFFF_FFFF_FFFF
+        )
+        epoch = _strict_nonnegative_int("epoch", epoch, maximum=0xFFFF_FFFF)
+        shard_index = _strict_nonnegative_int(
+            "shard_index", shard_index, maximum=0xFFFF
+        )
+        protocol_version = _strict_nonnegative_int(
+            "protocol_version",
+            prepared_payload["protocol_version"],
+            maximum=0xFFFF_FFFF,
+        )
+        total_chunks = _strict_nonnegative_int(
+            "total_chunks",
+            prepared_payload["total_chunks"],
+            maximum=0xFFFF_FFFF,
+        )
+        vector_length = _strict_nonnegative_int(
+            "vector_length",
+            prepared_payload["vector_length"],
+            maximum=0xFFFF_FFFF,
+        )
+        # Each full-vector file must be readable on restart, independently
+        # of the (usually much smaller) transport chunk size. Check before
+        # encoding either vector or creating a staging directory.
+        _check_write_size(
+            "quantized.bin", len(quantized_values) * DEFAULT_VECTOR_INT_BYTES,
+            _MAX_BINARY_READ_BYTES,
+        )
+        _check_write_size("salts.bin", len(salts) * 16, _MAX_BINARY_READ_BYTES)
         chunks = tuple(bytes(item) for item in prepared_payload["chunks"])
+        for index, chunk in enumerate(chunks):
+            _check_write_size(f"chunk {index}", len(chunk), _MAX_BINARY_READ_BYTES)
         root = _require_hash("payload_root", prepared_payload["payload_root"])
         update_root_bytes = _require_hash("update_root", update_root)
         cohort_hash = _require_hash("cohort_hash", prepared_payload["cohort_hash"])
@@ -596,17 +658,17 @@ class PreparedPayloadStore:
         salt_bytes = tuple(bytes(salt) for salt in salts)
         manifest = build_payload_manifest(
             chunks,
-            protocol_version=int(prepared_payload["protocol_version"]),
-            task_id=int(task_id),
-            epoch=int(epoch),
-            shard_index=int(shard_index),
+            protocol_version=protocol_version,
+            task_id=task_id,
+            epoch=epoch,
+            shard_index=shard_index,
             vector_len=len(quantized_values),
         )
         if (
-            int(prepared_payload["protocol_version"]) != PAYLOAD_PROTOCOL_VERSION
+            protocol_version != PAYLOAD_PROTOCOL_VERSION
             or manifest.root != root
-            or int(prepared_payload["total_chunks"]) != len(chunks)
-            or int(prepared_payload["vector_length"]) != len(quantized_values)
+            or total_chunks != len(chunks)
+            or vector_length != len(quantized_values)
             or len(salt_bytes) != len(quantized_values)
             or any(len(salt) != 16 for salt in salt_bytes)
         ):
@@ -657,6 +719,29 @@ class PreparedPayloadStore:
                 raise RuntimeError("existing prepared payload differs from retry")
             return target
 
+        metadata = {
+            "version": _PAYLOAD_STATE_VERSION,
+            "protocol_version": PAYLOAD_PROTOCOL_VERSION,
+            "worker_id": worker_id,
+            "task_id": int(task_id),
+            "epoch": int(epoch),
+            "shard_index": int(shard_index),
+            "vector_length": len(quantized_values),
+            "total_chunks": len(chunks),
+            "payload_root": root.hex(),
+            "masked_payload_hash": masked_hash.hex(),
+            "update_root": update_root_bytes.hex(),
+            "cohort_hash": cohort_hash.hex(),
+            "threshold_context_id": threshold_context_id,
+            "chunk_hashes": [item.hex() for item in manifest.chunk_hashes],
+            "stream_hashes": {
+                peer: digest.hex()
+                for peer, digest in sorted(stream_hashes.items())
+            },
+        }
+        manifest_bytes = _canonical_json(metadata)
+        _check_write_size("manifest.json", len(manifest_bytes), _MAX_JSON_READ_BYTES)
+
         stage = tempfile.mkdtemp(prefix=".stage-", dir=self.directory)
         try:
             os.chmod(stage, 0o700)
@@ -669,30 +754,7 @@ class PreparedPayloadStore:
                 encode_int_vector(quantized_values),
             )
             _write_fsynced(os.path.join(stage, "salts.bin"), b"".join(salt_bytes))
-            metadata = {
-                "version": _PAYLOAD_STATE_VERSION,
-                "protocol_version": PAYLOAD_PROTOCOL_VERSION,
-                "worker_id": worker_id,
-                "task_id": int(task_id),
-                "epoch": int(epoch),
-                "shard_index": int(shard_index),
-                "vector_length": len(quantized_values),
-                "total_chunks": len(chunks),
-                "payload_root": root.hex(),
-                "masked_payload_hash": masked_hash.hex(),
-                "update_root": update_root_bytes.hex(),
-                "cohort_hash": cohort_hash.hex(),
-                "threshold_context_id": threshold_context_id,
-                "chunk_hashes": [item.hex() for item in manifest.chunk_hashes],
-                "stream_hashes": {
-                    peer: digest.hex()
-                    for peer, digest in sorted(stream_hashes.items())
-                },
-            }
-            _write_fsynced(
-                os.path.join(stage, "manifest.json"),
-                json.dumps(metadata, sort_keys=True, separators=(",", ":")).encode(),
-            )
+            _write_fsynced(os.path.join(stage, "manifest.json"), manifest_bytes)
             _fsync_directory(chunks_dir)
             _fsync_directory(stage)
             try:
@@ -736,6 +798,13 @@ class PreparedPayloadStore:
         shard_index: int,
         payload_root: bytes,
     ) -> dict[str, Any]:
+        task_id = _strict_nonnegative_int(
+            "task_id", task_id, maximum=0xFFFF_FFFF_FFFF_FFFF
+        )
+        epoch = _strict_nonnegative_int("epoch", epoch, maximum=0xFFFF_FFFF)
+        shard_index = _strict_nonnegative_int(
+            "shard_index", shard_index, maximum=0xFFFF
+        )
         requested_root = _require_hash("payload_root", payload_root)
         path = os.path.join(
             self.directory,
@@ -744,9 +813,9 @@ class PreparedPayloadStore:
         loaded = self.load_path(path)
         if (
             loaded["worker_id"] != worker_id
-            or int(loaded["task_id"]) != int(task_id)
-            or int(loaded["epoch"]) != int(epoch)
-            or int(loaded["shard_index"]) != int(shard_index)
+            or int(loaded["task_id"]) != task_id
+            or int(loaded["epoch"]) != epoch
+            or int(loaded["shard_index"]) != shard_index
             or loaded["payload_root"] != requested_root
         ):
             raise ValueError("prepared payload state does not match requested context")
@@ -824,7 +893,7 @@ class PreparedPayloadStore:
         validated: list[tuple[str, dict[str, Any]]] = []
         for entry in os.scandir(self.directory):
             if entry.name == _STORE_LOCK_NAME:
-                _read_binary(entry.path)
+                _read_binary(entry.path, max_bytes=_MAX_JSON_READ_BYTES)
                 continue
             if entry.name.startswith((".stage-", ".replace-", ".retired-")):
                 continue
@@ -868,7 +937,7 @@ class PreparedPayloadStore:
         for entry in os.scandir(path):
             if entry.name in allowed_entries or entry.name.startswith(".replace-"):
                 if entry.name == "replay.json":
-                    _read_binary(entry.path)
+                    _read_binary(entry.path, max_bytes=_MAX_JSON_READ_BYTES)
                 continue
             raise PreparedPayloadRecoveryError(
                 "prepared payload directory contains an unexpected entry"
@@ -877,7 +946,10 @@ class PreparedPayloadStore:
         _validate_private_directory(chunks_path)
         try:
             metadata = json.loads(
-                _read_binary(os.path.join(path, "manifest.json")).decode("utf-8"),
+                _read_binary(
+                    os.path.join(path, "manifest.json"),
+                    max_bytes=_MAX_JSON_READ_BYTES,
+                ).decode("utf-8"),
                 object_pairs_hook=_reject_duplicate_json_fields,
             )
         except PreparedPayloadRecoveryError:
@@ -1088,6 +1160,13 @@ class PreparedPayloadStore:
 
         target = self._configured_payload_path(path)
         loaded = self.load_path(target)
+        task_id = _strict_nonnegative_int(
+            "task_id", task_id, maximum=0xFFFF_FFFF_FFFF_FFFF
+        )
+        epoch = _strict_nonnegative_int("epoch", epoch, maximum=0xFFFF_FFFF)
+        shard_index = _strict_nonnegative_int(
+            "shard_index", shard_index, maximum=0xFFFF
+        )
         context_id = _strict_nonnegative_int(
             "threshold_context_id",
             threshold_context_id,
@@ -1101,9 +1180,9 @@ class PreparedPayloadStore:
             raise ValueError("sketch_seed must be exactly 32 bytes")
         if (
             loaded["worker_id"] != str(worker_id)
-            or int(loaded["task_id"]) != int(task_id)
-            or int(loaded["epoch"]) != int(epoch)
-            or int(loaded["shard_index"]) != int(shard_index)
+            or int(loaded["task_id"]) != task_id
+            or int(loaded["epoch"]) != epoch
+            or int(loaded["shard_index"]) != shard_index
             or int(loaded.get("threshold_context_id", 0)) != context_id
         ):
             raise ValueError("replay envelope context does not match prepared payload")
@@ -1127,9 +1206,9 @@ class PreparedPayloadStore:
             "schema": _REPLAY_SCHEMA,
             "state": "prepared",
             "worker_id": str(worker_id),
-            "task_id": int(task_id),
-            "epoch": int(epoch),
-            "shard_index": int(shard_index),
+            "task_id": task_id,
+            "epoch": epoch,
+            "shard_index": shard_index,
             "threshold_context_id": context_id,
             "num_samples": samples,
             "num_steps": steps,
@@ -1144,7 +1223,7 @@ class PreparedPayloadStore:
             "commitment_digest": hashlib.sha256(commitment).hexdigest(),
         }
         replay_path = os.path.join(target, "replay.json")
-        if os.path.exists(replay_path):
+        if os.path.lexists(replay_path):
             # Validate the whole payload first, then compare the journal's raw
             # immutable JSON representation (``load_replay_path`` helpfully
             # decodes byte fields and is therefore not directly comparable).
@@ -1262,18 +1341,25 @@ class PreparedPayloadStore:
     ) -> dict[str, Any] | None:
         """Load one exact logical round, returning ``None`` only if absent."""
 
+        task_id = _strict_nonnegative_int(
+            "task_id", task_id, maximum=0xFFFF_FFFF_FFFF_FFFF
+        )
+        epoch = _strict_nonnegative_int("epoch", epoch, maximum=0xFFFF_FFFF)
+        shard_index = _strict_nonnegative_int(
+            "shard_index", shard_index, maximum=0xFFFF
+        )
         path = os.path.join(
             self.directory,
             self._key(worker_id, task_id, epoch, shard_index),
         )
-        if not os.path.exists(path):
+        if not os.path.lexists(path):
             return None
         loaded = self.load_replay_path(path)
         if (
             loaded["worker_id"] != str(worker_id)
-            or int(loaded["task_id"]) != int(task_id)
-            or int(loaded["epoch"]) != int(epoch)
-            or int(loaded["shard_index"]) != int(shard_index)
+            or int(loaded["task_id"]) != task_id
+            or int(loaded["epoch"]) != epoch
+            or int(loaded["shard_index"]) != shard_index
         ):
             raise PreparedPayloadRecoveryError(
                 "prepared replay state does not match the requested logical round"
@@ -1298,7 +1384,7 @@ class PreparedPayloadStore:
                 "prepared payload bytes are malformed or corrupt"
             ) from exc
         replay_path = os.path.join(path, "replay.json")
-        if not os.path.exists(replay_path):
+        if not os.path.lexists(replay_path):
             legacy = int(loaded.get("state_version", 1)) == 1
             reason = "legacy version-1" if legacy else "incomplete"
             raise PreparedPayloadRecoveryError(

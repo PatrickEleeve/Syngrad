@@ -8,8 +8,11 @@ Transport bases are independent of the training base used for stale aggregation.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import math
+import os
+import stat
 import struct
 from pathlib import Path
 
@@ -20,6 +23,20 @@ from .federated_local import _arrays, _json, _name, model_root
 MAGIC = b"FLWGT01\0"
 MAX_HEADER = 1024 * 1024
 DEFAULT_LIMIT = 64 * 1024 * 1024
+_ZSTD_MIN_WINDOW_LOG = 10  # 1 KiB
+_ZSTD_MAX_WINDOW_LOG = 23  # 8 MiB
+
+
+def _zstd_window_log(limit: int) -> int:
+    clamped = min(max(1 << _ZSTD_MIN_WINDOW_LOG, limit), 1 << _ZSTD_MAX_WINDOW_LOG)
+    return max(
+        _ZSTD_MIN_WINDOW_LOG,
+        min(_ZSTD_MAX_WINDOW_LOG, clamped.bit_length() - 1),
+    )
+
+
+def _hashes_equal(actual: str, expected: object) -> bool:
+    return isinstance(expected, str) and hmac.compare_digest(actual, expected)
 
 
 class MissingTransportBase(ValueError):
@@ -72,6 +89,17 @@ def encode_weights(
     import zstandard as zstd
 
     _limit(limit)
+    if isinstance(receiver_roots, (str, bytes, bytearray)):
+        raise TypeError(
+            "receiver_roots must be a collection of root strings, not a bare string"
+        )
+    receiver_root_set = set(receiver_roots)
+    window_log = _zstd_window_log(limit)
+    compressor = zstd.ZstdCompressor(
+        compression_params=zstd.ZstdCompressionParameters.from_level(
+            3, window_log=window_log
+        )
+    )
     model, schema, raw = _canonical(model, limit)
     header = dict(
         format="flchain-local-weights-v1",
@@ -88,7 +116,7 @@ def encode_weights(
         packets = []
         for codec, payload in [
             ("raw", body),
-            ("zstd", zstd.ZstdCompressor(level=3).compress(body)),
+            ("zstd", compressor.compress(body)),
         ]:
             packets.append(
                 _packet(dict(h, codec=codec, payload_sha256=sha256(payload)), payload)
@@ -100,7 +128,7 @@ def encode_weights(
     if base is not None:
         base, bs, previous = _canonical(base, limit)
         root = model_root(base)
-        if root in receiver_roots and bs == schema:
+        if root in receiver_root_set and bs == schema:
             delta = np.bitwise_xor(
                 np.frombuffer(raw, dtype="u1"), np.frombuffer(previous, dtype="u1")
             ).tobytes()
@@ -122,7 +150,9 @@ def encode_weights(
 def decode_weights(packet, *, expected_sha256, context, base=None, limit=DEFAULT_LIMIT):
     """Authenticate and bound before decompressing; expose no partially decoded model."""
     _limit(limit)
-    if len(packet) > limit + MAX_HEADER + 12 or sha256(packet) != expected_sha256:
+    if len(packet) > limit + MAX_HEADER + 12 or not _hashes_equal(
+        sha256(packet), expected_sha256
+    ):
         raise ValueError("weight packet size/hash mismatch")
     if len(packet) < 12 or packet[:8] != MAGIC:
         raise ValueError("weight packet format mismatch")
@@ -178,14 +208,14 @@ def decode_weights(packet, *, expected_sha256, context, base=None, limit=DEFAULT
     if names != sorted(set(names)) or count != h["raw_bytes"]:
         raise ValueError("tensor layout mismatch")
     payload = packet[12 + size :]
-    if sha256(payload) != h["payload_sha256"]:
+    if not _hashes_equal(sha256(payload), h["payload_sha256"]):
         raise ValueError("weight payload hash mismatch")
     previous = None
     if h["mode"] == "xor":
         if base is None:
             raise MissingTransportBase("full retry required: transport base absent")
         base, bs, previous = _canonical(base, limit)
-        if bs != schema or model_root(base) != h["base_root"]:
+        if bs != schema or not _hashes_equal(model_root(base), h["base_root"]):
             raise MissingTransportBase("full retry required: transport base mismatch")
     elif h["base_root"] is not None:
         raise ValueError("full packet must not depend on a base")
@@ -194,8 +224,9 @@ def decode_weights(packet, *, expected_sha256, context, base=None, limit=DEFAULT
 
         if zstd.frame_content_size(payload) != count:
             raise ValueError("compressed weight size mismatch")
+        window_size = 1 << _zstd_window_log(limit)
         raw = zstd.ZstdDecompressor(
-            max_window_size=max(1024, math.ceil(limit / 1024))
+            max_window_size=window_size
         ).decompress(payload, max_output_size=count, allow_extra_data=False)
     else:
         raw = payload
@@ -205,7 +236,7 @@ def decode_weights(packet, *, expected_sha256, context, base=None, limit=DEFAULT
         raw = np.bitwise_xor(
             np.frombuffer(raw, dtype="u1"), np.frombuffer(previous, dtype="u1")
         ).tobytes()
-    if sha256(raw) != h["target_sha256"]:
+    if not _hashes_equal(sha256(raw), h["target_sha256"]):
         raise ValueError("decoded target hash mismatch")
     model, offset = {}, 0
     for name, dtype, shape in schema:
@@ -217,7 +248,7 @@ def decode_weights(packet, *, expected_sha256, context, base=None, limit=DEFAULT
         )
         offset += n
     model = _arrays(model, limit)
-    if model_root(model) != h["target_root"]:
+    if not _hashes_equal(model_root(model), h["target_root"]):
         raise ValueError("decoded model root mismatch")
     return model
 
@@ -254,8 +285,20 @@ def transfer_weights(
 
 def read_packet(path, limit=DEFAULT_LIMIT):
     _limit(limit)
-    with Path(path).open("rb") as f:
-        raw = f.read(limit + MAX_HEADER + 13)
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(os.fspath(path), flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("weight packet must be a regular file")
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            raw = f.read(limit + MAX_HEADER + 13)
+    finally:
+        if fd >= 0:
+            os.close(fd)
     if len(raw) > limit + MAX_HEADER + 12:
         raise ValueError("weight packet too large")
     return raw
@@ -263,18 +306,35 @@ def read_packet(path, limit=DEFAULT_LIMIT):
 
 def publish_file(output, data):
     # Validate completely before publishing; do not replace a prior output.
-    import os
     import tempfile
 
-    with tempfile.NamedTemporaryFile(dir=Path(output).parent, delete=False) as f:
-        pending = Path(f.name)
+    output_path = Path(output)
+    parent = output_path.parent
+    fd, pending_name = tempfile.mkstemp(dir=parent)
+    pending = Path(pending_name)
+    try:
         try:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-            os.link(pending, output)
+            with os.fdopen(fd, "wb") as f:
+                fd = -1
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
         finally:
+            if fd >= 0:
+                os.close(fd)
+        os.link(pending, output_path)
+        if os.name == "posix":
+            dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+            dir_fd = os.open(parent, dir_flags)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+    finally:
+        try:
             pending.unlink()
+        except FileNotFoundError:
+            pass
 
 
 def main():

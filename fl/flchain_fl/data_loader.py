@@ -134,6 +134,8 @@ class PrfIndexLoader:
     each step must map to its own index, so there is no "epoch" to exhaust.
     """
 
+    DEFAULT_MAX_RECORDED_STEPS = 100_000
+
     def __init__(
         self,
         dataset: Any,
@@ -142,6 +144,7 @@ class PrfIndexLoader:
         batch_size: int = 8,
         collate: Any = None,
         max_steps: int | None = None,
+        max_recorded_steps: int | None = None,
     ) -> None:
         from .pott import derive_batch_indices
 
@@ -149,6 +152,16 @@ class PrfIndexLoader:
         self._seed = bytes(seed)
         self._batch_size = max(1, int(batch_size))
         self._max_steps = max_steps
+        if max_recorded_steps is not None:
+            if isinstance(max_recorded_steps, bool) or not isinstance(
+                max_recorded_steps, int
+            ) or max_recorded_steps < 0:
+                raise ValueError("max_recorded_steps must be a non-negative integer")
+            self._max_recorded_steps = max_recorded_steps
+        elif max_steps is not None:
+            self._max_recorded_steps = max(0, int(max_steps))
+        else:
+            self._max_recorded_steps = self.DEFAULT_MAX_RECORDED_STEPS
         self._derive = derive_batch_indices
         self._collate = collate or _default_collate
         #: `step -> indices`, recorded as training runs so the transcript can
@@ -170,12 +183,14 @@ class PrfIndexLoader:
         return self._derive(self._seed, step, self._batch_size, len(self._dataset))
 
     def __iter__(self):
+        self.step_indices.clear()
         step = 0
         while self._max_steps is None or step < self._max_steps:
             indices = self.indices_for_step(step)
             if not indices:
                 return
-            self.step_indices.append(indices)
+            if len(self.step_indices) < self._max_recorded_steps:
+                self.step_indices.append(indices)
             yield self._collate([self._dataset[index] for index in indices])
             step += 1
 

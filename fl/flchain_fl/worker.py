@@ -4939,13 +4939,6 @@ class FLWorker:
                 OPENING_PUBLISHED_FIELD: False,
             },
         )
-        # Persist the round guard BEFORE the local RDP charge. Every operation
-        # above is local preparation and releases nothing; a beacon/VRF/noise or
-        # state-write failure must therefore consume no budget. Conversely, a
-        # crash after this point leaves ``prepared`` behind, and the recovery
-        # guard parks rather than automatically charging/retraining the same
-        # logical round a second time.
-        self._record_privacy_spend(effective_num_steps)
         payload = {
             "worker_id": self.config.worker.worker_id,
             "epoch": epoch,
@@ -4977,6 +4970,11 @@ class FLWorker:
                 num_steps=int(effective_num_steps),
                 loss=float(loss),
             )
+        # Both the round guard and replay envelope must be durable before
+        # charging. A local seal failure releases nothing. Recovery requires
+        # a matching finalized commitment, and submission intent always comes
+        # after the charge, even if we crash with a prepared journal.
+        self._record_privacy_spend(effective_num_steps)
         # The VRF is signed over the predicted inclusion block's context; if the
         # extrinsic slips to a later block the chain rejects it with
         # VrfProofInvalid. Re-sign against the new head and retry rather than

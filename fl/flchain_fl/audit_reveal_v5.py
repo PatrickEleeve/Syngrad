@@ -13,11 +13,12 @@ import hmac
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+from . import audit_transport as _audit_transport
 from .audit_transport import (
     AuditRevealStoreError,
+    _decode_audit_reveal_payload,
+    _encode_reveal_material,
     canonical_json_bytes,
-    decode_audit_reveal_envelope,
-    encode_audit_reveal_envelope,
     load_bounded_audit_reveal_payload,
     normalize_audit_reveal_key,
 )
@@ -87,16 +88,24 @@ def _uint(name: str, value: Any, maximum: int, *, positive: bool = False) -> int
 
 
 def _hash32(name: str, value: Any, *, nonzero: bool = False) -> bytes:
-    try:
-        raw = bytes(value)
-    except (TypeError, ValueError) as exc:
-        raise AuditRevealStoreError(f"audit reveal {name} must be bytes") from exc
+    if not isinstance(value, (bytes, bytearray, memoryview)):
+        raise AuditRevealStoreError(f"audit reveal {name} must be bytes")
+    raw = bytes(value)
     if len(raw) != _HASH_BYTES or (nonzero and raw == bytes(_HASH_BYTES)):
         suffix = " and non-zero" if nonzero else ""
         raise AuditRevealStoreError(
             f"audit reveal {name} must be exactly 32 bytes{suffix}"
         )
     return raw
+
+
+def _bounded_encoded_bytes(encoded: Any) -> bytes:
+    if not isinstance(encoded, (bytes, bytearray, memoryview)):
+        raise AuditRevealStoreError("audit reveal envelope must be bytes")
+    size = encoded.nbytes if isinstance(encoded, memoryview) else len(encoded)
+    if size > _audit_transport._MAX_REVEAL_BYTES:
+        raise AuditRevealStoreError("audit reveal entry exceeds size limit")
+    return bytes(encoded)
 
 
 def _policy_context(policy: Any, policy_id: int) -> dict[str, Any]:
@@ -215,7 +224,10 @@ def audit_reveal_v5_digest(encoded: bytes | bytearray | memoryview) -> bytes:
 
     if not isinstance(encoded, (bytes, bytearray, memoryview)):
         raise AuditRevealStoreError("audit reveal envelope must be bytes")
-    return hashlib.sha256(bytes(encoded)).digest()
+    size = encoded.nbytes if isinstance(encoded, memoryview) else len(encoded)
+    if size > _audit_transport._MAX_REVEAL_BYTES:
+        raise AuditRevealStoreError("audit reveal entry exceeds size limit")
+    return hashlib.sha256(encoded).digest()
 
 
 def encode_audit_reveal_envelope_v5(
@@ -230,38 +242,33 @@ def encode_audit_reveal_envelope_v5(
 ) -> bytes:
     """Create and sign one canonical V5 envelope.
 
-    The legacy encoder remains the single implementation of the bounded DP /
-    transcript value codec.  V5 embeds its already-normalized ``reveal``
-    object and replaces the legacy key-only signature with the complete chain
-    context binding.
+    The shared reveal material encoder remains the single implementation of the
+    bounded DP / transcript value codec.  V5 embeds its normalized ``reveal``
+    object directly and replaces the legacy key-only signature with the
+    complete chain context binding.
     """
 
     if not callable(signer):
         raise AuditRevealStoreError("authenticated V5 publication requires a signer")
     key_obj = _key_object(worker, task_id, epoch, shard_index)
-    legacy = load_bounded_audit_reveal_payload(
-        encode_audit_reveal_envelope(
-            worker,
-            task_id,
-            epoch,
-            shard_index,
-            reveal,
-            signer=None,
-            require_auth=False,
-        )
-    )
+    encoded_reveal = _encode_reveal_material(reveal)
     unsigned = {
         "schema": AUDIT_REVEAL_V5_SCHEMA,
         "protocol_version": FL_PROTOCOL_VERSION,
         "key": key_obj,
         "context": canonical_audit_reveal_v5_context(context),
-        "reveal": legacy["reveal"],
+        "reveal": encoded_reveal,
     }
     try:
-        signature = bytes(signer(_signature_message(unsigned)))
+        signature = signer(_signature_message(unsigned))
+    except AuditRevealStoreError:
+        raise
     except Exception as exc:  # noqa: BLE001 - signer backend is external
         raise AuditRevealStoreError("audit reveal signer failed") from exc
-    if len(signature) != _SIGNATURE_BYTES:
+    if not isinstance(signature, (bytes, bytearray, memoryview)):
+        raise AuditRevealStoreError("audit reveal signer must return bytes")
+    signature_bytes = bytes(signature)
+    if len(signature_bytes) != _SIGNATURE_BYTES:
         raise AuditRevealStoreError(
             "audit reveal signer must return a 64-byte signature"
         )
@@ -270,7 +277,7 @@ def encode_audit_reveal_envelope_v5(
             **unsigned,
             "auth": {
                 "scheme": "substrate-sr25519",
-                "signature": signature.hex(),
+                "signature": signature_bytes.hex(),
             },
         }
     )
@@ -295,8 +302,8 @@ def decode_audit_reveal_envelope_v5(
     """
 
     expected = _hash32("expected reveal digest", expected_digest, nonzero=True)
-    raw = bytes(encoded)
-    if not hmac.compare_digest(audit_reveal_v5_digest(raw), expected):
+    raw = _bounded_encoded_bytes(encoded)
+    if not hmac.compare_digest(hashlib.sha256(raw).digest(), expected):
         raise AuditRevealStoreError(
             "audit reveal bytes do not match the finalized on-chain digest"
         )
@@ -315,7 +322,13 @@ def decode_audit_reveal_envelope_v5(
         or payload.get("protocol_version") != FL_PROTOCOL_VERSION
     ):
         raise AuditRevealStoreError("unsupported V5 audit reveal protocol")
-    key_obj = _key_object(worker, task_id, epoch, shard_index)
+    normalized_key = normalize_audit_reveal_key(worker, task_id, epoch, shard_index)
+    key_obj = {
+        "worker": normalized_key[0],
+        "task_id": normalized_key[1],
+        "epoch": normalized_key[2],
+        "shard_index": normalized_key[3],
+    }
     if payload.get("key") != key_obj:
         raise AuditRevealStoreError("audit reveal key does not match requested audit")
     if payload.get("context") != canonical_audit_reveal_v5_context(context):
@@ -346,21 +359,14 @@ def decode_audit_reveal_envelope_v5(
     if not authentic:
         raise AuditRevealStoreError("V5 audit reveal signature is invalid")
 
-    # Reuse the mature bounded value decoder after the stronger outer
-    # authentication/context checks have succeeded.
-    legacy = canonical_json_bytes(
+    # Reuse the mature bounded value decoder directly without re-serializing JSON.
+    return _decode_audit_reveal_payload(
         {
             "schema": "flchain-dp-audit-reveal-v2",
             "key": key_obj,
             "reveal": payload["reveal"],
-        }
-    )
-    return decode_audit_reveal_envelope(
-        legacy,
-        worker,
-        task_id,
-        epoch,
-        shard_index,
+        },
+        normalized_key,
         verifier=None,
         require_auth=False,
     )

@@ -83,6 +83,17 @@ class CompressionCandidate:
     base_revision: int
 
 
+def _safe_l2_norm(values: Sequence[float]) -> float:
+    if not values:
+        return 0.0
+    peak = max(abs(value) for value in values)
+    if not math.isfinite(peak):
+        return float("inf")
+    if peak == 0.0:
+        return 0.0
+    return peak * math.sqrt(math.fsum((value / peak) ** 2 for value in values))
+
+
 def top_k_indices(values: Sequence[float], k: int) -> list[int]:
     """Indices of the ``k`` largest-|value| coordinates, deterministic.
 
@@ -90,10 +101,21 @@ def top_k_indices(values: Sequence[float], k: int) -> list[int]:
     selects the identical support set."""
     if isinstance(k, bool) or not isinstance(k, int):
         raise ValueError("k must be an integer")
+    normalized: list[float] = []
+    for value in values:
+        if isinstance(value, bool) or not isinstance(value, Real):
+            raise ValueError("values must contain only finite real numbers")
+        try:
+            as_float = float(value)
+        except (OverflowError, TypeError, ValueError) as exc:
+            raise ValueError("values must contain only finite real numbers") from exc
+        if math.isnan(as_float) or not math.isfinite(as_float):
+            raise ValueError("values must not contain NaN or infinite numbers")
+        normalized.append(as_float)
     if k <= 0:
         return []
-    order = sorted(range(len(values)), key=lambda i: (-abs(values[i]), i))
-    return sorted(order[: min(k, len(values))])
+    order = sorted(range(len(normalized)), key=lambda i: (-abs(normalized[i]), i))
+    return sorted(order[: min(k, len(normalized))])
 
 
 class ErrorFeedbackCompressor:
@@ -174,7 +196,7 @@ class ErrorFeedbackCompressor:
                 ) from exc
             if not math.isfinite(max_output_norm) or max_output_norm <= 0.0:
                 raise ValueError("max_output_norm must be a positive finite value")
-            selected_norm = math.sqrt(sum(value * value for value in selected))
+            selected_norm = _safe_l2_norm(selected)
             if not math.isfinite(selected_norm):
                 raise ValueError("compressed vector L2 norm overflowed")
             if selected_norm > max_output_norm:
@@ -184,12 +206,18 @@ class ErrorFeedbackCompressor:
         quantized: tuple[int, ...] | None = None
         wire_values = selected
         if quantization_scale is not None:
+            from .config import MAX_QUANTIZATION_BITS
+
             if (
                 isinstance(quantization_scale, bool)
                 or not isinstance(quantization_scale, int)
                 or quantization_scale <= 0
             ):
                 raise ValueError("quantization_scale must be a positive integer")
+            if quantization_scale > (1 << MAX_QUANTIZATION_BITS):
+                raise ValueError(
+                    f"quantization_scale overflowed maximum supported bound (2^{MAX_QUANTIZATION_BITS})"
+                )
             coordinate_min = -(1 << 127)
             coordinate_max = (1 << 127) - 1
             quantized_list: list[int] = []
@@ -207,7 +235,7 @@ class ErrorFeedbackCompressor:
             quantized = tuple(quantized_list)
             wire_values = [value / quantization_scale for value in quantized]
             if max_output_norm is not None:
-                wire_norm = math.sqrt(sum(value * value for value in wire_values))
+                wire_norm = _safe_l2_norm(wire_values)
                 if not math.isfinite(wire_norm):
                     raise ValueError("quantized compressed vector L2 norm overflowed")
                 if wire_norm > max_output_norm:
@@ -218,7 +246,7 @@ class ErrorFeedbackCompressor:
                     factor = max_output_norm / wire_norm
                     quantized = tuple(math.trunc(value * factor) for value in quantized)
                     wire_values = [value / quantization_scale for value in quantized]
-                final_wire_norm = math.sqrt(sum(value * value for value in wire_values))
+                final_wire_norm = _safe_l2_norm(wire_values)
                 if (
                     not math.isfinite(final_wire_norm)
                     or final_wire_norm > max_output_norm

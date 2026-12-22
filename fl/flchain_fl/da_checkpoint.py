@@ -64,7 +64,14 @@ def decompress_checkpoint_bytes(data: bytes, max_bytes: int | None = None) -> by
     Raises ``ValueError`` as soon as the output would exceed ``max_bytes``
     (default ``MAX_CHECKPOINT_BYTES``), so memory stays bounded by the limit
     regardless of the compression ratio."""
-    limit = MAX_CHECKPOINT_BYTES if max_bytes is None else int(max_bytes)
+    if max_bytes is None:
+        limit = MAX_CHECKPOINT_BYTES
+    else:
+        if isinstance(max_bytes, bool) or not isinstance(max_bytes, int):
+            raise ValueError("max_bytes must be a positive integer")
+        limit = max_bytes
+    if limit <= 0:
+        raise ValueError("max_bytes must be positive")
     out = bytearray()
     remaining = bytes(data)
     while remaining:
