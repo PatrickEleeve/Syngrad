@@ -1,10 +1,12 @@
 use std::collections::HashMap;
+use std::fmt;
 
 use hkdf::Hkdf;
 use rand::TryRngCore;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Legacy per-pairwise-mask width (bytes) for [`derive_pairwise_mask`]. Retained
 /// for backward compatibility with callers that request a specific width.
@@ -17,10 +19,25 @@ pub const DEFAULT_MASK_BYTES: usize = 6;
 /// `log2(n)` summation headroom for realistic worker counts.
 pub const DEFAULT_MASK_MODULUS_BITS: u32 = 64;
 
+/// Maximum number of coordinate masks generated in a single stream call
+/// (512 MiB of `u64` masks) to prevent OOM aborts from untrusted length inputs.
+pub const MAX_MASK_STREAM_COUNT: usize = 64_000_000;
+
 /// Number of HKDF output bytes needed to cover a `k`-bit modulus (`ceil(k/8)`,
 /// clamped to the 1..=8 range supported by the u64 mask carrier).
 pub fn mask_bytes_for_modulus(mask_modulus_bits: u32) -> usize {
     (mask_modulus_bits.div_ceil(8).clamp(1, 8)) as usize
+}
+
+/// Bitmask covering the low `mask_modulus_bits` bits of a `u64`.
+fn modulus_bitmask(mask_modulus_bits: u32) -> u64 {
+    if mask_modulus_bits == 0 {
+        0
+    } else if mask_modulus_bits >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << mask_modulus_bits) - 1
+    }
 }
 
 /// Reduce a wrapping `u64` accumulator modulo `2^k` and lift it to a centered
@@ -49,10 +66,20 @@ pub fn center_lift(acc: u64, mask_modulus_bits: u32) -> i64 {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct DhKeypair {
     pub private_key: [u8; 32],
+    #[zeroize(skip)]
     pub public_key: [u8; 32],
+}
+
+impl fmt::Debug for DhKeypair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DhKeypair")
+            .field("private_key", &"[REDACTED]")
+            .field("public_key", &self.public_key)
+            .finish()
+    }
 }
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -73,6 +100,10 @@ pub enum SecureAggError {
     InsufficientParticipants { active: usize, required: usize },
     #[error("masked value overflowed signed 64-bit range")]
     MaskOverflow,
+    #[error("coordinate index overflowed u64 range")]
+    IndexOverflow,
+    #[error("mask stream count {got} exceeds maximum allowed {max}")]
+    MaskStreamTooLarge { got: usize, max: usize },
     #[error("threshold must be at least 1")]
     InvalidThreshold,
     #[error("insufficient key shares: got {got}, need at least {required}")]
@@ -81,6 +112,8 @@ pub enum SecureAggError {
     InvalidHolderId,
     #[error("duplicate holder id {0}")]
     DuplicateHolderId(u8),
+    #[error("inconsistent share from holder {0} does not lie on reconstructed polynomial")]
+    InconsistentShare(u8),
     #[error("operating system RNG is unavailable")]
     RngUnavailable,
     #[error("invalid ed25519 verifying key for worker {0}")]
@@ -93,6 +126,15 @@ pub enum SecureAggError {
     NoSharesForDropped(String),
     #[error("inconsistent participant set: {0}")]
     InvalidParticipantSet(&'static str),
+}
+
+/// Fill a 32-byte seed from the operating-system RNG, failing closed on error.
+pub fn generate_random_seed() -> Result<[u8; 32], SecureAggError> {
+    let mut seed = Zeroizing::new([0u8; 32]);
+    rand::rngs::OsRng
+        .try_fill_bytes(seed.as_mut())
+        .map_err(|_| SecureAggError::RngUnavailable)?;
+    Ok(*seed)
 }
 
 /// Validate a peer X25519 public key before using it in a Diffie-Hellman.
@@ -139,13 +181,10 @@ fn is_valid_peer_public_key(peer_public_key: &[u8; 32]) -> bool {
 }
 
 pub fn generate_dh_keypair() -> Result<DhKeypair, SecureAggError> {
-    let mut private_key = [0u8; 32];
-    rand::rngs::OsRng
-        .try_fill_bytes(&mut private_key)
-        .map_err(|_| SecureAggError::RngUnavailable)?;
+    let private_key = Zeroizing::new(generate_random_seed()?);
     let public_key = public_key_from_private(&private_key);
     Ok(DhKeypair {
-        private_key,
+        private_key: *private_key,
         public_key,
     })
 }
@@ -329,23 +368,30 @@ pub fn derive_pairwise_mask_stream_seed(
     let mut info = b"flchain-mask-stream-v1".to_vec();
     put_part(&mut info, &round.to_be_bytes());
     put_part(&mut info, &transcript);
-    let mut seed = [0u8; 32];
-    hkdf.expand(&info, &mut seed)
+    let mut seed = Zeroizing::new([0u8; 32]);
+    hkdf.expand(&info, seed.as_mut())
         .map_err(|_| SecureAggError::InvalidMaskBytes)?;
-    Ok(seed)
+    Ok(*seed)
 }
 
 /// Expand the coordinate `index`'s `mask_bytes`-wide mask from a stream seed.
-pub fn stream_mask_at(seed: &[u8; 32], index: u64, mask_bytes: usize) -> u64 {
+/// Rejects `mask_bytes` outside `1..=8` instead of clamping silently.
+pub fn stream_mask_at(
+    seed: &[u8; 32],
+    index: u64,
+    mask_bytes: usize,
+) -> Result<u64, SecureAggError> {
+    if !(1..=8).contains(&mask_bytes) {
+        return Err(SecureAggError::InvalidMaskBytes);
+    }
     let mut hasher = Sha256::new();
     hasher.update(b"flchain-mask-stream-coord-v1");
     hasher.update(seed);
     hasher.update(index.to_be_bytes());
     let digest = hasher.finalize();
     let mut truncated = [0u8; 8];
-    let mask_bytes = mask_bytes.clamp(1, 8);
     truncated[(8 - mask_bytes)..].copy_from_slice(&digest[..mask_bytes]);
-    u64::from_be_bytes(truncated)
+    Ok(u64::from_be_bytes(truncated))
 }
 
 /// Derive `count` consecutive pairwise masks starting at global coordinate
@@ -365,18 +411,37 @@ pub fn derive_pairwise_mask_stream(
     if mask_modulus_bits == 0 || mask_modulus_bits > 64 {
         return Err(SecureAggError::InvalidMaskBytes);
     }
+    if count > MAX_MASK_STREAM_COUNT {
+        return Err(SecureAggError::MaskStreamTooLarge {
+            got: count,
+            max: MAX_MASK_STREAM_COUNT,
+        });
+    }
+    if let Some(last_offset) = count.checked_sub(1) {
+        let last_offset_u64 =
+            u64::try_from(last_offset).map_err(|_| SecureAggError::IndexOverflow)?;
+        start_index
+            .checked_add(last_offset_u64)
+            .ok_or(SecureAggError::IndexOverflow)?;
+    }
     let mask_bytes = mask_bytes_for_modulus(mask_modulus_bits);
-    let seed = derive_pairwise_mask_stream_seed(
+    let bitmask = modulus_bitmask(mask_modulus_bits);
+    let seed = Zeroizing::new(derive_pairwise_mask_stream_seed(
         private_key,
         own_worker_id,
         own_public_key,
         peer_worker_id,
         peer_public_key,
         round,
-    )?;
-    Ok((0..count as u64)
-        .map(|i| stream_mask_at(&seed, start_index + i, mask_bytes))
-        .collect())
+    )?);
+    let mut masks = Vec::with_capacity(count);
+    for i in 0..count {
+        let idx = start_index
+            .checked_add(i as u64)
+            .ok_or(SecureAggError::IndexOverflow)?;
+        masks.push(stream_mask_at(&seed, idx, mask_bytes)? & bitmask);
+    }
+    Ok(masks)
 }
 
 /// Mask a vector of quantized coordinate `values` against every peer over the
@@ -398,21 +463,38 @@ pub fn mask_vector_mod(
     if mask_modulus_bits == 0 || mask_modulus_bits > 64 {
         return Err(SecureAggError::InvalidMaskBytes);
     }
+    if values.len() > MAX_MASK_STREAM_COUNT {
+        return Err(SecureAggError::MaskStreamTooLarge {
+            got: values.len(),
+            max: MAX_MASK_STREAM_COUNT,
+        });
+    }
+    if let Some(last_offset) = values.len().checked_sub(1) {
+        let last_offset_u64 =
+            u64::try_from(last_offset).map_err(|_| SecureAggError::IndexOverflow)?;
+        start_index
+            .checked_add(last_offset_u64)
+            .ok_or(SecureAggError::IndexOverflow)?;
+    }
     let mask_bytes = mask_bytes_for_modulus(mask_modulus_bits);
+    let bitmask = modulus_bitmask(mask_modulus_bits);
     let mut acc: Vec<u64> = values.iter().map(|&v| v as u64).collect();
 
     for (peer_id, peer_public_key) in peer_keys {
-        let seed = derive_pairwise_mask_stream_seed(
+        let seed = Zeroizing::new(derive_pairwise_mask_stream_seed(
             private_key,
             worker_id,
             own_public_key,
             peer_id,
             peer_public_key,
             round,
-        )?;
+        )?);
         let add = worker_id < peer_id.as_str();
         for (i, slot) in acc.iter_mut().enumerate() {
-            let mask = stream_mask_at(&seed, start_index + i as u64, mask_bytes);
+            let idx = start_index
+                .checked_add(i as u64)
+                .ok_or(SecureAggError::IndexOverflow)?;
+            let mask = stream_mask_at(&seed, idx, mask_bytes)? & bitmask;
             *slot = if add {
                 slot.wrapping_add(mask)
             } else {
@@ -433,18 +515,21 @@ fn expand_mask(
     mask_bytes: usize,
     context: &[u8],
 ) -> Result<u64, SecureAggError> {
+    if !(1..=8).contains(&mask_bytes) {
+        return Err(SecureAggError::InvalidMaskBytes);
+    }
     let hkdf = Hkdf::<Sha256>::new(Some(b"flchain-secure-agg-mask-v1"), shared_secret);
     let mut info = b"flchain-mask-v2".to_vec();
     put_part(&mut info, &round.to_be_bytes());
     put_part(&mut info, &(mask_bytes as u64).to_be_bytes());
     put_part(&mut info, context);
-    let mut truncated = [0u8; 8];
-    let mut derived = [0u8; 8];
+    let mut truncated = Zeroizing::new([0u8; 8]);
+    let mut derived = Zeroizing::new([0u8; 8]);
     hkdf.expand(&info, &mut derived[..mask_bytes])
         .map_err(|_| SecureAggError::InvalidMaskBytes)?;
     truncated[(8 - mask_bytes)..].copy_from_slice(&derived[..mask_bytes]);
 
-    Ok(u64::from_be_bytes(truncated))
+    Ok(u64::from_be_bytes(*truncated))
 }
 
 fn pair_context_transcript(
@@ -471,4 +556,137 @@ fn pair_context_transcript(
 fn put_part(out: &mut Vec<u8>, part: &[u8]) {
     out.extend_from_slice(&(part.len() as u64).to_be_bytes());
     out.extend_from_slice(part);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+
+    #[test]
+    fn dh_keypair_redacts_debug_and_zeroizes() {
+        assert_zeroize_on_drop::<DhKeypair>();
+        let mut kp = DhKeypair {
+            private_key: [0xAB; 32],
+            public_key: [0xCD; 32],
+        };
+        let debug_str = format!("{kp:?}");
+        assert!(debug_str.contains("[REDACTED]"));
+        assert!(!debug_str.contains("171")); // 0xAB == 171
+        kp.zeroize();
+        assert_eq!(kp.private_key, [0u8; 32]);
+        assert_eq!(kp.public_key, [0xCD; 32]);
+    }
+
+    #[test]
+    fn stream_mask_at_rejects_invalid_mask_bytes() {
+        let seed = [0x11u8; 32];
+        assert_eq!(
+            stream_mask_at(&seed, 0, 0),
+            Err(SecureAggError::InvalidMaskBytes)
+        );
+        assert_eq!(
+            stream_mask_at(&seed, 0, 9),
+            Err(SecureAggError::InvalidMaskBytes)
+        );
+        assert!(stream_mask_at(&seed, 0, 1).is_ok());
+        assert!(stream_mask_at(&seed, 0, 8).is_ok());
+    }
+
+    #[test]
+    fn mask_stream_rejects_overflow_and_excessive_count() {
+        let alice = generate_dh_keypair().expect("os rng");
+        let bob = generate_dh_keypair().expect("os rng");
+
+        assert_eq!(
+            derive_pairwise_mask_stream(
+                &alice.private_key,
+                "alice",
+                &alice.public_key,
+                "bob",
+                &bob.public_key,
+                1,
+                u64::MAX,
+                2,
+                64,
+            ),
+            Err(SecureAggError::IndexOverflow)
+        );
+
+        assert_eq!(
+            derive_pairwise_mask_stream(
+                &alice.private_key,
+                "alice",
+                &alice.public_key,
+                "bob",
+                &bob.public_key,
+                1,
+                0,
+                MAX_MASK_STREAM_COUNT + 1,
+                64,
+            ),
+            Err(SecureAggError::MaskStreamTooLarge {
+                got: MAX_MASK_STREAM_COUNT + 1,
+                max: MAX_MASK_STREAM_COUNT,
+            })
+        );
+
+        // Exact boundary u64::MAX with count == 1 is valid.
+        let single = derive_pairwise_mask_stream(
+            &alice.private_key,
+            "alice",
+            &alice.public_key,
+            "bob",
+            &bob.public_key,
+            1,
+            u64::MAX,
+            1,
+            64,
+        )
+        .unwrap();
+        assert_eq!(single.len(), 1);
+
+        let mut peers = HashMap::new();
+        peers.insert("bob".to_string(), bob.public_key);
+        assert_eq!(
+            mask_vector_mod(
+                &[1, 2],
+                "alice",
+                &alice.private_key,
+                &alice.public_key,
+                &peers,
+                1,
+                u64::MAX,
+                64,
+            ),
+            Err(SecureAggError::IndexOverflow)
+        );
+    }
+
+    #[test]
+    fn mask_stream_clears_high_bits_for_non_byte_aligned_modulus() {
+        let alice = generate_dh_keypair().expect("os rng");
+        let bob = generate_dh_keypair().expect("os rng");
+
+        for bits in [1u32, 7, 12, 19, 33, 53] {
+            let masks = derive_pairwise_mask_stream(
+                &alice.private_key,
+                "alice",
+                &alice.public_key,
+                "bob",
+                &bob.public_key,
+                7,
+                0,
+                64,
+                bits,
+            )
+            .unwrap();
+            let bound = 1u64 << bits;
+            assert!(
+                masks.iter().all(|&m| m < bound),
+                "bits={bits}: mask exceeded 2^{bits}"
+            );
+        }
+    }
 }

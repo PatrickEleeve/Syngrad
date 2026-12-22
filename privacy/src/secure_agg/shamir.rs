@@ -11,7 +11,10 @@
 //! participants so that, if it drops, any `threshold` survivors can
 //! reconstruct the key and cancel the dropped worker's pairwise masks.
 
+use std::fmt;
+
 use rand::TryRngCore;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::secure_agg::SecureAggError;
 
@@ -19,23 +22,20 @@ use crate::secure_agg::SecureAggError;
 pub const SECRET_LEN: usize = 32;
 
 /// Multiply two GF(2^8) elements using the AES reducing polynomial 0x11b.
+/// Implemented branchlessly so secret-dependent shares do not leak via timing.
 fn gf_mul(mut a: u8, mut b: u8) -> u8 {
     let mut product = 0u8;
     for _ in 0..8 {
-        if b & 1 != 0 {
-            product ^= a;
-        }
-        let high_bit = a & 0x80;
-        a <<= 1;
-        if high_bit != 0 {
-            a ^= 0x1b;
-        }
+        let b_mask = (b & 1).wrapping_neg();
+        product ^= a & b_mask;
+        let hi_mask = (a >> 7).wrapping_neg();
+        a = (a << 1) ^ (0x1b & hi_mask);
         b >>= 1;
     }
     product
 }
 
-/// Exponentiation in GF(2^8) by square-and-multiply.
+/// Exponentiation in GF(2^8) by square-and-multiply (used with public exponents).
 fn gf_pow(mut base: u8, mut exp: u32) -> u8 {
     let mut result = 1u8;
     while exp > 0 {
@@ -63,13 +63,42 @@ fn poly_eval(coeffs: &[u8], x: u8) -> u8 {
     acc
 }
 
+/// Compute Lagrange basis weights `L_j(x)` for interpolation points `selected`
+/// evaluated at `x` over GF(2^8).
+fn lagrange_basis_at(selected: &[KeyShare], x: u8) -> Vec<u8> {
+    let mut weights = Vec::with_capacity(selected.len());
+    for (j, share_j) in selected.iter().enumerate() {
+        let mut numerator = 1u8;
+        let mut denominator = 1u8;
+        for (m, share_m) in selected.iter().enumerate() {
+            if m == j {
+                continue;
+            }
+            numerator = gf_mul(numerator, x ^ share_m.holder_id);
+            denominator = gf_mul(denominator, share_j.holder_id ^ share_m.holder_id);
+        }
+        weights.push(gf_mul(numerator, gf_inv(denominator)));
+    }
+    weights
+}
+
 /// A single holder's share of a 32-byte secret.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct KeyShare {
     /// Non-zero evaluation point identifying the holder.
+    #[zeroize(skip)]
     pub holder_id: u8,
     /// The 32 evaluated bytes, one per secret byte.
     pub bytes: [u8; SECRET_LEN],
+}
+
+impl fmt::Debug for KeyShare {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeyShare")
+            .field("holder_id", &self.holder_id)
+            .field("bytes", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// Split `secret` into one share per entry of `holder_ids` with the given
@@ -97,7 +126,7 @@ pub fn split_secret(
         })
         .collect();
 
-    let mut coeffs = vec![0u8; threshold as usize];
+    let mut coeffs = Zeroizing::new(vec![0u8; threshold as usize]);
     #[allow(clippy::needless_range_loop)]
     for byte_index in 0..SECRET_LEN {
         coeffs[0] = secret[byte_index];
@@ -116,8 +145,10 @@ pub fn split_secret(
 }
 
 /// Reconstruct a 32-byte secret from `shares` via Lagrange interpolation at
-/// `x = 0`. Requires at least `threshold` shares with distinct, non-zero
-/// holder ids; extra shares beyond the threshold are ignored.
+/// `x = 0`. Requires at least `threshold` shares; validates that ALL provided
+/// shares have non-zero, pairwise-distinct holder ids and that any extra shares
+/// beyond `threshold` lie on the reconstructed degree-`(threshold - 1)`
+/// polynomial.
 pub fn reconstruct_secret(
     threshold: u8,
     shares: &[KeyShare],
@@ -132,41 +163,49 @@ pub fn reconstruct_secret(
         });
     }
 
-    // Take the first `threshold` shares, rejecting zero or duplicate ids.
-    let selected = &shares[..threshold as usize];
-    for (i, share) in selected.iter().enumerate() {
+    // Validate ALL provided shares: non-zero and pairwise-distinct holder ids.
+    let mut seen = [false; 256];
+    for share in shares {
         if share.holder_id == 0 {
             return Err(SecureAggError::InvalidHolderId);
         }
-        for other in &selected[..i] {
-            if other.holder_id == share.holder_id {
-                return Err(SecureAggError::DuplicateHolderId(share.holder_id));
-            }
+        let slot = &mut seen[usize::from(share.holder_id)];
+        if *slot {
+            return Err(SecureAggError::DuplicateHolderId(share.holder_id));
         }
+        *slot = true;
     }
 
-    let mut secret = [0u8; SECRET_LEN];
+    let selected = &shares[..threshold as usize];
+    let basis_at_zero = lagrange_basis_at(selected, 0);
+
+    let mut secret = Zeroizing::new([0u8; SECRET_LEN]);
     #[allow(clippy::needless_range_loop)]
     for byte_index in 0..SECRET_LEN {
         let mut value = 0u8;
-        for (j, share_j) in selected.iter().enumerate() {
-            // Lagrange basis L_j(0) = prod_{m != j} x_m / (x_j ^ x_m).
-            let mut numerator = 1u8;
-            let mut denominator = 1u8;
-            for (m, share_m) in selected.iter().enumerate() {
-                if m == j {
-                    continue;
-                }
-                numerator = gf_mul(numerator, share_m.holder_id);
-                denominator = gf_mul(denominator, share_j.holder_id ^ share_m.holder_id);
-            }
-            let basis = gf_mul(numerator, gf_inv(denominator));
+        for (share_j, &basis) in selected.iter().zip(&basis_at_zero) {
             value ^= gf_mul(share_j.bytes[byte_index], basis);
         }
         secret[byte_index] = value;
     }
 
-    Ok(secret)
+    // Verify any extra shares beyond `threshold` lie on the reconstructed
+    // degree-(threshold - 1) polynomial.
+    for extra in &shares[threshold as usize..] {
+        let basis_at_extra = lagrange_basis_at(selected, extra.holder_id);
+        #[allow(clippy::needless_range_loop)]
+        for byte_index in 0..SECRET_LEN {
+            let mut expected = 0u8;
+            for (share_j, &basis) in selected.iter().zip(&basis_at_extra) {
+                expected ^= gf_mul(share_j.bytes[byte_index], basis);
+            }
+            if expected != extra.bytes[byte_index] {
+                return Err(SecureAggError::InconsistentShare(extra.holder_id));
+            }
+        }
+    }
+
+    Ok(*secret)
 }
 
 fn validate_sharing_params(threshold: u8, holder_ids: &[u8]) -> Result<(), SecureAggError> {
@@ -179,13 +218,16 @@ fn validate_sharing_params(threshold: u8, holder_ids: &[u8]) -> Result<(), Secur
             required: threshold as usize,
         });
     }
-    for (i, &id) in holder_ids.iter().enumerate() {
+    let mut seen = [false; 256];
+    for &id in holder_ids {
         if id == 0 {
             return Err(SecureAggError::InvalidHolderId);
         }
-        if holder_ids[..i].contains(&id) {
+        let slot = &mut seen[usize::from(id)];
+        if *slot {
             return Err(SecureAggError::DuplicateHolderId(id));
         }
+        *slot = true;
     }
     Ok(())
 }
@@ -193,6 +235,23 @@ fn validate_sharing_params(threshold: u8, holder_ids: &[u8]) -> Result<(), Secur
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+
+    #[test]
+    fn key_share_redacts_debug_and_zeroizes() {
+        assert_zeroize_on_drop::<KeyShare>();
+        let mut share = KeyShare {
+            holder_id: 7,
+            bytes: [0xAB; SECRET_LEN],
+        };
+        let debug_str = format!("{share:?}");
+        assert!(debug_str.contains("[REDACTED]"));
+        assert!(!debug_str.contains("171")); // 0xAB == 171
+        share.zeroize();
+        assert_eq!(share.holder_id, 7);
+        assert_eq!(share.bytes, [0u8; SECRET_LEN]);
+    }
 
     #[test]
     fn gf_inverse_is_consistent() {
@@ -202,13 +261,24 @@ mod tests {
     }
 
     #[test]
+    fn gf_mul_is_commutative_and_associative_with_zero_and_one() {
+        assert_eq!(gf_mul(0, 0x53), 0);
+        assert_eq!(gf_mul(0x53, 0), 0);
+        assert_eq!(gf_mul(1, 0x53), 0x53);
+        assert_eq!(gf_mul(0x57, 0x83), 0xc1); // FIPS-197 AES GF(2^8) example
+        assert_eq!(gf_mul(0x83, 0x57), 0xc1);
+    }
+
+    #[test]
     fn split_then_reconstruct_roundtrips() {
         let secret = [7u8; SECRET_LEN];
         let holder_ids = [1u8, 2, 3, 4, 5];
         let shares = split_secret(&secret, 3, &holder_ids).unwrap();
         // Any 3-subset reconstructs the original secret.
-        let subset = [shares[0], shares[2], shares[4]];
+        let subset = [shares[0].clone(), shares[2].clone(), shares[4].clone()];
         assert_eq!(reconstruct_secret(3, &subset).unwrap(), secret);
+        // All 5 shares also reconstruct and pass consistency checks.
+        assert_eq!(reconstruct_secret(3, &shares).unwrap(), secret);
     }
 
     #[test]
@@ -219,7 +289,7 @@ mod tests {
         }
         let holder_ids = [10u8, 20, 30, 40];
         let shares = split_secret(&secret, 2, &holder_ids).unwrap();
-        let subset = [shares[1], shares[3]];
+        let subset = [shares[1].clone(), shares[3].clone()];
         assert_eq!(reconstruct_secret(2, &subset).unwrap(), secret);
     }
 
@@ -229,6 +299,36 @@ mod tests {
         let shares = split_secret(&secret, 3, &[1u8, 2, 3, 4]).unwrap();
         let err = reconstruct_secret(3, &shares[..2]).unwrap_err();
         assert!(matches!(err, SecureAggError::InsufficientShares { .. }));
+    }
+
+    #[test]
+    fn extra_shares_are_validated_for_id_uniqueness_and_consistency() {
+        let secret = [42u8; SECRET_LEN];
+        let shares = split_secret(&secret, 2, &[1u8, 2, 3, 4]).unwrap();
+
+        // Zero holder_id in extra share beyond threshold is rejected.
+        let mut with_zero = shares[..3].to_vec();
+        with_zero[2].holder_id = 0;
+        assert_eq!(
+            reconstruct_secret(2, &with_zero),
+            Err(SecureAggError::InvalidHolderId)
+        );
+
+        // Duplicate holder_id in extra share beyond threshold is rejected.
+        let mut with_dup = shares[..2].to_vec();
+        with_dup.push(shares[0].clone());
+        assert_eq!(
+            reconstruct_secret(2, &with_dup),
+            Err(SecureAggError::DuplicateHolderId(1))
+        );
+
+        // Corrupted extra share beyond threshold does not lie on polynomial.
+        let mut with_corrupt_extra = shares[..3].to_vec();
+        with_corrupt_extra[2].bytes[7] ^= 0x01;
+        assert_eq!(
+            reconstruct_secret(2, &with_corrupt_extra),
+            Err(SecureAggError::InconsistentShare(3))
+        );
     }
 
     #[test]

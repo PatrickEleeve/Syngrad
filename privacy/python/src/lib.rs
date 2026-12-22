@@ -15,13 +15,25 @@ use std::collections::HashMap;
 
 use privacy_crate::{
     DealerInfo, DealerInfoV2, DroppedWorker, HolderInfoV2, KeyShare, KeyShareContextV2,
-    RdpAccountant, SecretKindV2, SignedKeyShare, SignedKeyShareV2, derive_pairwise_mask,
-    derive_pairwise_mask_stream, derive_pairwise_mask_with_context, generate_dh_keypair,
-    generate_identity_keypair, identity_public_key, key_share_transcript_v2, mask_vector_mod,
+    MAX_MASK_STREAM_COUNT, RdpAccountant, SecretKindV2, SecureAggError, SignedKeyShare,
+    SignedKeyShareV2, Zeroizing, derive_pairwise_mask, derive_pairwise_mask_stream,
+    derive_pairwise_mask_with_context, generate_dh_keypair, generate_identity_keypair,
+    generate_random_seed, identity_public_key, key_share_transcript_v2, mask_vector_mod,
     minimum_threshold, public_key_from_private, reconstruct_dropped_key,
     reconstruct_threshold_secret_v2, recover_aggregate, sign_key_share_v2, sign_key_shares,
     split_secret, verify_key_share, verify_key_share_v2,
 };
+
+/// Map `SecureAggError` to Python exceptions, preserving the protocol
+/// invariant that infrastructure faults (`RngUnavailable`) raise
+/// `RuntimeError` rather than `ValueError` (so callers never misclassify them
+/// as invalid worker inputs).
+fn secure_agg_err_to_py(err: SecureAggError) -> PyErr {
+    match err {
+        SecureAggError::RngUnavailable => PyRuntimeError::new_err(err.to_string()),
+        other => PyValueError::new_err(other.to_string()),
+    }
+}
 
 fn extract_u64(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<u64> {
     let item = dict
@@ -271,20 +283,17 @@ fn py_generate_sr25519_vrf_keypair<'py>(
     py: Python<'py>,
     seed: Option<&Bound<'_, PyBytes>>,
 ) -> PyResult<(Py<PyBytes>, Py<PyBytes>)> {
-    let (pair, seed_bytes) = match seed {
-        Some(seed) => {
-            let seed_bytes = extract_32_bytes(seed, "seed")?;
-            (sr25519::Pair::from_seed(&seed_bytes), seed_bytes)
-        }
-        None => {
-            let (pair, seed_bytes) = sr25519::Pair::generate();
-            (pair, seed_bytes)
-        }
+    let seed_bytes = match seed {
+        Some(seed) => Zeroizing::new(extract_32_bytes(seed, "seed")?),
+        // Use fallible OS RNG instead of `sr25519::Pair::generate()` so an
+        // unavailable OS RNG raises `RuntimeError` rather than panicking.
+        None => Zeroizing::new(generate_random_seed().map_err(secure_agg_err_to_py)?),
     };
+    let pair = sr25519::Pair::from_seed(&seed_bytes);
 
     Ok((
         PyBytes::new(py, pair.public().as_ref()).unbind(),
-        PyBytes::new(py, &seed_bytes).unbind(),
+        PyBytes::new(py, &*seed_bytes).unbind(),
     ))
 }
 
@@ -297,21 +306,32 @@ fn py_sign_sr25519_vrf<'py>(
     shard_index: u16,
     block_hash: &Bound<'_, PyBytes>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let seed_bytes = extract_32_bytes(seed, "seed")?;
+    let seed_bytes = Zeroizing::new(extract_32_bytes(seed, "seed")?);
     let block_hash_bytes = extract_32_bytes(block_hash, "block_hash")?;
-    let pair = sr25519::Pair::from_seed(&seed_bytes);
-    let input = build_vrf_input(task_id, epoch, shard_index, &block_hash_bytes);
-    let signature = pair.vrf_sign(&input.clone().into_sign_data());
-    let output = pair.make_bytes::<32>(b"FLCHAIN-AUDIT-SCORE-V1", &input);
+    let (pre_output_enc, proof_enc, output) = py.detach(|| {
+        let pair = sr25519::Pair::from_seed(&seed_bytes);
+        let input = build_vrf_input(task_id, epoch, shard_index, &block_hash_bytes);
+        let signature = pair.vrf_sign(&input.clone().into_sign_data());
+        let output = pair.make_bytes::<32>(b"FLCHAIN-AUDIT-SCORE-V1", &input);
+        (
+            signature.pre_output.encode(),
+            signature.proof.encode(),
+            output,
+        )
+    });
 
     let dict = PyDict::new(py);
-    dict.set_item(
-        "pre_output",
-        PyBytes::new(py, &signature.pre_output.encode()),
-    )?;
-    dict.set_item("proof", PyBytes::new(py, &signature.proof.encode()))?;
+    dict.set_item("pre_output", PyBytes::new(py, &pre_output_enc))?;
+    dict.set_item("proof", PyBytes::new(py, &proof_enc))?;
     dict.set_item("output", PyBytes::new(py, &output))?;
     Ok(dict)
+}
+
+enum VrfVerifyOutcome {
+    InvalidEncoding(&'static str),
+    InvalidProof,
+    DeriveOutputFailed,
+    Valid([u8; 32]),
 }
 
 /// Verify a VRF proof and return its unique 32-byte output.
@@ -337,32 +357,44 @@ fn py_verify_sr25519_vrf<'py>(
 ) -> PyResult<Option<Py<PyBytes>>> {
     let public_key = extract_32_bytes(public_key, "public_key")?;
     let block_hash = extract_32_bytes(block_hash, "block_hash")?;
-    if pre_output.as_bytes().len() != 32 {
-        return Err(PyValueError::new_err("pre_output must be exactly 32 bytes"));
+    let pre_output_bytes = extract_32_bytes(pre_output, "pre_output")?;
+    let proof_bytes = extract_64_bytes(proof, "proof")?;
+
+    let outcome = py.detach(|| {
+        let Ok(pre_output) = VrfPreOutput::decode(&mut &pre_output_bytes[..]) else {
+            return VrfVerifyOutcome::InvalidEncoding("invalid sr25519 VRF pre_output");
+        };
+        let Ok(proof) = VrfProof::decode(&mut &proof_bytes[..]) else {
+            return VrfVerifyOutcome::InvalidEncoding("invalid sr25519 VRF proof");
+        };
+        let signature = VrfSignature { pre_output, proof };
+        let input = build_vrf_input(task_id, epoch, shard_index, &block_hash);
+        let public = Public::from_raw(public_key);
+        if !public.vrf_verify(&input.clone().into_sign_data(), &signature) {
+            return VrfVerifyOutcome::InvalidProof;
+        }
+        // `vrf_verify` already succeeded; a failure deriving output bytes is an
+        // internal verifier error and must raise `RuntimeError` so auditors
+        // abstain rather than scoring it as worker FAIL.
+        match public.make_bytes::<32>(b"FLCHAIN-AUDIT-SCORE-V1", &input, &signature.pre_output) {
+            Ok(output) => VrfVerifyOutcome::Valid(output),
+            Err(_) => VrfVerifyOutcome::DeriveOutputFailed,
+        }
+    });
+
+    match outcome {
+        VrfVerifyOutcome::InvalidEncoding(msg) => Err(PyValueError::new_err(msg)),
+        VrfVerifyOutcome::InvalidProof => Ok(None),
+        VrfVerifyOutcome::DeriveOutputFailed => Err(PyRuntimeError::new_err(
+            "could not derive sr25519 VRF output",
+        )),
+        VrfVerifyOutcome::Valid(output) => Ok(Some(PyBytes::new(py, &output).unbind())),
     }
-    if proof.as_bytes().len() != 64 {
-        return Err(PyValueError::new_err("proof must be exactly 64 bytes"));
-    }
-    let pre_output = VrfPreOutput::decode(&mut &pre_output.as_bytes()[..])
-        .map_err(|_| PyValueError::new_err("invalid sr25519 VRF pre_output"))?;
-    let proof = VrfProof::decode(&mut &proof.as_bytes()[..])
-        .map_err(|_| PyValueError::new_err("invalid sr25519 VRF proof"))?;
-    let signature = VrfSignature { pre_output, proof };
-    let input = build_vrf_input(task_id, epoch, shard_index, &block_hash);
-    let public = Public::from_raw(public_key);
-    if !public.vrf_verify(&input.clone().into_sign_data(), &signature) {
-        return Ok(None);
-    }
-    let output = public
-        .make_bytes::<32>(b"FLCHAIN-AUDIT-SCORE-V1", &input, &signature.pre_output)
-        .map_err(|_| PyValueError::new_err("could not derive sr25519 VRF output"))?;
-    Ok(Some(PyBytes::new(py, &output).unbind()))
 }
 
 #[pyfunction(name = "generate_x25519_keypair")]
 fn py_generate_x25519_keypair<'py>(py: Python<'py>) -> PyResult<(Py<PyBytes>, Py<PyBytes>)> {
-    let keypair =
-        generate_dh_keypair().map_err(|_| PyRuntimeError::new_err("os rng is unavailable"))?;
+    let keypair = generate_dh_keypair().map_err(secure_agg_err_to_py)?;
     Ok((
         PyBytes::new(py, &keypair.private_key).unbind(),
         PyBytes::new(py, &keypair.public_key).unbind(),
@@ -374,22 +406,23 @@ fn py_x25519_public_key_from_private<'py>(
     py: Python<'py>,
     private_key: &Bound<'_, PyBytes>,
 ) -> PyResult<Py<PyBytes>> {
-    let private_key = extract_32_bytes(private_key, "private_key")?;
+    let private_key = Zeroizing::new(extract_32_bytes(private_key, "private_key")?);
     Ok(PyBytes::new(py, &public_key_from_private(&private_key)).unbind())
 }
 
 #[pyfunction(name = "derive_x25519_mask")]
 #[pyo3(signature = (private_key, peer_public_key, round_id, mask_bytes = 6))]
 fn py_derive_x25519_mask(
+    py: Python<'_>,
     private_key: &Bound<'_, PyBytes>,
     peer_public_key: &Bound<'_, PyBytes>,
     round_id: u64,
     mask_bytes: usize,
 ) -> PyResult<u64> {
-    let private_key = extract_32_bytes(private_key, "private_key")?;
+    let private_key = Zeroizing::new(extract_32_bytes(private_key, "private_key")?);
     let peer_public_key = extract_32_bytes(peer_public_key, "peer_public_key")?;
-    derive_pairwise_mask(&private_key, &peer_public_key, round_id, mask_bytes)
-        .map_err(|err| PyValueError::new_err(err.to_string()))
+    py.detach(|| derive_pairwise_mask(&private_key, &peer_public_key, round_id, mask_bytes))
+        .map_err(secure_agg_err_to_py)
 }
 
 #[pyfunction(name = "derive_x25519_mask_for_pair")]
@@ -402,7 +435,9 @@ fn py_derive_x25519_mask(
     round_id,
     mask_bytes = 6,
 ))]
+#[allow(clippy::too_many_arguments)]
 fn py_derive_x25519_mask_for_pair(
+    py: Python<'_>,
     private_key: &Bound<'_, PyBytes>,
     own_worker_id: &str,
     own_public_key: &Bound<'_, PyBytes>,
@@ -411,19 +446,21 @@ fn py_derive_x25519_mask_for_pair(
     round_id: u64,
     mask_bytes: usize,
 ) -> PyResult<u64> {
-    let private_key = extract_32_bytes(private_key, "private_key")?;
+    let private_key = Zeroizing::new(extract_32_bytes(private_key, "private_key")?);
     let own_public_key = extract_32_bytes(own_public_key, "own_public_key")?;
     let peer_public_key = extract_32_bytes(peer_public_key, "peer_public_key")?;
-    derive_pairwise_mask_with_context(
-        &private_key,
-        own_worker_id,
-        &own_public_key,
-        peer_worker_id,
-        &peer_public_key,
-        round_id,
-        mask_bytes,
-    )
-    .map_err(|err| PyValueError::new_err(err.to_string()))
+    py.detach(|| {
+        derive_pairwise_mask_with_context(
+            &private_key,
+            own_worker_id,
+            &own_public_key,
+            peer_worker_id,
+            &peer_public_key,
+            round_id,
+            mask_bytes,
+        )
+    })
+    .map_err(secure_agg_err_to_py)
 }
 
 /// Mask a vector of quantized coordinates against every peer over Z_{2^k}.
@@ -451,24 +488,32 @@ fn py_mask_vector(
     mask_modulus_bits: u32,
     py: Python<'_>,
 ) -> PyResult<Vec<i64>> {
-    let private_key = extract_32_bytes(private_key, "private_key")?;
+    if values.len() > MAX_MASK_STREAM_COUNT {
+        return Err(secure_agg_err_to_py(SecureAggError::MaskStreamTooLarge {
+            got: values.len(),
+            max: MAX_MASK_STREAM_COUNT,
+        }));
+    }
+    let private_key = Zeroizing::new(extract_32_bytes(private_key, "private_key")?);
     let own_public_key = extract_32_bytes(own_public_key, "own_public_key")?;
     let mut peers: HashMap<String, [u8; 32]> = HashMap::with_capacity(peer_public_keys.len());
     for (peer_id, pk) in peer_public_keys {
         let bound = pk.bind(py);
         peers.insert(peer_id, extract_32_bytes(bound, "peer_public_key")?);
     }
-    mask_vector_mod(
-        &values,
-        worker_id,
-        &private_key,
-        &own_public_key,
-        &peers,
-        round_id,
-        start_index,
-        mask_modulus_bits,
-    )
-    .map_err(|err| PyValueError::new_err(err.to_string()))
+    py.detach(|| {
+        mask_vector_mod(
+            &values,
+            worker_id,
+            &private_key,
+            &own_public_key,
+            &peers,
+            round_id,
+            start_index,
+            mask_modulus_bits,
+        )
+    })
+    .map_err(secure_agg_err_to_py)
 }
 
 /// Re-derive `count` consecutive pairwise masks for a pair/round starting at
@@ -488,6 +533,7 @@ fn py_mask_vector(
 ))]
 #[allow(clippy::too_many_arguments)]
 fn py_derive_x25519_mask_stream(
+    py: Python<'_>,
     private_key: &Bound<'_, PyBytes>,
     own_worker_id: &str,
     own_public_key: &Bound<'_, PyBytes>,
@@ -498,21 +544,29 @@ fn py_derive_x25519_mask_stream(
     count: usize,
     mask_modulus_bits: u32,
 ) -> PyResult<Vec<u64>> {
-    let private_key = extract_32_bytes(private_key, "private_key")?;
+    if count > MAX_MASK_STREAM_COUNT {
+        return Err(secure_agg_err_to_py(SecureAggError::MaskStreamTooLarge {
+            got: count,
+            max: MAX_MASK_STREAM_COUNT,
+        }));
+    }
+    let private_key = Zeroizing::new(extract_32_bytes(private_key, "private_key")?);
     let own_public_key = extract_32_bytes(own_public_key, "own_public_key")?;
     let peer_public_key = extract_32_bytes(peer_public_key, "peer_public_key")?;
-    derive_pairwise_mask_stream(
-        &private_key,
-        own_worker_id,
-        &own_public_key,
-        peer_worker_id,
-        &peer_public_key,
-        round_id,
-        start_index,
-        count,
-        mask_modulus_bits,
-    )
-    .map_err(|err| PyValueError::new_err(err.to_string()))
+    py.detach(|| {
+        derive_pairwise_mask_stream(
+            &private_key,
+            own_worker_id,
+            &own_public_key,
+            peer_worker_id,
+            &peer_public_key,
+            round_id,
+            start_index,
+            count,
+            mask_modulus_bits,
+        )
+    })
+    .map_err(secure_agg_err_to_py)
 }
 
 // ---------------------------------------------------------------------------
@@ -526,7 +580,7 @@ fn py_minimum_threshold(total_workers: usize) -> usize {
 
 #[pyfunction(name = "generate_identity_keypair")]
 fn py_generate_identity_keypair(py: Python<'_>) -> PyResult<(Py<PyBytes>, Py<PyBytes>)> {
-    let keypair = generate_identity_keypair().map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let keypair = generate_identity_keypair().map_err(secure_agg_err_to_py)?;
     Ok((
         PyBytes::new(py, &keypair.signing_key).unbind(),
         PyBytes::new(py, &keypair.verifying_key).unbind(),
@@ -538,7 +592,7 @@ fn py_identity_public_key(
     py: Python<'_>,
     signing_key: &Bound<'_, PyBytes>,
 ) -> PyResult<Py<PyBytes>> {
-    let sk = extract_32_bytes(signing_key, "signing_key")?;
+    let sk = Zeroizing::new(extract_32_bytes(signing_key, "signing_key")?);
     Ok(PyBytes::new(py, &identity_public_key(&sk)).unbind())
 }
 
@@ -549,9 +603,10 @@ fn py_shamir_split_key<'py>(
     threshold: u8,
     holder_ids: Vec<u8>,
 ) -> PyResult<Bound<'py, PyList>> {
-    let secret = extract_32_bytes(secret, "secret")?;
-    let shares = split_secret(&secret, threshold, &holder_ids)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let secret = Zeroizing::new(extract_32_bytes(secret, "secret")?);
+    let shares = py
+        .detach(|| split_secret(&secret, threshold, &holder_ids))
+        .map_err(secure_agg_err_to_py)?;
     let list = PyList::empty(py);
     for share in &shares {
         list.append(key_share_to_dict(py, share)?)?;
@@ -572,7 +627,14 @@ fn py_key_share_transcript_v2(
 ) -> PyResult<Py<PyBytes>> {
     let (context, secret_kind, dealer) = key_share_v2_common_from_dict(context)?;
     let (holder, share) = key_share_v2_payload_from_dict(share)?;
-    let transcript = key_share_transcript_v2(&context, secret_kind, &dealer, &holder, &share);
+    let share = Zeroizing::new(share);
+    let transcript = Zeroizing::new(key_share_transcript_v2(
+        &context,
+        secret_kind,
+        &dealer,
+        &holder,
+        &share,
+    ));
     Ok(PyBytes::new(py, &transcript).unbind())
 }
 
@@ -584,18 +646,22 @@ fn py_sign_key_share_v2(
     context: &Bound<'_, PyDict>,
     share: &Bound<'_, PyDict>,
 ) -> PyResult<Py<PyBytes>> {
-    let signing_key = extract_32_bytes(signing_key, "signing_key")?;
+    let signing_key = Zeroizing::new(extract_32_bytes(signing_key, "signing_key")?);
     let (context, secret_kind, dealer) = key_share_v2_common_from_dict(context)?;
     let (holder, share) = key_share_v2_payload_from_dict(share)?;
-    let signature = sign_key_share_v2(
-        &signing_key,
-        &context,
-        secret_kind,
-        &dealer,
-        &holder,
-        &share,
-    )
-    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let share = Zeroizing::new(share);
+    let signature = py
+        .detach(|| {
+            sign_key_share_v2(
+                &signing_key,
+                &context,
+                secret_kind,
+                &dealer,
+                &holder,
+                &share,
+            )
+        })
+        .map_err(secure_agg_err_to_py)?;
     Ok(PyBytes::new(py, &signature).unbind())
 }
 
@@ -603,6 +669,7 @@ fn py_sign_key_share_v2(
 /// `False`; structurally invalid inputs raise `ValueError`.
 #[pyfunction(name = "verify_key_share_v2")]
 fn py_verify_key_share_v2(
+    py: Python<'_>,
     context: &Bound<'_, PyDict>,
     share: &Bound<'_, PyDict>,
     signature: &Bound<'_, PyBytes>,
@@ -610,10 +677,13 @@ fn py_verify_key_share_v2(
     let signature = extract_64_bytes(signature, "signature")?;
     let (context, secret_kind, dealer) = key_share_v2_common_from_dict(context)?;
     let (holder, share) = key_share_v2_payload_from_dict(share)?;
-    match verify_key_share_v2(&context, secret_kind, &dealer, &holder, &share, &signature) {
+    let share = Zeroizing::new(share);
+    match py
+        .detach(|| verify_key_share_v2(&context, secret_kind, &dealer, &holder, &share, &signature))
+    {
         Ok(()) => Ok(true),
-        Err(privacy_crate::SecureAggError::InvalidShareSignature(_)) => Ok(false),
-        Err(e) => Err(PyValueError::new_err(e.to_string())),
+        Err(SecureAggError::InvalidShareSignature(_)) => Ok(false),
+        Err(e) => Err(secure_agg_err_to_py(e)),
     }
 }
 
@@ -633,9 +703,11 @@ fn py_reconstruct_threshold_secret_v2(
         let dict: Bound<'_, PyDict> = item.cast_into()?;
         signed.push(signed_key_share_v2_from_dict(&dict)?);
     }
-    let secret = reconstruct_threshold_secret_v2(&context, secret_kind, &dealer, &signed)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok(PyBytes::new(py, &secret).unbind())
+    let secret = Zeroizing::new(
+        py.detach(|| reconstruct_threshold_secret_v2(&context, secret_kind, &dealer, &signed))
+            .map_err(secure_agg_err_to_py)?,
+    );
+    Ok(PyBytes::new(py, &*secret).unbind())
 }
 
 #[pyfunction(name = "sign_key_shares")]
@@ -646,15 +718,16 @@ fn py_sign_key_shares<'py>(
     dealer: &Bound<'_, PyDict>,
     shares: &Bound<'_, PyList>,
 ) -> PyResult<Bound<'py, PyList>> {
-    let sk = extract_32_bytes(signing_key, "signing_key")?;
+    let sk = Zeroizing::new(extract_32_bytes(signing_key, "signing_key")?);
     let dealer = dealer_from_dict(dealer)?;
     let mut key_shares = Vec::with_capacity(shares.len());
     for item in shares.iter() {
         let dict: Bound<'_, PyDict> = item.cast_into()?;
         key_shares.push(key_share_from_dict(&dict)?);
     }
-    let signed = sign_key_shares(&sk, round, &dealer, &key_shares)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let signed = py
+        .detach(|| sign_key_shares(&sk, round, &dealer, &key_shares))
+        .map_err(secure_agg_err_to_py)?;
     let list = PyList::empty(py);
     for s in &signed {
         list.append(signed_share_to_dict(py, s)?)?;
@@ -667,16 +740,17 @@ fn py_sign_key_shares<'py>(
 /// (e.g. a malformed dealer identity key).
 #[pyfunction(name = "verify_key_share")]
 fn py_verify_key_share(
+    py: Python<'_>,
     round: u64,
     dealer: &Bound<'_, PyDict>,
     signed_share: &Bound<'_, PyDict>,
 ) -> PyResult<bool> {
     let dealer = dealer_from_dict(dealer)?;
     let signed = signed_share_from_dict(signed_share)?;
-    match verify_key_share(round, &dealer, &signed) {
+    match py.detach(|| verify_key_share(round, &dealer, &signed)) {
         Ok(_) => Ok(true),
-        Err(privacy_crate::SecureAggError::InvalidShareSignature(_)) => Ok(false),
-        Err(e) => Err(PyValueError::new_err(e.to_string())),
+        Err(SecureAggError::InvalidShareSignature(_)) => Ok(false),
+        Err(e) => Err(secure_agg_err_to_py(e)),
     }
 }
 
@@ -690,9 +764,11 @@ fn py_reconstruct_dropped_key<'py>(
 ) -> PyResult<Py<PyBytes>> {
     let dealer = dealer_from_dict(dealer)?;
     let signed = signed_shares_from_list(signed_shares)?;
-    let key = reconstruct_dropped_key(round, &dealer, threshold, &signed)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok(PyBytes::new(py, &key).unbind())
+    let key = Zeroizing::new(
+        py.detach(|| reconstruct_dropped_key(round, &dealer, threshold, &signed))
+            .map_err(secure_agg_err_to_py)?,
+    );
+    Ok(PyBytes::new(py, &*key).unbind())
 }
 
 /// Recover the true survivor aggregate, verifying and cancelling every
@@ -702,6 +778,7 @@ fn py_reconstruct_dropped_key<'py>(
 /// "shares": [signed-share-dict, ...]}`.
 #[pyfunction(name = "recover_aggregate")]
 fn py_recover_aggregate(
+    py: Python<'_>,
     round: u64,
     survivor_masked_values: &Bound<'_, PyDict>,
     survivor_public_keys: &Bound<'_, PyDict>,
@@ -734,8 +811,8 @@ fn py_recover_aggregate(
         });
     }
 
-    recover_aggregate(round, &masked, &survivor_keys, &dropped_workers)
-        .map_err(|e| PyValueError::new_err(e.to_string()))
+    py.detach(|| recover_aggregate(round, &masked, &survivor_keys, &dropped_workers))
+        .map_err(secure_agg_err_to_py)
 }
 
 // ---------------------------------------------------------------------------

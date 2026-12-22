@@ -1670,7 +1670,7 @@ class AggregatorClient:
             )
         )
         masked = DHMaskingProtocol.mask_vector(
-            [int(value) for value in quantized_values],
+            quantized_values,
             worker_id,
             private_bytes,
             public_key,
