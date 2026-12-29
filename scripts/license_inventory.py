@@ -126,7 +126,7 @@ def inputs(files):
                 "package.json", "package-lock.json", "go.mod", "go.sum", "requirements.txt"}
                 or p.name.upper().startswith(("LICENSE", "NOTICE", "COPYING"))
                 or p.suffix in {".lock", ".in", ".whl", ".zip", ".gz", ".so", ".wasm", ".dll"}
-                or s in {str(LEDGER), "THIRD_PARTY_NOTICES.md", "compliance/vendor-notices.txt"}):
+                or s in {"compliance/evidence.tsv", "compliance/review.tsv", "compliance/history.tar.gz", str(LEDGER), "THIRD_PARTY_NOTICES.md", "compliance/vendor-notices.txt"}):
             result[s] = sha(p.read_bytes().replace(b"\r\n", b"\n") if p.suffix not in
                             {".gz", ".whl", ".zip", ".so", ".wasm", ".dll"} else p.read_bytes())
         elif (p.suffix in EXT or p.name.startswith("Dockerfile")):
@@ -159,6 +159,7 @@ def build_inputs(files):
 def check_review(data):
     """A refresh cannot approve a new exception or change its declaration."""
     queue = {}
+    decisions = {}
     for row in (DB / "review.tsv").read_text().splitlines():
         e, n, v, value, disposition = row.split("\t")
         key = e, n, v
@@ -166,7 +167,37 @@ def check_review(data):
                 f"Explain disposition for {key}")
         require(key not in queue, f"Duplicate review {key}")
         queue[key] = value
+        decisions[key] = disposition
     compare({k: v for k, v in data.items() if classify(v) != "standard"}, queue)
+
+    return decisions
+
+
+def check_evidence(decisions, checksums):
+    seen = set()
+    policy = Path("docs/DEPENDENCY_DECISIONS.md").read_text()
+    for row in (DB / "evidence.tsv").read_text().splitlines():
+        e, n, v, digest, url, kind, location, terms, rule = row.split("\t")
+        key = e, n, v
+        require(key in decisions and key not in seen, f"Unexpected evidence: {key}")
+        seen.add(key)
+        require(re.fullmatch("[a-f0-9]{64}", digest) and location and terms, f"Incomplete evidence: {key}")
+        require(url.startswith(("https://static.crates.io/", "https://files.pythonhosted.org/",
+                                "https://download-r2.pytorch.org/", "https://download.pytorch.org/")),
+                f"Review evidence origin: {key}")
+        if e == "cargo":
+            require(digest == checksums[key], f"Crate evidence mismatch: {key}")
+        if e == "vendored":
+            require(digest in Path("chain/vendor/README.md").read_text(), f"Vendor hash mismatch: {key}")
+        if e in {"cargo", "vendored"}:
+            require(url == f"https://static.crates.io/crates/{n}/{n}-{v}.crate" and kind == "Cargo.toml",
+                    f"Wrong source archive: {key}")
+        require(f"### {rule}\n" in policy, f"Missing policy: {key}")
+        state = "pending" if rule == "unresolved" else "reviewed"
+        require(decisions[key] == f"{state}:docs/DEPENDENCY_DECISIONS.md#{rule}",
+                f"Evidence disposition mismatch: {key}")
+        require((terms == "UNKNOWN") == (state == "pending"), f"Invalid decision: {key}")
+    require(seen == set(decisions), f"Missing evidence: {set(decisions) - seen}")
 
 
 def main():
@@ -191,7 +222,8 @@ def main():
     if args.refresh:
         refs.write_text(build_inputs(files))
     require(refs.read_text() == build_inputs(files), "Review workflow actions and image sources")
-    check_review(data)
+    decisions = check_review(data)
+    check_evidence(decisions, checksums)
     actual = inputs(files)
     if args.refresh:
         SEAL.write_text(json.dumps(actual, indent=2, sort_keys=True) + "\n")
@@ -200,6 +232,7 @@ def main():
     counts = Counter(classify(v) for v in data.values())
     print(f"{len(files)} tracked paths, {len(actual)} protected inputs, {len(data)} coordinates: {dict(counts)}")
     print("Inventory consistent. Unresolved items remain subject to release review.")
+    print("Intake decisions:", dict(Counter(v.split(":")[0] for v in decisions.values())))
     if args.output:
         args.output.mkdir(parents=True, exist_ok=True)
         components, review = [], []
@@ -212,9 +245,10 @@ def main():
                                "properties": [{"name": "syngrad:inputs", "value": where},
                                               {"name": "syngrad:triage", "value": state}]})
             if state != "standard":
-                review.append("\t".join((state, e, n, v, license_text, where)))
+                review.append("\t".join((state, e, n, v, license_text, where, decisions[e, n, v])))
         bom = {"bomFormat": "CycloneDX", "specVersion": "1.5", "version": 1, "components": components}
         (args.output / "locks.cdx.json").write_text(json.dumps(bom, indent=2) + "\n")
+        (args.output / "evidence.tsv").write_bytes((DB / "evidence.tsv").read_bytes())
         (args.output / "review.tsv").write_text("\n".join(review) + "\n")
 
 

@@ -1,238 +1,238 @@
-cargo	adler2	2.0.1	0BSD OR MIT OR Apache-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	aho-corasick	1.1.4	Unlicense OR MIT	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	array-bytes	6.2.3	Apache-2.0/GPL-3.0	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	attohttpc	0.24.1	MPL-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#copyleft
-cargo	bip39	2.2.2	CC0-1.0	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	bitcoin_hashes	0.14.1	CC0-1.0	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	bytemuck	1.25.0	Zlib OR Apache-2.0 OR MIT	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	byteorder	1.5.0	Unlicense OR MIT	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	const_format	0.2.35	Zlib	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	const_format_proc_macros	0.2.34	Zlib	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	constant_time_eq	0.4.2	CC0-1.0 OR MIT-0 OR Apache-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	cranelift-assembler-x64	0.123.24	Apache-2.0 WITH LLVM-exception	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	cranelift-assembler-x64-meta	0.123.24	Apache-2.0 WITH LLVM-exception	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	cranelift-bforest	0.123.24	Apache-2.0 WITH LLVM-exception	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	cranelift-bitset	0.123.24	Apache-2.0 WITH LLVM-exception	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	cranelift-codegen	0.123.24	Apache-2.0 WITH LLVM-exception	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	cranelift-codegen-meta	0.123.24	Apache-2.0 WITH LLVM-exception	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	cranelift-codegen-shared	0.123.24	Apache-2.0 WITH LLVM-exception	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	cranelift-control	0.123.24	Apache-2.0 WITH LLVM-exception	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	cranelift-entity	0.123.24	Apache-2.0 WITH LLVM-exception	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	cranelift-frontend	0.123.24	Apache-2.0 WITH LLVM-exception	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	cranelift-isle	0.123.24	Apache-2.0 WITH LLVM-exception	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	cranelift-native	0.123.24	Apache-2.0 WITH LLVM-exception	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	cranelift-srcgen	0.123.24	Apache-2.0 WITH LLVM-exception	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	fiat-crypto	0.2.9	MIT OR Apache-2.0 OR BSD-1-Clause	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	foldhash	0.1.5	Zlib	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	foldhash	0.2.0	Zlib	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	hex-conservative	0.2.2	CC0-1.0	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	icu_collections	2.1.1	Unicode-3.0	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	icu_locale_core	2.1.1	Unicode-3.0	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	icu_normalizer	2.1.1	Unicode-3.0	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	icu_normalizer_data	2.1.1	Unicode-3.0	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	icu_properties	2.1.2	Unicode-3.0	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	icu_properties_data	2.1.2	Unicode-3.0	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	icu_provider	2.1.1	Unicode-3.0	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	ittapi	0.4.0	GPL-2.0-only OR BSD-3-Clause	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	ittapi-sys	0.4.0	GPL-2.0-only OR BSD-3-Clause	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	jiff	0.2.46	Unlicense OR MIT	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	jiff	1.1.1	Unlicense OR MIT	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	jiff-core	0.1.8	Unlicense OR MIT	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	jiff-core	1.1.1	Unlicense OR MIT	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	jiff-static	0.2.46	Unlicense OR MIT	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	jiff-static	1.1.1	Unlicense OR MIT	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	linux-raw-sys	0.12.1	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	litemap	0.8.1	Unicode-3.0	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	memchr	2.8.0	Unlicense OR MIT	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	miniz_oxide	0.8.9	MIT OR Zlib OR Apache-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	moka	0.12.14	(MIT OR Apache-2.0) AND Apache-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	option-ext	0.2.0	MPL-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#copyleft
-cargo	potential_utf	0.1.4	Unicode-3.0	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	proc-macro-warning	1.84.1	GPL-3.0 OR Apache-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	pulley-interpreter	36.0.24	Apache-2.0 WITH LLVM-exception	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	pulley-macros	36.0.24	Apache-2.0 WITH LLVM-exception	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	r-efi	5.3.0	MIT OR Apache-2.0 OR LGPL-2.1-or-later	pending:docs/OPEN_SOURCE_AUDIT.md#copyleft
-cargo	r-efi	6.0.0	MIT OR Apache-2.0 OR LGPL-2.1-or-later	pending:docs/OPEN_SOURCE_AUDIT.md#copyleft
-cargo	regalloc2	0.12.2	Apache-2.0 WITH LLVM-exception	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	regalloc2	0.9.3	Apache-2.0 WITH LLVM-exception	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	ring	0.17.14	Apache-2.0 AND ISC	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	rustix	1.1.6	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	safe_arch	0.7.4	Zlib OR Apache-2.0 OR MIT	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	same-file	1.0.6	Unlicense/MIT	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	sc-basic-authorship	0.53.0	GPL-3.0-or-later WITH Classpath-exception-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#classpath
-cargo	sc-block-builder	0.48.0	GPL-3.0-or-later WITH Classpath-exception-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#classpath
-cargo	sc-chain-spec	48.0.0	GPL-3.0-or-later WITH Classpath-exception-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#classpath
-cargo	sc-chain-spec-derive	12.0.0	GPL-3.0-or-later WITH Classpath-exception-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#classpath
-cargo	sc-cli	0.57.0	GPL-3.0-or-later WITH Classpath-exception-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#classpath
-cargo	sc-client-api	44.0.0	GPL-3.0-or-later WITH Classpath-exception-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#classpath
-cargo	sc-client-db	0.51.0	GPL-3.0-or-later WITH Classpath-exception-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#classpath
-cargo	sc-consensus	0.54.0	GPL-3.0-or-later WITH Classpath-exception-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#classpath
-cargo	sc-consensus-aura	0.55.0	GPL-3.0-or-later WITH Classpath-exception-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#classpath
-cargo	sc-consensus-grandpa	0.40.1	GPL-3.0-or-later WITH Classpath-exception-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#classpath
-cargo	sc-consensus-slots	0.54.0	GPL-3.0-or-later WITH Classpath-exception-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#classpath
-cargo	sc-executor	0.47.0	GPL-3.0-or-later WITH Classpath-exception-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#classpath
-cargo	sc-executor-common	0.43.0	GPL-3.0-or-later WITH Classpath-exception-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#classpath
-cargo	sc-executor-polkavm	0.40.0	GPL-3.0-or-later WITH Classpath-exception-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#classpath
-cargo	sc-informant	0.54.0	GPL-3.0-or-later WITH Classpath-exception-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#classpath
-cargo	sc-keystore	39.0.0	GPL-3.0-or-later WITH Classpath-exception-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#classpath
-cargo	sc-mixnet	0.25.0	GPL-3.0-or-later WITH Classpath-exception-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#classpath
-cargo	sc-network	0.55.2	GPL-3.0-or-later WITH Classpath-exception-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#classpath
-cargo	sc-network-common	0.52.0	GPL-3.0-or-later WITH Classpath-exception-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#classpath
-cargo	sc-network-gossip	0.55.0	GPL-3.0-or-later WITH Classpath-exception-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#classpath
-cargo	sc-network-light	0.54.0	GPL-3.0-or-later WITH Classpath-exception-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#classpath
-cargo	sc-network-sync	0.54.2	GPL-3.0-or-later WITH Classpath-exception-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#classpath
-cargo	sc-network-transactions	0.54.0	GPL-3.0-or-later WITH Classpath-exception-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#classpath
-cargo	sc-network-types	0.20.3	GPL-3.0-or-later WITH Classpath-exception-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#classpath
-cargo	sc-proposer-metrics	0.20.0	GPL-3.0-or-later WITH Classpath-exception-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#classpath
-cargo	sc-rpc	50.0.0	GPL-3.0-or-later WITH Classpath-exception-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#classpath
-cargo	sc-rpc-api	0.54.0	GPL-3.0-or-later WITH Classpath-exception-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#classpath
-cargo	sc-rpc-server	27.0.0	GPL-3.0-or-later WITH Classpath-exception-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#classpath
-cargo	sc-rpc-spec-v2	0.55.0	GPL-3.0-or-later WITH Classpath-exception-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#classpath
-cargo	sc-service	0.56.0	GPL-3.0-or-later WITH Classpath-exception-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#classpath
-cargo	sc-state-db	0.41.0	GPL-3.0-or-later WITH Classpath-exception-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#classpath
-cargo	sc-sysinfo	46.0.0	GPL-3.0-or-later WITH Classpath-exception-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#classpath
-cargo	sc-telemetry	30.0.1	GPL-3.0-or-later WITH Classpath-exception-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#classpath
-cargo	sc-tracing	44.0.0	GPL-3.0-or-later WITH Classpath-exception-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#classpath
-cargo	sc-transaction-pool	44.1.0	GPL-3.0-or-later WITH Classpath-exception-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#classpath
-cargo	sc-transaction-pool-api	43.0.0	GPL-3.0-or-later WITH Classpath-exception-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#classpath
-cargo	secp256k1	0.28.2	CC0-1.0	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	secp256k1-sys	0.9.2	CC0-1.0	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	target-lexicon	0.13.5	Apache-2.0 WITH LLVM-exception	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	termcolor	1.4.1	Unlicense OR MIT	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	tiny-keccak	2.0.2	CC0-1.0	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	tinystr	0.8.2	Unicode-3.0	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	tinyvec	1.11.0	Zlib OR Apache-2.0 OR MIT	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	tinyvec_macros	0.1.1	MIT OR Apache-2.0 OR Zlib	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	unicode-ident	1.0.24	(MIT OR Apache-2.0) AND Unicode-3.0	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	walkdir	2.5.0	Unlicense/MIT	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	wasi	0.11.1+wasi-snapshot-preview1	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	wasip2	1.0.2+wasi-0.2.9	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	wasip3	0.4.0+wasi-0.3.0-rc-2026-01-06	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	wasm-encoder	0.236.1	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	wasm-encoder	0.244.0	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	wasm-metadata	0.244.0	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	wasmparser	0.236.1	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	wasmparser	0.244.0	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	wasmprinter	0.236.1	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	wasmtime	36.0.24	Apache-2.0 WITH LLVM-exception	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	wasmtime-environ	36.0.24	Apache-2.0 WITH LLVM-exception	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	wasmtime-internal-asm-macros	36.0.24	Apache-2.0 WITH LLVM-exception	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	wasmtime-internal-cache	36.0.24	Apache-2.0 WITH LLVM-exception	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	wasmtime-internal-cranelift	36.0.24	Apache-2.0 WITH LLVM-exception	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	wasmtime-internal-fiber	36.0.24	Apache-2.0 WITH LLVM-exception	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	wasmtime-internal-jit-debug	36.0.24	Apache-2.0 WITH LLVM-exception	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	wasmtime-internal-jit-icache-coherence	36.0.24	Apache-2.0 WITH LLVM-exception	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	wasmtime-internal-math	36.0.24	Apache-2.0 WITH LLVM-exception	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	wasmtime-internal-slab	36.0.24	Apache-2.0 WITH LLVM-exception	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	wasmtime-internal-unwinder	36.0.24	Apache-2.0 WITH LLVM-exception	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	wasmtime-internal-versioned-export-macros	36.0.24	Apache-2.0 WITH LLVM-exception	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	wasmtime-internal-winch	36.0.24	Apache-2.0 WITH LLVM-exception	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	webpki-roots	0.25.4	MPL-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#copyleft
-cargo	wide	0.7.33	Zlib OR Apache-2.0 OR MIT	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	winapi-util	0.1.11	Unlicense OR MIT	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	winch-codegen	36.0.24	Apache-2.0 WITH LLVM-exception	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	wit-bindgen	0.51.0	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	wit-bindgen-core	0.51.0	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	wit-bindgen-rust	0.51.0	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	wit-bindgen-rust-macro	0.51.0	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	wit-component	0.244.0	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	wit-parser	0.244.0	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-cargo	writeable	0.6.2	Unicode-3.0	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	yoke	0.8.1	Unicode-3.0	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	yoke-derive	0.8.1	Unicode-3.0	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	zerofrom	0.1.6	Unicode-3.0	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	zerofrom-derive	0.1.6	Unicode-3.0	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	zerotrie	0.2.3	Unicode-3.0	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	zerovec	0.11.5	Unicode-3.0	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	zerovec-derive	0.11.2	Unicode-3.0	pending:docs/OPEN_SOURCE_AUDIT.md#additional
-cargo	zstd-sys	2.2.0+zstd.1.6.0	BSD-3-Clause AND BSD-2-Clause	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-pypi	accelerate	1.15.0	Apache	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	annotated-types	0.7.0	License :: OSI Approved :: MIT License	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	async-generator	1.10	MIT -or- Apache License 2.0	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	blake3	1.0.8	CC0-1.0 OR Apache-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-pypi	certifi	2026.10.23	MPL-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#copyleft
-pypi	certifi	2026.11.20	MPL-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#copyleft
-pypi	certifi	2026.7.22	MPL-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#copyleft
-pypi	cffi	2.1.1	MIT-0	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	colorama	0.4.6	License :: OSI Approved :: BSD License	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	cuda-toolkit	13.0.3.0	UNKNOWN	pending:docs/OPEN_SOURCE_AUDIT.md#accelerators
-pypi	eth-hash	0.8.0	License :: OSI Approved :: MIT License	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	eth-typing	6.0.0	License :: OSI Approved :: MIT License	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	google-api-core	2.46.1	Apache 2.0	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	google-auth	2.63.5	Apache 2.0	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	google-cloud-core	2.9.1	Apache 2.0	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	google-resumable-media	2.11.0	Apache 2.0	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	greenlet	3.3.2	MIT AND PSF-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-pypi	hypothesis	6.168.0	MPL-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#copyleft
-pypi	hypothesis	6.170.35	MPL-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#copyleft
-pypi	ipfshttpclient	0.8.0a2	MIT License	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	iterators	0.0.2	License :: OSI Approved :: MIT License	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	jinja2	3.1.6	License :: OSI Approved :: BSD License	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	markdown-it-py	4.0.0	License :: OSI Approved :: MIT License	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	markdown-it-py	4.3.0	License :: OSI Approved :: MIT License	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	mdurl	0.1.2	License :: OSI Approved :: MIT License	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	mmh3	5.2.1	MIT License Copyright (c) 2011-2026 Hajime Senuma Permission is hereby granted, free of charge, to any person obtain	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	mpmath	1.3.0	BSD	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	multiaddr	0.2.0	MIT License	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	netaddr	1.3.0	BSD License	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	numpy	2.3.5	Copyright (c) 2005-2025, NumPy Developers. All rights reserved. Redistribution and use in source and binary forms, with or	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	numpy	2.5.3	BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-pypi	nvidia-cublas	13.1.1.3	LicenseRef-NVIDIA-Proprietary	pending:docs/OPEN_SOURCE_AUDIT.md#accelerators
-pypi	nvidia-cuda-cupti	13.0.85	LicenseRef-NVIDIA-Proprietary	pending:docs/OPEN_SOURCE_AUDIT.md#accelerators
-pypi	nvidia-cuda-nvrtc	13.0.88	LicenseRef-NVIDIA-Proprietary	pending:docs/OPEN_SOURCE_AUDIT.md#accelerators
-pypi	nvidia-cuda-runtime	13.0.96	LicenseRef-NVIDIA-Proprietary	pending:docs/OPEN_SOURCE_AUDIT.md#accelerators
-pypi	nvidia-cudnn-cu13	9.20.0.48	LicenseRef-NVIDIA-Proprietary	pending:docs/OPEN_SOURCE_AUDIT.md#accelerators
-pypi	nvidia-cufft	12.0.0.61	LicenseRef-NVIDIA-Proprietary	pending:docs/OPEN_SOURCE_AUDIT.md#accelerators
-pypi	nvidia-cufile	1.15.1.6	LicenseRef-NVIDIA-Proprietary	pending:docs/OPEN_SOURCE_AUDIT.md#accelerators
-pypi	nvidia-curand	10.4.0.35	LicenseRef-NVIDIA-Proprietary	pending:docs/OPEN_SOURCE_AUDIT.md#accelerators
-pypi	nvidia-cusolver	12.0.4.66	LicenseRef-NVIDIA-Proprietary	pending:docs/OPEN_SOURCE_AUDIT.md#accelerators
-pypi	nvidia-cusparse	12.6.3.3	LicenseRef-NVIDIA-Proprietary	pending:docs/OPEN_SOURCE_AUDIT.md#accelerators
-pypi	nvidia-cusparselt-cu13	0.8.1	NVIDIA Proprietary Software	pending:docs/OPEN_SOURCE_AUDIT.md#accelerators
-pypi	nvidia-nccl-cu13	2.29.7	LicenseRef-NVIDIA-Proprietary	pending:docs/OPEN_SOURCE_AUDIT.md#accelerators
-pypi	nvidia-nvjitlink	13.5.79	LicenseRef-NVIDIA-Proprietary	pending:docs/OPEN_SOURCE_AUDIT.md#accelerators
-pypi	nvidia-nvshmem-cu13	3.4.5	LicenseRef-NVIDIA-Proprietary	pending:docs/OPEN_SOURCE_AUDIT.md#accelerators
-pypi	nvidia-nvtx	13.0.85	Apache 2.0	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	opt-einsum	3.4.0	License :: OSI Approved :: MIT License	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	pathspec	1.1.1	License :: OSI Approved :: Mozilla Public License 2.0 (MPL 2.0)	pending:docs/OPEN_SOURCE_AUDIT.md#copyleft
-pypi	peft	0.22.0	Apache	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	prompt-toolkit	3.0.53	License :: OSI Approved :: BSD License	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	proto-plus	1.29.0	Apache 2.0	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	protobuf	6.33.6	3-Clause BSD License	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	protobuf	7.36.1	3-Clause BSD License	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	psycopg	3.3.6	LGPL-3.0-only	pending:docs/OPEN_SOURCE_AUDIT.md#copyleft
-pypi	psycopg	3.3.9	LGPL-3.0-only	pending:docs/OPEN_SOURCE_AUDIT.md#copyleft
-pypi	psycopg-binary	3.3.6	LGPL-3.0-only	pending:docs/OPEN_SOURCE_AUDIT.md#copyleft
-pypi	psycopg-binary	3.3.9	LGPL-3.0-only	pending:docs/OPEN_SOURCE_AUDIT.md#copyleft
-pypi	py-bip39-bindings	0.3.0	License :: OSI Approved :: Apache Software License	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	py-ed25519-zebra-bindings	1.3.0	License :: OSI Approved :: Apache Software License	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	py-sr25519-bindings	0.2.4	License :: OSI Approved :: Apache Software License	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	pyasn1-modules	0.4.2	BSD	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	pycryptodome	3.23.0	BSD, Public Domain	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	pycryptodome	3.24.1	BSD, Public Domain	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	python-baseconv	1.2.2	Python Software Foundation License	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	python-dateutil	2.9.0.post0	Dual License	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	pywin32	312	PSF	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	regex	2026.11.9	Apache-2.0 AND CNRI-Python	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-pypi	regex	2026.9.29	Apache-2.0 AND CNRI-Python	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-pypi	s3transfer	0.19.3	Apache License 2.0	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	safetensors	0.8.0	License :: OSI Approved :: Apache Software License	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	scalecodec	1.2.12	License :: OSI Approved :: Apache Software License	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	scalecodec	1.3.0	License :: OSI Approved :: Apache Software License	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	scipy	1.17.1	Copyright (c) 2001-2002 Enthought, Inc. 2003, SciPy Developers. All rights reserved. Redistribution and use in source and	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	shellingham	1.5.4	ISC License	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	sortedcontainers	2.4.0	Apache 2.0	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	substrate-interface	1.8.1	License :: OSI Approved :: Apache Software License	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	sympy	1.14.0	BSD	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	tokenizers	0.23.3	License :: OSI Approved :: Apache Software License	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	tomli-w	1.2.0	License :: OSI Approved :: MIT License	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	torch	2.13.0	Apache-2.0 AND Apache-2.0 WITH LLVM-exception AND BSD-2-Clause AND BSD-3-Clause AND BSL-1.0 AND MIT	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-pypi	torch	2.13.0+cpu	Apache-2.0 AND Apache-2.0 WITH LLVM-exception AND BSD-2-Clause AND BSD-3-Clause AND BSL-1.0 AND MIT	pending:docs/OPEN_SOURCE_AUDIT.md#compound
-pypi	tqdm	4.70.1	MPL-2.0 AND MIT	pending:docs/OPEN_SOURCE_AUDIT.md#copyleft
-pypi	transformers	5.27.1	Apache 2.0 License	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	trio-typing	0.10.0	MIT -or- Apache License 2.0	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	triton	3.7.1	License :: OSI Approved :: MIT License	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	typing-extensions	4.15.0	PSF-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	typing-extensions	4.16.0	PSF-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	uvloop	0.24.0	MIT License	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-pypi	wcwidth	0.9.6	License :: OSI Approved :: MIT License	pending:docs/OPEN_SOURCE_AUDIT.md#metadata
-vendored	sc-executor-wasmtime	0.43.0	GPL-3.0-or-later WITH Classpath-exception-2.0	pending:docs/OPEN_SOURCE_AUDIT.md#classpath
+cargo	adler2	2.0.1	0BSD OR MIT OR Apache-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	aho-corasick	1.1.4	Unlicense OR MIT	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	array-bytes	6.2.3	Apache-2.0/GPL-3.0	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	attohttpc	0.24.1	MPL-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#mpl
+cargo	bip39	2.2.2	CC0-1.0	reviewed:docs/DEPENDENCY_DECISIONS.md#dedication
+cargo	bitcoin_hashes	0.14.1	CC0-1.0	reviewed:docs/DEPENDENCY_DECISIONS.md#dedication
+cargo	bytemuck	1.25.0	Zlib OR Apache-2.0 OR MIT	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	byteorder	1.5.0	Unlicense OR MIT	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	const_format	0.2.35	Zlib	reviewed:docs/DEPENDENCY_DECISIONS.md#zlib
+cargo	const_format_proc_macros	0.2.34	Zlib	reviewed:docs/DEPENDENCY_DECISIONS.md#zlib
+cargo	constant_time_eq	0.4.2	CC0-1.0 OR MIT-0 OR Apache-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	cranelift-assembler-x64	0.123.24	Apache-2.0 WITH LLVM-exception	reviewed:docs/DEPENDENCY_DECISIONS.md#llvm
+cargo	cranelift-assembler-x64-meta	0.123.24	Apache-2.0 WITH LLVM-exception	reviewed:docs/DEPENDENCY_DECISIONS.md#llvm
+cargo	cranelift-bforest	0.123.24	Apache-2.0 WITH LLVM-exception	reviewed:docs/DEPENDENCY_DECISIONS.md#llvm
+cargo	cranelift-bitset	0.123.24	Apache-2.0 WITH LLVM-exception	reviewed:docs/DEPENDENCY_DECISIONS.md#llvm
+cargo	cranelift-codegen	0.123.24	Apache-2.0 WITH LLVM-exception	reviewed:docs/DEPENDENCY_DECISIONS.md#llvm
+cargo	cranelift-codegen-meta	0.123.24	Apache-2.0 WITH LLVM-exception	reviewed:docs/DEPENDENCY_DECISIONS.md#llvm
+cargo	cranelift-codegen-shared	0.123.24	Apache-2.0 WITH LLVM-exception	reviewed:docs/DEPENDENCY_DECISIONS.md#llvm
+cargo	cranelift-control	0.123.24	Apache-2.0 WITH LLVM-exception	reviewed:docs/DEPENDENCY_DECISIONS.md#llvm
+cargo	cranelift-entity	0.123.24	Apache-2.0 WITH LLVM-exception	reviewed:docs/DEPENDENCY_DECISIONS.md#llvm
+cargo	cranelift-frontend	0.123.24	Apache-2.0 WITH LLVM-exception	reviewed:docs/DEPENDENCY_DECISIONS.md#llvm
+cargo	cranelift-isle	0.123.24	Apache-2.0 WITH LLVM-exception	reviewed:docs/DEPENDENCY_DECISIONS.md#llvm
+cargo	cranelift-native	0.123.24	Apache-2.0 WITH LLVM-exception	reviewed:docs/DEPENDENCY_DECISIONS.md#llvm
+cargo	cranelift-srcgen	0.123.24	Apache-2.0 WITH LLVM-exception	reviewed:docs/DEPENDENCY_DECISIONS.md#llvm
+cargo	fiat-crypto	0.2.9	MIT OR Apache-2.0 OR BSD-1-Clause	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	foldhash	0.1.5	Zlib	reviewed:docs/DEPENDENCY_DECISIONS.md#zlib
+cargo	foldhash	0.2.0	Zlib	reviewed:docs/DEPENDENCY_DECISIONS.md#zlib
+cargo	hex-conservative	0.2.2	CC0-1.0	reviewed:docs/DEPENDENCY_DECISIONS.md#dedication
+cargo	icu_collections	2.1.1	Unicode-3.0	reviewed:docs/DEPENDENCY_DECISIONS.md#unicode
+cargo	icu_locale_core	2.1.1	Unicode-3.0	reviewed:docs/DEPENDENCY_DECISIONS.md#unicode
+cargo	icu_normalizer	2.1.1	Unicode-3.0	reviewed:docs/DEPENDENCY_DECISIONS.md#unicode
+cargo	icu_normalizer_data	2.1.1	Unicode-3.0	reviewed:docs/DEPENDENCY_DECISIONS.md#unicode
+cargo	icu_properties	2.1.2	Unicode-3.0	reviewed:docs/DEPENDENCY_DECISIONS.md#unicode
+cargo	icu_properties_data	2.1.2	Unicode-3.0	reviewed:docs/DEPENDENCY_DECISIONS.md#unicode
+cargo	icu_provider	2.1.1	Unicode-3.0	reviewed:docs/DEPENDENCY_DECISIONS.md#unicode
+cargo	ittapi	0.4.0	GPL-2.0-only OR BSD-3-Clause	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	ittapi-sys	0.4.0	GPL-2.0-only OR BSD-3-Clause	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	jiff	0.2.46	Unlicense OR MIT	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	jiff	1.1.1	Unlicense OR MIT	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	jiff-core	0.1.8	Unlicense OR MIT	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	jiff-core	1.1.1	Unlicense OR MIT	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	jiff-static	0.2.46	Unlicense OR MIT	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	jiff-static	1.1.1	Unlicense OR MIT	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	linux-raw-sys	0.12.1	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	litemap	0.8.1	Unicode-3.0	reviewed:docs/DEPENDENCY_DECISIONS.md#unicode
+cargo	memchr	2.8.0	Unlicense OR MIT	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	miniz_oxide	0.8.9	MIT OR Zlib OR Apache-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	moka	0.12.14	(MIT OR Apache-2.0) AND Apache-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	option-ext	0.2.0	MPL-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#mpl
+cargo	potential_utf	0.1.4	Unicode-3.0	reviewed:docs/DEPENDENCY_DECISIONS.md#unicode
+cargo	proc-macro-warning	1.84.1	GPL-3.0 OR Apache-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	pulley-interpreter	36.0.24	Apache-2.0 WITH LLVM-exception	reviewed:docs/DEPENDENCY_DECISIONS.md#llvm
+cargo	pulley-macros	36.0.24	Apache-2.0 WITH LLVM-exception	reviewed:docs/DEPENDENCY_DECISIONS.md#llvm
+cargo	r-efi	5.3.0	MIT OR Apache-2.0 OR LGPL-2.1-or-later	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	r-efi	6.0.0	MIT OR Apache-2.0 OR LGPL-2.1-or-later	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	regalloc2	0.12.2	Apache-2.0 WITH LLVM-exception	reviewed:docs/DEPENDENCY_DECISIONS.md#llvm
+cargo	regalloc2	0.9.3	Apache-2.0 WITH LLVM-exception	reviewed:docs/DEPENDENCY_DECISIONS.md#llvm
+cargo	ring	0.17.14	Apache-2.0 AND ISC	reviewed:docs/DEPENDENCY_DECISIONS.md#combined
+cargo	rustix	1.1.6	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	safe_arch	0.7.4	Zlib OR Apache-2.0 OR MIT	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	same-file	1.0.6	Unlicense/MIT	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	sc-basic-authorship	0.53.0	GPL-3.0-or-later WITH Classpath-exception-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#classpath
+cargo	sc-block-builder	0.48.0	GPL-3.0-or-later WITH Classpath-exception-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#classpath
+cargo	sc-chain-spec	48.0.0	GPL-3.0-or-later WITH Classpath-exception-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#classpath
+cargo	sc-chain-spec-derive	12.0.0	GPL-3.0-or-later WITH Classpath-exception-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#classpath
+cargo	sc-cli	0.57.0	GPL-3.0-or-later WITH Classpath-exception-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#classpath
+cargo	sc-client-api	44.0.0	GPL-3.0-or-later WITH Classpath-exception-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#classpath
+cargo	sc-client-db	0.51.0	GPL-3.0-or-later WITH Classpath-exception-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#classpath
+cargo	sc-consensus	0.54.0	GPL-3.0-or-later WITH Classpath-exception-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#classpath
+cargo	sc-consensus-aura	0.55.0	GPL-3.0-or-later WITH Classpath-exception-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#classpath
+cargo	sc-consensus-grandpa	0.40.1	GPL-3.0-or-later WITH Classpath-exception-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#classpath
+cargo	sc-consensus-slots	0.54.0	GPL-3.0-or-later WITH Classpath-exception-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#classpath
+cargo	sc-executor	0.47.0	GPL-3.0-or-later WITH Classpath-exception-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#classpath
+cargo	sc-executor-common	0.43.0	GPL-3.0-or-later WITH Classpath-exception-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#classpath
+cargo	sc-executor-polkavm	0.40.0	GPL-3.0-or-later WITH Classpath-exception-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#classpath
+cargo	sc-informant	0.54.0	GPL-3.0-or-later WITH Classpath-exception-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#classpath
+cargo	sc-keystore	39.0.0	GPL-3.0-or-later WITH Classpath-exception-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#classpath
+cargo	sc-mixnet	0.25.0	GPL-3.0-or-later WITH Classpath-exception-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#classpath
+cargo	sc-network	0.55.2	GPL-3.0-or-later WITH Classpath-exception-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#classpath
+cargo	sc-network-common	0.52.0	GPL-3.0-or-later WITH Classpath-exception-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#classpath
+cargo	sc-network-gossip	0.55.0	GPL-3.0-or-later WITH Classpath-exception-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#classpath
+cargo	sc-network-light	0.54.0	GPL-3.0-or-later WITH Classpath-exception-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#classpath
+cargo	sc-network-sync	0.54.2	GPL-3.0-or-later WITH Classpath-exception-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#classpath
+cargo	sc-network-transactions	0.54.0	GPL-3.0-or-later WITH Classpath-exception-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#classpath
+cargo	sc-network-types	0.20.3	GPL-3.0-or-later WITH Classpath-exception-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#classpath
+cargo	sc-proposer-metrics	0.20.0	GPL-3.0-or-later WITH Classpath-exception-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#classpath
+cargo	sc-rpc	50.0.0	GPL-3.0-or-later WITH Classpath-exception-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#classpath
+cargo	sc-rpc-api	0.54.0	GPL-3.0-or-later WITH Classpath-exception-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#classpath
+cargo	sc-rpc-server	27.0.0	GPL-3.0-or-later WITH Classpath-exception-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#classpath
+cargo	sc-rpc-spec-v2	0.55.0	GPL-3.0-or-later WITH Classpath-exception-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#classpath
+cargo	sc-service	0.56.0	GPL-3.0-or-later WITH Classpath-exception-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#classpath
+cargo	sc-state-db	0.41.0	GPL-3.0-or-later WITH Classpath-exception-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#classpath
+cargo	sc-sysinfo	46.0.0	GPL-3.0-or-later WITH Classpath-exception-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#classpath
+cargo	sc-telemetry	30.0.1	GPL-3.0-or-later WITH Classpath-exception-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#classpath
+cargo	sc-tracing	44.0.0	GPL-3.0-or-later WITH Classpath-exception-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#classpath
+cargo	sc-transaction-pool	44.1.0	GPL-3.0-or-later WITH Classpath-exception-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#classpath
+cargo	sc-transaction-pool-api	43.0.0	GPL-3.0-or-later WITH Classpath-exception-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#classpath
+cargo	secp256k1	0.28.2	CC0-1.0	reviewed:docs/DEPENDENCY_DECISIONS.md#dedication
+cargo	secp256k1-sys	0.9.2	CC0-1.0	reviewed:docs/DEPENDENCY_DECISIONS.md#dedication
+cargo	target-lexicon	0.13.5	Apache-2.0 WITH LLVM-exception	reviewed:docs/DEPENDENCY_DECISIONS.md#llvm
+cargo	termcolor	1.4.1	Unlicense OR MIT	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	tiny-keccak	2.0.2	CC0-1.0	reviewed:docs/DEPENDENCY_DECISIONS.md#dedication
+cargo	tinystr	0.8.2	Unicode-3.0	reviewed:docs/DEPENDENCY_DECISIONS.md#unicode
+cargo	tinyvec	1.11.0	Zlib OR Apache-2.0 OR MIT	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	tinyvec_macros	0.1.1	MIT OR Apache-2.0 OR Zlib	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	unicode-ident	1.0.24	(MIT OR Apache-2.0) AND Unicode-3.0	reviewed:docs/DEPENDENCY_DECISIONS.md#combined
+cargo	walkdir	2.5.0	Unlicense/MIT	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	wasi	0.11.1+wasi-snapshot-preview1	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	wasip2	1.0.2+wasi-0.2.9	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	wasip3	0.4.0+wasi-0.3.0-rc-2026-01-06	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	wasm-encoder	0.236.1	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	wasm-encoder	0.244.0	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	wasm-metadata	0.244.0	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	wasmparser	0.236.1	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	wasmparser	0.244.0	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	wasmprinter	0.236.1	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	wasmtime	36.0.24	Apache-2.0 WITH LLVM-exception	reviewed:docs/DEPENDENCY_DECISIONS.md#llvm
+cargo	wasmtime-environ	36.0.24	Apache-2.0 WITH LLVM-exception	reviewed:docs/DEPENDENCY_DECISIONS.md#llvm
+cargo	wasmtime-internal-asm-macros	36.0.24	Apache-2.0 WITH LLVM-exception	reviewed:docs/DEPENDENCY_DECISIONS.md#llvm
+cargo	wasmtime-internal-cache	36.0.24	Apache-2.0 WITH LLVM-exception	reviewed:docs/DEPENDENCY_DECISIONS.md#llvm
+cargo	wasmtime-internal-cranelift	36.0.24	Apache-2.0 WITH LLVM-exception	reviewed:docs/DEPENDENCY_DECISIONS.md#llvm
+cargo	wasmtime-internal-fiber	36.0.24	Apache-2.0 WITH LLVM-exception	reviewed:docs/DEPENDENCY_DECISIONS.md#llvm
+cargo	wasmtime-internal-jit-debug	36.0.24	Apache-2.0 WITH LLVM-exception	reviewed:docs/DEPENDENCY_DECISIONS.md#llvm
+cargo	wasmtime-internal-jit-icache-coherence	36.0.24	Apache-2.0 WITH LLVM-exception	reviewed:docs/DEPENDENCY_DECISIONS.md#llvm
+cargo	wasmtime-internal-math	36.0.24	Apache-2.0 WITH LLVM-exception	reviewed:docs/DEPENDENCY_DECISIONS.md#llvm
+cargo	wasmtime-internal-slab	36.0.24	Apache-2.0 WITH LLVM-exception	reviewed:docs/DEPENDENCY_DECISIONS.md#llvm
+cargo	wasmtime-internal-unwinder	36.0.24	Apache-2.0 WITH LLVM-exception	reviewed:docs/DEPENDENCY_DECISIONS.md#llvm
+cargo	wasmtime-internal-versioned-export-macros	36.0.24	Apache-2.0 WITH LLVM-exception	reviewed:docs/DEPENDENCY_DECISIONS.md#llvm
+cargo	wasmtime-internal-winch	36.0.24	Apache-2.0 WITH LLVM-exception	reviewed:docs/DEPENDENCY_DECISIONS.md#llvm
+cargo	webpki-roots	0.25.4	MPL-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#mpl
+cargo	wide	0.7.33	Zlib OR Apache-2.0 OR MIT	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	winapi-util	0.1.11	Unlicense OR MIT	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	winch-codegen	36.0.24	Apache-2.0 WITH LLVM-exception	reviewed:docs/DEPENDENCY_DECISIONS.md#llvm
+cargo	wit-bindgen	0.51.0	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	wit-bindgen-core	0.51.0	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	wit-bindgen-rust	0.51.0	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	wit-bindgen-rust-macro	0.51.0	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	wit-component	0.244.0	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	wit-parser	0.244.0	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+cargo	writeable	0.6.2	Unicode-3.0	reviewed:docs/DEPENDENCY_DECISIONS.md#unicode
+cargo	yoke	0.8.1	Unicode-3.0	reviewed:docs/DEPENDENCY_DECISIONS.md#unicode
+cargo	yoke-derive	0.8.1	Unicode-3.0	reviewed:docs/DEPENDENCY_DECISIONS.md#unicode
+cargo	zerofrom	0.1.6	Unicode-3.0	reviewed:docs/DEPENDENCY_DECISIONS.md#unicode
+cargo	zerofrom-derive	0.1.6	Unicode-3.0	reviewed:docs/DEPENDENCY_DECISIONS.md#unicode
+cargo	zerotrie	0.2.3	Unicode-3.0	reviewed:docs/DEPENDENCY_DECISIONS.md#unicode
+cargo	zerovec	0.11.5	Unicode-3.0	reviewed:docs/DEPENDENCY_DECISIONS.md#unicode
+cargo	zerovec-derive	0.11.2	Unicode-3.0	reviewed:docs/DEPENDENCY_DECISIONS.md#unicode
+cargo	zstd-sys	2.2.0+zstd.1.6.0	BSD-3-Clause AND BSD-2-Clause	reviewed:docs/DEPENDENCY_DECISIONS.md#combined
+pypi	accelerate	1.15.0	Apache	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	annotated-types	0.7.0	License :: OSI Approved :: MIT License	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	async-generator	1.10	MIT -or- Apache License 2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	blake3	1.0.8	CC0-1.0 OR Apache-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	certifi	2026.10.23	MPL-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#mpl
+pypi	certifi	2026.11.20	MPL-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#mpl
+pypi	certifi	2026.7.22	MPL-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#mpl
+pypi	cffi	2.1.1	MIT-0	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	colorama	0.4.6	License :: OSI Approved :: BSD License	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	cuda-toolkit	13.0.3.0	UNKNOWN	pending:docs/DEPENDENCY_DECISIONS.md#unresolved
+pypi	eth-hash	0.8.0	License :: OSI Approved :: MIT License	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	eth-typing	6.0.0	License :: OSI Approved :: MIT License	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	google-api-core	2.46.1	Apache 2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	google-auth	2.63.5	Apache 2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	google-cloud-core	2.9.1	Apache 2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	google-resumable-media	2.11.0	Apache 2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	greenlet	3.3.2	MIT AND PSF-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#combined
+pypi	hypothesis	6.168.0	MPL-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#mpl
+pypi	hypothesis	6.170.35	MPL-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#mpl
+pypi	ipfshttpclient	0.8.0a2	MIT License	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	iterators	0.0.2	License :: OSI Approved :: MIT License	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	jinja2	3.1.6	License :: OSI Approved :: BSD License	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	markdown-it-py	4.0.0	License :: OSI Approved :: MIT License	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	markdown-it-py	4.3.0	License :: OSI Approved :: MIT License	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	mdurl	0.1.2	License :: OSI Approved :: MIT License	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	mmh3	5.2.1	MIT License Copyright (c) 2011-2026 Hajime Senuma Permission is hereby granted, free of charge, to any person obtain	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	mpmath	1.3.0	BSD	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	multiaddr	0.2.0	MIT License	reviewed:docs/DEPENDENCY_DECISIONS.md#combined
+pypi	netaddr	1.3.0	BSD License	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	numpy	2.3.5	Copyright (c) 2005-2025, NumPy Developers. All rights reserved. Redistribution and use in source and binary forms, with or	reviewed:docs/DEPENDENCY_DECISIONS.md#native
+pypi	numpy	2.5.3	BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0	reviewed:docs/DEPENDENCY_DECISIONS.md#native
+pypi	nvidia-cublas	13.1.1.3	LicenseRef-NVIDIA-Proprietary	reviewed:docs/DEPENDENCY_DECISIONS.md#vendor
+pypi	nvidia-cuda-cupti	13.0.85	LicenseRef-NVIDIA-Proprietary	reviewed:docs/DEPENDENCY_DECISIONS.md#vendor
+pypi	nvidia-cuda-nvrtc	13.0.88	LicenseRef-NVIDIA-Proprietary	reviewed:docs/DEPENDENCY_DECISIONS.md#vendor
+pypi	nvidia-cuda-runtime	13.0.96	LicenseRef-NVIDIA-Proprietary	reviewed:docs/DEPENDENCY_DECISIONS.md#vendor
+pypi	nvidia-cudnn-cu13	9.20.0.48	LicenseRef-NVIDIA-Proprietary	reviewed:docs/DEPENDENCY_DECISIONS.md#vendor
+pypi	nvidia-cufft	12.0.0.61	LicenseRef-NVIDIA-Proprietary	reviewed:docs/DEPENDENCY_DECISIONS.md#vendor
+pypi	nvidia-cufile	1.15.1.6	LicenseRef-NVIDIA-Proprietary	reviewed:docs/DEPENDENCY_DECISIONS.md#vendor
+pypi	nvidia-curand	10.4.0.35	LicenseRef-NVIDIA-Proprietary	reviewed:docs/DEPENDENCY_DECISIONS.md#vendor
+pypi	nvidia-cusolver	12.0.4.66	LicenseRef-NVIDIA-Proprietary	reviewed:docs/DEPENDENCY_DECISIONS.md#vendor
+pypi	nvidia-cusparse	12.6.3.3	LicenseRef-NVIDIA-Proprietary	reviewed:docs/DEPENDENCY_DECISIONS.md#vendor
+pypi	nvidia-cusparselt-cu13	0.8.1	NVIDIA Proprietary Software	reviewed:docs/DEPENDENCY_DECISIONS.md#vendor
+pypi	nvidia-nccl-cu13	2.29.7	LicenseRef-NVIDIA-Proprietary	reviewed:docs/DEPENDENCY_DECISIONS.md#vendor
+pypi	nvidia-nvjitlink	13.5.79	LicenseRef-NVIDIA-Proprietary	reviewed:docs/DEPENDENCY_DECISIONS.md#vendor
+pypi	nvidia-nvshmem-cu13	3.4.5	LicenseRef-NVIDIA-Proprietary	reviewed:docs/DEPENDENCY_DECISIONS.md#vendor
+pypi	nvidia-nvtx	13.0.85	Apache 2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#nvtx
+pypi	opt-einsum	3.4.0	License :: OSI Approved :: MIT License	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	pathspec	1.1.1	License :: OSI Approved :: Mozilla Public License 2.0 (MPL 2.0)	reviewed:docs/DEPENDENCY_DECISIONS.md#mpl
+pypi	peft	0.22.0	Apache	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	prompt-toolkit	3.0.53	License :: OSI Approved :: BSD License	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	proto-plus	1.29.0	Apache 2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	protobuf	6.33.6	3-Clause BSD License	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	protobuf	7.36.1	3-Clause BSD License	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	psycopg	3.3.6	LGPL-3.0-only	reviewed:docs/DEPENDENCY_DECISIONS.md#lgpl
+pypi	psycopg	3.3.9	LGPL-3.0-only	reviewed:docs/DEPENDENCY_DECISIONS.md#lgpl
+pypi	psycopg-binary	3.3.6	LGPL-3.0-only	reviewed:docs/DEPENDENCY_DECISIONS.md#lgpl
+pypi	psycopg-binary	3.3.9	LGPL-3.0-only	reviewed:docs/DEPENDENCY_DECISIONS.md#lgpl
+pypi	py-bip39-bindings	0.3.0	License :: OSI Approved :: Apache Software License	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	py-ed25519-zebra-bindings	1.3.0	License :: OSI Approved :: Apache Software License	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	py-sr25519-bindings	0.2.4	License :: OSI Approved :: Apache Software License	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	pyasn1-modules	0.4.2	BSD	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	pycryptodome	3.23.0	BSD, Public Domain	reviewed:docs/DEPENDENCY_DECISIONS.md#combined
+pypi	pycryptodome	3.24.1	BSD, Public Domain	reviewed:docs/DEPENDENCY_DECISIONS.md#combined
+pypi	python-baseconv	1.2.2	Python Software Foundation License	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	python-dateutil	2.9.0.post0	Dual License	reviewed:docs/DEPENDENCY_DECISIONS.md#combined
+pypi	pywin32	312	PSF	reviewed:docs/DEPENDENCY_DECISIONS.md#win32
+pypi	regex	2026.11.9	Apache-2.0 AND CNRI-Python	reviewed:docs/DEPENDENCY_DECISIONS.md#combined
+pypi	regex	2026.9.29	Apache-2.0 AND CNRI-Python	reviewed:docs/DEPENDENCY_DECISIONS.md#combined
+pypi	s3transfer	0.19.3	Apache License 2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#notice
+pypi	safetensors	0.8.0	License :: OSI Approved :: Apache Software License	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	scalecodec	1.2.12	License :: OSI Approved :: Apache Software License	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	scalecodec	1.3.0	License :: OSI Approved :: Apache Software License	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	scipy	1.17.1	Copyright (c) 2001-2002 Enthought, Inc. 2003, SciPy Developers. All rights reserved. Redistribution and use in source and	reviewed:docs/DEPENDENCY_DECISIONS.md#native
+pypi	shellingham	1.5.4	ISC License	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	sortedcontainers	2.4.0	Apache 2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	substrate-interface	1.8.1	License :: OSI Approved :: Apache Software License	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	sympy	1.14.0	BSD	reviewed:docs/DEPENDENCY_DECISIONS.md#combined
+pypi	tokenizers	0.23.3	License :: OSI Approved :: Apache Software License	reviewed:docs/DEPENDENCY_DECISIONS.md#notice
+pypi	tomli-w	1.2.0	License :: OSI Approved :: MIT License	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	torch	2.13.0	Apache-2.0 AND Apache-2.0 WITH LLVM-exception AND BSD-2-Clause AND BSD-3-Clause AND BSL-1.0 AND MIT	reviewed:docs/DEPENDENCY_DECISIONS.md#native
+pypi	torch	2.13.0+cpu	Apache-2.0 AND Apache-2.0 WITH LLVM-exception AND BSD-2-Clause AND BSD-3-Clause AND BSL-1.0 AND MIT	reviewed:docs/DEPENDENCY_DECISIONS.md#native
+pypi	tqdm	4.70.1	MPL-2.0 AND MIT	reviewed:docs/DEPENDENCY_DECISIONS.md#mpl
+pypi	transformers	5.27.1	Apache 2.0 License	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	trio-typing	0.10.0	MIT -or- Apache License 2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	triton	3.7.1	License :: OSI Approved :: MIT License	reviewed:docs/DEPENDENCY_DECISIONS.md#native
+pypi	typing-extensions	4.15.0	PSF-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	typing-extensions	4.16.0	PSF-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+pypi	uvloop	0.24.0	MIT License	reviewed:docs/DEPENDENCY_DECISIONS.md#combined
+pypi	wcwidth	0.9.6	License :: OSI Approved :: MIT License	reviewed:docs/DEPENDENCY_DECISIONS.md#retain
+vendored	sc-executor-wasmtime	0.43.0	GPL-3.0-or-later WITH Classpath-exception-2.0	reviewed:docs/DEPENDENCY_DECISIONS.md#classpath

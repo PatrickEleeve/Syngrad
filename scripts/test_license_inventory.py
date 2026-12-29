@@ -52,6 +52,35 @@ class LicenseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             audit.packages([p])
 
+    def test_evidence_is_required_and_bound_to_lock(self):
+        key = ("cargo", "example", "1.0")
+        decisions = {key: "reviewed:docs/DEPENDENCY_DECISIONS.md#retain"}
+        with patch.object(audit, "DB", self.tmp):
+            path = self.tmp / "evidence.tsv"
+            path.write_text("")
+            with self.assertRaises(ValueError):
+                audit.check_evidence(decisions, {})
+            path.write_text("\t".join((*key, "a" * 64,
+                "https://static.crates.io/crates/example/example-1.0.crate",
+                "Cargo.toml", "LICENSE", "MIT", "retain")) + "\n")
+            with self.assertRaises(ValueError):
+                audit.check_evidence(decisions, {key: "b" * 64})
+            audit.check_evidence(decisions, {key: "a" * 64})
+
+    def test_windows_wheel_and_modified_text(self):
+        p = self.tmp / "flchain_fl-test.whl"
+        key = "flchain_fl/_substrate/LICENSE"
+        for extra in (b"", b"amended"):
+            with zipfile.ZipFile(p, "w") as z:
+                z.writestr("p.dist-info/licenses/LICENSE",
+                           Path("LICENSE").read_text().replace("\n", "\r\n").encode() + extra)
+                z.writestr(key, (Path("fl") / key).read_text().replace("\n", "\r\n"))
+            if extra:
+                with self.assertRaises(SystemExit):
+                    wheel.check(p)
+            else:
+                wheel.check(p)
+
     def test_missing_wheel_license(self):
         p = self.tmp / "privacy.whl"
         with zipfile.ZipFile(p, "w") as z:

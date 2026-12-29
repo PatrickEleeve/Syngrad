@@ -16,3 +16,7 @@ of the dependencies actually shipped, including linked libraries and image conte
 [Python provenance](fl/flchain_fl/_substrate/README.md) accompany the source.
 The [node](chain/node/Cargo.toml) itself is GPL-3.0-or-later.
 Consult the [release checklist](docs/OPEN_SOURCE_POLICY.md) and [inventory](compliance/licenses.tsv).
+
+[Historical notice supplement](compliance/history.tar.gz) covers the four
+published tags through v0.5.0. Read [its scope](docs/OPEN_SOURCE_AUDIT.md)
+and [current intake decisions](docs/DEPENDENCY_DECISIONS.md) separately.

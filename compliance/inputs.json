@@ -2,7 +2,7 @@
   "Cargo.lock": "cbb40c1c900a6e01aec25a0c7024f7c8875531905f5a8ee0641e2a0a4b597d34",
   "Cargo.toml": "79fa6acd46a33174e56d3e468560d028fda55753eb2648f13d72bef874e4f726",
   "LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
-  "THIRD_PARTY_NOTICES.md": "6cd4f00b9949f589e2ff20bb0922ac7e995fcb43850ed5971b20bf8503fde79a",
+  "THIRD_PARTY_NOTICES.md": "964069bba5e301a5b3eefcc94ce9b85afb25a5d73cfa674d12c9d222a157ef52",
   "chain/node/Cargo.toml": "2ff7e0aa8a0bc36b471b7dcc87242b92b2afe66821e5905c8c03a2eab4e43b9b",
   "chain/node/LICENSE": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
   "chain/pallets/aggregation/Cargo.toml": "f56cc5659cd741de42883d22f2652af82e50efb2af898f2fcd4f54b32458771e",
@@ -206,7 +206,10 @@
   "chain/vendor/sp-wasm-interface/Cargo.toml": "5f7af689c9fab3fd6c662edfdecd82c0e87c22d01360d51a66f21ccb7b77e526",
   "chain/vendor/sp-wasm-interface/README.md": "badd2e6a103b779e7e00ecb507b7a808047ee7a9c33568b4d2842aa2d2903893",
   "chain/vendor/sp-wasm-interface/src/lib.rs": "55361273093979bfe7a6f737e7ee56b904833af4799e1e8f3e058a783603e7fd",
+  "compliance/evidence.tsv": "4f3c31ac437812393325c9e6c593d03b444dda16dbfe5849a02e6b35df7802ca",
+  "compliance/history.tar.gz": "63332ed1cd5605fc3131d4bfd2f05a218b38f52dd1009b9bbf505706003845b3",
   "compliance/licenses.tsv": "effb5cc98203d3a5fd8318b802bb48fea718d82df48f4770f4379c5e54088378",
+  "compliance/review.tsv": "a0a86b466dc261ec3d81fb7d31f1745132c9f993d7aff558630aa4e1a284656e",
   "compliance/vendor-notices.txt": "d661a2fed910af4ccd1b43771c12f5f1114e0c66150e29f2b1d13915111d564d",
   "docker/general-service.lock": "4c50154ba8ef90807e4c1355a6458c84f9e91cb880c97d514caef8b8c510f743",
   "docker/requirements.compute-cpu.in": "b6f4f0a572f031890c5d08e27fc45c004663ac008949eff24cd76dd5740e3af6",
@@ -245,5 +248,5 @@
   "privacy/python/LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
   "privacy/python/pyproject.toml": "d5f3b1fca0dab527611b4866019eb00ce45adc3efbf34062c362b777e026f7b4",
   "reports/audit_campaign_v1/first_run_adapter.tar.gz": "4b27054abc1ff7381fff80e424ef7440f044a037f7a8ecd73afda5eac012062a",
-  "scripts/license_inventory.py": "d3eecafa8d0ae82532be344054941e8f77654caed01f46c3c0950b37f85f8638"
+  "scripts/license_inventory.py": "ba52e6b421a6015257b2c8ce1394547c4a73bc43e2096636f9f43aa4e7edbb72"
 }

@@ -7,6 +7,28 @@ messages, four published source tags, release descriptions and all 22 published
 wheel file lists. Compared retained vendor files with original archives. This
 does not reconstruct every deleted file or establish the rights of every author.
 
+## Follow-up on PR 257
+
+[Decisions](DEPENDENCY_DECISIONS.md) and [response digests](../compliance/evidence.tsv)
+cover all 238 original entries. 237 have scoped intake decisions. The
+cuda-toolkit metapackage remains pending. The original counts below describe
+the initial screen. The reviewed entries include restricted components.
+
+[Download historical source pointers and notices](../compliance/history.tar.gz).
+The supplement indexes all four published source revisions and original asset
+digests. Across four Cargo locks 1,093 unique registry archives were verified
+against their pinned checksums. The archive contains 465 distinct upstream
+notice, attribution and license text extracts, indexed per release. Source
+headers and links supplement missing standalone license files. Some components
+declare terms only in their manifests. The ring 0.16.20 archive uses a license
+file. The supplement includes its separate fiat notice. A lock lists candidate
+inputs including tooling. It cannot establish actual linkage per binary.
+
+The early MIT metadata and the later licensing transition need maintainer
+confirmation of copyright authority. No new copyright owner has been asserted.
+Keep historical downloads byte-identical and provide this supplement next to
+the original files. No signature, tag or binary is replaced.
+
 ## Release findings
 
 | Priority | Evidence | Follow-up |

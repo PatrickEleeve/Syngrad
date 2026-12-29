@@ -30,7 +30,10 @@ Only uncomplicated MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause and ISC alternati
 receive standard triage. For other changes the refresh stops until the matching
 row in compliance/review.tsv is added or retired manually. The fifth field is
 `pending:` plus a documented issue or `reviewed:` plus the evidence and scope.
-Run refresh again after editing. Never replace an ambiguous declaration with a
+Add an exact-version evidence row using the [decision rules](DEPENDENCY_DECISIONS.md).
+The unresolved rule requires UNKNOWN and a pending record. Update the evidence URL,
+response hash and reviewed location when replacing artifacts. Run refresh again
+after editing. Never replace an ambiguous declaration with a
 permissive guess. No new third-party code with unclear rights should ship.
 Have a maintainer review all baseline changes, license switches and overrides.
 A pending row tracks work and grants no permission.
