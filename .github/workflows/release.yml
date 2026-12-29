@@ -31,6 +31,9 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Check license inventory before building
+        run: python3 scripts/license_inventory.py
+
       - name: Require an exact stable semantic tag on main
         shell: bash
         run: |
@@ -383,6 +386,7 @@ jobs:
             echo "pure-Python build emitted an unexpected wheel set" >&2
             exit 1
           }
+          python3 scripts/check_wheel_license.py "$wheel"
           python3 scripts/check_distribution.py verify-fl-wheel \
             --wheel "$wheel" \
             --release-version "$GITHUB_REF_NAME"
@@ -493,6 +497,15 @@ jobs:
             }
           ' CHANGELOG.md > release-notes.md
           test -s release-notes.md
+
+          root="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          {
+            echo
+            echo "### Source and licenses"
+            echo "Node binaries are GPL-3.0-or-later. [GPL text]($root/blob/$GITHUB_SHA/chain/node/LICENSE)."
+            echo "[Download source and build scripts]($root/archive/$GITHUB_SHA.tar.gz) for commit $GITHUB_SHA."
+            echo "[Build instructions]($root/blob/$GITHUB_SHA/README.md) and [third-party notices]($root/blob/$GITHUB_SHA/THIRD_PARTY_NOTICES.md)."
+          } >> release-notes.md
 
       - name: Prepare OCI promotion inventory
         shell: bash

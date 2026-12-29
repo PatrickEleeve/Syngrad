@@ -38,3 +38,7 @@ Run the applicable checks from [`CONTRIBUTING.md`](../CONTRIBUTING.md) and paste
 ### Test Output / Notes
 
 <!-- Note any checks skipped and why. -->
+
+## Third-party intake
+
+- [ ] No third-party changes, or sources, license terms, modified files and distribution impact are documented per [policy](../docs/OPEN_SOURCE_POLICY.md).

@@ -1,0 +1,9 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "flchain-privacy-python"
+dynamic = ["version"]
+license = "Apache-2.0"
+license-files = ["LICENSE"]

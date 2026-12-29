@@ -63,6 +63,10 @@ RUN groupadd --system --gid "${FLCHAIN_GID}" flchain && \
     chmod +x /usr/local/bin/entrypoint-node
 
 COPY --from=builder /build/target/release/flchain-node /usr/local/bin/flchain-node
+COPY chain/node/LICENSE /usr/share/doc/flchain-node/GPL-3.0
+COPY LICENSE THIRD_PARTY_NOTICES.md /usr/share/doc/flchain-node/
+COPY chain/vendor/litep2p/LICENSE /usr/share/doc/flchain-node/litep2p-MIT
+COPY compliance/vendor-notices.txt /usr/share/doc/flchain-node/
 
 ENV HOME=/home/flchain \
     FLCHAIN_NODE_EXTRA_ARGS=""
