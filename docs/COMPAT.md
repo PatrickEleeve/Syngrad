@@ -1,5 +1,35 @@
 # FLChain Interface & Compatibility Inventory
 
+## Current candidate: runtime 55 / FL protocol 13
+
+See [ADR 0092](adr/0092-measured-weights-and-metered-audit-queue.md).
+`DbWeight` is now `RocksDbWeight`, and the fl-pow and aggregation hot-path
+weights come from benchmarks with a 3x compute margin. Fees change: most
+hot-path calls cost less; calls whose hand-tuned weights left out storage,
+such as rewards batch settlement, now cost more per item. Rewards
+`MaxRewardRecipients` drops from 32 to 16 so one settlement batch still fits
+an extrinsic; larger `max_recipients` arguments are clamped, and the Python
+driver now defaults to 16.
+
+fl-pow replaces the per-height `PendingAuditSelections` buckets with an
+unbounded FIFO queue (`AuditSelectionQueue`, `AuditSelectionQueueLen`,
+`AuditSelectionEntropy`, `AuditSelectionCursor`) drained by weight in
+`on_initialize` (`AuditResolutionBudget`) and `on_idle`. Its storage version
+moves from 0 to 1; the migration moves queued legacy buckets in height order.
+A submission no longer fails because 64 commitments already landed in the
+same block; the new `AuditQueueCongested` error is appended last, so existing error indices are
+unchanged. No call index, event field or SCALE layout of an existing item
+changes.
+
+Aggregation adds `AnomalyRequestRetries`, an optional bounded task/shard
+subset of the frozen cohort. It starts empty and changes no existing encoding.
+Drain outstanding pre-upgrade anomaly gates first. No old failed requests
+can be inferred from missing verdicts. Monitor cursor progress and reconcile
+old buckets, pinned heights, counters and collateral before resuming work.
+
+Python accepts spec 55 only. FL protocol stays 13: no wire, receipt or
+proof-domain change. Upgrade node and daemons together.
+
 ## Spec 54 replay and declaration revalidation
 
 [ADR 0089](adr/0089-spec54-revalidation.md) retains runtime 54, FL protocol
@@ -30,7 +60,7 @@ source hash under the existing `substrate-interface` key. Regenerate calibration
 evidence for the exact worker and verifier image. Flower simulations require
 1.46.x and the general model runner requires Transformers 5.27.1.
 
-## Current candidate: runtime 54 / FL protocol 13
+## Runtime 54 / FL protocol 13
 
 See [ADR 0088](adr/0088-onchain-reward-kill-switch.md). Adds
 `ComputeGovernance.RewardsHalted`, genesis `rewardsHalted` and appended Action

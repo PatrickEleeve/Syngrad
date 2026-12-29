@@ -29,8 +29,10 @@ def number(pat, s):
 
 def test_runtime_and_lean_assumptions():
     manifest = json.loads(read("protocol/current-capabilities.json"))
+    # Spec 55 (ADR 0092) changes weights and the audit queue, not these
+    # audit economics, so the spec 54 assumptions below still hold.
     assert (manifest["runtime_spec_version"], manifest["fl_protocol_version"]) == (
-        54,
+        55,
         13,
     )
     rt = read("chain/runtime/src/lib.rs")

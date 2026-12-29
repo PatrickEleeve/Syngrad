@@ -21,17 +21,53 @@ pluggable and benchmark-ready.
 - The checked-in weights are the **conservative `DbWeight`-scaled bounds** in
   `chain/pallets/dpos/src/weights.rs` (`SubstrateWeight<T>`). They are a safe
   over-estimate — appropriate for the testnet — not machine-measured numbers.
-- The **FL-PoW pallet** (`chain/pallets/fl-pow`) now exposes the same
-  `WeightInfo` trait (`chain/pallets/fl-pow/src/weights.rs`). Since spec 44
-  (ADR 0055) commitments carry no VSS proofs at all; `submit_commitment`'s
-  non-storage weight is still `SUBMIT_VERIFY_REF_TIME` = 20 ms (structural
-  validation; the spec-40 proof decoding it was sized for measured ~1.1 ms in
-  wasm32) plus a `proof_size` allowance. This is still a bound pending on-hardware benchmarking, not a
-  measured constant.
+- Since spec 55 (ADR 0092) the **FL-PoW** and **aggregation** hot paths are
+  benchmarked too: `submit_commitment_storage` (every storage step of
+  `submit_commitment` after the VRF check), the audit-selection queue
+  (`audit_queue_pin`, `audit_queue_empty_drain`,
+  `audit_queue_resolve_unselected`, `audit_queue_resolve_committee`) and the
+  aggregation round (`crank_round`, `close_commits`, `finalize_seed`,
+  `submit_openings`, `close_openings`, `propose_aggregate`, with real depth-28
+  Merkle openings), plus the audit vote (`commit_audit_vote`,
+  `reveal_audit_vote`, and both outcomes of `close_audit_vote`, which
+  declares its worst case and refunds to the committee it had). Their `SubstrateWeight` uses the measured compute times
+  three (`COMPUTE_MARGIN`) and the measured read/write counts. Storage is
+  priced at RocksDB reference costs (`DbWeight = RocksDbWeight`).
+- The sr25519 VRF check in `submit_commitment` cannot run inside a benchmark
+  (the wasm runtime has no VRF signing host function to build a proof). It is
+  measured off-chain with the runtime's schnorrkel code (~0.35 ms) and
+  charged twice, times three.
 
-> **Why not commit measured numbers?** Weight constants are only meaningful when
-> measured on representative validator hardware. Numbers measured on a CI runner
-> are not representative and must not be shipped as production weights.
+> **Measurement host.** The spec-55 numbers come from a 4-vCPU 2.3 GHz cloud
+> VM, not validator hardware. The 3x compute margin is what keeps a full block
+> inside its slot on a slower validator; re-run the benchmarks on target
+> hardware before production and keep the margin.
+
+### Spec 55 measurements (wasm, 4-vCPU Xeon 2.3 GHz, steps 10-20, repeat 10)
+
+| Call | Measured compute | Reads | Writes |
+|---|---|---:|---:|
+| `submit_commitment` storage side (reward escrow funded, DP budget charged) | 107-155 us + 0.8-1.6 us x commitments in task + 0.9-1.4 us x queued | 41 | 31 |
+| sr25519 VRF verify (off-chain) | ~350 us, one per call | - | - |
+| `audit_queue_pin` | 17.9 us | 5 | 1 |
+| `audit_queue_empty_drain` | 7.0 us | 3 | 1 |
+| `audit_queue_resolve_unselected` | 85.6 us | 11 | 10 |
+| `audit_queue_resolve_committee(v)` | 203 us + 17.5 us x v | 24 + 4v | 23 |
+| `submit_openings(o, p)` | 16.1 us x o + 7.0 us x p | 6 + p | 1 |
+| `close_openings(n)` (no anomaly) | 39.4 us + 43.1 us x n | 5 + n | 4 |
+| `propose_aggregate(n)` | 47.3 us + 10.3 us x n | 5 + n | 1 |
+| `crank_round(n)` | 95.7 us + 0.08 us x n | 10 | 10 |
+| `close_commits` | 33.3 us | 3 | 1 |
+| `finalize_seed` | 32.0 us | 4 | 1 |
+| `commit_audit_vote` | 55.3 us | 4 | 1 |
+| `reveal_audit_vote` | 75.8 us | 6 | 1 |
+| `close_audit_vote_settled(m)` | 92.5 us + 7.4 us x m | 5 + m | 7 + m |
+| `close_audit_vote_settled_missed(s)` (32 members, `s` slashed non-revealers) | + 46.7 us x s | + 3s | + 3s |
+| `close_audit_vote_inconclusive(m, l)` | 251 us + 52.7 us x m + 6.6 us x l | 27 + 4m + l | 23 + 4m + l |
+
+`p` is the number of earlier submitters in the round, `n` the participants,
+`v` the verifier pool. Runs on the same VM varied by up to ~30 %; the weights
+use the higher run.
 
 ## Measured: on-chain VSS verification exceeds the block (2026-09-26, historical)
 
@@ -107,20 +143,21 @@ On a representative validator host:
 
    Output lands in `target/benchmarks/<pallet>_weights.rs`. It does not touch
    the checked-in `weights.rs`: merge by hand, keeping hand-tuned entries that
-   have no benchmark (for example `crank_delegation_cleanup`). Covered:
-   all of `pallet_dpos`, `pallet_fl_pow::{update_worker_record,
-   register_vrf_key}` and `pallet_aggregation::set_paused`.
+   have no benchmark (for example `crank_delegation_cleanup`) and the 3x
+   compute margin. Covered: all of `pallet_dpos`, the `pallet_fl_pow` calls
+   and queue steps listed above plus `update_worker_record` and
+   `register_vrf_key`, and the `pallet_aggregation` round path plus
+   `set_paused`. For example:
 
-   **Not benchmarkable in-runtime, stays hand-tuned:** `submit_commitment`
-   verifies an sr25519 VRF proof, and the wasm runtime has no VRF signing
-   host function to build one in a benchmark setup. The audit-committee calls
-   and the aggregation round lifecycle need bonded workers, tasks and Merkle
-   openings that would have to be shipped as fixtures. Measuring those needs
-   either such fixtures or a host-side harness. For `submit_commitment` alone
-   there is now a host-side timing sample (below); the other calls remain
-   future work. A host
-   sample on a 4-vCPU VM put the three covered calls at 5-13 us of compute
-   (not hardware-representative), well under the existing DB-derived bounds.
+   ```bash
+   STEPS=20 REPEAT=10 scripts/benchmark_weights.sh pallet_fl_pow pallet_aggregation
+   ```
+
+   **Still hand-tuned:** the audit vote/challenge calls, `attest_round`,
+   `finalize_unattested`, `settle_round`, `prune_round`, round challenges
+   and loss reports, and the anomaly-audit path of `close_openings`. They
+   now pay for their declared storage access. Several rewards and compute-*
+   calls use hard-coded weights that do not count storage.
 3. Point `type WeightInfo` at the generated `weights.rs` in the runtime (replace
    `SubstrateWeight<Runtime>`), rerun the workspace tests, and commit.
 

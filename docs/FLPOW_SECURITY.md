@@ -1231,3 +1231,13 @@ Live reward quality now starts at the funded neutral base and applies bounded
 performance discounts, rather than dividing by a hypothetical 1.6x maximum.
 Reliability and audit discounts still apply; intentional residual burns remain.
 The opt-in permutation helper is separate from live settlement.
+
+## Queue integrity and anomaly retries (spec 55)
+
+A missing FIFO entry or original pinned beacon halts progress at that
+cursor. Monitor stalled cursors and admission backpressure. Reconcile
+against finalized state before recovery. Never substitute fresh entropy,
+discard liabilities, or classify the failure as worker misconduct.
+Permissionless polls can resubmit the rejected subset of a frozen anomaly
+cohort until its original deadline. An accepted or inconclusive audit
+cannot be resurrected. Timeout releases no aggregate or training reward.

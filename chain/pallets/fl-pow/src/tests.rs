@@ -104,17 +104,20 @@ impl flchain_task_registry::Config for Test {
 pub struct TestCommittee;
 impl crate::AuditCommitteeProvider<u64> for TestCommittee {
     fn is_member(who: &u64) -> bool {
-        matches!(who, 90..=92)
+        (90..90 + u64::from(TestBootstrapSeats::get())).contains(who)
     }
     fn member_count() -> u32 {
-        3
+        TestBootstrapSeats::get()
     }
     fn members() -> Vec<u64> {
-        vec![90, 91, 92]
+        (90..90 + u64::from(TestBootstrapSeats::get())).collect()
     }
 }
 
 parameter_types! {
+    pub static TestBootstrapSeats: u32 = 3;
+    pub TestAuditResolutionBudget: frame_support::weights::Weight =
+        frame_support::weights::Weight::from_parts(1_000_000_000_000, u64::MAX);
     pub const AuditProbability: Perbill = Perbill::from_percent(5);
     pub const MaxNormDeviationMultiplier: u128 = 3;
 }
@@ -157,6 +160,8 @@ impl crate::Config for Test {
     type MaxVectorLen = ConstU32<2_000_000_000>;
     type WeightInfo = ();
     type AuditEntropyDelayBlocks = ConstU32<1>;
+    type AuditResolutionBudget = TestAuditResolutionBudget;
+    type MaxAuditSelectionLagBlocks = ConstU32<50>;
     type CommitmentObserver = ();
     type EmptyEpochCleanup = ();
     type AuditCommittee = TestCommittee;
@@ -171,6 +176,7 @@ impl crate::Config for Test {
 }
 
 pub(crate) fn new_test_ext() -> sp_io::TestExternalities {
+    TestBootstrapSeats::set(3);
     TEST_MIN_WORKERS_PER_SHARD.with(|value| value.set(1));
     let mut storage = frame_system::GenesisConfig::<Test>::default()
         .build_storage()
@@ -489,7 +495,7 @@ fn delayed_selection_counter_is_released_exactly_at_resolution() {
         assert_eq!(FlPow::pending_selections_by_epoch_worker(10, 78), 1);
         assert_eq!(FlPow::pending_selections_by_task(0), 1);
         assert!(crate::PendingSelectionsByTask::<Test>::contains_key(0));
-        assert!(FlPow::pending_audit_selections(5).is_empty());
+        assert!(FlPow::queued_audit_selections(5).is_empty());
         assert!(FlPow::has_unresolved_task_work(0));
 
         System::set_block_number(6);
@@ -500,7 +506,7 @@ fn delayed_selection_counter_is_released_exactly_at_resolution() {
             !crate::PendingSelectionsByTask::<Test>::contains_key(0),
             "the zero counter must remove its storage key"
         );
-        assert!(FlPow::pending_audit_selections(6).is_empty());
+        assert!(FlPow::queued_audit_selections(6).is_empty());
         assert!(!FlPow::has_unresolved_task_work(0));
     });
 }
@@ -1863,13 +1869,17 @@ fn spec40_submit_commitment_weight_fits_many_times_per_block() {
     // The normal-class budget is 75% of the 1 s default block ref_time.
     let normal_budget = 750_000_000_000u64;
     let per_submit = <() as WeightInfo>::submit_commitment().ref_time();
+    // Spec 55 (ADR 0092): the charge is the measured cost (one VRF check
+    // at ~0.35 ms plus ~0.35 ms of storage-side work with the reward
+    // observer on its live path) times a 3x margin, not the old flat 20 ms.
+    let measured = 350_000_000 + 350_000_000;
     assert!(
-        per_submit >= 20_000_000_000,
-        "must still over-charge the residual work"
+        per_submit >= crate::weights::COMPUTE_MARGIN * measured,
+        "must still over-charge the measured work by the safety margin"
     );
     assert!(
-        per_submit.saturating_mul(10) <= normal_budget,
-        "a block must fit at least ten commitment submissions"
+        per_submit.saturating_mul(64) <= normal_budget,
+        "a block must fit more than the old cap of 64 submissions"
     );
 }
 
@@ -3223,6 +3233,83 @@ fn a_short_quorum_closes_inconclusive_and_slashes_non_revealers() {
     });
 }
 
+/// Spec 55 (ADR 0092): a close that settles with quorum while a committed
+/// member withheld its reveal slashes that member, and the refund counts the
+/// slash.
+#[test]
+fn a_settled_close_charges_for_the_member_it_slashed() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        const WORKER: u64 = 47;
+        bond_verifiers(3);
+        let key = crate::audit_key(0, &WORKER, 1, 0);
+        assert!(FlPow::schedule_audit(0, &WORKER, 1, 0, 0, 1));
+        crate::AuditBeacons::<Test>::insert(key, ([0x55; 32], 50));
+        assert!(FlPow::draw_audit_committee(0, &WORKER, 1, 0));
+        let committee = FlPow::audit_committee_members(key).expect("base committee");
+        assert_eq!(committee.len(), 3);
+        assert_ok!(FlPow::commit_audit_reveal(
+            RuntimeOrigin::signed(WORKER),
+            0,
+            WORKER,
+            1,
+            0,
+            [0x47; 32],
+        ));
+        let votes: Vec<(u64, u16, [u8; 32])> = committee
+            .iter()
+            .enumerate()
+            .map(|(index, voter)| (*voter, 9_000u16, [(index as u8) + 1; 32]))
+            .collect();
+        for (voter, score, nonce) in &votes {
+            let commitment =
+                crate::audit_vote_commitment(voter, &key, 0, true, *score, &None, nonce);
+            assert_ok!(FlPow::commit_audit_vote(
+                RuntimeOrigin::signed(*voter),
+                0,
+                WORKER,
+                1,
+                0,
+                commitment
+            ));
+        }
+        System::set_block_number(11);
+        // Two of three reveal: 2/3 quorum still settles PASS.
+        for (voter, score, nonce) in votes.iter().take(2) {
+            assert_ok!(FlPow::reveal_audit_vote(
+                RuntimeOrigin::signed(*voter),
+                0,
+                WORKER,
+                1,
+                0,
+                true,
+                *score,
+                None,
+                *nonce
+            ));
+        }
+        let withheld = votes[2].0;
+        let bond_before = Balances::reserved_balance(withheld);
+        System::set_block_number(21);
+        let post = FlPow::close_audit_vote(RuntimeOrigin::signed(999), 0, WORKER, 1, 0)
+            .expect("close settles the verdict");
+        assert!(crate::SettledAuditVotes::<Test>::contains_key(key));
+        assert!(Balances::reserved_balance(withheld) < bond_before);
+        assert_eq!(
+            post.actual_weight,
+            Some(<() as crate::weights::WeightInfo>::close_audit_settled(
+                3, 3, 1
+            ))
+        );
+        assert_ne!(
+            post.actual_weight,
+            Some(<() as crate::weights::WeightInfo>::close_audit_settled(
+                3, 3, 0
+            ))
+        );
+    });
+}
+
 #[test]
 fn a_base_quorum_is_provisional_until_call_15_finalizes_it() {
     new_test_ext().execute_with(|| {
@@ -3281,13 +3368,17 @@ fn a_base_quorum_is_provisional_until_call_15_finalizes_it() {
         }
 
         System::set_block_number(21);
-        assert_ok!(FlPow::close_audit_vote(
-            RuntimeOrigin::signed(999),
-            0,
-            WORKER,
-            1,
-            0
-        ));
+        let post = FlPow::close_audit_vote(RuntimeOrigin::signed(999), 0, WORKER, 1, 0)
+            .expect("close settles the verdict");
+        // Spec 55 (ADR 0092): a settled close refunds to its actual size.
+        assert_eq!(
+            post.actual_weight,
+            Some(<() as crate::weights::WeightInfo>::close_audit_settled(
+                committee.len() as u32,
+                2,
+                0
+            ))
+        );
         assert_eq!(FlPow::pending_audits(0).len(), 1);
         assert_eq!(FlPow::unresolved_audits_by_epoch_worker(1, WORKER), 1);
         assert!(FlPow::audit_results(0).is_empty());
@@ -5351,22 +5442,289 @@ fn anomaly_collateral_is_atomic_on_insufficient_balance_and_queue_overflow() {
             submitted_at: 10,
             num_leaves: 50,
         };
-        crate::PendingAuditSelections::<Test>::mutate(11, |entries| {
-            while entries.try_push(selection.clone()).is_ok() {}
-        });
+        // Spec 55: back-pressure replaces the per-block cap. A queue whose
+        // oldest unresolved entry is > MaxAuditSelectionLagBlocks (50 in the
+        // mock) overdue refuses new selections without side effects.
+        crate::AuditSelectionQueue::<Test>::insert(1u64, 0u32, selection.clone());
+        crate::AuditSelectionQueueLen::<Test>::insert(1u64, 1u32);
+        crate::AuditSelectionCursor::<Test>::put((1u64, 0u32));
+        System::set_block_number(52);
         assert_noop!(
             FlPow::request_anomaly_audit(0, &1, 1, 0),
-            crate::Error::<Test>::TooManyPendingAudits
+            crate::Error::<Test>::AuditQueueCongested
         );
         assert_eq!(collateral_reserved(1), 0);
         assert_eq!(Balances::free_balance(1), 1_000);
         assert!(FlPow::pending_audits(0).is_empty());
         assert_eq!(FlPow::pending_selections_by_task(0), 0);
-        crate::PendingAuditSelections::<Test>::remove(11);
+        crate::AuditSelectionQueue::<Test>::remove(1u64, 0u32);
+        crate::AuditSelectionQueueLen::<Test>::remove(1u64);
+        crate::AuditSelectionCursor::<Test>::kill();
+        System::set_block_number(10);
         assert_ok!(FlPow::request_anomaly_audit(0, &1, 1, 0));
         assert_eq!(collateral_reserved(1), collateral);
         assert_ok!(FlPow::finalize_audit(0, 1, 1, 0, true, 10_000));
         assert_eq!(collateral_reserved(1), 0);
         assert_eq!(Balances::free_balance(1), 1_000);
+    });
+}
+
+// === Spec 55: append-only audit-selection queue =========================
+
+fn queue_selection_entry(i: u64, submitted_at: u64) -> AuditSelectionData<u64> {
+    let mut pre = [0u8; 32];
+    pre[..8].copy_from_slice(&i.to_le_bytes());
+    AuditSelectionData {
+        worker: 10_000 + i,
+        task_id: i % 8,
+        epoch: 1,
+        shard_index: 0,
+        vrf_pre_output: pre,
+        submitted_at,
+        num_leaves: 50,
+    }
+}
+
+fn set_entropy_hashes(height: u64, salt: u8) {
+    for back in 1..=3u64 {
+        frame_system::BlockHash::<Test>::insert(
+            height - back,
+            sp_core::H256::from([salt.wrapping_add(back as u8); 32]),
+        );
+    }
+}
+
+fn scheduled_workers() -> Vec<u64> {
+    let mut workers: Vec<u64> = (0..8u64)
+        .flat_map(|task| {
+            FlPow::pending_audits(task)
+                .into_iter()
+                .map(|entry| entry.worker)
+        })
+        .collect();
+    workers.sort();
+    workers
+}
+
+const QUEUED: u64 = 200;
+
+#[test]
+fn audit_queue_has_no_per_block_cap() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        // 200 > the old network-wide cap of 64 selections per block.
+        for i in 0..QUEUED {
+            assert_ok!(FlPow::queue_audit_selection(
+                10,
+                queue_selection_entry(i, 1)
+            ));
+        }
+        assert_eq!(FlPow::queued_audit_selections(10).len() as u64, QUEUED);
+        System::set_block_number(10);
+        set_entropy_hashes(10, 1);
+        let _ = <FlPow as Hooks<u64>>::on_initialize(10);
+        assert!(FlPow::queued_audit_selections(10).is_empty());
+        assert!(!crate::AuditSelectionQueueLen::<Test>::contains_key(10));
+        assert!(!crate::AuditSelectionEntropy::<Test>::contains_key(10));
+        assert_eq!(crate::AuditSelectionCursor::<Test>::get(), Some((11, 0)));
+        for i in 0..QUEUED {
+            assert_eq!(FlPow::pending_selections_by_epoch_worker(1, 10_000 + i), 0);
+        }
+        let selected = scheduled_workers().len() as u64;
+        assert!(
+            selected > 0 && selected < QUEUED,
+            "a 25% draw selects some, not all"
+        );
+    });
+}
+
+fn run_with_drain_budget(starve: bool) -> Vec<u64> {
+    let mut ext = new_test_ext();
+    ext.execute_with(|| {
+        System::set_block_number(1);
+        for i in 0..QUEUED {
+            assert_ok!(FlPow::queue_audit_selection(
+                10,
+                queue_selection_entry(i, 1)
+            ));
+        }
+        System::set_block_number(10);
+        set_entropy_hashes(10, 1);
+        if !starve {
+            let _ = <FlPow as Hooks<u64>>::on_initialize(10);
+            return scheduled_workers();
+        }
+        // The resolve height pins its entropy, then gets almost no budget.
+        let _ = FlPow::pin_audit_selection_entropy(10);
+        let tiny = <() as crate::WeightInfo>::audit_queue_base()
+            .saturating_add(<() as crate::WeightInfo>::audit_queue_step().saturating_mul(3))
+            .saturating_add(<() as crate::WeightInfo>::resolve_audit_selection(true))
+            .saturating_add(<() as crate::WeightInfo>::bootstrap_committee());
+        let used = FlPow::drain_audit_selections(10, tiny);
+        assert!(used.all_lte(tiny), "the drain never exceeds its budget");
+        let left = FlPow::queued_audit_selections(10).len() as u64;
+        assert!(
+            left > 0 && left < QUEUED,
+            "a tiny budget resolves some entries, not all"
+        );
+        // Later blocks carry completely different hashes: an author who
+        // delayed resolution must not get a re-roll.
+        System::set_block_number(13);
+        set_entropy_hashes(13, 200);
+        let _ = <FlPow as Hooks<u64>>::on_idle(13, frame_support::weights::Weight::MAX);
+        assert!(FlPow::queued_audit_selections(10).is_empty());
+        scheduled_workers()
+    })
+}
+
+#[test]
+fn deferred_audit_resolution_cannot_reroll_the_draw() {
+    let prompt = run_with_drain_budget(false);
+    let deferred = run_with_drain_budget(true);
+    assert!(!prompt.is_empty());
+    assert_eq!(
+        prompt, deferred,
+        "pinned entropy makes the draw independent of timing"
+    );
+}
+
+#[test]
+fn audit_queue_drains_in_submission_order_across_heights() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        for i in 0..5u64 {
+            assert_ok!(FlPow::queue_audit_selection(3, queue_selection_entry(i, 1)));
+            assert_ok!(FlPow::queue_audit_selection(
+                4,
+                queue_selection_entry(100 + i, 1)
+            ));
+        }
+        System::set_block_number(3);
+        set_entropy_hashes(3, 7);
+        let _ = FlPow::pin_audit_selection_entropy(3);
+        // A budget that always fits at least one entry of either path, but not
+        // all ten: every partial drain must remove a prefix and leave a suffix.
+        let small = <() as crate::WeightInfo>::audit_queue_base()
+            .saturating_add(<() as crate::WeightInfo>::audit_queue_step().saturating_mul(2))
+            .saturating_add(<() as crate::WeightInfo>::resolve_audit_selection(true))
+            .saturating_add(<() as crate::WeightInfo>::bootstrap_committee());
+        let order: Vec<u64> = (0..5u64).map(|i| 10_000 + i).collect();
+        let mut rounds = 0;
+        while !FlPow::queued_audit_selections(3).is_empty() {
+            let used = FlPow::drain_audit_selections(3, small);
+            assert!(used.all_lte(small));
+            let left: Vec<u64> = FlPow::queued_audit_selections(3)
+                .into_iter()
+                .map(|s| s.worker)
+                .collect();
+            let done = order.len() - left.len();
+            assert!(done > 0 || rounds > 0, "each drain makes progress");
+            assert_eq!(left, order[done..].to_vec(), "drained entries are a prefix");
+            if !left.is_empty() {
+                assert_eq!(
+                    crate::AuditSelectionCursor::<Test>::get(),
+                    Some((3, done as u32))
+                );
+            }
+            rounds += 1;
+            assert!(rounds <= 5);
+        }
+        // Height 4 is not due yet, whatever the budget.
+        let _ = FlPow::drain_audit_selections(3, frame_support::weights::Weight::MAX);
+        assert!(FlPow::queued_audit_selections(3).is_empty());
+        assert_eq!(FlPow::queued_audit_selections(4).len(), 5);
+        assert_eq!(crate::AuditSelectionCursor::<Test>::get(), Some((4, 0)));
+    });
+}
+
+#[test]
+fn legacy_selection_buckets_migrate_in_order() {
+    use frame_support::traits::{GetStorageVersion, StorageVersion};
+    new_test_ext().execute_with(|| {
+        StorageVersion::new(0).put::<FlPow>();
+        System::set_block_number(20);
+        let bucket = |offset: u64| {
+            BoundedVec::<_, ConstU32<64>>::try_from(
+                (0..3u64)
+                    .map(|i| queue_selection_entry(offset + i, 19))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()
+        };
+        crate::PendingAuditSelections::<Test>::insert(22, bucket(10));
+        crate::PendingAuditSelections::<Test>::insert(21, bucket(0));
+        let _ = crate::migrations::v1::migrate::<Test>();
+        assert_eq!(FlPow::on_chain_storage_version(), StorageVersion::new(1));
+        assert_eq!(crate::PendingAuditSelections::<Test>::iter().count(), 0);
+        let workers = |h| {
+            FlPow::queued_audit_selections(h)
+                .into_iter()
+                .map(|s| s.worker)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(workers(21), vec![10_000, 10_001, 10_002]);
+        assert_eq!(workers(22), vec![10_010, 10_011, 10_012]);
+        assert_eq!(crate::AuditSelectionCursor::<Test>::get(), Some((20, 0)));
+        // Idempotent.
+        let _ = crate::migrations::v1::migrate::<Test>();
+        assert_eq!(workers(21).len(), 3);
+    });
+}
+
+#[test]
+fn bootstrap_draw_reserves_the_whole_snapshot_before_touching_liabilities() {
+    for seats in [0u32, 7, 21] {
+        new_test_ext().execute_with(|| {
+            TestBootstrapSeats::set(seats);
+            System::set_block_number(1);
+            let entropy = [42u8; 32];
+            let entry = (0..10000u64)
+                .map(|i| queue_selection_entry(i, 1))
+                .find(|entry| FlPow::audit_selection_draw(entry, &entropy).2)
+                .unwrap();
+            let key =
+                crate::audit_key(entry.task_id, &entry.worker, entry.epoch, entry.shard_index);
+            assert_ok!(FlPow::queue_audit_selection(3, entry));
+            crate::AuditSelectionCursor::<Test>::put((3u64, 0u32));
+            crate::AuditSelectionEntropy::<Test>::insert(3, entropy);
+            System::set_block_number(3);
+            let exact = <() as crate::WeightInfo>::audit_queue_base()
+                .saturating_add(<() as crate::WeightInfo>::audit_queue_step())
+                .saturating_add(<() as crate::WeightInfo>::resolve_audit_selection(true))
+                .saturating_add(<() as crate::WeightInfo>::bootstrap_committee());
+            let short = exact.saturating_sub(frame_support::weights::Weight::from_parts(1, 0));
+            assert!(FlPow::drain_audit_selections(3, short).all_lte(short));
+            assert_eq!(FlPow::queued_audit_selections(3).len(), 1);
+            assert!(!FlPow::has_open_verifier_liability(&90));
+            assert_eq!(FlPow::drain_audit_selections(3, exact), exact);
+            assert!(FlPow::queued_audit_selections(3).is_empty());
+            let members = FlPow::audit_committee_members(key).unwrap_or_default();
+            assert_eq!(members.len() as u32, seats);
+            for member in members.iter() {
+                assert!(FlPow::has_open_verifier_liability(member));
+            }
+            if seats == 0 {
+                assert_eq!(FlPow::audits_without_committee(), 1);
+            }
+        });
+    }
+}
+
+#[test]
+fn damaged_queue_never_skips_or_redraws() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        assert_ok!(FlPow::queue_audit_selection(3, queue_selection_entry(0, 1)));
+        crate::AuditSelectionCursor::<Test>::put((3u64, 0u32));
+        System::set_block_number(4);
+        let _ = FlPow::drain_audit_selections(4, frame_support::weights::Weight::MAX);
+        assert_eq!(crate::AuditSelectionCursor::<Test>::get(), Some((3, 0)));
+        assert!(!crate::AuditSelectionEntropy::<Test>::contains_key(3));
+        assert!(crate::AuditSelectionQueue::<Test>::contains_key(3, 0));
+        crate::AuditSelectionEntropy::<Test>::insert(3, [7u8; 32]);
+        crate::AuditSelectionQueue::<Test>::remove(3, 0);
+        let _ = FlPow::drain_audit_selections(4, frame_support::weights::Weight::MAX);
+        assert_eq!(crate::AuditSelectionCursor::<Test>::get(), Some((3, 0)));
+        assert_eq!(crate::AuditSelectionQueueLen::<Test>::get(3), 1);
     });
 }
