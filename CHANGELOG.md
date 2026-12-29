@@ -6,6 +6,60 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Formal models
+
+- Add `formal/lean/FlchainFormal/AuditScale.lean`, a design study (no runtime,
+  wire or protocol change) for a sampled element-level trace audit. It proves
+  detection bounds (derived from an explicit finite sampling model),
+  deterrence under the unchanged collateral rule when true cost is at most
+  9/16 of the margin times declared cost (with the savings bound derived from
+  an explicit per-element cost model, and a counterexample showing its
+  "no tensor dominates its step" premise is needed), bounds on how far a
+  worker can shift values without leaving the tolerance, that honest
+  floating-point results always pass the tolerance check (with an explicit
+  absolute allowance per operation once underflow is possible), Merkle opening
+  binding under an injective node hash (including whole optimizer-state
+  trajectories kept in a separate two-level tree), a two-sided tolerance for
+  checks against committed softmax statistics, and the traffic arithmetic for
+  the trillion-parameter reference configuration. For the recommended layout
+  (state trajectory tree plus committed softmax statistics): 2.31-2.33 TB per
+  epoch expected, 28.4-28.5 TB at the expected audit count with worst-case
+  site sizes, 113-114 TB if every commitment were audited, versus 316-317 TB
+  for full step re-execution at the expected audit count. Committing full
+  attention probabilities would cut expected traffic to under 0.4 TB but more
+  than doubles the bytes a worker hashes per step.
+- Add `formal/lean/FlchainFormal/MoE.lean`: machine-checked properties and
+  counterexamples for the proposed distributed path-MoE design (expert-group
+  non-interference, per-group collateral, routing-check margin rule, reward
+  split dust, epoch-barrier liveness, audit traffic and trillion-scale
+  arithmetic), plus corrected rules with proofs: a 2ε-margin routing check,
+  a per-group bond threshold (with when a worker pool can serve a group and
+  how forced release affects honest pay), and an epoch deadline release for
+  the barrier (multi-epoch carry, batched crank, which reading of invariant 3
+  it keeps), and a stall penalty for released rounds (ADR 0090: honest
+  members never lose, stalling and self-paying coalitions lose, each open
+  round's penalty reserved against the bond, attribution
+  stated as an inclusion hypothesis). Replicated groups are covered under
+  order-independent aggregation. Proof-only; no runtime, protocol or client
+  change.
+- Add `formal/lean/FlchainFormal/Improvements.lean`, a design study (no runtime,
+  wire or protocol change) building on `AuditScale.lean` and `MoE.lean`. It
+  proves: with an element-wise optimizer update the derived state at a
+  coordinate depends only on that coordinate's gradients; a worker that builds
+  the audited step's trace only after the step is drawn faces exactly the site
+  distribution of the eager audit (sites must still be drawn after the trace
+  root is fixed); `c` rounds of sites catch with probability at least
+  `(1 - 2^-c)` times the capped wrong mass, so the unchanged collateral rule
+  deters up to `9/4` (`c = 2`) or `21/8` (`c = 3`) times the declared cost at
+  `λ = 3`, versus `27/16` today. In the counterfactual payout model, paying delivered commitments even when their
+  group is released makes payoffs release-independent, lowers the reward floor
+  to `C + 1` and keeps fabrication unprofitable under any joint law of audits
+  and releases; one aggregate lock covers any slash set in a batch; with paid
+  committee checks and a fraction `g` of planted sites, skipping a site loses
+  whenever its cost is below `g` times fee plus slash. Committing only the
+  per-step gradient hashes over 344 times fewer bytes per step than the eager
+  trace commitment (over 294 times fewer including audited steps).
+
 ## [v0.5.0] - 2026-12-12
 
 ### Testnet candidate scope
