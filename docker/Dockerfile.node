@@ -71,6 +71,9 @@ COPY compliance/vendor-notices.txt /usr/share/doc/flchain-node/
 ENV HOME=/home/flchain \
     FLCHAIN_NODE_EXTRA_ARGS=""
 
+COPY docker/check-cpu-release.sh /tmp/check-cpu-release.sh
+RUN sh /tmp/check-cpu-release.sh && rm /tmp/check-cpu-release.sh
+
 VOLUME ["/data"]
 
 EXPOSE 9944 30333

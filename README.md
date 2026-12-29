@@ -5,7 +5,7 @@
 settlement, cryptographically auditable execution, and native support for
 large-scale collaborative and federated AI training.
 
-Today's `v0.5.0` release candidate implements the hardest foundational layer
+The historical `v0.5.0` release implements the hardest foundational layer
 first: an independent Substrate chain (DPoS + Aura + GRANDPA) paired with
 **Proof-of-Training-Transcript (PoTT)** deterministic step re-execution,
 **Bonawitz secure aggregation**, and on-chain escrow/slashing — alongside early
@@ -132,10 +132,11 @@ recovery, on-chain audits and settlement require the full stack. For a long-run
 Byzantine filtering simulation, run `scripts/long_run_convergence.py --rounds 1000`
 with the same interpreter.
 
-**Running the full stack.** Use the [source build](#developer-source-build-explicit-opt-in)
-until the [v0.5.0 release](https://github.com/PatrickEleeve/Syngrad/releases)
-and public images are available. The [prebuilt installers](#prebuilt-installation)
-pin that version. Older releases are incompatible with the current client.
+**New deployments** should use a [source build](#developer-source-build-explicit-opt-in)
+from a reviewed commit, or build local CPU images. Record the commit for every host.
+[Published versions through v0.5.0](https://github.com/PatrickEleeve/Syngrad/releases)
+are retained for reproduction while [historical review](docs/OPEN_SOURCE_AUDIT.md)
+remains open. For GPU work, provision the vendor runtime separately.
 
 ## Vision & Roadmap
 
@@ -237,10 +238,7 @@ worker-chosen scalar and nothing in production verified it after spec 40.
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:END -->
 
 The table above is generated from `protocol/current-capabilities.json` and
-describes this unreleased source tree. The release being prepared is `v0.5.0`;
-its freeze target is stated in `docs/RELEASE.md` and resolves to the
-`spec_version` / `FL_PROTOCOL_VERSION` recorded in
-`protocol/current-capabilities.json` on the tag commit.
+describes this checkout. For an archived version, consult the manifest on its tag.
 
 </details>
 
@@ -496,13 +494,12 @@ for ports, Compose project names (`-p`) and memory notes.
 
 ## Prebuilt Installation
 
-Use this path only after **v0.5.0** is published. It verifies the
+**Historical reproduction only.** For new hosts use the
+[source build](#developer-source-build-explicit-opt-in). The pinned installer verifies the
 release manifest, runtime/protocol compatibility, and SHA-256 before using any
 node or Python artifact. It never invokes Cargo or `maturin`, never installs an
 editable package from the checkout, never uses a mutable latest-release
-endpoint, and never writes a repository `target/` directory. (If you are
-developing locally or before the `v0.5.0` release artifacts are published, use
-[Developer Source Build](#developer-source-build-explicit-opt-in).)
+endpoint, and never writes a repository `target/` directory.
 
 Setup is role-specific so a node operator never downloads the machine-learning
 stack:
@@ -615,14 +612,11 @@ a legacy performance profile or a workload/deadline communication budget.
 Production secure aggregation remains chain-round synchronous. See
 [mode support, limits and runnable local commands](docs/FEDERATED_MODES.md).
 
-For a local macOS, Linux, or WSL2 deployment, the host helper uses the verified
-v0.5.0 release by default:
+For a new local macOS, Linux, or WSL2 test, use the same source checkout for all roles.
 
 ```bash
-# Full single-host test: install the worker superset once, then reuse it for
-# the aggregator and worker processes (no role switching in the same .venv).
-export FLCHAIN_VERSION=v0.5.0
-FLCHAIN_NATIVE_PYTHON_CONVENIENCE=1 bash scripts/setup.sh --role worker
+export FLCHAIN_BUILD_FROM_SOURCE=1
+bash scripts/setup.sh --role worker
 scripts/local_testnet.sh up
 
 # Optionally deploy / inspect the task bootstrap on the live chain

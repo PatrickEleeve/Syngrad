@@ -122,6 +122,9 @@ ENV LOCAL_STEPS=50
 ENV MAX_ROUNDS=0
 ENV ROUND_INTERVAL_SECONDS=5
 
+COPY docker/check-cpu-release.sh /tmp/check-cpu-release.sh
+RUN sh /tmp/check-cpu-release.sh && rm /tmp/check-cpu-release.sh
+
 USER flchain:flchain
 
 ENTRYPOINT ["python", "-m", "flchain_fl.worker"]
