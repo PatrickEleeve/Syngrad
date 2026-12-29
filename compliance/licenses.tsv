@@ -1,0 +1,1195 @@
+cargo	Inflector	0.11.4	BSD-2-Clause
+cargo	addr2line	0.25.1	Apache-2.0 OR MIT
+cargo	adler2	2.0.1	0BSD OR MIT OR Apache-2.0
+cargo	aead	0.5.2	MIT OR Apache-2.0
+cargo	aes	0.8.4	MIT OR Apache-2.0
+cargo	aes-gcm	0.10.3	Apache-2.0 OR MIT
+cargo	ahash	0.7.8	MIT OR Apache-2.0
+cargo	ahash	0.8.12	MIT OR Apache-2.0
+cargo	aho-corasick	1.1.4	Unlicense OR MIT
+cargo	allocator-api2	0.2.21	MIT OR Apache-2.0
+cargo	android_system_properties	0.1.5	MIT/Apache-2.0
+cargo	anstream	1.0.0	MIT OR Apache-2.0
+cargo	anstyle	1.0.14	MIT OR Apache-2.0
+cargo	anstyle-parse	1.0.0	MIT OR Apache-2.0
+cargo	anstyle-query	1.1.5	MIT OR Apache-2.0
+cargo	anstyle-wincon	3.0.11	MIT OR Apache-2.0
+cargo	anyhow	1.0.105	MIT OR Apache-2.0
+cargo	approx	0.5.1	Apache-2.0
+cargo	aquamarine	0.5.0	MIT
+cargo	arbitrary	1.4.2	MIT OR Apache-2.0
+cargo	ark-bls12-377	0.4.0	MIT/Apache-2.0
+cargo	ark-bls12-381	0.4.0	MIT/Apache-2.0
+cargo	ark-bls12-381	0.5.0	MIT OR Apache-2.0
+cargo	ark-ec	0.4.2	MIT/Apache-2.0
+cargo	ark-ec	0.5.0	MIT OR Apache-2.0
+cargo	ark-ed-on-bls12-381-bandersnatch	0.5.0	MIT OR Apache-2.0
+cargo	ark-ff	0.4.2	MIT/Apache-2.0
+cargo	ark-ff	0.5.0	MIT OR Apache-2.0
+cargo	ark-ff-asm	0.4.2	MIT/Apache-2.0
+cargo	ark-ff-asm	0.5.0	MIT OR Apache-2.0
+cargo	ark-ff-macros	0.4.2	MIT/Apache-2.0
+cargo	ark-ff-macros	0.5.0	MIT OR Apache-2.0
+cargo	ark-poly	0.4.2	MIT/Apache-2.0
+cargo	ark-poly	0.5.0	MIT OR Apache-2.0
+cargo	ark-serialize	0.4.2	MIT/Apache-2.0
+cargo	ark-serialize	0.5.0	MIT OR Apache-2.0
+cargo	ark-serialize-derive	0.4.2	MIT/Apache-2.0
+cargo	ark-serialize-derive	0.5.0	MIT OR Apache-2.0
+cargo	ark-std	0.4.0	MIT/Apache-2.0
+cargo	ark-std	0.5.0	MIT/Apache-2.0
+cargo	ark-transcript	0.0.3	MIT/Apache-2.0
+cargo	ark-vrf	0.1.1	MIT
+cargo	array-bytes	6.2.3	Apache-2.0/GPL-3.0
+cargo	array-const-fn-init	0.1.1	MIT/Apache-2.0
+cargo	arrayref	0.3.9	BSD-2-Clause
+cargo	arrayvec	0.7.6	MIT OR Apache-2.0
+cargo	asn1-rs	0.7.1	MIT OR Apache-2.0
+cargo	asn1-rs-derive	0.6.0	MIT OR Apache-2.0
+cargo	asn1-rs-impl	0.2.0	MIT/Apache-2.0
+cargo	async-channel	1.9.0	Apache-2.0 OR MIT
+cargo	async-io	2.6.0	Apache-2.0 OR MIT
+cargo	async-trait	0.1.89	MIT OR Apache-2.0
+cargo	asynchronous-codec	0.6.2	MIT
+cargo	asynchronous-codec	0.7.0	MIT
+cargo	atomic-waker	1.1.2	Apache-2.0 OR MIT
+cargo	attohttpc	0.24.1	MPL-2.0
+cargo	autocfg	1.5.0	Apache-2.0 OR MIT
+cargo	backtrace	0.3.76	MIT OR Apache-2.0
+cargo	base-x	0.2.11	MIT
+cargo	base16ct	0.2.0	Apache-2.0 OR MIT
+cargo	base256emoji	1.0.2	MIT
+cargo	base64	0.22.1	MIT OR Apache-2.0
+cargo	base64	0.23.1	MIT OR Apache-2.0
+cargo	base64ct	1.8.3	Apache-2.0 OR MIT
+cargo	binary-merkle-tree	16.1.1	Apache-2.0
+cargo	bip39	2.2.2	CC0-1.0
+cargo	bit-set	0.11.1	Apache-2.0 OR MIT
+cargo	bit-vec	0.10.2	Apache-2.0 OR MIT
+cargo	bitcoin_hashes	0.14.1	CC0-1.0
+cargo	bitflags	1.3.2	MIT/Apache-2.0
+cargo	bitflags	2.11.0	MIT OR Apache-2.0
+cargo	bitvec	1.0.1	MIT
+cargo	blake2	0.10.6	MIT OR Apache-2.0
+cargo	blake2	0.8.1	MIT OR Apache-2.0
+cargo	blake2b_simd	1.0.4	MIT
+cargo	block-buffer	0.10.4	MIT OR Apache-2.0
+cargo	block-buffer	0.9.0	MIT OR Apache-2.0
+cargo	borsh	1.9.0	MIT OR Apache-2.0
+cargo	borsh-derive	1.9.0	Apache-2.0
+cargo	bounded-collections	0.3.2	MIT OR Apache-2.0
+cargo	bs58	0.5.1	MIT/Apache-2.0
+cargo	build-helper	0.1.1	MIT/Apache-2.0
+cargo	bumpalo	3.20.2	MIT OR Apache-2.0
+cargo	byte-slice-cast	1.2.3	MIT
+cargo	byte-tools	0.3.1	MIT OR Apache-2.0
+cargo	bytemuck	1.25.0	Zlib OR Apache-2.0 OR MIT
+cargo	byteorder	1.5.0	Unlicense OR MIT
+cargo	bytes	1.11.1	MIT
+cargo	c2-chacha	0.3.3	MIT/Apache-2.0
+cargo	camino	1.2.2	MIT OR Apache-2.0
+cargo	cargo-platform	0.1.9	MIT OR Apache-2.0
+cargo	cargo_metadata	0.15.4	MIT
+cargo	cc	1.2.57	MIT OR Apache-2.0
+cargo	cfg-expr	0.15.8	MIT OR Apache-2.0
+cargo	cfg-if	1.0.4	MIT OR Apache-2.0
+cargo	cfg_aliases	0.1.1	MIT
+cargo	cfg_aliases	0.2.1	MIT
+cargo	chacha	0.3.0	MIT/Apache-2.0
+cargo	chacha20	0.10.2	MIT OR Apache-2.0
+cargo	chacha20	0.9.1	Apache-2.0 OR MIT
+cargo	chacha20poly1305	0.10.1	Apache-2.0 OR MIT
+cargo	chrono	0.4.44	MIT OR Apache-2.0
+cargo	cid	0.11.4	MIT
+cargo	cipher	0.2.5	MIT OR Apache-2.0
+cargo	cipher	0.4.4	MIT OR Apache-2.0
+cargo	clap	4.6.7	MIT OR Apache-2.0
+cargo	clap_builder	4.6.7	MIT OR Apache-2.0
+cargo	clap_derive	4.6.7	MIT OR Apache-2.0
+cargo	clap_lex	1.1.0	MIT OR Apache-2.0
+cargo	cobs	0.3.0	MIT OR Apache-2.0
+cargo	codespan-reporting	0.13.1	Apache-2.0
+cargo	colorchoice	1.0.5	MIT OR Apache-2.0
+cargo	combine	4.6.10	MIT
+cargo	common-path	1.0.0	MIT/Apache-2.0
+cargo	concurrent-queue	2.5.0	Apache-2.0 OR MIT
+cargo	console	0.15.11	MIT
+cargo	const-oid	0.9.6	Apache-2.0 OR MIT
+cargo	const-random	0.1.18	MIT OR Apache-2.0
+cargo	const-random-macro	0.1.16	MIT OR Apache-2.0
+cargo	const-str	0.4.3	MIT
+cargo	const_format	0.2.35	Zlib
+cargo	const_format_proc_macros	0.2.34	Zlib
+cargo	constant_time_eq	0.4.2	CC0-1.0 OR MIT-0 OR Apache-2.0
+cargo	convert_case	0.4.0	MIT
+cargo	convert_case	0.6.0	MIT
+cargo	core-foundation	0.10.1	MIT OR Apache-2.0
+cargo	core-foundation	0.9.4	MIT OR Apache-2.0
+cargo	core-foundation-sys	0.8.7	MIT OR Apache-2.0
+cargo	core2	0.4.0	Apache-2.0 OR MIT
+cargo	core_detect	1.0.0	MIT/Apache-2.0
+cargo	cpp_demangle	0.4.5	MIT OR Apache-2.0
+cargo	cpufeatures	0.2.17	MIT OR Apache-2.0
+cargo	cpufeatures	0.3.2	MIT OR Apache-2.0
+cargo	cranelift-assembler-x64	0.123.24	Apache-2.0 WITH LLVM-exception
+cargo	cranelift-assembler-x64-meta	0.123.24	Apache-2.0 WITH LLVM-exception
+cargo	cranelift-bforest	0.123.24	Apache-2.0 WITH LLVM-exception
+cargo	cranelift-bitset	0.123.24	Apache-2.0 WITH LLVM-exception
+cargo	cranelift-codegen	0.123.24	Apache-2.0 WITH LLVM-exception
+cargo	cranelift-codegen-meta	0.123.24	Apache-2.0 WITH LLVM-exception
+cargo	cranelift-codegen-shared	0.123.24	Apache-2.0 WITH LLVM-exception
+cargo	cranelift-control	0.123.24	Apache-2.0 WITH LLVM-exception
+cargo	cranelift-entity	0.123.24	Apache-2.0 WITH LLVM-exception
+cargo	cranelift-frontend	0.123.24	Apache-2.0 WITH LLVM-exception
+cargo	cranelift-isle	0.123.24	Apache-2.0 WITH LLVM-exception
+cargo	cranelift-native	0.123.24	Apache-2.0 WITH LLVM-exception
+cargo	cranelift-srcgen	0.123.24	Apache-2.0 WITH LLVM-exception
+cargo	crc32fast	1.5.0	MIT OR Apache-2.0
+cargo	critical-section	1.2.0	MIT OR Apache-2.0
+cargo	crossbeam-channel	0.5.15	MIT OR Apache-2.0
+cargo	crossbeam-deque	0.8.6	MIT OR Apache-2.0
+cargo	crossbeam-epoch	0.9.21	MIT OR Apache-2.0
+cargo	crossbeam-utils	0.8.21	MIT OR Apache-2.0
+cargo	crunchy	0.2.4	MIT
+cargo	crypto-bigint	0.5.5	Apache-2.0 OR MIT
+cargo	crypto-common	0.1.7	MIT OR Apache-2.0
+cargo	crypto-mac	0.7.0	MIT OR Apache-2.0
+cargo	ctr	0.9.2	MIT OR Apache-2.0
+cargo	curve25519-dalek	4.1.3	BSD-3-Clause
+cargo	curve25519-dalek-derive	0.1.1	MIT/Apache-2.0
+cargo	cxx	1.0.194	MIT OR Apache-2.0
+cargo	cxx-build	1.0.194	MIT OR Apache-2.0
+cargo	cxxbridge-cmd	1.0.194	MIT OR Apache-2.0
+cargo	cxxbridge-flags	1.0.194	MIT OR Apache-2.0
+cargo	cxxbridge-macro	1.0.194	MIT OR Apache-2.0
+cargo	darling	0.24.1	MIT
+cargo	darling_core	0.24.1	MIT
+cargo	darling_macro	0.24.1	MIT
+cargo	dashmap	5.5.3	MIT
+cargo	data-encoding	2.10.0	MIT
+cargo	data-encoding-macro	0.1.19	MIT
+cargo	data-encoding-macro-internal	0.1.17	MIT
+cargo	debugid	0.8.0	Apache-2.0
+cargo	der	0.7.10	Apache-2.0 OR MIT
+cargo	der-parser	10.0.0	MIT OR Apache-2.0
+cargo	deranged	0.5.8	MIT OR Apache-2.0
+cargo	derivative	2.2.0	MIT/Apache-2.0
+cargo	derive-syn-parse	0.2.0	MIT OR Apache-2.0
+cargo	derive_more	0.99.20	MIT
+cargo	derive_more	1.0.0	MIT
+cargo	derive_more-impl	1.0.0	MIT
+cargo	digest	0.10.7	MIT OR Apache-2.0
+cargo	digest	0.8.1	MIT OR Apache-2.0
+cargo	digest	0.9.0	MIT OR Apache-2.0
+cargo	directories	5.0.1	MIT OR Apache-2.0
+cargo	directories-next	2.0.0	MIT OR Apache-2.0
+cargo	dirs	5.0.1	MIT OR Apache-2.0
+cargo	dirs-sys	0.4.1	MIT OR Apache-2.0
+cargo	dirs-sys-next	0.1.2	MIT OR Apache-2.0
+cargo	displaydoc	0.2.5	MIT OR Apache-2.0
+cargo	docify	0.2.9	MIT
+cargo	docify_macros	0.2.9	MIT
+cargo	downcast	0.11.0	MIT
+cargo	dtoa	1.0.11	MIT OR Apache-2.0
+cargo	dyn-clone	1.0.20	MIT OR Apache-2.0
+cargo	ecdsa	0.16.9	Apache-2.0 OR MIT
+cargo	ed25519	2.2.3	Apache-2.0 OR MIT
+cargo	ed25519-dalek	2.2.0	BSD-3-Clause
+cargo	ed25519-zebra	4.1.0	MIT OR Apache-2.0
+cargo	educe	0.6.0	MIT
+cargo	either	1.15.0	MIT OR Apache-2.0
+cargo	elliptic-curve	0.13.8	Apache-2.0 OR MIT
+cargo	embedded-io	0.4.0	MIT OR Apache-2.0
+cargo	embedded-io	0.6.1	MIT OR Apache-2.0
+cargo	encode_unicode	1.0.0	Apache-2.0 OR MIT
+cargo	enum-display	0.1.4	MIT
+cargo	enum-display-macro	0.1.4	MIT
+cargo	enum-ordinalize	4.3.2	MIT
+cargo	enum-ordinalize-derive	4.3.2	MIT
+cargo	environmental	1.1.4	Apache-2.0
+cargo	equivalent	1.0.2	Apache-2.0 OR MIT
+cargo	errno	0.3.14	MIT OR Apache-2.0
+cargo	event-listener	2.5.3	Apache-2.0 OR MIT
+cargo	exit-future	0.2.0	MIT
+cargo	expander	2.2.1	MIT OR Apache-2.0
+cargo	fallible-iterator	0.3.0	MIT/Apache-2.0
+cargo	fastrand	2.3.0	Apache-2.0 OR MIT
+cargo	fdlimit	0.3.0	Apache-2.0
+cargo	ff	0.13.1	MIT/Apache-2.0
+cargo	fiat-crypto	0.2.9	MIT OR Apache-2.0 OR BSD-1-Clause
+cargo	file-guard	0.2.0	MIT
+cargo	filetime	0.2.27	MIT/Apache-2.0
+cargo	finality-grandpa	0.16.3	Apache-2.0
+cargo	find-msvc-tools	0.1.9	MIT OR Apache-2.0
+cargo	fixed-hash	0.8.0	MIT OR Apache-2.0
+cargo	fixedbitset	0.5.7	MIT OR Apache-2.0
+cargo	fnv	1.0.7	Apache-2.0 / MIT
+cargo	foldhash	0.1.5	Zlib
+cargo	foldhash	0.2.0	Zlib
+cargo	fork-tree	13.0.1	Apache-2.0
+cargo	form_urlencoded	1.2.3	MIT OR Apache-2.0
+cargo	forwarded-header-value	0.1.1	ISC
+cargo	fragile	2.0.1	Apache-2.0
+cargo	frame-benchmarking	45.0.3	Apache-2.0
+cargo	frame-executive	45.0.1	Apache-2.0
+cargo	frame-metadata	23.0.1	Apache-2.0
+cargo	frame-support	45.1.3	Apache-2.0
+cargo	frame-support-procedural	36.0.0	Apache-2.0
+cargo	frame-support-procedural-tools	13.0.1	Apache-2.0
+cargo	frame-support-procedural-tools-derive	12.0.0	Apache-2.0
+cargo	frame-system	45.0.0	Apache-2.0
+cargo	frame-system-rpc-runtime-api	40.0.0	Apache-2.0
+cargo	frame-try-runtime	0.51.0	Apache-2.0
+cargo	fs-err	2.11.0	MIT/Apache-2.0
+cargo	fs2	0.4.3	MIT/Apache-2.0
+cargo	funty	2.0.0	MIT
+cargo	futures	0.3.34	MIT OR Apache-2.0
+cargo	futures-bounded	0.2.4	MIT
+cargo	futures-channel	0.3.34	MIT OR Apache-2.0
+cargo	futures-core	0.3.34	MIT OR Apache-2.0
+cargo	futures-executor	0.3.34	MIT OR Apache-2.0
+cargo	futures-io	0.3.34	MIT OR Apache-2.0
+cargo	futures-lite	2.6.1	Apache-2.0 OR MIT
+cargo	futures-macro	0.3.34	MIT OR Apache-2.0
+cargo	futures-rustls	0.26.0	MIT/Apache-2.0
+cargo	futures-sink	0.3.34	MIT OR Apache-2.0
+cargo	futures-task	0.3.34	MIT OR Apache-2.0
+cargo	futures-timer	3.0.3	MIT/Apache-2.0
+cargo	futures-util	0.3.34	MIT OR Apache-2.0
+cargo	fxhash	0.2.1	Apache-2.0/MIT
+cargo	fxprof-processed-profile	0.6.0	MIT OR Apache-2.0
+cargo	generic-array	0.12.4	MIT
+cargo	generic-array	0.14.7	MIT
+cargo	getrandom	0.2.17	MIT OR Apache-2.0
+cargo	getrandom	0.3.4	MIT OR Apache-2.0
+cargo	getrandom	0.4.2	MIT OR Apache-2.0
+cargo	getrandom_or_panic	0.0.3	BSD-3-Clause
+cargo	ghash	0.5.1	Apache-2.0 OR MIT
+cargo	gimli	0.31.1	MIT OR Apache-2.0
+cargo	gimli	0.32.3	MIT OR Apache-2.0
+cargo	governor	0.6.3	MIT
+cargo	group	0.13.0	MIT/Apache-2.0
+cargo	h2	0.3.27	MIT
+cargo	h2	0.4.21	MIT
+cargo	hash-db	0.16.0	Apache-2.0
+cargo	hash256-std-hasher	0.15.2	Apache-2.0
+cargo	hashbrown	0.12.3	MIT OR Apache-2.0
+cargo	hashbrown	0.13.2	MIT OR Apache-2.0
+cargo	hashbrown	0.14.5	MIT OR Apache-2.0
+cargo	hashbrown	0.15.5	MIT OR Apache-2.0
+cargo	hashbrown	0.16.1	MIT OR Apache-2.0
+cargo	hashlink	0.8.4	MIT OR Apache-2.0
+cargo	heck	0.4.1	MIT OR Apache-2.0
+cargo	heck	0.5.0	MIT OR Apache-2.0
+cargo	hermit-abi	0.5.2	MIT OR Apache-2.0
+cargo	hex	0.4.3	MIT OR Apache-2.0
+cargo	hex-conservative	0.2.2	CC0-1.0
+cargo	hickory-net	0.26.4	MIT OR Apache-2.0
+cargo	hickory-proto	0.26.4	MIT OR Apache-2.0
+cargo	hickory-resolver	0.26.4	MIT OR Apache-2.0
+cargo	hkdf	0.12.4	MIT OR Apache-2.0
+cargo	hmac	0.12.1	MIT OR Apache-2.0
+cargo	http	0.2.12	MIT OR Apache-2.0
+cargo	http	1.4.0	MIT OR Apache-2.0
+cargo	http-body	0.4.6	MIT
+cargo	http-body	1.0.1	MIT
+cargo	http-body-util	0.1.3	MIT
+cargo	httparse	1.10.1	MIT OR Apache-2.0
+cargo	httpdate	1.0.3	MIT OR Apache-2.0
+cargo	hyper	0.14.32	MIT
+cargo	hyper	1.8.1	MIT
+cargo	hyper-util	0.1.20	MIT
+cargo	iana-time-zone	0.1.65	MIT OR Apache-2.0
+cargo	iana-time-zone-haiku	0.1.2	MIT OR Apache-2.0
+cargo	icu_collections	2.1.1	Unicode-3.0
+cargo	icu_locale_core	2.1.1	Unicode-3.0
+cargo	icu_normalizer	2.1.1	Unicode-3.0
+cargo	icu_normalizer_data	2.1.1	Unicode-3.0
+cargo	icu_properties	2.1.2	Unicode-3.0
+cargo	icu_properties_data	2.1.2	Unicode-3.0
+cargo	icu_provider	2.1.1	Unicode-3.0
+cargo	id-arena	2.3.0	MIT/Apache-2.0
+cargo	ident_case	1.0.1	MIT/Apache-2.0
+cargo	idna	1.1.0	MIT OR Apache-2.0
+cargo	idna_adapter	1.2.1	Apache-2.0 OR MIT
+cargo	if-addrs	0.15.0	MIT OR BSD-3-Clause
+cargo	if-watch	3.2.2	MIT OR Apache-2.0
+cargo	igd-next	0.14.3	MIT
+cargo	impl-codec	0.7.1	MIT OR Apache-2.0
+cargo	impl-num-traits	0.2.0	MIT OR Apache-2.0
+cargo	impl-serde	0.5.0	MIT OR Apache-2.0
+cargo	impl-trait-for-tuples	0.2.3	Apache-2.0/MIT
+cargo	include_dir	0.7.4	MIT
+cargo	include_dir_macros	0.7.4	MIT
+cargo	indexmap	2.13.0	Apache-2.0 OR MIT
+cargo	inout	0.1.4	MIT OR Apache-2.0
+cargo	instant	0.1.13	BSD-3-Clause
+cargo	integer-sqrt	0.1.5	Apache-2.0/MIT
+cargo	ip_network	0.4.1	BSD-2-Clause
+cargo	ipconfig	0.3.2	MIT/Apache-2.0
+cargo	ipnet	2.12.0	MIT OR Apache-2.0
+cargo	is-terminal	0.4.17	MIT
+cargo	is_terminal_polyfill	1.70.2	MIT OR Apache-2.0
+cargo	itertools	0.10.5	MIT/Apache-2.0
+cargo	itertools	0.11.0	MIT OR Apache-2.0
+cargo	itertools	0.13.0	MIT OR Apache-2.0
+cargo	itertools	0.14.0	MIT OR Apache-2.0
+cargo	itoa	1.0.17	MIT OR Apache-2.0
+cargo	ittapi	0.4.0	GPL-2.0-only OR BSD-3-Clause
+cargo	ittapi-sys	0.4.0	GPL-2.0-only OR BSD-3-Clause
+cargo	jam-codec	0.1.1	Apache-2.0
+cargo	jam-codec-derive	0.1.1	Apache-2.0
+cargo	jiff	0.2.46	Unlicense OR MIT
+cargo	jiff	1.1.1	Unlicense OR MIT
+cargo	jiff-core	0.1.8	Unlicense OR MIT
+cargo	jiff-core	1.1.1	Unlicense OR MIT
+cargo	jiff-static	0.2.46	Unlicense OR MIT
+cargo	jiff-static	1.1.1	Unlicense OR MIT
+cargo	jni	0.22.4	MIT OR Apache-2.0
+cargo	jni-macros	0.22.4	MIT OR Apache-2.0
+cargo	jni-sys	0.4.1	MIT OR Apache-2.0
+cargo	jni-sys-macros	0.4.1	MIT OR Apache-2.0
+cargo	jobserver	0.1.34	MIT OR Apache-2.0
+cargo	js-sys	0.3.91	MIT OR Apache-2.0
+cargo	jsonrpsee	0.24.10	MIT
+cargo	jsonrpsee-core	0.24.10	MIT
+cargo	jsonrpsee-proc-macros	0.24.10	MIT
+cargo	jsonrpsee-server	0.24.10	MIT
+cargo	jsonrpsee-types	0.24.10	MIT
+cargo	k256	0.13.4	Apache-2.0 OR MIT
+cargo	keccak	0.1.6	Apache-2.0 OR MIT
+cargo	keystream	1.0.0	MIT/Apache-2.0
+cargo	kvdb	0.13.0	MIT OR Apache-2.0
+cargo	kvdb-memorydb	0.13.0	MIT OR Apache-2.0
+cargo	lazy_static	1.5.0	MIT OR Apache-2.0
+cargo	leb128fmt	0.1.0	MIT OR Apache-2.0
+cargo	libc	0.2.183	MIT OR Apache-2.0
+cargo	libm	0.2.16	MIT
+cargo	libp2p-allow-block-list	0.4.0	MIT
+cargo	libp2p-connection-limits	0.4.0	MIT
+cargo	libp2p-core	0.42.0	MIT
+cargo	libp2p-identity	0.2.13	MIT
+cargo	libp2p-kad	0.46.2	MIT
+cargo	libp2p-metrics	0.15.0	MIT
+cargo	libp2p-noise	0.45.0	MIT
+cargo	libp2p-ping	0.45.0	MIT
+cargo	libp2p-request-response	0.27.0	MIT
+cargo	libp2p-swarm-derive	0.35.0	MIT
+cargo	libp2p-tcp	0.42.0	MIT
+cargo	libp2p-upnp	0.3.0	MIT
+cargo	libp2p-websocket	0.44.0	MIT
+cargo	libredox	0.1.14	MIT
+cargo	libsecp256k1	0.7.2	Apache-2.0
+cargo	libsecp256k1-core	0.3.0	Apache-2.0
+cargo	libsecp256k1-gen-ecmult	0.3.0	Apache-2.0
+cargo	libsecp256k1-gen-genmult	0.3.0	Apache-2.0
+cargo	link-cplusplus	1.0.12	MIT OR Apache-2.0
+cargo	linked-hash-map	0.5.6	MIT/Apache-2.0
+cargo	linked_hash_set	0.1.6	Apache-2.0
+cargo	linregress	0.5.4	MIT
+cargo	linux-raw-sys	0.12.1	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+cargo	lioness	0.1.2	MIT/Apache-2.0
+cargo	litemap	0.8.1	Unicode-3.0
+cargo	lock_api	0.4.14	MIT OR Apache-2.0
+cargo	log	0.4.35	MIT OR Apache-2.0
+cargo	lru	0.16.4	MIT
+cargo	lru	0.7.8	MIT
+cargo	lz4	1.28.1	MIT
+cargo	lz4-sys	1.11.1+lz4-1.10.0	MIT
+cargo	mach2	0.4.3	BSD-2-Clause OR MIT OR Apache-2.0
+cargo	macro_magic	0.5.1	MIT
+cargo	macro_magic_core	0.5.1	MIT
+cargo	macro_magic_core_macros	0.5.1	MIT
+cargo	macro_magic_macros	0.5.1	MIT
+cargo	match-lookup	0.1.2	MIT
+cargo	matchers	0.2.0	MIT
+cargo	matrixmultiply	0.3.10	MIT/Apache-2.0
+cargo	memchr	2.8.0	Unlicense OR MIT
+cargo	memfd	0.6.5	MIT OR Apache-2.0
+cargo	memmap2	0.5.10	MIT OR Apache-2.0
+cargo	memmap2	0.9.12	MIT OR Apache-2.0
+cargo	memory-db	0.34.0	Apache-2.0
+cargo	merlin	3.0.0	MIT
+cargo	minimal-lexical	0.2.1	MIT/Apache-2.0
+cargo	miniz_oxide	0.8.9	MIT OR Zlib OR Apache-2.0
+cargo	mio	1.2.4	MIT
+cargo	mixnet	0.7.0	MIT
+cargo	mockall	0.13.1	MIT OR Apache-2.0
+cargo	mockall_derive	0.13.1	MIT OR Apache-2.0
+cargo	moka	0.12.14	(MIT OR Apache-2.0) AND Apache-2.0
+cargo	multiaddr	0.17.1	MIT
+cargo	multiaddr	0.18.2	MIT
+cargo	multibase	0.9.2	MIT
+cargo	multihash	0.17.0	MIT
+cargo	multihash	0.19.5	MIT
+cargo	multihash-derive	0.8.1	MIT
+cargo	multimap	0.10.1	MIT OR Apache-2.0
+cargo	multistream-select	0.13.0	MIT
+cargo	nalgebra	0.33.2	Apache-2.0
+cargo	names	0.14.0	MIT
+cargo	ndk-context	0.1.1	MIT OR Apache-2.0
+cargo	netlink-packet-core	0.8.1	MIT
+cargo	netlink-packet-route	0.28.0	MIT
+cargo	netlink-proto	0.12.0	MIT
+cargo	netlink-sys	0.8.8	MIT
+cargo	network-interface	2.0.5	MIT OR Apache-2.0
+cargo	nix	0.30.1	MIT
+cargo	no-std-compat	0.4.1	MIT
+cargo	nohash-hasher	0.2.0	Apache-2.0 OR MIT
+cargo	nom	7.1.3	MIT
+cargo	nonempty	0.7.0	MIT
+cargo	nonzero_ext	0.3.0	Apache-2.0
+cargo	ntapi	0.4.3	Apache-2.0 OR MIT
+cargo	nu-ansi-term	0.50.3	MIT
+cargo	num-bigint	0.4.6	MIT OR Apache-2.0
+cargo	num-complex	0.4.6	MIT OR Apache-2.0
+cargo	num-conv	0.2.0	MIT OR Apache-2.0
+cargo	num-format	0.4.4	MIT/Apache-2.0
+cargo	num-integer	0.1.46	MIT OR Apache-2.0
+cargo	num-rational	0.4.2	MIT OR Apache-2.0
+cargo	num-traits	0.2.19	MIT OR Apache-2.0
+cargo	object	0.36.7	Apache-2.0 OR MIT
+cargo	object	0.37.3	Apache-2.0 OR MIT
+cargo	oid-registry	0.8.1	MIT OR Apache-2.0
+cargo	once_cell	1.21.4	MIT OR Apache-2.0
+cargo	once_cell_polyfill	1.70.2	MIT OR Apache-2.0
+cargo	opaque-debug	0.2.3	MIT OR Apache-2.0
+cargo	opaque-debug	0.3.1	MIT OR Apache-2.0
+cargo	openssl-probe	0.2.1	MIT OR Apache-2.0
+cargo	option-ext	0.2.0	MPL-2.0
+cargo	pallet-aura	44.0.0	Apache-2.0
+cargo	pallet-authorship	45.0.0	Apache-2.0
+cargo	pallet-balances	46.0.0	Apache-2.0
+cargo	pallet-grandpa	45.0.0	Apache-2.0
+cargo	pallet-offences	44.0.0	Apache-2.0
+cargo	pallet-session	45.2.0	Apache-2.0
+cargo	pallet-sudo	45.0.0	Apache-2.0
+cargo	pallet-timestamp	44.0.0	Apache-2.0
+cargo	pallet-transaction-payment	45.0.0	Apache-2.0
+cargo	parity-db	0.4.13	MIT OR Apache-2.0
+cargo	parity-scale-codec	3.7.5	Apache-2.0
+cargo	parity-scale-codec-derive	3.7.5	Apache-2.0
+cargo	parity-wasm	0.45.0	MIT/Apache-2.0
+cargo	parking	2.2.1	Apache-2.0 OR MIT
+cargo	parking_lot	0.11.2	Apache-2.0/MIT
+cargo	parking_lot	0.12.5	MIT OR Apache-2.0
+cargo	parking_lot_core	0.8.6	Apache-2.0/MIT
+cargo	parking_lot_core	0.9.12	MIT OR Apache-2.0
+cargo	partial_sort	0.2.0	MIT/Apache-2.0
+cargo	password-hash	0.5.0	MIT OR Apache-2.0
+cargo	paste	1.0.15	MIT OR Apache-2.0
+cargo	pbkdf2	0.12.2	MIT OR Apache-2.0
+cargo	pem-rfc7468	0.7.0	Apache-2.0 OR MIT
+cargo	percent-encoding	2.3.2	MIT OR Apache-2.0
+cargo	petgraph	0.7.1	MIT OR Apache-2.0
+cargo	petgraph	0.8.3	MIT OR Apache-2.0
+cargo	picosimd	0.9.3	MIT/Apache-2.0
+cargo	pin-project	1.1.11	Apache-2.0 OR MIT
+cargo	pin-project-internal	1.1.11	Apache-2.0 OR MIT
+cargo	pin-project-lite	0.2.17	Apache-2.0 OR MIT
+cargo	pin-utils	0.1.0	MIT OR Apache-2.0
+cargo	pkcs8	0.10.2	Apache-2.0 OR MIT
+cargo	pkg-config	0.3.32	MIT OR Apache-2.0
+cargo	plain	0.2.3	MIT/Apache-2.0
+cargo	polkavm	0.26.0	MIT/Apache-2.0
+cargo	polkavm-assembler	0.26.0	MIT/Apache-2.0
+cargo	polkavm-common	0.26.0	MIT/Apache-2.0
+cargo	polkavm-common	0.30.0	MIT/Apache-2.0
+cargo	polkavm-derive	0.26.0	MIT/Apache-2.0
+cargo	polkavm-derive-impl	0.26.0	MIT/Apache-2.0
+cargo	polkavm-derive-impl-macro	0.26.0	MIT/Apache-2.0
+cargo	polkavm-linker	0.30.0	MIT/Apache-2.0
+cargo	polkavm-linux-raw	0.26.0	MIT/Apache-2.0
+cargo	polling	3.11.0	Apache-2.0 OR MIT
+cargo	poly1305	0.8.0	Apache-2.0 OR MIT
+cargo	polyval	0.6.2	Apache-2.0 OR MIT
+cargo	portable-atomic	1.13.1	Apache-2.0 OR MIT
+cargo	portable-atomic-util	0.2.8	Apache-2.0 OR MIT
+cargo	postcard	1.1.3	MIT OR Apache-2.0
+cargo	potential_utf	0.1.4	Unicode-3.0
+cargo	powerfmt	0.2.0	MIT OR Apache-2.0
+cargo	ppv-lite86	0.2.21	MIT OR Apache-2.0
+cargo	predicates	3.1.4	MIT OR Apache-2.0
+cargo	predicates-core	1.0.10	MIT OR Apache-2.0
+cargo	predicates-tree	1.0.13	MIT OR Apache-2.0
+cargo	prefix-trie	0.10.2	MIT OR Apache-2.0
+cargo	prettyplease	0.2.37	MIT OR Apache-2.0
+cargo	primitive-types	0.13.1	MIT OR Apache-2.0
+cargo	proc-macro-crate	1.1.3	Apache-2.0/MIT
+cargo	proc-macro-crate	3.5.0	MIT OR Apache-2.0
+cargo	proc-macro-error	1.0.4	MIT OR Apache-2.0
+cargo	proc-macro-error-attr	1.0.4	MIT OR Apache-2.0
+cargo	proc-macro-warning	1.84.1	GPL-3.0 OR Apache-2.0
+cargo	proc-macro2	1.0.106	MIT OR Apache-2.0
+cargo	prometheus	0.13.4	Apache-2.0
+cargo	prometheus-client	0.22.3	Apache-2.0 OR MIT
+cargo	prometheus-client-derive-encode	0.4.2	Apache-2.0 OR MIT
+cargo	proptest	1.12.0	MIT OR Apache-2.0
+cargo	prost	0.12.6	Apache-2.0
+cargo	prost	0.13.5	Apache-2.0
+cargo	prost	0.14.3	Apache-2.0
+cargo	prost-build	0.13.5	Apache-2.0
+cargo	prost-build	0.14.3	Apache-2.0
+cargo	prost-derive	0.12.6	Apache-2.0
+cargo	prost-derive	0.13.5	Apache-2.0
+cargo	prost-derive	0.14.3	Apache-2.0
+cargo	prost-types	0.13.5	Apache-2.0
+cargo	prost-types	0.14.3	Apache-2.0
+cargo	pulley-interpreter	36.0.24	Apache-2.0 WITH LLVM-exception
+cargo	pulley-macros	36.0.24	Apache-2.0 WITH LLVM-exception
+cargo	pyo3	0.29.3	MIT OR Apache-2.0
+cargo	pyo3-build-config	0.29.3	MIT OR Apache-2.0
+cargo	pyo3-ffi	0.29.3	MIT OR Apache-2.0
+cargo	pyo3-macros	0.29.3	MIT OR Apache-2.0
+cargo	pyo3-macros-backend	0.29.3	MIT OR Apache-2.0
+cargo	quanta	0.12.6	MIT
+cargo	quick-error	1.2.3	MIT/Apache-2.0
+cargo	quick-protobuf	0.8.1	MIT
+cargo	quick-protobuf-codec	0.3.1	MIT
+cargo	quote	1.0.45	MIT OR Apache-2.0
+cargo	r-efi	5.3.0	MIT OR Apache-2.0 OR LGPL-2.1-or-later
+cargo	r-efi	6.0.0	MIT OR Apache-2.0 OR LGPL-2.1-or-later
+cargo	radium	0.7.0	MIT
+cargo	rand	0.10.5	MIT OR Apache-2.0
+cargo	rand	0.8.8	MIT OR Apache-2.0
+cargo	rand	0.9.5	MIT OR Apache-2.0
+cargo	rand_chacha	0.3.1	MIT OR Apache-2.0
+cargo	rand_chacha	0.9.0	MIT OR Apache-2.0
+cargo	rand_core	0.10.1	MIT OR Apache-2.0
+cargo	rand_core	0.6.4	MIT OR Apache-2.0
+cargo	rand_core	0.9.5	MIT OR Apache-2.0
+cargo	rand_distr	0.4.3	MIT OR Apache-2.0
+cargo	rand_pcg	0.3.1	MIT OR Apache-2.0
+cargo	rand_xorshift	0.5.0	MIT OR Apache-2.0
+cargo	raw-cpuid	11.6.0	MIT
+cargo	rawpointer	0.2.1	MIT/Apache-2.0
+cargo	rayon	1.11.0	MIT OR Apache-2.0
+cargo	rayon-core	1.13.0	MIT OR Apache-2.0
+cargo	redox_syscall	0.2.16	MIT
+cargo	redox_syscall	0.5.18	MIT
+cargo	redox_syscall	0.7.3	MIT
+cargo	redox_users	0.4.6	MIT
+cargo	ref-cast	1.0.25	MIT OR Apache-2.0
+cargo	ref-cast-impl	1.0.25	MIT OR Apache-2.0
+cargo	regalloc2	0.12.2	Apache-2.0 WITH LLVM-exception
+cargo	regalloc2	0.9.3	Apache-2.0 WITH LLVM-exception
+cargo	regex	1.12.3	MIT OR Apache-2.0
+cargo	regex-automata	0.4.14	MIT OR Apache-2.0
+cargo	regex-syntax	0.8.10	MIT OR Apache-2.0
+cargo	resolv-conf	0.7.6	MIT OR Apache-2.0
+cargo	rfc6979	0.4.0	Apache-2.0 OR MIT
+cargo	ring	0.17.14	Apache-2.0 AND ISC
+cargo	route-recognizer	0.3.1	MIT
+cargo	rpassword	7.5.5	Apache-2.0
+cargo	rtnetlink	0.20.0	MIT
+cargo	rtoolbox	0.0.3	Apache-2.0
+cargo	rustc-demangle	0.1.27	MIT/Apache-2.0
+cargo	rustc-hash	1.1.0	Apache-2.0/MIT
+cargo	rustc-hash	2.1.1	Apache-2.0 OR MIT
+cargo	rustc-hex	2.1.0	MIT/Apache-2.0
+cargo	rustc_version	0.4.1	MIT OR Apache-2.0
+cargo	rusticata-macros	4.1.0	MIT/Apache-2.0
+cargo	rustix	1.1.6	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+cargo	rustls	0.23.49	Apache-2.0 OR ISC OR MIT
+cargo	rustls-native-certs	0.8.3	Apache-2.0 OR ISC OR MIT
+cargo	rustls-pki-types	1.14.0	MIT OR Apache-2.0
+cargo	rustls-webpki	0.103.17	ISC
+cargo	rustversion	1.0.22	MIT OR Apache-2.0
+cargo	rusty-fork	0.3.1	MIT/Apache-2.0
+cargo	rw-stream-sink	0.4.0	MIT
+cargo	safe_arch	0.7.4	Zlib OR Apache-2.0 OR MIT
+cargo	same-file	1.0.6	Unlicense/MIT
+cargo	sc-allocator	35.0.0	Apache-2.0
+cargo	sc-basic-authorship	0.53.0	GPL-3.0-or-later WITH Classpath-exception-2.0
+cargo	sc-block-builder	0.48.0	GPL-3.0-or-later WITH Classpath-exception-2.0
+cargo	sc-chain-spec	48.0.0	GPL-3.0-or-later WITH Classpath-exception-2.0
+cargo	sc-chain-spec-derive	12.0.0	GPL-3.0-or-later WITH Classpath-exception-2.0
+cargo	sc-cli	0.57.0	GPL-3.0-or-later WITH Classpath-exception-2.0
+cargo	sc-client-api	44.0.0	GPL-3.0-or-later WITH Classpath-exception-2.0
+cargo	sc-client-db	0.51.0	GPL-3.0-or-later WITH Classpath-exception-2.0
+cargo	sc-consensus	0.54.0	GPL-3.0-or-later WITH Classpath-exception-2.0
+cargo	sc-consensus-aura	0.55.0	GPL-3.0-or-later WITH Classpath-exception-2.0
+cargo	sc-consensus-grandpa	0.40.1	GPL-3.0-or-later WITH Classpath-exception-2.0
+cargo	sc-consensus-slots	0.54.0	GPL-3.0-or-later WITH Classpath-exception-2.0
+cargo	sc-executor	0.47.0	GPL-3.0-or-later WITH Classpath-exception-2.0
+cargo	sc-executor-common	0.43.0	GPL-3.0-or-later WITH Classpath-exception-2.0
+cargo	sc-executor-polkavm	0.40.0	GPL-3.0-or-later WITH Classpath-exception-2.0
+cargo	sc-informant	0.54.0	GPL-3.0-or-later WITH Classpath-exception-2.0
+cargo	sc-keystore	39.0.0	GPL-3.0-or-later WITH Classpath-exception-2.0
+cargo	sc-mixnet	0.25.0	GPL-3.0-or-later WITH Classpath-exception-2.0
+cargo	sc-network	0.55.2	GPL-3.0-or-later WITH Classpath-exception-2.0
+cargo	sc-network-common	0.52.0	GPL-3.0-or-later WITH Classpath-exception-2.0
+cargo	sc-network-gossip	0.55.0	GPL-3.0-or-later WITH Classpath-exception-2.0
+cargo	sc-network-light	0.54.0	GPL-3.0-or-later WITH Classpath-exception-2.0
+cargo	sc-network-sync	0.54.2	GPL-3.0-or-later WITH Classpath-exception-2.0
+cargo	sc-network-transactions	0.54.0	GPL-3.0-or-later WITH Classpath-exception-2.0
+cargo	sc-network-types	0.20.3	GPL-3.0-or-later WITH Classpath-exception-2.0
+cargo	sc-proposer-metrics	0.20.0	GPL-3.0-or-later WITH Classpath-exception-2.0
+cargo	sc-rpc	50.0.0	GPL-3.0-or-later WITH Classpath-exception-2.0
+cargo	sc-rpc-api	0.54.0	GPL-3.0-or-later WITH Classpath-exception-2.0
+cargo	sc-rpc-server	27.0.0	GPL-3.0-or-later WITH Classpath-exception-2.0
+cargo	sc-rpc-spec-v2	0.55.0	GPL-3.0-or-later WITH Classpath-exception-2.0
+cargo	sc-service	0.56.0	GPL-3.0-or-later WITH Classpath-exception-2.0
+cargo	sc-state-db	0.41.0	GPL-3.0-or-later WITH Classpath-exception-2.0
+cargo	sc-sysinfo	46.0.0	GPL-3.0-or-later WITH Classpath-exception-2.0
+cargo	sc-telemetry	30.0.1	GPL-3.0-or-later WITH Classpath-exception-2.0
+cargo	sc-tracing	44.0.0	GPL-3.0-or-later WITH Classpath-exception-2.0
+cargo	sc-tracing-proc-macro	11.1.0	Apache-2.0
+cargo	sc-transaction-pool	44.1.0	GPL-3.0-or-later WITH Classpath-exception-2.0
+cargo	sc-transaction-pool-api	43.0.0	GPL-3.0-or-later WITH Classpath-exception-2.0
+cargo	sc-utils	20.1.0	Apache-2.0
+cargo	scale-info	2.11.6	Apache-2.0
+cargo	scale-info-derive	2.11.6	Apache-2.0
+cargo	schannel	0.1.29	MIT
+cargo	schnellru	0.2.4	MIT/Apache-2.0
+cargo	schnorrkel	0.11.5	BSD-3-Clause
+cargo	scopeguard	1.2.0	MIT OR Apache-2.0
+cargo	scratch	1.0.9	MIT OR Apache-2.0
+cargo	sec1	0.7.3	Apache-2.0 OR MIT
+cargo	secp256k1	0.28.2	CC0-1.0
+cargo	secp256k1-sys	0.9.2	CC0-1.0
+cargo	secrecy	0.8.0	Apache-2.0 OR MIT
+cargo	security-framework	3.7.0	MIT OR Apache-2.0
+cargo	security-framework-sys	2.17.0	MIT OR Apache-2.0
+cargo	semver	0.6.0	MIT/Apache-2.0
+cargo	semver	1.0.27	MIT OR Apache-2.0
+cargo	semver-parser	0.7.0	MIT/Apache-2.0
+cargo	serde	1.0.230	MIT OR Apache-2.0
+cargo	serde_bytes	0.11.19	MIT OR Apache-2.0
+cargo	serde_core	1.0.230	MIT OR Apache-2.0
+cargo	serde_derive	1.0.230	MIT OR Apache-2.0
+cargo	serde_json	1.0.157	MIT OR Apache-2.0
+cargo	serde_spanned	0.6.9	MIT OR Apache-2.0
+cargo	serde_with	3.25.0	MIT OR Apache-2.0
+cargo	serde_with_macros	3.25.0	MIT OR Apache-2.0
+cargo	serdect	0.2.0	Apache-2.0 OR MIT
+cargo	sha1	0.10.6	MIT OR Apache-2.0
+cargo	sha2	0.10.9	MIT OR Apache-2.0
+cargo	sha2	0.9.9	MIT OR Apache-2.0
+cargo	sha3	0.10.8	MIT OR Apache-2.0
+cargo	sharded-slab	0.1.7	MIT
+cargo	shlex	1.3.0	MIT OR Apache-2.0
+cargo	signal-hook-registry	1.4.8	MIT OR Apache-2.0
+cargo	signature	2.2.0	Apache-2.0 OR MIT
+cargo	simba	0.9.1	Apache-2.0
+cargo	simd_cesu8	1.2.1	Apache-2.0 OR MIT
+cargo	simdutf8	0.1.5	MIT OR Apache-2.0
+cargo	simple-dns	0.11.2	MIT
+cargo	simple-mermaid	0.1.1	MIT
+cargo	siphasher	0.3.11	MIT/Apache-2.0
+cargo	slab	0.4.12	MIT
+cargo	slice-group-by	0.3.1	MIT
+cargo	smallvec	1.16.6	MIT OR Apache-2.0
+cargo	snap	1.1.1	BSD-3-Clause
+cargo	snow	0.9.7	Apache-2.0 OR MIT
+cargo	socket2	0.5.10	MIT OR Apache-2.0
+cargo	socket2	0.6.3	MIT OR Apache-2.0
+cargo	soketto	0.8.1	Apache-2.0 OR MIT
+cargo	sp-api	40.0.0	Apache-2.0
+cargo	sp-api-proc-macro	26.0.0	Apache-2.0
+cargo	sp-application-crypto	44.0.0	Apache-2.0
+cargo	sp-arithmetic	28.0.1	Apache-2.0
+cargo	sp-block-builder	40.0.0	Apache-2.0
+cargo	sp-blockchain	43.0.0	Apache-2.0
+cargo	sp-consensus	0.46.0	Apache-2.0
+cargo	sp-consensus-aura	0.46.0	Apache-2.0
+cargo	sp-consensus-grandpa	27.0.0	Apache-2.0
+cargo	sp-consensus-slots	0.46.0	Apache-2.0
+cargo	sp-core	39.0.0	Apache-2.0
+cargo	sp-crypto-hashing	0.1.0	Apache-2.0
+cargo	sp-crypto-hashing-proc-macro	0.1.0	Apache-2.0
+cargo	sp-database	10.0.1	Apache-2.0
+cargo	sp-debug-derive	14.0.0	Apache-2.0
+cargo	sp-externalities	0.31.0	Apache-2.0
+cargo	sp-genesis-builder	0.21.0	Apache-2.0
+cargo	sp-inherents	40.0.0	Apache-2.0
+cargo	sp-io	44.0.0	Apache-2.0
+cargo	sp-keyring	45.0.0	Apache-2.0
+cargo	sp-keystore	0.45.0	Apache-2.0
+cargo	sp-maybe-compressed-blob	11.1.0	Apache-2.0
+cargo	sp-metadata-ir	0.12.3	Apache-2.0
+cargo	sp-mixnet	0.18.0	Apache-2.0
+cargo	sp-offchain	40.0.0	Apache-2.0
+cargo	sp-panic-handler	13.0.2	Apache-2.0
+cargo	sp-rpc	37.0.0	Apache-2.0
+cargo	sp-runtime	45.0.0	Apache-2.0
+cargo	sp-runtime-interface	33.0.0	Apache-2.0
+cargo	sp-runtime-interface-proc-macro	20.0.0	Apache-2.0
+cargo	sp-session	42.0.0	Apache-2.0
+cargo	sp-staking	42.2.0	Apache-2.0
+cargo	sp-state-machine	0.49.0	Apache-2.0
+cargo	sp-statement-store	24.0.0	Apache-2.0
+cargo	sp-std	14.0.0	Apache-2.0
+cargo	sp-storage	22.0.0	Apache-2.0
+cargo	sp-timestamp	40.0.0	Apache-2.0
+cargo	sp-tracing	19.0.0	Apache-2.0
+cargo	sp-transaction-pool	40.0.0	Apache-2.0
+cargo	sp-transaction-storage-proof	40.0.0	Apache-2.0
+cargo	sp-trie	42.0.1	Apache-2.0
+cargo	sp-version	43.0.0	Apache-2.0
+cargo	sp-version-proc-macro	15.0.0	Apache-2.0
+cargo	sp-weights	33.2.0	Apache-2.0
+cargo	spinning_top	0.3.0	MIT/Apache-2.0
+cargo	spki	0.7.3	Apache-2.0 OR MIT
+cargo	ss58-registry	1.51.0	Apache-2.0
+cargo	stable_deref_trait	1.2.1	MIT OR Apache-2.0
+cargo	static_assertions	1.1.0	MIT OR Apache-2.0
+cargo	static_init	1.0.4	MIT OR Apache-2.0
+cargo	static_init_macro	1.0.4	MIT OR Apache-2.0
+cargo	strsim	0.11.1	MIT
+cargo	strum	0.24.1	MIT
+cargo	strum	0.26.3	MIT
+cargo	strum_macros	0.24.3	MIT
+cargo	strum_macros	0.26.4	MIT
+cargo	substrate-bip39	0.6.1	Apache-2.0
+cargo	substrate-prometheus-endpoint	0.17.7	Apache-2.0
+cargo	substrate-wasm-builder	31.1.0	Apache-2.0
+cargo	subtle	1.0.0	BSD-3-Clause
+cargo	subtle	2.6.1	BSD-3-Clause
+cargo	syn	1.0.109	MIT OR Apache-2.0
+cargo	syn	2.0.117	MIT OR Apache-2.0
+cargo	syn	3.0.10	MIT OR Apache-2.0
+cargo	synstructure	0.12.6	MIT
+cargo	synstructure	0.13.2	MIT
+cargo	sysinfo	0.30.13	MIT
+cargo	system-configuration	0.7.0	MIT OR Apache-2.0
+cargo	system-configuration	0.8.0	MIT OR Apache-2.0
+cargo	system-configuration-sys	0.6.0	MIT OR Apache-2.0
+cargo	tagptr	0.2.0	MIT/Apache-2.0
+cargo	tap	1.0.1	MIT
+cargo	target-lexicon	0.13.5	Apache-2.0 WITH LLVM-exception
+cargo	tempfile	3.27.0	MIT OR Apache-2.0
+cargo	termcolor	1.4.1	Unlicense OR MIT
+cargo	terminal_size	0.4.4	MIT OR Apache-2.0
+cargo	termtree	0.5.1	MIT
+cargo	thiserror	1.0.69	MIT OR Apache-2.0
+cargo	thiserror	2.0.21	MIT OR Apache-2.0
+cargo	thiserror-impl	1.0.69	MIT OR Apache-2.0
+cargo	thiserror-impl	2.0.21	MIT OR Apache-2.0
+cargo	thread_local	1.1.9	MIT OR Apache-2.0
+cargo	time	0.3.47	MIT OR Apache-2.0
+cargo	time-core	0.1.8	MIT OR Apache-2.0
+cargo	time-macros	0.2.27	MIT OR Apache-2.0
+cargo	tiny-keccak	2.0.2	CC0-1.0
+cargo	tinystr	0.8.2	Unicode-3.0
+cargo	tinyvec	1.11.0	Zlib OR Apache-2.0 OR MIT
+cargo	tinyvec_macros	0.1.1	MIT OR Apache-2.0 OR Zlib
+cargo	tokio	1.54.2	MIT
+cargo	tokio-macros	2.7.2	MIT
+cargo	tokio-rustls	0.26.4	MIT OR Apache-2.0
+cargo	tokio-stream	0.1.18	MIT
+cargo	tokio-tungstenite	0.27.0	MIT
+cargo	tokio-util	0.7.18	MIT
+cargo	toml	0.5.11	MIT/Apache-2.0
+cargo	toml	0.8.23	MIT OR Apache-2.0
+cargo	toml_datetime	0.6.11	MIT OR Apache-2.0
+cargo	toml_datetime	1.0.1+spec-1.1.0	MIT OR Apache-2.0
+cargo	toml_edit	0.22.27	MIT OR Apache-2.0
+cargo	toml_edit	0.25.5+spec-1.1.0	MIT OR Apache-2.0
+cargo	toml_parser	1.0.10+spec-1.1.0	MIT OR Apache-2.0
+cargo	toml_write	0.1.2	MIT OR Apache-2.0
+cargo	tower	0.4.13	MIT
+cargo	tower-http	0.5.2	MIT
+cargo	tower-layer	0.3.3	MIT
+cargo	tower-service	0.3.3	MIT
+cargo	tracing	0.1.44	MIT
+cargo	tracing-attributes	0.1.31	MIT
+cargo	tracing-core	0.1.36	MIT
+cargo	tracing-futures	0.2.5	MIT
+cargo	tracing-log	0.2.0	MIT
+cargo	tracing-subscriber	0.3.23	MIT
+cargo	trie-db	0.30.1	Apache-2.0
+cargo	trie-root	0.18.0	Apache-2.0
+cargo	try-lock	0.2.5	MIT
+cargo	tt-call	1.0.9	MIT OR Apache-2.0
+cargo	tungstenite	0.27.0	MIT OR Apache-2.0
+cargo	tuplex	0.1.2	MIT/Apache-2.0
+cargo	twox-hash	1.6.3	MIT
+cargo	typenum	1.19.0	MIT OR Apache-2.0
+cargo	uint	0.10.0	MIT OR Apache-2.0
+cargo	uint	0.9.5	MIT OR Apache-2.0
+cargo	unarray	0.1.4	MIT OR Apache-2.0
+cargo	unicode-ident	1.0.24	(MIT OR Apache-2.0) AND Unicode-3.0
+cargo	unicode-normalization	0.1.22	MIT/Apache-2.0
+cargo	unicode-segmentation	1.12.0	MIT OR Apache-2.0
+cargo	unicode-width	0.2.2	MIT OR Apache-2.0
+cargo	unicode-xid	0.2.6	MIT OR Apache-2.0
+cargo	universal-hash	0.5.1	MIT OR Apache-2.0
+cargo	unsigned-varint	0.7.2	MIT
+cargo	unsigned-varint	0.8.0	MIT
+cargo	untrusted	0.9.0	ISC
+cargo	url	2.5.9	MIT OR Apache-2.0
+cargo	utf-8	0.7.6	MIT OR Apache-2.0
+cargo	utf8_iter	1.0.4	Apache-2.0 OR MIT
+cargo	utf8parse	0.2.2	Apache-2.0 OR MIT
+cargo	uuid	1.22.0	Apache-2.0 OR MIT
+cargo	valuable	0.1.1	MIT
+cargo	version_check	0.9.5	MIT/Apache-2.0
+cargo	void	1.0.2	MIT
+cargo	w3f-bls	0.1.9	MIT/Apache-2.0
+cargo	w3f-pcs	0.0.2	MIT/Apache-2.0
+cargo	w3f-plonk-common	0.0.2	MIT/Apache-2.0
+cargo	w3f-ring-proof	0.0.2	MIT/Apache-2.0
+cargo	wait-timeout	0.2.1	MIT/Apache-2.0
+cargo	walkdir	2.5.0	Unlicense/MIT
+cargo	want	0.3.1	MIT
+cargo	wasi	0.11.1+wasi-snapshot-preview1	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+cargo	wasip2	1.0.2+wasi-0.2.9	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+cargo	wasip3	0.4.0+wasi-0.3.0-rc-2026-01-06	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+cargo	wasm-bindgen	0.2.114	MIT OR Apache-2.0
+cargo	wasm-bindgen-futures	0.4.64	MIT OR Apache-2.0
+cargo	wasm-bindgen-macro	0.2.114	MIT OR Apache-2.0
+cargo	wasm-bindgen-macro-support	0.2.114	MIT OR Apache-2.0
+cargo	wasm-bindgen-shared	0.2.114	MIT OR Apache-2.0
+cargo	wasm-encoder	0.236.1	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+cargo	wasm-encoder	0.244.0	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+cargo	wasm-instrument	0.4.0	MIT OR Apache-2.0
+cargo	wasm-metadata	0.244.0	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+cargo	wasm-opt	0.116.1	MIT / Apache-2.0
+cargo	wasm-opt-cxx-sys	0.116.0	MIT / Apache-2.0
+cargo	wasm-opt-sys	0.116.0	MIT / Apache-2.0
+cargo	wasm-timer	0.2.5	MIT
+cargo	wasmparser	0.236.1	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+cargo	wasmparser	0.244.0	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+cargo	wasmprinter	0.236.1	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+cargo	wasmtime	36.0.24	Apache-2.0 WITH LLVM-exception
+cargo	wasmtime-environ	36.0.24	Apache-2.0 WITH LLVM-exception
+cargo	wasmtime-internal-asm-macros	36.0.24	Apache-2.0 WITH LLVM-exception
+cargo	wasmtime-internal-cache	36.0.24	Apache-2.0 WITH LLVM-exception
+cargo	wasmtime-internal-cranelift	36.0.24	Apache-2.0 WITH LLVM-exception
+cargo	wasmtime-internal-fiber	36.0.24	Apache-2.0 WITH LLVM-exception
+cargo	wasmtime-internal-jit-debug	36.0.24	Apache-2.0 WITH LLVM-exception
+cargo	wasmtime-internal-jit-icache-coherence	36.0.24	Apache-2.0 WITH LLVM-exception
+cargo	wasmtime-internal-math	36.0.24	Apache-2.0 WITH LLVM-exception
+cargo	wasmtime-internal-slab	36.0.24	Apache-2.0 WITH LLVM-exception
+cargo	wasmtime-internal-unwinder	36.0.24	Apache-2.0 WITH LLVM-exception
+cargo	wasmtime-internal-versioned-export-macros	36.0.24	Apache-2.0 WITH LLVM-exception
+cargo	wasmtime-internal-winch	36.0.24	Apache-2.0 WITH LLVM-exception
+cargo	web-sys	0.3.91	MIT OR Apache-2.0
+cargo	web-time	1.1.0	MIT OR Apache-2.0
+cargo	webpki-roots	0.25.4	MPL-2.0
+cargo	wide	0.7.33	Zlib OR Apache-2.0 OR MIT
+cargo	widestring	1.2.1	MIT OR Apache-2.0
+cargo	winapi	0.3.9	MIT/Apache-2.0
+cargo	winapi-i686-pc-windows-gnu	0.4.0	MIT/Apache-2.0
+cargo	winapi-util	0.1.11	Unlicense OR MIT
+cargo	winapi-x86_64-pc-windows-gnu	0.4.0	MIT/Apache-2.0
+cargo	winch-codegen	36.0.24	Apache-2.0 WITH LLVM-exception
+cargo	windows	0.52.0	MIT OR Apache-2.0
+cargo	windows	0.62.2	MIT OR Apache-2.0
+cargo	windows-collections	0.3.2	MIT OR Apache-2.0
+cargo	windows-core	0.52.0	MIT OR Apache-2.0
+cargo	windows-core	0.62.2	MIT OR Apache-2.0
+cargo	windows-future	0.3.2	MIT OR Apache-2.0
+cargo	windows-implement	0.60.2	MIT OR Apache-2.0
+cargo	windows-interface	0.59.3	MIT OR Apache-2.0
+cargo	windows-link	0.2.1	MIT OR Apache-2.0
+cargo	windows-numerics	0.3.1	MIT OR Apache-2.0
+cargo	windows-result	0.4.1	MIT OR Apache-2.0
+cargo	windows-strings	0.5.1	MIT OR Apache-2.0
+cargo	windows-sys	0.48.0	MIT OR Apache-2.0
+cargo	windows-sys	0.52.0	MIT OR Apache-2.0
+cargo	windows-sys	0.59.0	MIT OR Apache-2.0
+cargo	windows-sys	0.60.2	MIT OR Apache-2.0
+cargo	windows-sys	0.61.2	MIT OR Apache-2.0
+cargo	windows-targets	0.48.5	MIT OR Apache-2.0
+cargo	windows-targets	0.52.6	MIT OR Apache-2.0
+cargo	windows-targets	0.53.5	MIT OR Apache-2.0
+cargo	windows-threading	0.2.1	MIT OR Apache-2.0
+cargo	windows_aarch64_gnullvm	0.48.5	MIT OR Apache-2.0
+cargo	windows_aarch64_gnullvm	0.52.6	MIT OR Apache-2.0
+cargo	windows_aarch64_gnullvm	0.53.1	MIT OR Apache-2.0
+cargo	windows_aarch64_msvc	0.48.5	MIT OR Apache-2.0
+cargo	windows_aarch64_msvc	0.52.6	MIT OR Apache-2.0
+cargo	windows_aarch64_msvc	0.53.1	MIT OR Apache-2.0
+cargo	windows_i686_gnu	0.48.5	MIT OR Apache-2.0
+cargo	windows_i686_gnu	0.52.6	MIT OR Apache-2.0
+cargo	windows_i686_gnu	0.53.1	MIT OR Apache-2.0
+cargo	windows_i686_gnullvm	0.52.6	MIT OR Apache-2.0
+cargo	windows_i686_gnullvm	0.53.1	MIT OR Apache-2.0
+cargo	windows_i686_msvc	0.48.5	MIT OR Apache-2.0
+cargo	windows_i686_msvc	0.52.6	MIT OR Apache-2.0
+cargo	windows_i686_msvc	0.53.1	MIT OR Apache-2.0
+cargo	windows_x86_64_gnu	0.48.5	MIT OR Apache-2.0
+cargo	windows_x86_64_gnu	0.52.6	MIT OR Apache-2.0
+cargo	windows_x86_64_gnu	0.53.1	MIT OR Apache-2.0
+cargo	windows_x86_64_gnullvm	0.48.5	MIT OR Apache-2.0
+cargo	windows_x86_64_gnullvm	0.52.6	MIT OR Apache-2.0
+cargo	windows_x86_64_gnullvm	0.53.1	MIT OR Apache-2.0
+cargo	windows_x86_64_msvc	0.48.5	MIT OR Apache-2.0
+cargo	windows_x86_64_msvc	0.52.6	MIT OR Apache-2.0
+cargo	windows_x86_64_msvc	0.53.1	MIT OR Apache-2.0
+cargo	winnow	0.7.15	MIT
+cargo	winnow	1.0.0	MIT
+cargo	winreg	0.50.0	MIT
+cargo	wit-bindgen	0.51.0	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+cargo	wit-bindgen-core	0.51.0	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+cargo	wit-bindgen-rust	0.51.0	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+cargo	wit-bindgen-rust-macro	0.51.0	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+cargo	wit-component	0.244.0	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+cargo	wit-parser	0.244.0	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+cargo	writeable	0.6.2	Unicode-3.0
+cargo	wyz	0.5.1	MIT
+cargo	x25519-dalek	2.0.1	BSD-3-Clause
+cargo	x509-parser	0.17.0	MIT OR Apache-2.0
+cargo	xml-rs	0.8.28	MIT
+cargo	xmltree	0.10.3	MIT
+cargo	yamux	0.13.10	Apache-2.0 OR MIT
+cargo	yamux	0.14.1	Apache-2.0 OR MIT
+cargo	yasna	0.5.2	MIT OR Apache-2.0
+cargo	yoke	0.8.1	Unicode-3.0
+cargo	yoke-derive	0.8.1	Unicode-3.0
+cargo	zerocopy	0.8.42	BSD-2-Clause OR Apache-2.0 OR MIT
+cargo	zerocopy-derive	0.8.42	BSD-2-Clause OR Apache-2.0 OR MIT
+cargo	zerofrom	0.1.6	Unicode-3.0
+cargo	zerofrom-derive	0.1.6	Unicode-3.0
+cargo	zeroize	1.8.2	Apache-2.0 OR MIT
+cargo	zeroize_derive	1.4.3	Apache-2.0 OR MIT
+cargo	zerotrie	0.2.3	Unicode-3.0
+cargo	zerovec	0.11.5	Unicode-3.0
+cargo	zerovec-derive	0.11.2	Unicode-3.0
+cargo	zmij	1.0.21	MIT
+cargo	zstd	0.12.4	MIT
+cargo	zstd	0.13.6	BSD-3-Clause
+cargo	zstd-safe	6.0.6	MIT/Apache-2.0
+cargo	zstd-safe	7.4.2	BSD-3-Clause
+cargo	zstd-sys	2.2.0+zstd.1.6.0	BSD-3-Clause AND BSD-2-Clause
+pypi	accelerate	1.15.0	Apache
+pypi	alembic	1.18.4	MIT
+pypi	annotated-doc	0.0.7	MIT
+pypi	annotated-types	0.7.0	License :: OSI Approved :: MIT License
+pypi	annotated-types	0.8.0	MIT
+pypi	anyio	4.14.2	MIT
+pypi	anyio	4.16.0	MIT
+pypi	async-generator	1.10	MIT -or- Apache License 2.0
+pypi	attrs	26.1.0	MIT
+pypi	base58	2.1.1	MIT
+pypi	blake3	1.0.8	CC0-1.0 OR Apache-2.0
+pypi	boto3	1.44.22	Apache-2.0
+pypi	botocore	1.44.23	Apache-2.0
+pypi	certifi	2026.10.23	MPL-2.0
+pypi	certifi	2026.11.20	MPL-2.0
+pypi	certifi	2026.7.22	MPL-2.0
+pypi	cffi	2.1.1	MIT-0
+pypi	charset-normalizer	3.4.6	MIT
+pypi	charset-normalizer	3.5.1	MIT
+pypi	charset-normalizer	3.5.2	MIT
+pypi	click	8.5.0	BSD-3-Clause
+pypi	click	8.5.1	BSD-3-Clause
+pypi	colorama	0.4.6	License :: OSI Approved :: BSD License
+pypi	cryptography	50.0.1	Apache-2.0 OR BSD-3-Clause
+pypi	cryptography	50.0.2	Apache-2.0 OR BSD-3-Clause
+pypi	cuda-bindings	13.5.1	Apache-2.0
+pypi	cuda-pathfinder	1.4.3	Apache-2.0
+pypi	cuda-toolkit	13.0.3.0	UNKNOWN
+pypi	cytoolz	1.1.0	BSD-3-Clause
+pypi	cytoolz	1.2.0	BSD-3-Clause
+pypi	dnspython	2.9.2	ISC
+pypi	ecdsa	0.19.2	MIT
+pypi	eth-hash	0.7.1	MIT
+pypi	eth-hash	0.8.0	License :: OSI Approved :: MIT License
+pypi	eth-keys	0.8.0	MIT
+pypi	eth-typing	5.2.1	MIT
+pypi	eth-typing	6.0.0	License :: OSI Approved :: MIT License
+pypi	eth-utils	5.3.1	MIT
+pypi	fastapi	0.138.2	MIT
+pypi	filelock	3.32.6	MIT
+pypi	filelock	4.5.1	MIT
+pypi	flwr	1.46.0	Apache-2.0
+pypi	fsspec	2026.7.0	BSD-3-Clause
+pypi	fsspec	2026.9.0	BSD-3-Clause
+pypi	google-api-core	2.46.1	Apache 2.0
+pypi	google-auth	2.63.5	Apache 2.0
+pypi	google-cloud-core	2.9.1	Apache 2.0
+pypi	google-cloud-storage	3.18.1	Apache-2.0
+pypi	google-crc32c	1.9.1	Apache-2.0
+pypi	google-resumable-media	2.11.0	Apache 2.0
+pypi	googleapis-common-protos	1.76.0	Apache-2.0
+pypi	greenlet	3.3.2	MIT AND PSF-2.0
+pypi	grpcio	1.83.1	Apache-2.0
+pypi	grpcio	1.86.0	Apache-2.0
+pypi	grpcio-tools	1.78.2	Apache-2.0
+pypi	grpcio-tools	1.83.1	Apache-2.0
+pypi	h11	0.16.0	MIT
+pypi	hf-xet	1.8.0	Apache-2.0
+pypi	hf-xet	1.8.2	Apache-2.0
+pypi	httpcore	1.0.9	BSD-3-Clause
+pypi	httpcore2	2.18.1	BSD-3-Clause
+pypi	httptools	0.9.0	MIT
+pypi	httpx	0.29.0	BSD-3-Clause
+pypi	httpx-sse	0.4.3	MIT
+pypi	httpx2	2.18.1	BSD-3-Clause
+pypi	httpx2-jsfetch	1.0	BSD-3-Clause
+pypi	huggingface-hub	2.7.0	Apache-2.0
+pypi	hypothesis	6.168.0	MPL-2.0
+pypi	hypothesis	6.170.35	MPL-2.0
+pypi	idna	3.19	BSD-3-Clause
+pypi	idna	3.20	BSD-3-Clause
+pypi	idna	3.21	BSD-3-Clause
+pypi	importlib-metadata	9.0.0	Apache-2.0
+pypi	iniconfig	2.3.0	MIT
+pypi	ipfshttpclient	0.8.0a2	MIT License
+pypi	iterators	0.0.2	License :: OSI Approved :: MIT License
+pypi	jinja2	3.1.6	License :: OSI Approved :: BSD License
+pypi	jmespath	1.1.0	MIT
+pypi	jsonschema	4.26.0	MIT
+pypi	jsonschema-specifications	2025.9.1	MIT
+pypi	kernels	0.19.1	Apache-2.0
+pypi	mako	1.4.3	MIT
+pypi	markdown-it-py	4.0.0	License :: OSI Approved :: MIT License
+pypi	markdown-it-py	4.3.0	License :: OSI Approved :: MIT License
+pypi	markupsafe	3.0.3	BSD-3-Clause
+pypi	mcp	1.30.0	MIT
+pypi	mdurl	0.1.2	License :: OSI Approved :: MIT License
+pypi	mmh3	5.2.1	MIT License Copyright (c) 2011-2026 Hajime Senuma Permission is hereby granted, free of charge, to any person obtain
+pypi	more-itertools	10.8.0	MIT
+pypi	more-itertools	11.1.0	MIT
+pypi	more-itertools	11.2.1	MIT
+pypi	morphys	1.0	MIT
+pypi	mpmath	1.3.0	BSD
+pypi	multiaddr	0.2.0	MIT License
+pypi	mypy-extensions	1.1.0	MIT
+pypi	netaddr	1.3.0	BSD License
+pypi	networkx	3.6.1	BSD-3-Clause
+pypi	numpy	2.3.5	Copyright (c) 2005-2025, NumPy Developers. All rights reserved. Redistribution and use in source and binary forms, with or
+pypi	numpy	2.5.3	BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0
+pypi	nvidia-cublas	13.1.1.3	LicenseRef-NVIDIA-Proprietary
+pypi	nvidia-cuda-cupti	13.0.85	LicenseRef-NVIDIA-Proprietary
+pypi	nvidia-cuda-nvrtc	13.0.88	LicenseRef-NVIDIA-Proprietary
+pypi	nvidia-cuda-runtime	13.0.96	LicenseRef-NVIDIA-Proprietary
+pypi	nvidia-cudnn-cu13	9.20.0.48	LicenseRef-NVIDIA-Proprietary
+pypi	nvidia-cufft	12.0.0.61	LicenseRef-NVIDIA-Proprietary
+pypi	nvidia-cufile	1.15.1.6	LicenseRef-NVIDIA-Proprietary
+pypi	nvidia-curand	10.4.0.35	LicenseRef-NVIDIA-Proprietary
+pypi	nvidia-cusolver	12.0.4.66	LicenseRef-NVIDIA-Proprietary
+pypi	nvidia-cusparse	12.6.3.3	LicenseRef-NVIDIA-Proprietary
+pypi	nvidia-cusparselt-cu13	0.8.1	NVIDIA Proprietary Software
+pypi	nvidia-nccl-cu13	2.29.7	LicenseRef-NVIDIA-Proprietary
+pypi	nvidia-nvjitlink	13.5.79	LicenseRef-NVIDIA-Proprietary
+pypi	nvidia-nvshmem-cu13	3.4.5	LicenseRef-NVIDIA-Proprietary
+pypi	nvidia-nvtx	13.0.85	Apache 2.0
+pypi	opacus	1.6.0	Apache-2.0
+pypi	opentelemetry-api	1.46.1	Apache-2.0
+pypi	opt-einsum	3.4.0	License :: OSI Approved :: MIT License
+pypi	outcome	1.3.0.post0	MIT OR Apache-2.0
+pypi	packaging	26.0	Apache-2.0 OR BSD-2-Clause
+pypi	packaging	26.3	Apache-2.0 OR BSD-2-Clause
+pypi	pathspec	1.1.1	License :: OSI Approved :: Mozilla Public License 2.0 (MPL 2.0)
+pypi	peft	0.22.0	Apache
+pypi	pluggy	1.6.0	MIT
+pypi	prompt-toolkit	3.0.53	License :: OSI Approved :: BSD License
+pypi	proto-plus	1.29.0	Apache 2.0
+pypi	protobuf	6.33.6	3-Clause BSD License
+pypi	protobuf	7.36.1	3-Clause BSD License
+pypi	psutil	7.2.2	BSD-3-Clause
+pypi	psycopg	3.3.6	LGPL-3.0-only
+pypi	psycopg	3.3.9	LGPL-3.0-only
+pypi	psycopg-binary	3.3.6	LGPL-3.0-only
+pypi	psycopg-binary	3.3.9	LGPL-3.0-only
+pypi	py-bip39-bindings	0.3.0	License :: OSI Approved :: Apache Software License
+pypi	py-cid	0.5.0	MIT
+pypi	py-ed25519-zebra-bindings	1.3.0	License :: OSI Approved :: Apache Software License
+pypi	py-multibase	2.0.0	MIT
+pypi	py-multicodec	1.0.0	MIT
+pypi	py-multihash	3.0.0	MIT
+pypi	py-sr25519-bindings	0.2.4	License :: OSI Approved :: Apache Software License
+pypi	pyasn1	0.6.5	BSD-2-Clause
+pypi	pyasn1-modules	0.4.2	BSD
+pypi	pycparser	3.0	BSD-3-Clause
+pypi	pycparser	3.12	BSD-3-Clause
+pypi	pycryptodome	3.23.0	BSD, Public Domain
+pypi	pycryptodome	3.24.1	BSD, Public Domain
+pypi	pydantic	2.12.5	MIT
+pypi	pydantic	2.13.5	MIT
+pypi	pydantic	2.14.3	MIT
+pypi	pydantic	2.14.4	MIT
+pypi	pydantic-core	2.41.5	MIT
+pypi	pydantic-core	2.46.5	MIT
+pypi	pydantic-core	2.50.4	MIT
+pypi	pydantic-core	2.50.5	MIT
+pypi	pydantic-settings	2.16.4	MIT
+pypi	pygments	2.21.0	BSD-2-Clause
+pypi	pyjwt	2.15.1	MIT
+pypi	pynacl	1.6.2	Apache-2.0
+pypi	pytest	9.1.1	MIT
+pypi	pytest	9.2.0	MIT
+pypi	python-baseconv	1.2.2	Python Software Foundation License
+pypi	python-dateutil	2.9.0.post0	Dual License
+pypi	python-dotenv	1.2.4	BSD-3-Clause
+pypi	python-multipart	0.0.34	Apache-2.0
+pypi	pywin32	312	PSF
+pypi	pyyaml	6.0.3	MIT
+pypi	referencing	0.37.0	MIT
+pypi	regex	2026.11.9	Apache-2.0 AND CNRI-Python
+pypi	regex	2026.9.29	Apache-2.0 AND CNRI-Python
+pypi	requests	2.34.2	Apache-2.0
+pypi	rich	14.3.4	MIT
+pypi	rich	15.0.0	MIT
+pypi	rpds-py	2026.9.1	MIT
+pypi	ruff	0.16.6	MIT
+pypi	ruff	0.17.5	MIT
+pypi	s3transfer	0.19.3	Apache License 2.0
+pypi	safetensors	0.8.0	License :: OSI Approved :: Apache Software License
+pypi	scalecodec	1.2.12	License :: OSI Approved :: Apache Software License
+pypi	scalecodec	1.3.0	License :: OSI Approved :: Apache Software License
+pypi	scipy	1.17.1	Copyright (c) 2001-2002 Enthought, Inc. 2003, SciPy Developers. All rights reserved. Redistribution and use in source and
+pypi	setuptools	84.0.0	MIT
+pypi	setuptools	84.2.1	MIT
+pypi	shellingham	1.5.4	ISC License
+pypi	six	1.17.0	MIT
+pypi	smoldot-light	0.1.0	Apache-2.0
+pypi	sniffio	1.3.1	MIT OR Apache-2.0
+pypi	sortedcontainers	2.4.0	Apache 2.0
+pypi	sqlalchemy	2.0.48	MIT
+pypi	sse-starlette	3.7.1	BSD-3-Clause
+pypi	starlette	1.3.1	BSD-3-Clause
+pypi	substrate-interface	1.8.1	License :: OSI Approved :: Apache Software License
+pypi	sympy	1.14.0	BSD
+pypi	tokenizers	0.23.3	License :: OSI Approved :: Apache Software License
+pypi	tomli	2.4.0	MIT
+pypi	tomli-w	1.2.0	License :: OSI Approved :: MIT License
+pypi	tomlkit	0.15.3	MIT
+pypi	toolz	1.1.0	BSD-3-Clause
+pypi	toolz	1.2.0	BSD-3-Clause
+pypi	torch	2.10.0	BSD-3-Clause
+pypi	torch	2.13.0	Apache-2.0 AND Apache-2.0 WITH LLVM-exception AND BSD-2-Clause AND BSD-3-Clause AND BSL-1.0 AND MIT
+pypi	torch	2.13.0+cpu	Apache-2.0 AND Apache-2.0 WITH LLVM-exception AND BSD-2-Clause AND BSD-3-Clause AND BSL-1.0 AND MIT
+pypi	tqdm	4.70.1	MPL-2.0 AND MIT
+pypi	transformers	5.27.1	Apache 2.0 License
+pypi	trio	0.33.0	MIT OR Apache-2.0
+pypi	trio-typing	0.10.0	MIT -or- Apache License 2.0
+pypi	triton	3.7.1	License :: OSI Approved :: MIT License
+pypi	truststore	0.10.5	MIT
+pypi	typer	0.20.1	MIT
+pypi	typer	0.29.3	MIT
+pypi	typing-extensions	4.15.0	PSF-2.0
+pypi	typing-extensions	4.16.0	PSF-2.0
+pypi	typing-inspection	0.4.2	MIT
+pypi	typing-inspection	0.4.4	MIT
+pypi	typing-inspection	0.4.5	MIT
+pypi	tzdata	2026.6	Apache-2.0
+pypi	urllib3	2.7.0	MIT
+pypi	urllib3	2.8.0	MIT
+pypi	uv	0.13.14	MIT OR Apache-2.0
+pypi	uvicorn	0.49.0	BSD-3-Clause
+pypi	uvloop	0.24.0	MIT License
+pypi	varint	1.0.2	MIT
+pypi	watchfiles	1.3.0	MIT
+pypi	wcwidth	0.9.6	License :: OSI Approved :: MIT License
+pypi	websocket-client	1.9.2	Apache-2.0
+pypi	websockets	17.4	BSD-3-Clause
+pypi	xxhash	3.8.1	BSD-2-Clause
+pypi	xxhash	3.8.2	BSD-2-Clause
+pypi	xxhash	4.1.0	BSD-2-Clause
+pypi	zipp	3.23.0	MIT
+pypi	zstandard	0.26.0	BSD-3-Clause
+vendored	libp2p	0.54.1	MIT
+vendored	libp2p-dns	0.45.0	MIT
+vendored	libp2p-identify	0.45.0	MIT
+vendored	libp2p-mdns	0.49.0	MIT
+vendored	libp2p-swarm	0.45.1	MIT
+vendored	libp2p-yamux	0.48.0	MIT
+vendored	litep2p	0.13.3	MIT
+vendored	sc-executor-wasmtime	0.43.0	GPL-3.0-or-later WITH Classpath-exception-2.0
+vendored	sp-wasm-interface	24.0.0	Apache-2.0
+vendored	substrate-interface	1.8.1	Apache-2.0

@@ -228,6 +228,11 @@ jobs:
         run: |
           "${WHEEL_PYTHON:-python}" scripts/check_macos_wheel_arch.py "${{ matrix.platform }}" dist
 
+      - name: Verify privacy wheel includes the project license
+        shell: bash
+        run: |
+          "${WHEEL_PYTHON:-python}" scripts/check_wheel_license.py dist/flchain_privacy*.whl
+
       - name: Smoke-test installed wheel
         shell: bash
         run: |

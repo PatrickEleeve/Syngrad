@@ -1,3 +1,4 @@
+# Modified by Syngrad contributors from substrate-interface 1.8.1. See README.md.
 import base64
 import json
 from os import urandom

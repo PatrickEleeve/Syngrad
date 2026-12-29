@@ -1,3 +1,4 @@
+# Modified by Syngrad contributors from substrate-interface 1.8.1. See README.md.
 # Python Substrate Interface Library
 #
 #

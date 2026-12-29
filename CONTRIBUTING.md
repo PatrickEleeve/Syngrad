@@ -149,3 +149,9 @@ the license applicable to the files you modify.
   Reporting as described in [`SECURITY.md`](SECURITY.md). Do not open public
   issues for security bugs.
 - All participants are expected to follow our [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md).
+
+## Third-party code and dependencies
+
+Follow [the intake checklist](docs/OPEN_SOURCE_POLICY.md) before adding or
+updating third-party files, generated assets, tools or lockfiles. Explain
+every change to the compliance baseline in the PR.

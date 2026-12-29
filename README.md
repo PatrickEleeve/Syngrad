@@ -806,3 +806,5 @@ Please report security vulnerabilities privately as described in
 - The Substrate node binary crate under [`chain/node/`](chain/node/) is
   licensed under the [GNU General Public License v3.0 or later](chain/node/LICENSE)
   for compatibility with upstream Substrate client (`sc-*`) crates.
+- [Third-party notices](THIRD_PARTY_NOTICES.md), [intake and release checks](docs/OPEN_SOURCE_POLICY.md)
+  and [historical review](docs/OPEN_SOURCE_AUDIT.md) cover component-specific terms.

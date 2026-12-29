@@ -21,6 +21,25 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  license-review:
+    name: License inventory and source notices
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check compliance baseline and exercise negative controls
+        run: |
+          python3 scripts/test_license_inventory.py
+          python3 scripts/license_inventory.py --output "$RUNNER_TEMP/compliance"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: license-inventory
+          path: ${{ runner.temp }}/compliance/
+          if-no-files-found: error
+          retention-days: 14
+
   workflows:
     name: Lint GitHub Actions
     runs-on: ubuntu-24.04
