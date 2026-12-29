@@ -35,6 +35,8 @@ The build prints one `#print axioms` line per headline theorem. Only
 | `Lifecycle.lean` | Audit and collateral state machine; mirrors the TLA+ invariants in `docs/evidence/2026-11-12/` |
 | `Alignment.lean` | `alignment_bps` and the robust outlier statistic |
 | `Selection.lean` | Audit selection arithmetic, entropy grinding, committee capture and challenge |
+| `MoE.lean` | Proposed distributed path-MoE design: expert-group non-interference, per-group collateral, routing-check margin rule, reward split dust, epoch-barrier liveness, audit traffic and trillion-scale arithmetic; corrected rules for routing (2ε margin), per-group bond threshold (pool servability, forced-release counterexample) and epoch deadline release (multi-epoch carry, batched crank) and its stall penalty (ADR 0090) |
+| `Bandwidth.lean` | Slow home links (ADR 0091): quorum finalization with the ADR 0090 penalty kept for releases (late members lose only their reward, honest quorum cannot be released, landing probability), error-feedback compression of pseudo-gradients (no drift, auditable sites, sampling bound), bandwidth-tier deadlines |
 
 The Python checks in `fl/tests/test_spec54_math.py` compare the 13 shared
 constants with runtime sources, exercise all 451 supported step counts,
