@@ -6,6 +6,29 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Formal models
+
+- Add `formal/lean/FlchainFormal/AuditScale.lean`, a design study (no runtime,
+  wire or protocol change) for a sampled element-level trace audit. It proves
+  detection bounds (derived from an explicit finite sampling model),
+  deterrence under the unchanged collateral rule when true cost is at most
+  9/16 of the margin times declared cost (with the savings bound derived from
+  an explicit per-element cost model, and a counterexample showing its
+  "no tensor dominates its step" premise is needed), bounds on how far a
+  worker can shift values without leaving the tolerance, that honest
+  floating-point results always pass the tolerance check (with an explicit
+  absolute allowance per operation once underflow is possible), Merkle opening
+  binding under an injective node hash (including whole optimizer-state
+  trajectories kept in a separate two-level tree), a two-sided tolerance for
+  checks against committed softmax statistics, and the traffic arithmetic for
+  the trillion-parameter reference configuration. For the recommended layout
+  (state trajectory tree plus committed softmax statistics): 2.31-2.33 TB per
+  epoch expected, 28.4-28.5 TB at the expected audit count with worst-case
+  site sizes, 113-114 TB if every commitment were audited, versus 316-317 TB
+  for full step re-execution at the expected audit count. Committing full
+  attention probabilities would cut expected traffic to under 0.4 TB but more
+  than doubles the bytes a worker hashes per step.
+
 ## [v0.5.0] - 2026-12-12
 
 ### Testnet candidate scope

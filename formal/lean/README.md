@@ -35,6 +35,7 @@ The build prints one `#print axioms` line per headline theorem. Only
 | `Lifecycle.lean` | Audit and collateral state machine; mirrors the TLA+ invariants in `docs/evidence/2026-11-12/` |
 | `Alignment.lean` | `alignment_bps` and the robust outlier statistic |
 | `Selection.lean` | Audit selection arithmetic, entropy grinding, committee capture and challenge |
+| `AuditScale.lean` | Design study, not current runtime: a sampled element-level trace audit whose cost does not grow with group size; detection bounds derived from an explicit sampling model, deterrence under the unchanged collateral rule with the savings bound derived from an explicit cost model (and a counterexample when its tensor premise fails), bounds on shifts inside the tolerance, conditional floating-point error bounds under the stated arithmetic assumptions, Merkle binding (also for whole optimizer-state trajectories), two-sided tolerances for checks against committed softmax statistics, and trillion-parameter traffic arithmetic for four trace layouts |
 
 The Python checks in `fl/tests/test_spec54_math.py` compare the 13 shared
 constants with runtime sources, exercise all 451 supported step counts,
