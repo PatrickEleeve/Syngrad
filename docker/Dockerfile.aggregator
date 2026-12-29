@@ -97,6 +97,9 @@ ENV HOME=/home/flchain \
 ENV AGGREGATOR_HOST=127.0.0.1
 ENV AGGREGATOR_PORT=8080
 
+COPY docker/check-cpu-release.sh /tmp/check-cpu-release.sh
+RUN sh /tmp/check-cpu-release.sh && rm /tmp/check-cpu-release.sh
+
 USER flchain:flchain
 
 ENTRYPOINT ["python", "-m", "flchain_fl.aggregator"]

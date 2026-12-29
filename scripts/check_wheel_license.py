@@ -1,4 +1,5 @@
 """Check the actual project and vendored license texts in a built wheel."""
+import re
 import sys
 import zipfile
 from pathlib import Path
@@ -12,6 +13,11 @@ def normalized(payload):
 def check(path):
     root = Path(__file__).resolve().parents[1]
     with zipfile.ZipFile(path) as wheel:
+        for entry in wheel.namelist():
+            if re.search(r"(?i)(?:^|/)(?:nvidia/|(?:nvidia[-_]|cuda[-_]toolkit)[^/]*\.dist-info/"
+                         r"|(?:lib)?(?:cuda|cudart|cublas|cudnn|nccl|nvrtc|torch_cuda|c10_cuda)"
+                         r"[^/]*\.(?:so(?:\.[^/]*)?|dll|dylib|a|lib)$)", entry):
+                raise SystemExit(f"Unexpected GPU payload in {path}: {entry}")
         expected = normalized((root / "LICENSE").read_bytes())
         candidates = [name for name in wheel.namelist()
                       if ".dist-info/" in name and name.endswith("/LICENSE")]

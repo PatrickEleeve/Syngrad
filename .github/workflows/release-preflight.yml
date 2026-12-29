@@ -15,6 +15,7 @@ on:
       - "scripts/auditor_settle_loop.py"
       - "scripts/monitor.py"
       - "docker/Dockerfile.*"
+      - "docker/check-cpu-release.sh"
       - "docker/configure-*-mirror.sh"
       - "docker/entrypoint-node.sh"
       - "chain/**"

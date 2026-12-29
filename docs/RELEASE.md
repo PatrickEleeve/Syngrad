@@ -21,6 +21,23 @@ FLChain releases use annotated `vX.Y.Z` Git tags. Every release must have:
 - public access to the GitHub Release and GHCR packages so external users can
   download and verify release artifacts anonymously
 
+## Distribution policy
+
+Keep v0.1.0, v0.2.0, v0.3.0 and v0.5.0 available for reproduction. Do not
+recommend them for new deployments, repackage them or promote old images
+until attribution, actual linked components and matching source have been
+reviewed per artifact. Preserve existing tags, signed files and digests.
+See the [audit and notice archive](OPEN_SOURCE_AUDIT.md).
+
+Publish CPU images only. GPU setup stays local to the operator. Do not
+publish the general GPU recipe's output or bundle the CUDA metapackage,
+NVIDIA wheels or vendor libraries. An exception requires a separate review
+of each version, target and redistribution grant, including notices.
+The Docker build and project wheel checks reject common GPU file names.
+These checks cannot identify renamed or statically linked code or deleted
+files in earlier image layers. Inspect layers and native linkage before
+release. See [dependency decisions](DEPENDENCY_DECISIONS.md).
+
 ## Standard Workflow
 
 1. Finalize and merge the release content to `main`.

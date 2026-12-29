@@ -29,6 +29,34 @@ confirmation of copyright authority. No new copyright owner has been asserted.
 Keep historical downloads byte-identical and provide this supplement next to
 the original files. No signature, tag or binary is replaced.
 
+## Early authorship review
+
+Follow all parents from the [last pre-transition commit](https://github.com/PatrickEleeve/Syngrad/commit/857f58ed4292edef11f6e3db727ce0e45be9a649)
+before [6babe032](https://github.com/PatrickEleeve/Syngrad/commit/6babe032552c98820c3d09e2838c9cd925940433).
+Counts include merges and overlap across rows. GitHub login mappings, Git author
+and committer fields and Co-authored-by trailers were inspected separately.
+
+| Revision | Reachable commits | PatrickEleeve | Claude | Devin | Unlinked local identity |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| v0.1.0 | 2 | 2 | 0 | 0 | 0 |
+| v0.2.0 | 66 | 25 | 41 | 0 | 0 |
+| v0.3.0 | 91 | 32 | 59 | 0 | 0 |
+| 857f58ed | 564 | 339 | 177 | 27 | 21 |
+
+The unlinked identity used one local address on 2026-10-06. Its 18 ordinary
+commits and three merges all credit agents, 18 Claude and three Codex.
+[PR 95](https://github.com/PatrickEleeve/Syngrad/pull/95) explicitly attributes
+the latter three to Codex. No additional human contributor was identified
+from the committer or co-author fields. GitHub's web merge identity was
+counted separately from authors. Agent attribution cannot establish the
+identity of the local operator, ownership or rights to third-party material.
+No license grants have been changed.
+
+To reproduce, use a full clone and run
+`git log --format='%H %an %cn %B' 857f58ed` and repeat for each tag.
+Use the GitHub commit objects to group aliases by linked account.
+Keep raw addresses out of the published report.
+
 ## Release findings
 
 | Priority | Evidence | Follow-up |

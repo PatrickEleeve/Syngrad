@@ -1,4 +1,6 @@
 """Regression checks, run with python3 scripts/test_license_inventory.py."""
+import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -79,6 +81,33 @@ class LicenseTests(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     wheel.check(p)
             else:
+                wheel.check(p)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux release images")
+    def test_cpu_image(self):
+        command = ["sh", "docker/check-cpu-release.sh", str(self.tmp)]
+        (self.tmp / "torch/cuda").mkdir(parents=True)
+        subprocess.run(command, check=True)
+        for file in ("usr/local/cuda/nvcc", "opt/lib/libcudnn.so.9",
+                     "lib/python/site-packages/nvidia_cuda_runtime-13.dist-info/METADATA",
+                     "lib/python/site-packages/cuda_toolkit-13.dist-info/METADATA"):
+            path = self.tmp / file
+            path.parent.mkdir(parents=True)
+            path.touch()
+            result = subprocess.run(command, capture_output=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(b"Unexpected NVIDIA", result.stderr)
+            path.unlink()
+            path.parent.rmdir()
+
+    def test_gpu_payload_with_valid_license(self):
+        p = self.tmp / "privacy.whl"
+        for item in ("lib/libcudart.so.13", "bin/cudnn64_9.dll", "nvidia/cuda/a",
+                     "cuda_toolkit-13.0.dist-info/METADATA"):
+            with zipfile.ZipFile(p, "w") as z:
+                z.write("LICENSE", "p.dist-info/licenses/LICENSE")
+                z.writestr(item, "")
+            with self.assertRaisesRegex(SystemExit, "GPU payload"):
                 wheel.check(p)
 
     def test_missing_wheel_license(self):
