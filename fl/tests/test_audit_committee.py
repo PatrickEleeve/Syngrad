@@ -316,7 +316,8 @@ def test_voter_never_commits_before_the_grace_window_expires():
     voter._auditor = _MissingIsInconclusive(passed=False)
     events = voter.run_once(0)
     assert events[0]["event"] == "audit_vote_abstained"
-    assert chain.commits == []
+    assert events[0]["recorded"] is True
+    assert chain.commits[-1][-1] == b"\x00" * 32
 
 
 def test_voter_peeks_and_never_consumes_the_reveal():
@@ -816,7 +817,8 @@ def test_inconclusive_audit_abstains_instead_of_committing_fail():
     events = voter.run_once(0)
     assert events[0]["event"] == "audit_vote_abstained"
     assert events[0]["reason"] == "audit_inconclusive"
-    assert chain.commits == []
+    assert events[0]["recorded"] is True
+    assert chain.commits[-1][-1] == b"\x00" * 32
     assert chain.reveals == []
 
 

@@ -107,6 +107,7 @@ impl pallet_fl_pow::Config for Test {
     type MaxAuditCommittee = ConstU32<7>;
     type MaxChallengeCommittee = ConstU32<14>;
     type MinAuditCommitteeSize = ConstU32<3>;
+    type MinAuditVerifierPoolSize = ConstU32<3>;
     type AuditVoteDeadlineBlocks = ConstU32<20>;
     type AuditedStepsPerRound = ConstU32<3>;
     type MaxCohortZX100 = ConstU32<350>;

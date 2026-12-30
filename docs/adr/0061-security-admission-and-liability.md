@@ -35,7 +35,8 @@ model's correctness from a DA hash alone.
   challenge voters and challengers until terminal removal of the base audit.
   `OpenVerifierLiabilities` gives the runtime unbond guard an O(1) check. A
   provisional result or inconclusive challenge does not release liability.
-  The union is bounded at 128 (current runtime maximum is 37); overflow fails
+  The union is bounded at 128 (current runtime maximum is 58 after ADR 0090's
+  fixed-horizon disjoint base replacements); overflow fails
   admission. Committee changes must preserve this bound.
 - `PrepareVectorUpload` requires sr25519 proof from the registered chain key
   before freezing state. Binary gRPC metadata carries

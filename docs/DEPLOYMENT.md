@@ -17,7 +17,7 @@ For the reward-free public network's independent-validator and external-observer
 gate, use [Testnet validator acceptance](TESTNET_VALIDATOR_ACCEPTANCE.md).
 
 > **Release status:** The compose files and setup scripts pin `v0.5.0`, the
-> release prepared for the runtime spec 54 / FL protocol 13 no-reward candidate
+> release prepared for the runtime spec 55 / FL protocol 13 no-reward candidate
 > (ADR 0088, matching `protocol/current-capabilities.json`). Prebuilt pulls
 > require the published `v0.5.0` GitHub Release and public GHCR images; when
 > running from source before the release is published or when testing local

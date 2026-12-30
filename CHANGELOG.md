@@ -6,6 +6,22 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Verifier participation and base-audit recovery (runtime 55 / FL 13)
+
+- Close base and challenge votes against the sampled committee snapshot, so a
+  present worker digest makes every silent non-revealing seat slashable even
+  when the verifier never created a commit row. Reserve all-zero commitments
+  for explicit `INCONCLUSIVE` abstention, preserving unavailable-evidence
+  behavior without inventing worker FAIL or charging an honest verifier.
+- Keep present-digest base audits pending after no quorum, retain their immutable
+  replay bindings and collateral, and let call 18 draw a committee disjoint from
+  every prior base member. The existing fixed request-time horizon remains the
+  neutral terminal fallback when replacement capacity never appears.
+- Append `AuditVoteRetryRequired`, add seven-of-seven silent-Sybil and challenge
+  nonparticipation regressions, and move the runtime/Python support floor to 55.
+  FL protocol 13, call/error indices, stored SCALE layouts and proof domains are
+  unchanged; no storage migration is required. See ADR 0090.
+
 ## [v0.5.0] - 2026-12-12
 
 ### Testnet candidate scope

@@ -37,14 +37,17 @@ envelope while recovering K without penalty. **Open worker admission is unsafe
 until an availability receipt with fault attribution exists; first launch
 requires permissioned worker admission.** Spec 53 does not enforce permissioning.
 
-Committee collusion/blocking and second-vote challenges remain
+Committee collusion and second-vote challenges remain
 **Open-with-launch-assumption**. Require permissioned, independently controlled
 verifiers with monitored participation and sufficient eligible disjoint challenge
-capacity. Three silent members of seven can block quorum for free if they never
-commit. A challenge is a second vote, not a fraud proof; pools below 21 have
+and replacement capacity. Spec 55 makes present-digest silent never-commit
+behavior slashable, preserves explicit all-zero INCONCLUSIVE abstention, and
+replaces a no-quorum base committee before the fixed timeout; it does not prove
+operator independence or conjure replacements from a seven-account
+pool. A challenge is a second vote, not a fraud proof; pools below 21 have
 unchallengeable verdicts, and 21 can still be insufficient after excluding the
 challenger and incompatible fingerprints. These operational assumptions are not
-evidence of adversarial open-admission safety. See ADR 0087.
+evidence of adversarial open-admission safety. See ADR 0090.
 
 These are exploitable or trust-breaking on a value-bearing network.
 
@@ -122,13 +125,14 @@ re-execution, and the committee was the validator set.
 All of that shipped. `docs/FLPOW_SECURITY.md` carries the design and the
 honest bounds; in brief:
 
-* **P1** — before seven eligible bonded verifiers remain after excluding the
+* **P1** — before fourteen eligible bonded verifiers remain after excluding the
   audited worker, active DPoS delegates are the audit bootstrap fallback. The
   one-way latch then closes and exact 7/7 eligible non-worker base committees
-  are sampled from the bonded verifier pool, voting commit–reveal. That
+  are sampled from the bonded verifier pool with one disjoint replacement,
+  voting commit–reveal. That
   conditionally separates roles; it does not prove the operators are
   independent.
-  Registration count alone is not capacity: the base draw needs seven after
+  Registration count alone is not capacity: the initial base draw needs fourteen after
   excluding the audited worker, and a 14-member challenge draw needs fourteen
   additional eligible accounts after excluding that worker, the challenger and
   the complete seven-member base committee. Deployment admission and alerts

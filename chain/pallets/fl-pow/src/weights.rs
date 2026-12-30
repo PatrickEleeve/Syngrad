@@ -144,7 +144,7 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
 
     fn close_audit(votes: u32) -> Weight {
         let n = votes as u64;
-        // Worst case slashes every committed non-revealer, then retains the
+        // Worst case slashes every sampled non-revealer, then retains the
         // provisional verdict, score and complete committee. spec 47 adds
         // the attributable-miss path on top: `MissedAuditReveals`, the
         // reliability `WorkerCapabilities` update and the worker-bond
@@ -173,7 +173,7 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
     fn close_audit_challenge(votes: u32, open_challenges: u32) -> Weight {
         let n = votes as u64;
         let q = open_challenges as u64;
-        // Two bounded slash loops (challenge non-revealers and wrong base
+        // Two bounded slash loops (sampled challenge non-revealers and wrong base
         // voters), the worst-case Rewards failure finalization, attempt-state
         // accounting, prefix cleanup and a bounded open-work retain scan.
         T::DbWeight::get()

@@ -181,7 +181,9 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // 54: FL_PROTOCOL_VERSION 13 (unchanged). On-chain reward kill switch (ADR 0088):
     // ComputeGovernance.RewardsHalted, HaltRewards/ResumeRewards actions;
     // upgrading from <54 halts rewards until governance explicitly resumes them.
-    spec_version: 54,
+    // 55: sampled-member participation sanctions and bounded disjoint base
+    // committee replacement after a present-digest no-quorum vote (ADR 0090).
+    spec_version: 55,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 2,
@@ -922,13 +924,16 @@ impl pallet_fl_pow::Config for Runtime {
     // P1 (docs/FLPOW_SECURITY.md): per-audit committees are SAMPLED from the
     // bonded verifier pool. DposAuditCommittee above survives only as the
     // bootstrap fallback, and only until the pool first reaches
-    // MinAuditCommitteeSize — after that the latch closes it permanently.
+    // MinAuditVerifierPoolSize — after that the latch closes it permanently.
     type MaxAuditCommittee = ConstU32<7>;
     // S3.3: a challenge committee must be larger than the original one.
     // 2x the largest original committee (7), so a captured 7-member verdict
     // needs 14 independent verifiers to overturn it.
     type MaxChallengeCommittee = ConstU32<14>;
     type MinAuditCommitteeSize = ConstU32<7>;
+    // Keep one complete disjoint base replacement available before the
+    // verifier-only latch closes (ADR 0090).
+    type MinAuditVerifierPoolSize = ConstU32<14>;
     type AuditVoteDeadlineBlocks = ConstU32<200>;
     // First half of the 200-block window is commit-only; reveals are accepted
     // only during the second half, after every member's choice is sealed.

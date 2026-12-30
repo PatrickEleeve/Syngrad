@@ -1909,11 +1909,13 @@ class SubstrateRPCClient:
     #: Spec 53 hardens admission, collateral retries and reward quality (ADR 0087).
     #: Spec 54 adds the on-chain governance reward kill switch (ADR 0088). Unknown
     #: reward-switch state must never authorize a reward-bearing task.
-    MIN_SUPPORTED_SPEC_VERSION = 54
+    #: Spec 55 makes present-digest no-quorum base votes retryable and slashes
+    #: sampled non-revealers, including members that never committed (ADR 0090).
+    MIN_SUPPORTED_SPEC_VERSION = 55
     #: Newer runtimes may change DP-policy bounds or commitment semantics.
     #: Refuse unknown versions until this client has been reviewed against
     #: their capability manifest.
-    MAX_SUPPORTED_SPEC_VERSION = 54
+    MAX_SUPPORTED_SPEC_VERSION = 55
 
     def _check_runtime_capability(self) -> None:
         mode = normalize_deployment_mode(os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local"))
@@ -4315,12 +4317,12 @@ class SubstrateRPCClient:
     def retry_audit_committee(
         self, task_id: int, worker: str, epoch: int, shard_index: int
     ) -> str:
-        """Retry a missing committee, or close it INCONCLUSIVE after its fixed timeout.
+        """Retry a missing/replacement committee, or close at its fixed timeout.
 
-        Runtime spec 33 keeps an audit pending when its delayed selection
-        cannot draw the minimum committee. Call 18 may be submitted by any
-        signed account after the immutable beacon/policy bindings exist; it
-        cannot re-roll a committee whose voting window has already opened.
+        The runtime keeps an audit pending when its delayed selection cannot
+        draw the minimum committee or a present-digest vote misses quorum.
+        Call 18 may be submitted by any signed account after the immutable
+        beacon/policy bindings exist; it cannot re-roll a live vote window.
         """
         call = self._substrate.compose_call(
             call_module="FlPow",

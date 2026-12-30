@@ -182,7 +182,7 @@ def extract_runtime() -> dict[str, Any]:
     )
     min_eligible_audit_verifiers = int(
         _regex_one(
-            r"^\s*type MinAuditCommitteeSize\s*=\s*ConstU32<(\d+)>;",
+            r"^\s*type MinAuditVerifierPoolSize\s*=\s*ConstU32<(\d+)>;",
             text,
             RUNTIME_PATH,
         )
@@ -239,10 +239,10 @@ def extract_runtime() -> dict[str, Any]:
         raise ValueError(
             "MaxRoundParticipants must cover the minimum same-shard cohort"
         )
-    if base_audit_committee_size != min_eligible_audit_verifiers:
+    if min_eligible_audit_verifiers < 2 * base_audit_committee_size:
         raise ValueError(
-            "the capability manifest's exact base committee contract requires "
-            "MaxAuditCommittee == MinAuditCommitteeSize"
+            "the verifier pool must cover the base audit committee plus one "
+            "fully disjoint replacement committee"
         )
     audit_commit_phase_blocks = int(
         _regex_one(
@@ -386,7 +386,7 @@ def extract_audit_contract() -> dict[str, Any]:
         r"\.filter\(\|account\|\s*account\s*!=\s*worker\)", committee_draw
     )
     eligible_minimum_check = re.search(
-        r"if\s+candidates\.len\(\)\s+as\s+u32\s*>=\s*minimum",
+        r"if\s+candidates\.len\(\)\s+as\s+u32\s*>=\s*required_pool",
         committee_draw,
     )
     if (
@@ -396,7 +396,7 @@ def extract_audit_contract() -> dict[str, Any]:
     ):
         raise ValueError(
             "base audit committee eligibility must exclude the audited worker "
-            "before applying MinAuditCommitteeSize"
+            "before applying the initial or replacement pool minimum"
         )
 
     observer = _regex_one(

@@ -1762,9 +1762,9 @@ def test_rpc_audit_reveal_digest_read_is_finalized_and_commit_shape_is_strict():
         client.commit_audit_reveal_digest(7, "5Worker", 9, 2, b"short")
 
 
-def test_chain_client_requires_runtime_spec_54():
-    assert SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION == 54
-    assert SubstrateRPCClient.MAX_SUPPORTED_SPEC_VERSION == 54
+def test_chain_client_requires_runtime_spec_55():
+    assert SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION == 55
+    assert SubstrateRPCClient.MAX_SUPPORTED_SPEC_VERSION == 55
 
 
 @pytest.mark.parametrize("value", [True, None, 0, 1, "false", "true", {}, []])

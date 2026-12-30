@@ -56,6 +56,7 @@ __all__ = [
 ]
 
 _MAX_AUDIT_VOTE_STATE_BYTES = 2 * 1024 * 1024
+_AUDIT_ABSTAIN_COMMITMENT = b"\x00" * 32
 
 
 class AuditVoteStateError(RuntimeError):
@@ -508,7 +509,9 @@ class AuditCommitteeVoter:
 
     A committed-but-unrevealed vote is SLASHED on-chain (it is
     indistinguishable from withholding), so pending commitments are persisted
-    to disk and replayed after a restart.
+    to disk and replayed after a restart. Runtime spec 55 reserves an all-zero
+    commitment for explicit INCONCLUSIVE abstention; it is recorded but never
+    revealed or tallied.
     """
 
     def __init__(
@@ -919,13 +922,15 @@ class AuditCommitteeVoter:
                 # Abstain rather than rubber-stamp a PASS or slash an honest
                 # worker with an unsubstantiated FAIL.
                 events.append(
-                    {
-                        "event": "audit_vote_abstained",
-                        "audit_key": key_hex,
-                        "challenge": is_challenge,
-                        "worker": worker,
-                        "reason": "no_auditor_configured",
-                    }
+                    self._abstain(
+                        key_hex,
+                        task_id=task_id,
+                        worker=worker,
+                        epoch=epoch,
+                        shard_index=shard_index,
+                        challenge=is_challenge,
+                        reason="no_auditor_configured",
+                    )
                 )
                 continue
 
@@ -936,14 +941,16 @@ class AuditCommitteeVoter:
                 # FL-002: inability to determine is an abstention, never a
                 # worker FAIL and never a rubber-stamped PASS.
                 events.append(
-                    {
-                        "event": "audit_vote_abstained",
-                        "audit_key": key_hex,
-                        "challenge": is_challenge,
-                        "worker": worker,
-                        "reason": "audit_inconclusive",
-                        "evidence": evidence.hex() if evidence else None,
-                    }
+                    self._abstain(
+                        key_hex,
+                        task_id=task_id,
+                        worker=worker,
+                        epoch=epoch,
+                        shard_index=shard_index,
+                        challenge=is_challenge,
+                        reason="audit_inconclusive",
+                        evidence=evidence,
+                    )
                 )
                 continue
             events.append(
@@ -1018,6 +1025,100 @@ class AuditCommitteeVoter:
         return attempt, ""
 
     # -- steps -----------------------------------------------------------
+
+    def _abstain(
+        self,
+        key_hex: str,
+        *,
+        task_id: int,
+        worker: str,
+        epoch: int,
+        shard_index: int,
+        challenge: bool,
+        reason: str,
+        evidence: bytes | None = None,
+    ) -> dict[str, Any]:
+        """Record explicit INCONCLUSIVE participation without a verdict.
+
+        Runtime spec 55 reserves the all-zero commitment as an abstention
+        marker. It is never tallied and carries no reveal duty, but prevents
+        an honest evidence-unavailable verifier from looking identical to a
+        selected member that never participated at all.
+        """
+        key = bytes.fromhex(key_hex)
+        reader = getattr(self._chain, "audit_vote_commit", None)
+        existing = None
+        if callable(reader):
+            try:
+                existing = reader(key)
+            except Exception:  # noqa: BLE001 - submit remains authoritative
+                existing = None
+        if existing is not None and bytes(existing) != _AUDIT_ABSTAIN_COMMITMENT:
+            raise AuditVoteStateError(
+                "cannot replace an existing audit vote commitment with abstention"
+            )
+
+        if existing is None:
+            commit = (
+                self._chain.commit_audit_challenge_vote
+                if challenge
+                else self._chain.commit_audit_vote
+            )
+            try:
+                commit(
+                    task_id,
+                    worker,
+                    epoch,
+                    shard_index,
+                    _AUDIT_ABSTAIN_COMMITMENT,
+                )
+            except Exception as exc:  # noqa: BLE001 - normalize pallet errors
+                message = "".join(
+                    character
+                    for character in str(exc).casefold()
+                    if character.isalnum()
+                )
+                if "duplicateauditvote" in message:
+                    if not callable(reader):
+                        raise AuditVoteStateError(
+                            "cannot verify duplicate audit abstention"
+                        ) from exc
+                    try:
+                        on_chain = reader(key)
+                        on_chain = bytes(on_chain) if on_chain is not None else None
+                    except Exception as read_exc:  # noqa: BLE001
+                        raise AuditVoteStateError(
+                            "cannot read duplicate audit abstention"
+                        ) from read_exc
+                    if on_chain != _AUDIT_ABSTAIN_COMMITMENT:
+                        raise AuditVoteStateError(
+                            "duplicate audit abstention does not match on-chain state"
+                        ) from exc
+                elif any(
+                    marker in message
+                    for marker in ("auditvoteclosed", "auditnotfound")
+                ):
+                    return {
+                        "event": "audit_vote_abstained",
+                        "audit_key": key_hex,
+                        "challenge": challenge,
+                        "worker": worker,
+                        "reason": reason,
+                        "recorded": False,
+                        "evidence": evidence.hex() if evidence else None,
+                    }
+                else:
+                    raise
+
+        return {
+            "event": "audit_vote_abstained",
+            "audit_key": key_hex,
+            "challenge": challenge,
+            "worker": worker,
+            "reason": reason,
+            "recorded": True,
+            "evidence": evidence.hex() if evidence else None,
+        }
 
     def _commit(self, key_hex: str, vote: PendingVote) -> dict[str, Any]:
         commitment = vote_commitment(

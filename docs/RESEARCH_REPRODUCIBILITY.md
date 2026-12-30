@@ -179,9 +179,11 @@ Tracked transparently in [`docs/OPEN_ISSUES_2026-11-12.md`](OPEN_ISSUES_2026-11-
    payloads to force `INCONCLUSIVE` until an availability receipt with
    attributable fault exists (mitigated at initial launch by permissioned worker
    admission).
-2. **Committee collusion & silent non-committers**: detection and deterrence
-   assume an honest committee majority; verifiers who never commit votes are not
-   yet slashed for silence.
+2. **Committee collusion & replacement capacity**: detection and deterrence
+   still assume independent honest operators. Spec 55 slashes present-digest
+   silent members without commit rows, preserves explicit all-zero abstention,
+   and retries with prior members excluded, but recovery needs a full
+   fingerprint-compatible replacement committee.
 3. **Challenge pool sizing**: second-vote challenges require disjoint
    fingerprint-compatible verifiers (pools below 21 verifiers can leave verdicts
    unchallengeable).

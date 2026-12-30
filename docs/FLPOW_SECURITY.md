@@ -10,8 +10,11 @@ At the first position, `w = 1/k`. At `k = 500` and a 25% selection rate
 this yields about 0.1504% per submission. This is exposure, not a guarantee
 of detection or economic loss. A discrepancy inside tolerance, a missing
 honest quorum or a biased beacon changes what can be concluded. For seven
-members, three abstentions can block quorum and five matching votes can
-decide it. A fourteen-member challenge requires ten matching votes.
+members, three abstentions can block one vote attempt and five matching votes
+can decide it. Since [ADR 0090](adr/0090-verifier-participation-and-base-replacement.md),
+present-digest non-revealers are slashed and the base audit retains its bindings
+for a disjoint replacement draw instead of becoming immediately terminal. A
+fourteen-member challenge requires ten matching votes.
 The collateral inequality for full fabrication assumes an effective
 audit and a credible cost bound. Partial work and correlated committees
 require separate analysis.
@@ -100,9 +103,10 @@ What that does and does not buy, precisely:
   because a full disclosure of a subsample does not compose like a Gaussian
   mechanism. See docs/PRIVACY.md.
 
-Once at least seven eligible bonded verifiers remain after excluding the
+Once at least fourteen eligible bonded verifiers remain after excluding the
 audited worker, the one-way bootstrap latch closes and audit verdict-makers are
-sampled as a 7/7 committee from that pool rather than from block producers. Before that event,
+sampled as a 7/7 committee from that pool rather than from block producers,
+leaving one complete disjoint replacement committee. Before that event,
 the active DPoS delegates are the explicit bootstrap fallback; after it, a
 sub-minimum verifier pool makes the audit unavailable rather than reopening the
 fallback. Commit–reveal prevents later voters from copying plaintext votes, and
@@ -153,7 +157,7 @@ the task profile, because it changes what the network promises data owners.
 | **The update came from the worker's real data** | **Partly** — S2 | `data_root` is pre-committed and audits resolve it from the chain, so records provably predate selection. Cannot show the data is *authentic* rather than plausible synthetic — a permanent limit, see S2 |
 | **The update is not adversarial** | **Yes** — S6a+S6b (mandatory in production) | The chain runs a robust statistic on the opened projection and publishes who it flags; the aggregator drops them from the fold. Production holds and then abandons a round whose verdict is late; dev (`AGGREGATOR_ENFORCE_EXCLUSION`, opt-in) degrades to observe-only |
 | **The audit verdict reflects re-execution** | **Yes** — P2b | `TranscriptAuditor` re-executes beacon-selected steps; the committee votes that result and commits an evidence hash. Verdicts are challengeable (S3.3) |
-| **The verdict-makers are accountable** | **Yes** — P1 + S3.3 | After seven eligible bonded verifiers remain once the audited worker is excluded and the bootstrap latch closes, 7/7 committees are sampled from that bonded pool rather than block producers; before then active DPoS delegates are the fallback. Votes use commit–reveal and a wrong verdict is slashable via the enumerable second-opinion challenge path. This is role separation, not proof that operators are statistically independent. |
+| **The verdict-makers are accountable** | **Yes** — P1 + S3.3 | After fourteen eligible bonded verifiers remain once the audited worker is excluded and the bootstrap latch closes, 7/7 committees are sampled from that bonded pool rather than block producers while one disjoint replacement remains; before then active DPoS delegates are the fallback. Votes use commit–reveal and a wrong verdict is slashable via the enumerable second-opinion challenge path. This is role separation, not proof that operators are statistically independent. |
 | **The reward's α-term reflects individual work** | **Yes** — S5 | Leave-one-out alignment scales the round loss delta per worker, so a near-zero update forfeits the performance bonus |
 | **Cheating is negative-EV** | **Conditionally** — S8 | The bond inequality is enforced at task creation; it rests on a creator-declared `C_round` and a conventional λ = 3 (see docs/TOKENOMICS.md §5) |
 
@@ -500,7 +504,9 @@ inconsistency; `INCONCLUSIVE` for verifier-capability gaps (no reexecutor,
 unsupported model/optimizer, incompatible runtime fingerprint, missing chain
 binding, DA/local execution failure). `AuditCommitteeVoter` abstains on
 `INCONCLUSIVE` — infrastructure failure is never converted into a worker
-FAIL vote. ε is read from `FlPow.AuditPolicySnapshots` +
+FAIL vote. Since spec 55 that abstention records the reserved all-zero
+commitment, which cannot be revealed or tallied and is exempt from the
+nonparticipation slash. ε is read from `FlPow.AuditPolicySnapshots` +
 `FlPow.AuditPolicies`, never from a verifier environment variable in
 production.
 
@@ -604,8 +610,10 @@ audit-failure slash — and since spec 47, when the inconclusive close was
 caused by the worker's own missing reveal digest, the worker additionally
 absorbs the attributable-miss price (`MissedAuditReveals` + reliability +
 `MissedAuditRevealSlashBps` bond slash), which is strictly below the
-failure penalty and never tallied as a FAIL. An inconclusive close whose
-digest WAS committed stays fully penalty-free. Therefore a terminal FAIL follows
+failure penalty and never tallied as a FAIL. A present-digest no-quorum attempt
+stays penalty-free for the worker but, since spec 55, is retryable and charges
+sampled non-revealers the verifier availability slash. Only its fixed timeout
+becomes terminal INCONCLUSIVE. Therefore a terminal FAIL follows
 the normal pre-settlement exclusion path rather than receiving a clean payout
 and losing only the late-audit percentage slash.
 
@@ -720,8 +728,9 @@ Three changes, in increasing order of cost:
 1. **Separate the role.** A `verifier` registry with its own bond
    (`MinVerifierBond`), sampled per audit by VRF from the whole pool. The
    deployed base committee is exactly 7 (`MaxAuditCommittee =
-   MinAuditCommitteeSize = 7`) and the disjoint challenge committee is capped
-   at 14. Being a validator neither grants nor blocks verifier status after the
+   MinAuditCommitteeSize = 7`); `MinAuditVerifierPoolSize = 14` preserves one
+   disjoint base replacement, and the challenge committee is capped at 14.
+   Being a validator neither grants nor blocks verifier status after the
    bootstrap latch closes; before then active DPoS delegates are the fallback.
 2. **Commit–reveal voting.** `commit_audit_vote(H(verdict ‖ score ‖ nonce))`
    then `reveal_audit_vote(...)` replaced plaintext sequential voting. The
@@ -729,7 +738,14 @@ Three changes, in increasing order of cost:
    every reveal until the commit phase has ended, for both base and challenge
    committees. Call 4 is retained only as a retired ABI that always errors.
    Commit–reveal therefore removes the on-chain copy channel; it does not prove
-   that distinct accounts/operators make independent choices.
+   that distinct accounts/operators make independent choices. Runtime spec 55
+   treats the sampled committee snapshot as the participation ledger: once the
+   worker digest exists, silent no-reveal seats receive `MissedRevealSlashBps`
+   even if the member never created a commit row. The existing commit calls
+   reserve all-zero as explicit `INCONCLUSIVE` abstention; it is not tallied,
+   carries no reveal duty and preserves unavailable-evidence behavior. Without
+   a worker digest, never-commit abstention also remains penalty-free because
+   no immutable evidence existed.
 3. **Fraud proofs over verdicts.** A bonded verifier may
    `challenge_audit_verdict`. `OpenAuditChallenges` exposes the original audit
    coordinates to the authorized second committee, which re-executes the same
@@ -748,8 +764,17 @@ Three changes, in increasing order of cost:
    `INCONCLUSIVE`, so `MaxChallengeAttempts = 2` permits one retry whose attempt
    number rotates the draw while keeping the base beacon fixed. A second
    inconclusive result slashes neither challenger and terminally applies the
-   retained provisional base verdict/score. This rejects both unsafe worker
-   FAIL attribution and an unlimited zero-cost evidence lock.
+   retained provisional base verdict/score. Selected non-revealers still pay
+   the availability slash; neither disputed side is treated as fraudulent from
+   missing quorum alone. This rejects both unsafe worker FAIL attribution and
+   an unlimited zero-cost evidence lock.
+
+   A present-digest BASE vote without quorum is also nonterminal since spec 55.
+   It clears only the live vote maps, emits `AuditVoteRetryRequired`, and keeps
+   the worker digest, beacon, policy, collateral and liabilities. Call 18 draws
+   from the same beacon while excluding every previously sampled base member.
+   If a full replacement never becomes eligible, the original request-time
+   horizon closes neutral INCONCLUSIVE without worker fault.
 
 Sampling must exclude the audited worker; excluding its delegation graph is
 best-effort and remains a residual.
@@ -762,7 +787,7 @@ best-effort and remains a residual.
   voters abstain. The operator retains evidence through challenge and only then
   removes it; call 15 finalizes/prunes an unchallenged base verdict, call 12
   adjudicates a challenge, calls 16/17 carry challenge votes and call 18
-  retries a missing base draw. A base quorum is provisional until call 15 or a
+  retries a missing or no-quorum base draw. A base quorum is provisional until call 15 or a
   determinate challenge, so Rewards never observes a verdict that later needs
   an impossible rollback.
 * **Commit–reveal makes a premature vote irrevocable.** The driver
@@ -777,8 +802,11 @@ best-effort and remains a residual.
   unavailable.
 * **Terminal uncertainty was previously paid as though no audit happened.**
   `on_audit_inconclusive` withholds the selected task component while leaving
-  worker reliability and bond untouched. This makes unavailable evidence
-  neither PASS nor punitive FAIL.
+  worker reliability and bond untouched. Present-digest no-quorum reaches that
+  terminal notification only after the fixed replacement horizon. This makes
+  unavailable evidence neither PASS nor punitive FAIL; sampled verifier
+  availability sanctions remain separate; explicit all-zero abstentions remain
+  penalty-free.
 * **A zero unbonding delay formerly let a verifier escape later slashing.**
   `unbond_verifier` now ALWAYS parks the bond in
   `PendingVerifierUnbonds` and keeps `VerifierBonds` until the claim,
@@ -1072,7 +1100,7 @@ surface against the real code; each is stated.
 |---|---|---|
 | **P0 — Truth in documentation** ✅ | S9; correct `CLAUDE.md`/`docs/CONSENSUS.md`; add the gaps to `THREAT_MODEL.md` | No document claims a guarantee the code does not provide |
 | **Slice 0 — Audit-path hardening** ✅ | Make the forced-audit push soft-fail (it currently ends in `?`, so a full buffer REJECTS the commitment); add the `MaxTrainSteps` submission bound (`num_steps` has no upper bound today — `MaxTrainSteps` is used only by difficulty adjustment) | Three later slices stop needing their own copy of the same fix |
-| **P1 — Make verdicts accountable** ✅ | S3.1 + S3.2 | After the 7-verifier latch closes, block producers do not decide an audit merely by that role; commit–reveal prevents vote copying. Operator independence remains an assumption, not a proof. |
+| **P1 — Make verdicts accountable** ✅ | S3.1 + S3.2 | After the 14-verifier replacement-capacity latch closes, block producers do not decide an audit merely by that role; commit–reveal prevents vote copying. Operator independence remains an assumption, not a proof. |
 | **P2a — Transcript plumbing** ✅ | S1/S2 commitments, the recorder, the PRF loader, the dataset commitment | A worker records a verifiable transcript; leaf format frozen (incl. `opt_hash`) so P2b never forces a second reset |
 | **P2b — Make audits real (mechanism)** ✅ | Step selection, DA reveal, single-step re-execution, evidence | A fabricated update is caught in the adversarial functional tests; PASS requires every selected step to be re-executed |
 | **P2c — Fleet ε evidence** ⏳ | Cross-host calibration, frozen candidate, held-out validation, immutable image/profile | Operators run the physical-host campaign and establish the honest false-positive upper bound < 0.1% for every approved environment stratum |
@@ -1186,7 +1214,9 @@ audit parameters).
 | `AGGREGATOR_ENFORCE_EXCLUSION` | **forced on in production**; off elsewhere | S6b enforcement; needs a chain-backed refresher to be useful. Production rejects any value other than `1` |
 | `AGGREGATOR_EXCLUSION_WAIT_SECONDS` | 45 | How long a round waits for the chain's verdict. After it, dev folds unexcluded; production keeps holding until `AGGREGATOR_ROUND_ABORT_SECONDS` (600) and then abandons the round |
 | `commit_grace_seconds` / cap | 20 / 180 | Open-phase commit quiescence (S6b-1) |
-| `MaxAuditCommittee` / `MinAuditCommitteeSize` | **7 / 7** | Before seven eligible bonded verifiers remain after excluding the audited worker, active DPoS delegates are the bootstrap fallback; the latch then closes permanently and base committees contain exactly seven eligible non-worker verifiers. This separates roles conditionally but does not prove operator independence. |
+| `MaxAuditCommittee` / `MinAuditCommitteeSize` | **7 / 7** | Base and replacement committees contain exactly seven eligible non-worker verifiers. |
+| `MinAuditVerifierPoolSize` | **14** | The verifier-only latch closes only with one full base committee plus one disjoint replacement available; active DPoS delegates remain the bootstrap fallback before then. |
+| `MissedRevealSlashBps` | **500 (5%)** | A silent sampled member without a reveal is charged when worker evidence exists; no commit row is required. All-zero explicitly records penalty-free INCONCLUSIVE abstention, and missing worker evidence preserves never-commit abstention. |
 | `MaxChallengeCommittee` / `ChallengeCommitteeMultiplier` | 14 / 2× | Larger disjoint second opinion, enumerated by `OpenAuditChallenges` and voted through calls 16–17 under the challenge key |
 | `MaxChallengeAttempts` | 2 | One attempt-number-rotated retry after an inconclusive challenge; the second inconclusive result terminally applies the provisional base verdict without slashing the challenger |
 | `MinWorkerBond` | `15_000` — secures `C_round ≤ 125` | Enforced against `λ · C_round / (P_audit · f_slash)` at task creation (S8); expected penalty 0.25·0.10·15 000 = 375 > 3× `BaseRewardPerCommitment` |

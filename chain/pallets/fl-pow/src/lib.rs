@@ -467,12 +467,17 @@ pub mod pallet {
         #[pallet::constant]
         type MaxChallengeCommittee: Get<u32>;
 
-        /// P1: the verifier pool must hold at least this many bonded
-        /// verifiers before a committee can be sampled from it. Below this
-        /// the DELEGATE FALLBACK applies — but only until the pool has ever
-        /// reached the threshold (see `DelegateFallbackClosed`).
+        /// P1: minimum size of any sampled base committee, including a
+        /// replacement draw. Initial verifier-only admission is separately
+        /// gated by `MinAuditVerifierPoolSize` so replacement capacity exists.
         #[pallet::constant]
         type MinAuditCommitteeSize: Get<u32>;
+
+        /// spec 55: minimum eligible pool before the verifier-only latch
+        /// closes and an initial base committee may be drawn. Must cover the
+        /// base committee plus one fully disjoint replacement committee.
+        #[pallet::constant]
+        type MinAuditVerifierPoolSize: Get<u32>;
 
         /// P1: blocks a drawn committee has to commit + reveal its votes.
         /// Must comfortably exceed the worker's reveal-publication latency:
@@ -545,9 +550,13 @@ pub mod pallet {
         #[pallet::constant]
         type WrongVerdictSlashBps: Get<u32>;
 
-        /// P1: bps of a verifier's bond slashed for committing a vote and
-        /// never revealing it (a committed-but-unrevealed vote is
-        /// indistinguishable from withholding).
+        /// P1: bps of a verifier's bond slashed for failing to reveal after
+        /// accepting a sampled committee seat. Once the worker has committed
+        /// its reveal digest, never committing and commit-without-reveal are
+        /// the same availability failure. An all-zero commitment explicitly
+        /// records evidence-unavailable abstention and carries no reveal duty.
+        /// If the worker digest is absent, only a verifier that voluntarily
+        /// committed a non-abstention value owes a reveal.
         #[pallet::constant]
         type MissedRevealSlashBps: Get<u32>;
 
@@ -924,11 +933,11 @@ pub mod pallet {
         StorageMap<_, Blake2_128Concat, [u8; 32], BlockNumberFor<T>>;
 
     /// P1 LATCH: once the bonded verifier pool has EVER reached
-    /// `MinAuditCommitteeSize`, the delegate fallback is closed permanently.
+    /// `MinAuditVerifierPoolSize`, the delegate fallback is closed permanently.
     ///
     /// A plain genesis boolean was the obvious design and is wrong: with the
     /// fallback off, a fresh production chain has no bonded verifiers and
-    /// therefore a 0% effective audit rate until seven of them appear —
+    /// therefore a 0% effective audit rate until fourteen of them appear —
     /// there is no bootstrap. A latch gives the bootstrap without leaving a
     /// permanent escape hatch back to validator-decided audits.
     #[pallet::storage]
@@ -941,7 +950,8 @@ pub mod pallet {
     #[pallet::getter(fn audits_without_committee)]
     pub type AuditsWithoutCommittee<T: Config> = StorageValue<_, u32, ValueQuery>;
 
-    /// P1: audits closed without a quorum of revealed votes.
+    /// P1: audits terminally closed without a quorum: either worker evidence
+    /// was absent or the bounded present-evidence recovery horizon expired.
     #[pallet::storage]
     #[pallet::getter(fn inconclusive_audits)]
     pub type InconclusiveAudits<T: Config> = StorageValue<_, u32, ValueQuery>;
@@ -1177,7 +1187,8 @@ pub mod pallet {
         /// the original verdict stood and the challenger was slashed;
         /// `Some(false)` means it was overturned and the original majority
         /// was slashed; `None` means the second committee failed to reach
-        /// quorum, which slashes NOBODY.
+        /// quorum, which slashes neither disputed side. Selected members that
+        /// did not reveal still incur the separate availability slash.
         AuditChallengeResolved {
             task_id: flchain_task_registry::TaskId,
             worker: T::AccountId,
@@ -1203,7 +1214,7 @@ pub mod pallet {
             size: u32,
         },
         /// P1: NO committee could be drawn — the verifier pool is below
-        /// `MinAuditCommitteeSize` and the delegate fallback latch is closed.
+        /// `MinAuditVerifierPoolSize` and the delegate fallback latch is closed.
         /// The audit stays PENDING; it is never silently passed. This is a
         /// coverage failure operators must act on.
         AuditCommitteeUnavailable {
@@ -1352,6 +1363,17 @@ pub mod pallet {
             worker: T::AccountId,
             key: [u8; 32],
             amount: flchain_task_registry::BalanceOf<T>,
+        },
+        /// spec 55: a present-digest base committee failed to reach quorum.
+        /// The attempt's live vote state is gone, but the audit, replay
+        /// bindings, collateral and verifier liabilities remain pending for
+        /// a permissionless replacement draw or the fixed terminal timeout.
+        AuditVoteRetryRequired {
+            task_id: flchain_task_registry::TaskId,
+            worker: T::AccountId,
+            epoch: u32,
+            shard_index: u16,
+            revealed: u32,
         },
     }
 
@@ -1600,8 +1622,10 @@ pub mod pallet {
         }
     }
 
-    /// Union of parties still liable for this base audit, including both
-    /// challenge attempts. 7 + 2 * (14 + 1) = 37 in the runtime; bounded at 128.
+    /// Union of parties still liable for this base audit, including every base
+    /// replacement admitted by the fixed 805-block horizon and both challenge
+    /// attempts. At most four 200-block base windows fit, so the runtime bound
+    /// is 4 * 7 + 2 * (14 + 1) = 58; storage remains bounded at 128.
     #[pallet::storage]
     pub type AuditLiableVerifiers<T: Config> = StorageMap<
         _,
@@ -2258,6 +2282,9 @@ pub mod pallet {
         /// passed, score_bps, evidence_hash, nonce)`. `policy_id` comes from
         /// the immutable audit snapshot, so a reveal evaluated under a
         /// different epsilon/runtime policy cannot satisfy the commitment.
+        /// The all-zero value is reserved for explicit `INCONCLUSIVE`
+        /// abstention: it records participation but can never be revealed as
+        /// a PASS/FAIL vote.
         /// Plaintext sequential voting let a later voter copy an earlier one,
         /// so the ceil(2c/3) threshold assumed an independence it did not have.
         #[pallet::call_index(8)]
@@ -2332,6 +2359,7 @@ pub mod pallet {
                 AuditPolicySnapshots::<T>::get(key).ok_or(Error::<T>::AuditPolicyNotFound)?;
             let committed =
                 AuditVoteCommits::<T>::get(key, &voter).ok_or(Error::<T>::AuditVoteNotCommitted)?;
+            ensure!(committed != [0u8; 32], Error::<T>::AuditVoteNotCommitted);
             let expected = super::audit_vote_commitment(
                 &voter,
                 &key,
@@ -2471,9 +2499,10 @@ pub mod pallet {
         /// The losing side is slashed: if the second committee overturns the
         /// verdict, every original voter who backed the wrong side loses
         /// bond; if it upholds it, the challenger does. An INCONCLUSIVE
-        /// second vote slashes nobody — failing to reach quorum is not
-        /// evidence about who was right, and slashing on it would punish
-        /// verifier unavailability.
+        /// second vote slashes neither disputed side — failing to reach
+        /// quorum is not evidence about who was right. Silent sampled seats
+        /// still incur the availability sanction; explicit all-zero
+        /// abstentions do not.
         #[pallet::call_index(12)]
         #[pallet::weight(<T as Config>::WeightInfo::close_audit_challenge(
             T::MaxAuditVotes::get(),
@@ -2503,18 +2532,15 @@ pub mod pallet {
             let committee = AuditCommittees::<T>::get(challenge)
                 .filter(|members| !members.is_empty())
                 .ok_or(Error::<T>::AuditNotFound)?;
-            // Challenge commits carry the same withholding obligation as the
-            // original vote. A member cannot safely learn others' reveals and
-            // then disappear without paying the missed-reveal slash.
-            for (voter, commitment) in AuditVoteCommits::<T>::iter_prefix(challenge) {
-                let _ = commitment;
-                if !reveals.iter().any(|(revealed, _, _)| revealed == &voter) {
-                    flchain_task_registry::Pallet::<T>::slash_verifier_bond(
-                        &voter,
-                        T::MissedRevealSlashBps::get(),
-                    );
-                }
-            }
+            // Count participation from the sampled committee, not from the
+            // commit map. Otherwise a member can avoid the withholding slash
+            // by never creating the row this close used to iterate.
+            Self::slash_non_revealing_committee_members(
+                challenge,
+                &committee,
+                &reveals,
+                AuditRevealDigests::<T>::contains_key(key),
+            );
             let members = committee.len() as u32;
             let threshold = members.saturating_mul(2).div_ceil(3).max(1);
             let pass_votes = reveals.iter().filter(|(_, p, _)| *p).count() as u32;
@@ -2677,16 +2703,20 @@ pub mod pallet {
             let committee = AuditCommittees::<T>::get(key)
                 .filter(|members| !members.is_empty())
                 .ok_or(Error::<T>::AuditNotFound)?;
-            // Slash commit-but-never-reveal.
-            for (voter, commitment) in AuditVoteCommits::<T>::iter_prefix(key) {
-                let _ = commitment;
-                if !reveals.iter().any(|(revealed, _, _)| revealed == &voter) {
-                    flchain_task_registry::Pallet::<T>::slash_verifier_bond(
-                        &voter,
-                        T::MissedRevealSlashBps::get(),
-                    );
-                }
-            }
+            let reveal_missing = !AuditRevealDigests::<T>::contains_key(key);
+            // A sampled seat is the participation obligation. With worker
+            // evidence committed, never creating an AuditVoteCommits row is
+            // no longer a slash bypass. An all-zero row records an explicit
+            // evidence-unavailable abstention without inventing a verdict.
+            // When the worker supplied no digest, a verifier may also abstain
+            // by silence; only a member that voluntarily committed a vote and
+            // then withheld its reveal is slashable.
+            Self::slash_non_revealing_committee_members(
+                key,
+                &committee,
+                &reveals,
+                !reveal_missing,
+            );
 
             let members = committee.len() as u32;
             let threshold = members.saturating_mul(2).div_ceil(3).max(1);
@@ -2712,7 +2742,6 @@ pub mod pallet {
             // the non-attributable inconclusive case: fetching and
             // re-executing the committed envelope runs over off-chain
             // storage/transport, which stays penalty-free.
-            let reveal_missing = !AuditRevealDigests::<T>::contains_key(key);
             let verdict = if reveal_missing {
                 None
             } else if pass_votes >= threshold {
@@ -2777,6 +2806,22 @@ pub mod pallet {
                     });
                     Ok(())
                 }
+                None if !reveal_missing => {
+                    // Evidence exists but this committee did not reach
+                    // quorum. Keep the immutable worker binding and pending
+                    // collateral intact. Call 18 can now draw a replacement
+                    // committee, excluding every member retained in
+                    // AuditLiableVerifiers; its request-time timeout remains
+                    // the terminal non-attributable INCONCLUSIVE boundary.
+                    Self::deposit_event(Event::AuditVoteRetryRequired {
+                        task_id,
+                        worker,
+                        epoch,
+                        shard_index,
+                        revealed,
+                    });
+                    Ok(())
+                }
                 None => {
                     // No challengeable verdict exists. Determinate verdicts
                     // retain these two bindings until prune/adjudication so a
@@ -2787,11 +2832,9 @@ pub mod pallet {
                     AuditRevealDigests::<T>::remove(key);
                     InconclusiveAudits::<T>::mutate(|count| *count = count.saturating_add(1));
                     InconclusiveAuditKeys::<T>::insert(key, ());
-                    // An inconclusive audit is terminal, not retryable: the
-                    // deadline and committee are already gone and no path
-                    // re-draws them. Leaving the request in `PendingAudits`
-                    // would permanently consume one of the task's bounded
-                    // audit slots until later audits start being dropped.
+                    // Missing worker evidence is attributable and terminal;
+                    // unlike present-digest no-quorum, there is no immutable
+                    // material a replacement committee could re-execute.
                     T::CommitmentObserver::on_audit_inconclusive(task_id, epoch, &worker);
                     Self::settle_commitment_collateral(key, reveal_missing);
                     if reveal_missing {
@@ -2961,7 +3004,9 @@ pub mod pallet {
         /// This is intentionally a distinct call from `commit_audit_vote`:
         /// the original call always derives the base audit key. Challenge
         /// votes live under `challenge_key(base)` so they can never be
-        /// counted in the already-settled original verdict.
+        /// counted in the already-settled original verdict. As on the base
+        /// call, an all-zero commitment records explicit INCONCLUSIVE
+        /// abstention and is never tallied as PASS or FAIL.
         #[pallet::call_index(16)]
         #[pallet::weight(<T as Config>::WeightInfo::commit_audit_challenge_vote())]
         pub fn commit_audit_challenge_vote(
@@ -3045,6 +3090,7 @@ pub mod pallet {
             ensure!(committee.contains(&voter), Error::<T>::NotCommitteeMember);
             let committed = AuditVoteCommits::<T>::get(challenge, &voter)
                 .ok_or(Error::<T>::AuditVoteNotCommitted)?;
+            ensure!(committed != [0u8; 32], Error::<T>::AuditVoteNotCommitted);
             let expected = super::audit_vote_commitment(
                 &voter,
                 &challenge,
@@ -3077,14 +3123,16 @@ pub mod pallet {
         }
 
         /// Retry committee sampling for a scheduled audit that could not draw
-        /// a committee when its delayed beacon first resolved.
+        /// a committee when its delayed beacon first resolved or whose prior
+        /// present-digest committee closed without quorum.
         ///
         /// Verifier availability is infrastructure state, not evidence of
         /// worker fault. A failed retry therefore leaves the audit pending and
         /// emits the normal `AuditCommitteeUnavailable` coverage signal; any
         /// signed account may retry after the pool recovers. The call is only
-        /// valid before a committee or either vote deadline exists, so it can
-        /// never re-roll an already opened committee.
+        /// valid while no committee or vote deadline is live, so it cannot
+        /// re-roll an open window. Prior base members remain excluded through
+        /// `AuditLiableVerifiers`, making retries replacement committees.
         #[pallet::call_index(18)]
         #[pallet::weight(<T as Config>::WeightInfo::retry_audit_committee(
             <T as flchain_task_registry::Config>::MaxVerifiers::get(),
@@ -3871,19 +3919,38 @@ pub mod pallet {
             AuditVoteDeadlines::<T>::insert(key, now.saturating_add(total_blocks.into()));
         }
 
-        /// Draw the verification committee for one audit, once.
-        ///
-        /// Samples from the BONDED VERIFIER POOL (task-registry
-        /// `VerifierList`) using the delayed audit beacon — deliberately not
-        /// from the block producers, which is the whole point of P1.
-        ///
-        /// The delegate fallback is a BOOTSTRAP, gated by a latch: it applies
-        /// only while the pool has never reached `MinAuditCommitteeSize`.
-        /// Once it has, the latch closes permanently and audits are decided
-        /// by verifiers alone. Without the bootstrap a fresh production chain
-        /// would have a 0% effective audit rate until seven verifiers
-        /// appeared; without the latch the escape hatch back to
-        /// validator-decided audits would never close.
+        /// Apply the availability sanction to sampled members that did not
+        /// reveal. Committee membership is the authoritative participation
+        /// set; iterating only `AuditVoteCommits` makes never-commit silence
+        /// invisible. `[0; 32]` is an explicit evidence-unavailable abstention
+        /// marker and never creates a reveal obligation. A missing worker
+        /// digest also preserves silent abstention unless the verifier
+        /// independently committed a non-abstention vote.
+        fn slash_non_revealing_committee_members(
+            key: [u8; 32],
+            committee: &BoundedVec<T::AccountId, T::MaxAuditVotes>,
+            reveals: &BoundedVec<(T::AccountId, bool, u16), T::MaxAuditVotes>,
+            worker_evidence_committed: bool,
+        ) {
+            for voter in committee {
+                let revealed = reveals
+                    .iter()
+                    .any(|(revealed, _, _)| revealed == voter);
+                let commitment = AuditVoteCommits::<T>::get(key, voter);
+                let explicitly_abstained = commitment == Some([0u8; 32]);
+                let accepted_commit_obligation = commitment.is_some() && !explicitly_abstained;
+                if !revealed
+                    && !explicitly_abstained
+                    && (worker_evidence_committed || accepted_commit_obligation)
+                {
+                    flchain_task_registry::Pallet::<T>::slash_verifier_bond(
+                        voter,
+                        T::MissedRevealSlashBps::get(),
+                    );
+                }
+            }
+        }
+
         /// S3.3: sample the CHALLENGE committee, under its own key.
         ///
         /// Deliberately not a reuse of `draw_audit_committee`: that one is
@@ -3926,6 +3993,11 @@ pub mod pallet {
             let Some(fingerprint) = Self::audit_runtime_fingerprint(audit) else {
                 return false;
             };
+            // This union includes every base-attempt member and, on a retry,
+            // every earlier challenge member/challenger. Excluding it keeps a
+            // second opinion disjoint from all prior participation, not just
+            // the final replacement committee retained for target sizing.
+            let previously_liable = AuditLiableVerifiers::<T>::get(audit);
 
             let pool = flchain_task_registry::VerifierList::<T>::get();
             let mut candidates: Vec<T::AccountId> = pool
@@ -3936,7 +4008,9 @@ pub mod pallet {
                 // the challenger cannot vote on whether its own challenge was
                 // justified.
                 .filter(|account| {
-                    account != worker && account != challenger && !original.contains(account)
+                    account != worker
+                        && account != challenger
+                        && !previously_liable.contains(account)
                 })
                 // ADR 0050: the second opinion must replay on the same
                 // runtime fingerprint as the first.
@@ -4008,6 +4082,10 @@ pub mod pallet {
             epoch: u32,
             shard_index: u16,
         ) -> bool {
+            // Sample from the bonded verifier pool using the delayed audit
+            // beacon, deliberately not from block producers. The delegate
+            // fallback is a bootstrap gated by a permanent latch: it applies
+            // only while the pool has never reached MinAuditVerifierPoolSize.
             let key = super::audit_key(task_id, worker, epoch, shard_index);
             if let Some(members) = AuditCommittees::<T>::get(key)
                 && !members.is_empty()
@@ -4055,6 +4133,12 @@ pub mod pallet {
             let pool = flchain_task_registry::VerifierList::<T>::get();
             let target = T::MaxAuditCommittee::get().max(1) as usize;
             let minimum = T::MinAuditCommitteeSize::get().max(1);
+            let initial_pool_minimum = T::MinAuditVerifierPoolSize::get().max(minimum);
+            // Every successfully drawn base committee is retained here until
+            // terminal settlement. Excluding that union makes a no-quorum
+            // retry a genuine bounded replacement instead of redrawing the
+            // same silent accounts after they replenish their bonds.
+            let previously_sampled = AuditLiableVerifiers::<T>::get(key);
 
             // Role overlap is allowed by task-registry, so eligibility must be
             // computed AFTER excluding the audited worker. With a raw pool of
@@ -4063,14 +4147,14 @@ pub mod pallet {
             // threshold and close the bootstrap latch too early.
             //
             // ADR 0050: only verifiers that declared the snapshotted policy's
-            // runtime fingerprint can replay this audit; any other member
-            // abstains and makes the 7/7 vote INCONCLUSIVE. The latch below
-            // also counts matching verifiers only, so a large pool on one
-            // platform cannot close the bootstrap for another.
+            // runtime fingerprint can replay this audit. The latch below also
+            // counts matching verifiers only, so a large pool on one platform
+            // cannot close the bootstrap for another.
             let mut candidates: Vec<T::AccountId> = pool
                 .into_inner()
                 .into_iter()
                 .filter(|account| account != worker)
+                .filter(|account| !previously_sampled.contains(account))
                 .filter(|account| {
                     flchain_task_registry::Pallet::<T>::verifier_declares_fingerprint(
                         account,
@@ -4078,14 +4162,20 @@ pub mod pallet {
                     )
                 })
                 .collect();
+            let required_pool = if previously_sampled.is_empty() {
+                initial_pool_minimum
+            } else {
+                minimum
+            };
 
-            // Latch: the moment the pool is big enough, the fallback is gone.
-            if candidates.len() as u32 >= minimum {
+            // Latch: only close the bootstrap after one base committee can be
+            // drawn while preserving a complete disjoint replacement set.
+            if candidates.len() as u32 >= initial_pool_minimum {
                 DelegateFallbackClosed::<T>::put(true);
             }
 
             let mut members: BoundedVec<T::AccountId, T::MaxAuditVotes> = Default::default();
-            if candidates.len() as u32 >= minimum {
+            if candidates.len() as u32 >= required_pool {
                 // Deterministic sample without replacement, seeded by the
                 // delayed beacon so no single author picks the committee.
                 let mut cursor = 0u32;
@@ -4114,7 +4204,7 @@ pub mod pallet {
                 // excluded from a later challenge committee.
                 for member in T::AuditCommittee::members()
                     .into_iter()
-                    .filter(|member| member != worker)
+                    .filter(|member| member != worker && !previously_sampled.contains(member))
                 {
                     if members.try_push(member).is_err() {
                         break;
