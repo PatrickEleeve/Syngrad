@@ -1,5 +1,24 @@
 # FLChain Interface & Compatibility Inventory
 
+## Current candidate: runtime 55 / FL protocol 13
+
+[ADR 0090](adr/0090-freeze-round-commitments-before-seed.md) freezes each
+shard attempt's exact commitment identities and roots in
+`Aggregation.RoundCommitmentSnapshots` during `close_commits`, before
+`finalize_seed` publishes opening coordinates. FL-PoW now rejects a first
+commitment after that boundary through a runtime-wired per-shard phase gate;
+ordinary submissions during `Open`, retries, other shards and the next task
+epoch remain admissible. Opening verification and participant closure read the
+snapshot, not the live provider.
+
+The storage prefix and appended pallet errors are additive; call indices,
+transaction encoding, FL protocol 13, receipt bytes and proof domains are
+unchanged. No migration can safely reconstruct whether a live pre-upgrade
+commitment preceded an already-public seed. Drain live aggregation rounds and
+their challenge windows before upgrading, or reset development/test state.
+Missing snapshots fail closed after upgrade. Python accepts runtime spec 55
+only; upgrade node and daemons together.
+
 ## Spec 54 replay and declaration revalidation
 
 [ADR 0089](adr/0089-spec54-revalidation.md) retains runtime 54, FL protocol
@@ -30,7 +49,7 @@ source hash under the existing `substrate-interface` key. Regenerate calibration
 evidence for the exact worker and verifier image. Flower simulations require
 1.46.x and the general model runner requires Transformers 5.27.1.
 
-## Current candidate: runtime 54 / FL protocol 13
+## Runtime 54 reward-halt baseline
 
 See [ADR 0088](adr/0088-onchain-reward-kill-switch.md). Adds
 `ComputeGovernance.RewardsHalted`, genesis `rewardsHalted` and appended Action
@@ -52,9 +71,9 @@ overflow without recording reward audit tallies for those tasks. It defaults
 to false and is removed with worker settlement state. Existing overflow
 failure tallies remain recognized, so no storage rewrite is required.
 
-Python accepts spec 54 only; its switch query fails closed and task creation
-refuses nonzero budgets while halted. FL protocol stays 13: no wire, receipt
-or proof-domain change.
+The spec-55 Python client preserves this switch behavior and fails closed;
+task creation refuses nonzero budgets while halted. FL protocol stays 13: no
+wire, receipt or proof-domain change.
 
 The compute-governance storage-version migration from 0 to 1 sets the halt
 on upgrades from <54; fresh genesis uses the configured value. Production
@@ -124,7 +143,7 @@ all daemons and regenerate fingerprints/calibration together. No network
 migration, reset, deployment or hardware-fleet certification was performed.
 
 The compute sections below record the interface changes relative to their
-original spec51/FL12 baseline. The combined candidate requires spec54/FL13.
+original spec51/FL12 baseline. The combined candidate requires spec55/FL13.
 
 ## Experimental two-host general GPU service (ADR0082)
 

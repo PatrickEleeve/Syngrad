@@ -68,6 +68,23 @@ impl EmptyEpochCleanup for () {
     }
 }
 
+/// Cross-pallet admission boundary for aggregation-backed commitments. The
+/// runtime wires this to the per-shard aggregation round so FL-PoW cannot add
+/// a first commitment after that attempt closes its commitment phase.
+pub trait CommitmentAdmission {
+    fn window_open(
+        task_id: flchain_task_registry::TaskId,
+        epoch: u32,
+        shard_index: u16,
+    ) -> bool;
+}
+
+impl CommitmentAdmission for () {
+    fn window_open(_: flchain_task_registry::TaskId, _: u32, _: u16) -> bool {
+        true
+    }
+}
+
 /// Callback for downstream pallets (rewards) whenever FL-PoW produces an
 /// on-chain verified fact. This replaces the old flow where an off-chain
 /// operator mirrored these facts into the rewards pallet via Root extrinsics:
@@ -336,10 +353,10 @@ pub mod pallet {
 
     use super::{
         AuditCommitteeProvider, AuditExecutionPolicyData, AuditRequestOf, AuditResultOf,
-        AuditSelectionOf, EmptyEpochCleanup, FlPowObserver, GradientCommitmentOf,
-        MAX_WORKER_STD_QUANTIZED, NO_BASELINE_STD_SENTINEL, VerificationContext, VerificationError,
-        WorkerRecord, audit_submission_context_hash, derive_delayed_audit_output, evaluate,
-        verify_commitment,
+        AuditSelectionOf, CommitmentAdmission, EmptyEpochCleanup, FlPowObserver,
+        GradientCommitmentOf, MAX_WORKER_STD_QUANTIZED, NO_BASELINE_STD_SENTINEL,
+        VerificationContext, VerificationError, WorkerRecord, audit_submission_context_hash,
+        derive_delayed_audit_output, evaluate, verify_commitment,
     };
     use crate::weights::WeightInfo;
 
@@ -348,6 +365,7 @@ pub mod pallet {
         frame_system::Config<RuntimeEvent: From<Event<Self>>> + flchain_task_registry::Config
     {
         type EmptyEpochCleanup: EmptyEpochCleanup;
+        type CommitmentAdmission: CommitmentAdmission;
         #[pallet::constant]
         type MaxVerifiedCommitmentsPerTask: Get<u32>;
 
@@ -1546,6 +1564,9 @@ pub mod pallet {
         /// The worker's free balance cannot earmark this commitment's audit
         /// collateral, or the task's collateral is unknown or overflows.
         InsufficientCommitmentCollateral,
+        /// Aggregation already froze this shard attempt's commitment set.
+        /// New first commitments must wait for the next open attempt or epoch.
+        CommitmentWindowClosed,
     }
 
     #[pallet::genesis_config]
@@ -1686,6 +1707,14 @@ pub mod pallet {
             ensure!(
                 task.status == TaskStatus::Assigned,
                 Error::<T>::TaskNotAssigned
+            );
+            ensure!(
+                T::CommitmentAdmission::window_open(
+                    commitment.task_id,
+                    commitment.epoch,
+                    commitment.shard_index,
+                ),
+                Error::<T>::CommitmentWindowClosed
             );
             ensure!(
                 flchain_task_registry::Pallet::<T>::task_accepts_new_work(commitment.task_id),

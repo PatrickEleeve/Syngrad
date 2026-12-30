@@ -181,7 +181,10 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // 54: FL_PROTOCOL_VERSION 13 (unchanged). On-chain reward kill switch (ADR 0088):
     // ComputeGovernance.RewardsHalted, HaltRewards/ResumeRewards actions;
     // upgrading from <54 halts rewards until governance explicitly resumes them.
-    spec_version: 54,
+    // 55: FL_PROTOCOL_VERSION 13 (unchanged). Aggregation snapshots exact
+    // per-shard commitments at CommitClosed; FL-PoW rejects later first
+    // commitments until a new attempt or task epoch opens (ADR 0090).
+    spec_version: 55,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 2,
@@ -876,8 +879,17 @@ impl pallet_fl_pow::EmptyEpochCleanup for AggregationEmptyEpochCleanup {
     }
 }
 
+/// Reject commitments once aggregation has frozen the current shard attempt.
+pub struct AggregationCommitmentAdmission;
+impl pallet_fl_pow::CommitmentAdmission for AggregationCommitmentAdmission {
+    fn window_open(task_id: u64, epoch: u32, shard_index: u16) -> bool {
+        Aggregation::commitment_window_open(task_id, epoch, shard_index)
+    }
+}
+
 impl pallet_fl_pow::Config for Runtime {
     type EmptyEpochCleanup = AggregationEmptyEpochCleanup;
+    type CommitmentAdmission = AggregationCommitmentAdmission;
     type MaxVerifiedCommitmentsPerTask = ConstU32<64>;
     type MinTrainSteps = ConstU32<50>;
     type MaxTrainSteps = ConstU32<500>;
@@ -1942,18 +1954,21 @@ mod tests {
                     BoundedVec::try_from(vec![[1u8; 32]]).expect("one fingerprint fits"),
                 ));
             }
-            // Worker 70 is the submitter: norm record + VRF key.
-            let vrf_pair = sp_core::sr25519::Pair::from_seed(&[77u8; 32]);
-            assert_ok!(FlPow::update_worker_record(
-                RuntimeOrigin::root(),
-                workers[0].clone(),
-                12_300,
-                100,
-            ));
-            assert_ok!(FlPow::register_vrf_key(
-                RuntimeOrigin::signed(workers[0].clone()),
-                vrf_pair.public().0,
-            ));
+            // Every assigned worker can exercise the real commitment gate.
+            let vrf_pairs = [77u8, 78, 79]
+                .map(|seed| sp_core::sr25519::Pair::from_seed(&[seed; 32]));
+            for (worker, pair) in workers.iter().zip(vrf_pairs.iter()) {
+                assert_ok!(FlPow::update_worker_record(
+                    RuntimeOrigin::root(),
+                    worker.clone(),
+                    12_300,
+                    100,
+                ));
+                assert_ok!(FlPow::register_vrf_key(
+                    RuntimeOrigin::signed(worker.clone()),
+                    pair.public().0,
+                ));
+            }
             // A bonded aggregator so `open_round` can elect a leader.
             let aggregator = account(9);
             fund(&aggregator, 1_000_000);
@@ -1990,12 +2005,14 @@ mod tests {
 
             // The worker pre-commits its dataset; by design coverage starts
             // at `task.epoch + 1` = 2, never the current epoch 1.
-            assert_ok!(TaskRegistry::commit_task_dataset(
-                RuntimeOrigin::signed(workers[0].clone()),
-                0,
-                [7u8; 32],
-                500,
-            ));
+            for worker in &workers {
+                assert_ok!(TaskRegistry::commit_task_dataset(
+                    RuntimeOrigin::signed(worker.clone()),
+                    0,
+                    [7u8; 32],
+                    500,
+                ));
+            }
             assert_eq!(
                 TaskRegistry::worker_dataset_commitment(0, workers[0].clone())
                     .expect("dataset commitment")
@@ -2005,7 +2022,11 @@ mod tests {
 
             // The deadlock: epoch 1 must produce a verified commitment to
             // advance, but no commitment can ever be admitted against it.
-            let build_commitment = |epoch: u32| {
+            let build_commitment =
+                |worker: AccountId,
+                 vrf_pair: &sp_core::sr25519::Pair,
+                 epoch: u32,
+                 update_root: [u8; 32]| {
                 let submission_context_hash = (
                     b"FLCHAIN-AUDIT-SUBMISSION-CONTEXT-V1".as_slice(),
                     System::parent_hash().as_ref() as &[u8],
@@ -2017,7 +2038,7 @@ mod tests {
                     flchain_fl_pow::construct_vrf_input(0, epoch, 0, &submission_context_hash);
                 let vrf_signature = vrf_pair.vrf_sign(&vrf_input.into_sign_data());
                 flchain_fl_pow::GradientCommitmentData::<AccountId> {
-                    worker: workers[0].clone(),
+                    worker,
                     task_id: 0,
                     shard_index: 0,
                     epoch,
@@ -2029,7 +2050,7 @@ mod tests {
                     submitted_at: 0,
                     model_hash: [1u8; 32],
                     verification_profile: VerificationProfile::V2Sketch,
-                    update_root: [5u8; 32],
+                    update_root,
                     masked_payload_hash: [6u8; 32],
                     params_id: [7u8; 32],
                     vector_meta: None,
@@ -2049,7 +2070,7 @@ mod tests {
             assert_noop!(
                 FlPow::submit_commitment(
                     RuntimeOrigin::signed(workers[0].clone()),
-                    build_commitment(1),
+                    build_commitment(workers[0].clone(), &vrf_pairs[0], 1, [5u8; 32]),
                 ),
                 flchain_fl_pow::Error::<Runtime>::DatasetCommitmentMissing,
             );
@@ -2151,7 +2172,7 @@ mod tests {
             System::set_block_number(111);
             assert_ok!(FlPow::submit_commitment(
                 RuntimeOrigin::signed(workers[0].clone()),
-                build_commitment(2),
+                build_commitment(workers[0].clone(), &vrf_pairs[0], 2, [5u8; 32]),
             ));
             assert_eq!(FlPow::v2_commitment_shards(0, 2), vec![0u16]);
             assert_ok!(Aggregation::crank_round(
@@ -2160,6 +2181,43 @@ mod tests {
             ));
             assert!(Aggregation::rounds(0, 0).is_some());
             assert_eq!(Aggregation::rounds(0, 0).unwrap().round_id, 2);
+
+            // Ordinary first commitments remain admissible throughout Open.
+            assert_ok!(FlPow::submit_commitment(
+                RuntimeOrigin::signed(workers[1].clone()),
+                build_commitment(workers[1].clone(), &vrf_pairs[1], 2, [6u8; 32]),
+            ));
+            let round = Aggregation::rounds(0, 0).expect("round 2");
+            assert_ok!(Aggregation::close_commits(
+                RuntimeOrigin::signed(round.leader.clone()),
+                0,
+            ));
+            let snapshot = Aggregation::round_commitment_snapshot(0, 0)
+                .expect("close_commits snapshots eligible commitments");
+            assert_eq!(snapshot.2, 2);
+            assert_eq!(snapshot.3.len(), 2);
+            assert_noop!(
+                FlPow::submit_commitment(
+                    RuntimeOrigin::signed(workers[2].clone()),
+                    build_commitment(workers[2].clone(), &vrf_pairs[2], 2, [7u8; 32]),
+                ),
+                flchain_fl_pow::Error::<Runtime>::CommitmentWindowClosed,
+            );
+            assert_ok!(Aggregation::finalize_seed(
+                RuntimeOrigin::signed(round.leader),
+                0,
+            ));
+
+            // Worker 72 is still a first-time submitter after the rejected
+            // CommitClosed call. Learning the seed does not change admission.
+            assert_noop!(
+                FlPow::submit_commitment(
+                    RuntimeOrigin::signed(workers[2].clone()),
+                    build_commitment(workers[2].clone(), &vrf_pairs[2], 2, [7u8; 32]),
+                ),
+                flchain_fl_pow::Error::<Runtime>::CommitmentWindowClosed,
+            );
+            assert_eq!(snapshot.3.len(), FlPow::v2_commitment_bindings(0, 2).len());
         });
     }
 }

@@ -2893,28 +2893,22 @@ fn v21_submit_openings_rejects_tampering() {
             crate::Error::<Test>::OpeningCountMismatch,
         );
 
-        // Wrong root: a second worker whose registered commitment root does
-        // not match the vector it opens.
+        let snapshot = Aggregation::round_commitment_snapshot(task, 0)
+            .expect("close_commits freezes the commitment set");
+        assert_eq!(snapshot.2, epoch);
+        assert_eq!(snapshot.3.len(), 1);
+
+        // A provider record added after close_commits is not a participant,
+        // even when it can produce correctly shaped post-seed openings.
         let other = worker_vector(vec![1, 2, 3, 4, 5, 6, 7, 9], 3);
-        register_v2_commitment(
-            task,
-            epoch,
-            V2CommitmentInfo {
-                worker: 2,
-                shard_index: 0,
-                update_root: [0xAB; 32], // not `other.root`
-                vector_len: Some(other.values.len() as u32),
-                payload_root: None,
-                masked_payload_hash: [0u8; 32],
-            },
-        );
+        register_v2_commitment(task, epoch, info_for(2, &other));
         assert_noop!(
             Aggregation::submit_openings(
                 RuntimeOrigin::signed(2),
                 task,
                 bounded_openings(openings_for(task, &other))
             ),
-            crate::Error::<Test>::OpeningProofInvalid,
+            crate::Error::<Test>::NotRoundParticipant,
         );
 
         // The valid set still verifies after all the rejections.
@@ -2923,6 +2917,29 @@ fn v21_submit_openings_rejects_tampering() {
             task,
             bounded_openings(valid),
         ));
+    });
+}
+
+#[test]
+fn seed_finalization_requires_the_commitment_snapshot() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        ensure_legacy_commitment(task, 0);
+        assert_ok!(Aggregation::crank_round(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+        ));
+        let leader = current_leader(task);
+        assert_ok!(Aggregation::close_commits(
+            RuntimeOrigin::signed(leader),
+            task,
+        ));
+        crate::RoundCommitmentSnapshots::<Test>::remove(task, 0);
+
+        assert_noop!(
+            Aggregation::finalize_seed(RuntimeOrigin::signed(leader), task),
+            crate::Error::<Test>::CommitmentSnapshotMissing,
+        );
     });
 }
 
