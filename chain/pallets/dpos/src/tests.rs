@@ -204,6 +204,16 @@ fn pallet_registers_and_elects_active_delegates() {
         assert_ok!(Dpos::delegate(RuntimeOrigin::signed(12), 1, 75));
         assert_ok!(Dpos::run_election(RuntimeOrigin::root()));
 
+        assert_eq!(Dpos::election_round(), 0);
+        assert!(Dpos::active_delegates().is_empty());
+        assert_eq!(
+            Dpos::planned_delegates()
+                .expect("planned delegates")
+                .into_inner(),
+            vec![3, 2, 1]
+        );
+
+        Dpos::do_start_session(1);
         assert_eq!(Dpos::election_round(), 1);
         assert_eq!(Dpos::active_delegates().into_inner(), vec![3, 2, 1]);
         assert_eq!(Dpos::delegate_for_slot(4), Some(2));
@@ -237,6 +247,13 @@ fn delegations_boost_candidate_effective_stake() {
         assert_eq!(Dpos::delegated_stake(1), 200);
 
         assert_ok!(Dpos::run_election(RuntimeOrigin::root()));
+        assert_eq!(
+            Dpos::planned_delegates()
+                .expect("planned delegates")
+                .into_inner(),
+            vec![1, 2, 3]
+        );
+        Dpos::do_start_session(1);
         assert_eq!(Dpos::active_delegates().into_inner(), vec![1, 2, 3]);
     });
 }
@@ -704,4 +721,182 @@ fn slash_overflows_to_durable_map_when_cleanup_queue_is_full() {
             assert_eq!(Dpos::delegation_of(2_000 + offset), None);
         }
     });
+}
+
+#[test]
+#[should_panic(expected = "duplicate DPoS genesis candidate configured")]
+fn genesis_config_rejects_duplicate_delegate_ids() {
+    let mut storage = frame_system::GenesisConfig::<Test>::default()
+        .build_storage()
+        .expect("mock storage");
+    pallet_balances::GenesisConfig::<Test> {
+        balances: vec![(1, 10_000)],
+        dev_accounts: None,
+    }
+    .assimilate_storage(&mut storage)
+    .expect("balances genesis config");
+    crate::GenesisConfig::<Test> {
+        candidates: vec![
+            DelegateCandidate {
+                delegate_id: 1,
+                stake: 100,
+                reputation: 8_000,
+            },
+            DelegateCandidate {
+                delegate_id: 1,
+                stake: 200,
+                reputation: 9_000,
+            },
+        ],
+    }
+    .assimilate_storage(&mut storage)
+    .expect("dpos genesis config");
+}
+
+#[test]
+fn signed_stake_update_preserves_existing_reputation() {
+    new_test_ext().execute_with(|| {
+        set_stake(1, 500);
+        assert_ok!(Dpos::register_candidate(
+            RuntimeOrigin::root(),
+            1,
+            100,
+            8_500
+        ));
+        assert_eq!(Dpos::candidates(1).expect("candidate").reputation, 8_500);
+
+        // Signed stake increase must pass reputation == 0 and keep the stored
+        // reputation intact rather than resetting it to 0.
+        assert_ok!(Dpos::register_candidate(
+            RuntimeOrigin::signed(1),
+            1,
+            250,
+            0
+        ));
+        let updated = Dpos::candidates(1).expect("candidate");
+        assert_eq!(updated.stake, 250);
+        assert_eq!(updated.reputation, 8_500);
+
+        // Signed callers still cannot self-report a non-zero reputation.
+        assert_noop!(
+            Dpos::register_candidate(RuntimeOrigin::signed(1), 1, 300, 9_999),
+            crate::Error::<Test>::SelfReportedReputation
+        );
+
+        // Root updates continue to set reputation explicitly.
+        assert_ok!(Dpos::register_candidate(
+            RuntimeOrigin::root(),
+            1,
+            300,
+            7_000
+        ));
+        assert_eq!(Dpos::candidates(1).expect("candidate").reputation, 7_000);
+    });
+}
+
+#[test]
+fn run_election_keeps_active_delegates_in_sync_until_session_start() {
+    new_test_ext_with_candidates(vec![
+        DelegateCandidate {
+            delegate_id: 1,
+            stake: 100,
+            reputation: 5_000,
+        },
+        DelegateCandidate {
+            delegate_id: 2,
+            stake: 200,
+            reputation: 5_000,
+        },
+    ])
+    .execute_with(|| {
+        assert_eq!(Dpos::election_round(), 1);
+        assert_eq!(Dpos::active_delegates().into_inner(), vec![2, 1]);
+
+        set_stake(3, 500);
+        assert_ok!(Dpos::register_candidate(
+            RuntimeOrigin::root(),
+            3,
+            500,
+            9_000
+        ));
+
+        // Manual run_election stages PlannedDelegates without mutating
+        // ActiveDelegates mid-session or incrementing ElectionRound twice.
+        assert_ok!(Dpos::run_election(RuntimeOrigin::root()));
+        assert_eq!(Dpos::active_delegates().into_inner(), vec![2, 1]);
+        assert_eq!(Dpos::election_round(), 1);
+        assert_eq!(
+            Dpos::planned_delegates()
+                .expect("planned delegates")
+                .into_inner(),
+            vec![3, 2, 1]
+        );
+
+        // Activating the next session promotes PlannedDelegates and increments
+        // ElectionRound exactly once.
+        Dpos::do_start_session(1);
+        assert_eq!(Dpos::active_delegates().into_inner(), vec![3, 2, 1]);
+        assert!(Dpos::planned_delegates().is_none());
+        assert_eq!(Dpos::election_round(), 2);
+    });
+}
+
+#[test]
+fn slash_offender_evicts_planned_delegates_and_emits_actual_slashed() {
+    new_test_ext().execute_with(|| {
+        frame_system::Pallet::<Test>::set_block_number(1);
+        assert_ok!(Dpos::register_candidate(
+            RuntimeOrigin::root(),
+            1,
+            100,
+            5_000
+        ));
+        assert_ok!(Dpos::register_candidate(
+            RuntimeOrigin::root(),
+            2,
+            200,
+            5_000
+        ));
+
+        assert_eq!(Dpos::plan_new_session(1), Some(vec![2, 1]));
+        assert_eq!(
+            Dpos::planned_delegates()
+                .expect("planned delegates")
+                .into_inner(),
+            vec![2, 1]
+        );
+
+        // Simulate a reserve shortfall (only 40 of 200 still reserved) so
+        // `slash_reserved` returns a non-zero remainder; CandidateSlashed must
+        // report the actual burned amount (40), not raw `slash_amount` (100).
+        let _ = <Balances as ReservableCurrency<u64>>::unreserve(&2, 160);
+        Dpos::slash_offender(&2, sp_runtime::Perbill::from_percent(50));
+
+        assert_eq!(
+            Dpos::planned_delegates()
+                .expect("remaining planned delegate")
+                .into_inner(),
+            vec![1]
+        );
+        frame_system::Pallet::<Test>::assert_has_event(RuntimeEvent::Dpos(
+            crate::Event::CandidateSlashed {
+                account: 2,
+                amount: 40,
+            },
+        ));
+
+        // Evicting the last planned delegate clears PlannedDelegates to None
+        // instead of leaving Some([]) which would wipe ActiveDelegates.
+        Dpos::slash_offender(&1, sp_runtime::Perbill::from_percent(100));
+        assert!(Dpos::planned_delegates().is_none());
+    });
+}
+
+#[test]
+fn rotation_handles_slots_above_u32_max() {
+    let delegates = vec![10u64, 20u64, 30u64];
+    // 2^32 % 3 == 1 (truncating to u32 first would yield 0).
+    let slot = u64::from(u32::MAX) + 1;
+    assert_eq!(delegate_for_slot(&delegates, slot), Some(20));
+    assert_eq!(delegate_for_slot(&delegates, slot + 1), Some(30));
 }

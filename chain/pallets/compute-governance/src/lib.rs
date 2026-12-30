@@ -361,6 +361,18 @@ pub mod pallet {
                     "safety council requires emergency policy"
                 );
             }
+            if self
+                .track_policies
+                .iter()
+                .any(|(t, _)| *t == Track::Emergency)
+            {
+                assert!(
+                    self.track_policies
+                        .iter()
+                        .any(|(t, _)| *t == Track::Recovery),
+                    "emergency track requires recovery policy"
+                );
+            }
 
             assert!(
                 self.track_policies.len() <= 6,
@@ -416,6 +428,12 @@ pub mod pallet {
                         "duplicate compute governance member"
                     );
                 }
+            }
+            for who in &self.council_members {
+                assert!(
+                    !self.safety_members.contains(who),
+                    "council and safety members must be disjoint"
+                );
             }
             GovernanceAuthorityActive::<T>::put(!self.track_policies.is_empty());
             CouncilMembers::<T>::put(
@@ -552,36 +570,34 @@ pub mod pallet {
                 Self::action_execution_weight(&action).all_lte(maximum),
                 Error::<T>::ActionTooHeavy
             );
+            let members = if track == Track::Emergency {
+                SafetyMembers::<T>::get()
+            } else {
+                CouncilMembers::<T>::get()
+            };
             let mut conflicts = declared_conflicts.into_inner();
             match &action {
                 Action::Grant { beneficiary, .. } | Action::AllocateTeam { beneficiary, .. } => {
-                    if !conflicts.contains(beneficiary) {
+                    if members.contains(beneficiary) && !conflicts.contains(beneficiary) {
                         conflicts.push(beneficiary.clone());
                     }
                 }
                 Action::AttestSession { recipients, .. } => {
                     for (beneficiary, _) in recipients {
-                        if !conflicts.contains(beneficiary) {
+                        if members.contains(beneficiary) && !conflicts.contains(beneficiary) {
                             conflicts.push(beneficiary.clone());
                         }
                     }
                 }
                 _ => {}
             }
-            let council = CouncilMembers::<T>::get();
-            let safety = SafetyMembers::<T>::get();
             for who in T::ActionExecutor::related_parties(&action)? {
-                if (council.contains(&who) || safety.contains(&who)) && !conflicts.contains(&who) {
+                if members.contains(&who) && !conflicts.contains(&who) {
                     conflicts.push(who);
                 }
             }
             let conflicts: BoundedVec<_, T::MaxMembers> =
                 conflicts.try_into().map_err(|_| Error::<T>::TooMany)?;
-            let members = if track == Track::Emergency {
-                SafetyMembers::<T>::get()
-            } else {
-                CouncilMembers::<T>::get()
-            };
             ensure!(members.contains(&proposer), Error::<T>::NotMember);
             ensure!(
                 !T::ProtectedAccounts::contains(&proposer) && !conflicts.contains(&proposer),
@@ -701,7 +717,12 @@ pub mod pallet {
         /// Upgrade bytes are carried only at final execution; no unbounded
         /// free preimage storage and no call supplied by the proposer.
         #[pallet::call_index(5)]
-        #[pallet::weight(Weight::from_parts(250_000_000,32_000).saturating_add(Weight::from_parts(2_000,1).saturating_mul(code.len() as u64)))]
+        #[pallet::weight((
+            Weight::from_parts(250_000_000, 32_000)
+                .saturating_add(T::DbWeight::get().reads_writes(8, 6))
+                .saturating_add(Weight::from_parts(2_000, 1).saturating_mul(code.len() as u64)),
+            DispatchClass::Operational,
+        ))]
         #[frame_support::transactional]
         pub fn execute_with_preimage(
             origin: OriginFor<T>,
@@ -802,7 +823,10 @@ pub mod pallet {
                 Error::<T>::SeparationRequired
             );
             ensure!(
-                !T::ProtectedAccounts::contains(&who) && !p.conflicts.contains(&who),
+                !T::ProtectedAccounts::contains(&who)
+                    && !T::ProtectedAccounts::contains(&p.proposer)
+                    && !p.approvals.iter().any(T::ProtectedAccounts::contains)
+                    && !p.conflicts.contains(&who),
                 Error::<T>::ConflictOfInterest
             );
             // The cheap preimage entry must reject business actions before
@@ -812,6 +836,27 @@ pub mod pallet {
                 code.is_none() || matches!(&p.action, Action::UpgradeReview { .. }),
                 Error::<T>::WrongPreimage
             );
+            match &p.action {
+                Action::Grant { beneficiary, .. } | Action::AllocateTeam { beneficiary, .. } => {
+                    ensure!(
+                        *beneficiary != p.proposer
+                            && *beneficiary != who
+                            && !p.approvals.contains(beneficiary),
+                        Error::<T>::ConflictOfInterest
+                    );
+                }
+                Action::AttestSession { recipients, .. } => {
+                    for (beneficiary, _) in recipients {
+                        ensure!(
+                            *beneficiary != p.proposer
+                                && *beneficiary != who
+                                && !p.approvals.contains(beneficiary),
+                            Error::<T>::ConflictOfInterest
+                        );
+                    }
+                }
+                _ => {}
+            }
             // Related parties can become known after proposal creation. New
             // conflicts never acquire authority through an old snapshot.
             for party in T::ActionExecutor::related_parties(&p.action)? {
@@ -1056,6 +1101,15 @@ pub mod pallet {
                     ensure!(
                         ActiveIncident::<T>::get() == Some(*incident),
                         Error::<T>::WrongIncident
+                    );
+                    let pause_until = NewWorkPauseUntil::<T>::get();
+                    ensure!(
+                        pause_until > 0 && now <= pause_until,
+                        Error::<T>::InvalidPause
+                    );
+                    ensure!(
+                        *duration > 0 && *duration <= max_pause,
+                        Error::<T>::InvalidPause
                     );
                     let until = now.checked_add(*duration).ok_or(Error::<T>::Overflow)?;
                     EmergencyWindowStart::<T>::put(now);

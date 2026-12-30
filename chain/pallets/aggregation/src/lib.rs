@@ -1937,24 +1937,27 @@ pub mod pallet {
             shard_index: ShardIndex,
         ) -> DispatchResult {
             ensure_signed(origin)?;
-            // M8 emergency pause: freeze the round cadence. Every `crank_round`
-            // path either opens Round 1, opens the next round, or archives a
-            // timed-out attempt and opens a retry — all of which create a new
-            // round or a new attempt. Refuse the whole crank while paused;
-            // `settle_round` / `prune_round` remain available so an in-flight
-            // round still drains.
-            ensure!(!Paused::<T>::get(), Error::<T>::Paused);
             let now = <frame_system::Pallet<T>>::block_number();
+            if let Some(state) = Rounds::<T>::get(task_id, shard_index)
+                && state.phase.is_live()
+                && RoundAuditPending::<T>::get(task_id, shard_index)
+            {
+                return Self::resolve_anomaly_audit(task_id, shard_index, state);
+            }
+
+            // M8 emergency pause: freeze the round cadence. Every remaining
+            // `crank_round` path either opens Round 1, opens the next round,
+            // or archives a timed-out attempt and opens a retry — all of which
+            // create a new round or a new attempt. Refuse those while paused;
+            // `resolve_anomaly_audit` above and `settle_round` / `prune_round`
+            // remain available so an in-flight round still drains.
+            ensure!(!Paused::<T>::get(), Error::<T>::Paused);
 
             let Some(state) = Rounds::<T>::get(task_id, shard_index) else {
                 // Round cadence entry point: auto-open Round 1 for Assigned
                 // V2 tasks.
                 return Self::open_round(task_id, shard_index, 1, 1, now);
             };
-
-            if state.phase.is_live() && RoundAuditPending::<T>::get(task_id, shard_index) {
-                return Self::resolve_anomaly_audit(task_id, shard_index, state);
-            }
             if state.phase.is_live() {
                 ensure!(now > state.phase_deadline, Error::<T>::DeadlineNotReached);
                 Self::deposit_event(Event::RoundTimedOut {
@@ -2311,6 +2314,16 @@ pub mod pallet {
                     round_id.saturating_add(T::RetentionRounds::get()) <= current.round_id,
                     Error::<T>::RetentionNotElapsed
                 );
+                // Keep finalized round outcomes and loss-report storage alive
+                // until `LossReportWindowBlocks` elapses so a signed prune
+                // cannot starve late-but-in-window committee loss reports.
+                if let Some(finalized_at) = outcome.finalized_at {
+                    let now = <frame_system::Pallet<T>>::block_number();
+                    ensure!(
+                        now > finalized_at.saturating_add(T::LossReportWindowBlocks::get().into()),
+                        Error::<T>::RetentionNotElapsed
+                    );
+                }
             }
             RoundOutcomes::<T>::remove((task_id, shard_index, round_id));
             AttemptHistory::<T>::remove((task_id, shard_index, round_id));
@@ -2353,6 +2366,15 @@ pub mod pallet {
             let state = Rounds::<T>::get(task_id, shard_index).ok_or(Error::<T>::RoundNotFound)?;
             ensure!(
                 state.phase == RoundPhase::SeedFinalized,
+                Error::<T>::PhaseMismatch
+            );
+            // `close_openings` freezes `RoundParticipants` while leaving
+            // `state.phase == SeedFinalized` during an anomaly audit. Reject
+            // late openings here so a dropped worker cannot insert a
+            // current-attempt opening mid-audit and frame an honest leader for
+            // selective omission.
+            ensure!(
+                !RoundAuditPending::<T>::get(task_id, shard_index),
                 Error::<T>::PhaseMismatch
             );
             let seed = state.seed.ok_or(Error::<T>::SeedMissing)?;
@@ -2495,11 +2517,15 @@ pub mod pallet {
                 dropped.len() <= infos.len(),
                 Error::<T>::UnknownDroppedWorker
             );
+            let mut unique_dropped: Vec<T::AccountId> = Vec::with_capacity(dropped.len());
             for account in dropped.iter() {
                 ensure!(
                     infos.iter().any(|info| &info.worker == account),
                     Error::<T>::UnknownDroppedWorker
                 );
+                if !unique_dropped.contains(account) {
+                    unique_dropped.push(account.clone());
+                }
             }
 
             let mut included: Vec<T::AccountId> = Vec::with_capacity(infos.len());
@@ -2512,7 +2538,7 @@ pub mod pallet {
                         record.round_id == state.round_id && record.attempt == state.attempt
                     })
                     .unwrap_or(false);
-                if dropped.contains(&info.worker) {
+                if unique_dropped.contains(&info.worker) {
                     ensure!(!has_opening, Error::<T>::CannotDropOpened);
                 } else {
                     ensure!(has_opening, Error::<T>::MissingOpening);
@@ -2529,7 +2555,7 @@ pub mod pallet {
                 .try_into()
                 .map_err(|_| Error::<T>::TooManyParticipants)?;
             let (participant_count, dropped_count) =
-                (participants.len() as u32, dropped.len() as u32);
+                (participants.len() as u32, unique_dropped.len() as u32);
             // S6a: score the frozen cohort BEFORE it is stored, so the
             // evidence request and participant set describe the same attempt.
             // `participants` is unchanged regardless of the statistical labels.
@@ -2593,7 +2619,25 @@ pub mod pallet {
                     BoundedVec::<T::AccountId, T::MaxRoundParticipants>::default(),
                 );
                 Self::advance_phase(&mut state, RoundPhase::OpeningsVerified);
+                let (round_id, attempt) = (state.round_id, state.attempt);
                 Rounds::<T>::insert(task_id, shard_index, state);
+                let mut committed_workers: Vec<T::AccountId> = Vec::new();
+                for info in Self::shard_commitments(task_id, task.epoch, shard_index) {
+                    if !committed_workers.contains(&info.worker) {
+                        committed_workers.push(info.worker);
+                    }
+                }
+                let participant_count = participants.len() as u32;
+                let dropped_count =
+                    (committed_workers.len() as u32).saturating_sub(participant_count);
+                Self::deposit_event(Event::RoundOpeningsVerified {
+                    task_id,
+                    shard_index,
+                    round_id,
+                    attempt,
+                    participants: participant_count,
+                    dropped: dropped_count,
+                });
             }
             Ok(())
         }
@@ -3121,15 +3165,10 @@ pub mod pallet {
                         // this append-only V3 evidence layout. The sentinel
                         // says `chunk_hash` is the complete ordered masked
                         // payload hash, not the hash of an individual chunk.
-                        // Protocols 7 and 8 (PoTT v3/v4 audit reveals, ADRs
-                        // 0049 and 0052) leave aggregation unchanged and
-                        // explicitly adopt the same meaning. Later protocols
-                        // fail closed until they define their own semantics
-                        // instead of inheriting it.
-                        ensure!(
-                            matches!(protocol_version, 6..=8),
-                            Error::<T>::ChallengeInvalid
-                        );
+                        // Later FL protocols (>= 6, including v14) inherit this
+                        // completion-receipt layout while the exact equality
+                        // check above (`protocol_version == T::FlProtocolVersion::get()`)
+                        // still rejects stale or future-version receipts.
                         ensure!(
                             chunk_index == RECEIPT_V6_COMPLETION_INDEX,
                             Error::<T>::ChallengeInvalid
@@ -3839,7 +3878,7 @@ pub mod pallet {
             reason: AggregatorSlashReason,
             slash_bps: u32,
         ) {
-            let _ =
+            let slashed =
                 flchain_task_registry::Pallet::<T>::slash_aggregator_bond(&state.leader, slash_bps);
             if matches!(
                 reason,
@@ -3847,15 +3886,17 @@ pub mod pallet {
             ) {
                 flchain_task_registry::Pallet::<T>::evict_aggregator(&state.leader);
             }
-            Self::deposit_event(Event::LeaderSlashed {
-                task_id,
-                shard_index,
-                round_id: state.round_id,
-                attempt: state.attempt,
-                leader: state.leader.clone(),
-                reason,
-                slash_bps,
-            });
+            if !slashed.is_zero() {
+                Self::deposit_event(Event::LeaderSlashed {
+                    task_id,
+                    shard_index,
+                    round_id: state.round_id,
+                    attempt: state.attempt,
+                    leader: state.leader.clone(),
+                    reason,
+                    slash_bps,
+                });
+            }
         }
 
         /// Shared finalization effects (`Attesting` → `Finalized`), used by
@@ -4250,7 +4291,8 @@ pub mod pallet {
             // chain). If no retry is possible — attempts exhausted, no
             // bonded aggregator remains (M4 eviction), or the task left the
             // Assigned state — the round closes instead of wedging.
-            if !RoundAuditPending::<T>::contains_key(task_id, shard_index)
+            if !Paused::<T>::get()
+                && !RoundAuditPending::<T>::contains_key(task_id, shard_index)
                 && state.attempt < T::MaxAttemptsPerRound::get()
             {
                 let next_attempt = state.attempt.saturating_add(1);
@@ -4324,6 +4366,17 @@ pub mod pallet {
                         flchain_task_registry::Pallet::<T>::task_completion_request(task_id)
                             .is_some_and(|request| request.drain_epoch == epoch);
                     if !draining {
+                        let committed_shards =
+                            T::CommitmentSource::verified_v2_commitment_shards(task_id, epoch);
+                        if committed_shards.contains(&shard_index) {
+                            // A committed shard that exhausts retries never
+                            // emits `note_sketch_verified` for its honest
+                            // workers. Mark the epoch aborted before releasing
+                            // or advancing the barrier so `pallet-rewards`
+                            // abstains instead of slashing honest committed
+                            // workers for `MissingSketchOpening`.
+                            AbortedAuditEpochs::<T>::insert(task_id, epoch, true);
+                        }
                         let mut active = EpochActiveShards::<T>::get(task_id, epoch);
                         if active.contains(&shard_index) {
                             active.retain(|shard| *shard != shard_index);
@@ -4332,12 +4385,7 @@ pub mod pallet {
                                 .iter()
                                 .all(|shard| progress.iter().any(|(done, _)| done == shard))
                             {
-                                if progress.is_empty()
-                                    && T::CommitmentSource::verified_v2_commitment_shards(
-                                        task_id, epoch,
-                                    )
-                                    .is_empty()
-                                {
+                                if progress.is_empty() && committed_shards.is_empty() {
                                     EpochActiveShards::<T>::remove(task_id, epoch);
                                 } else {
                                     Self::complete_epoch_barrier(
@@ -4365,6 +4413,7 @@ pub mod pallet {
         /// Called transactionally after FL-PoW's authoritative emptiness checks.
         #[frame_support::transactional]
         pub fn close_empty_epoch(task_id: TaskId, epoch: u32) -> DispatchResult {
+            ensure!(!Paused::<T>::get(), Error::<T>::Paused);
             let task = flchain_task_registry::Pallet::<T>::tasks(task_id)
                 .ok_or(Error::<T>::TaskNotFound)?;
             ensure!(task.epoch == epoch, Error::<T>::EpochBarrierPending);
@@ -4444,7 +4493,7 @@ pub mod pallet {
         pub fn close_empty_epoch_weight() -> Weight {
             let n = u64::from(T::MaxTaskShards::get());
             T::DbWeight::get()
-                .reads_writes(5 + 2 * n, 2 + 3 * n)
+                .reads_writes(6 + 2 * n, 2 + 3 * n)
                 .saturating_add(Weight::from_parts(
                     30_000_000 + n * 2_000_000,
                     16 * 1024 + n * 4096,

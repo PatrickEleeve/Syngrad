@@ -1,4 +1,4 @@
-"""Spec 54 audit economics. Probability checks assume ideal distinct draws."""
+"""Spec 55 audit economics (carried forward from Spec 54). Probability checks assume ideal distinct draws."""
 
 import hashlib
 import json
@@ -30,8 +30,8 @@ def number(pat, s):
 def test_runtime_and_lean_assumptions():
     manifest = json.loads(read("protocol/current-capabilities.json"))
     assert (manifest["runtime_spec_version"], manifest["fl_protocol_version"]) == (
-        54,
-        13,
+        55,
+        14,
     )
     rt = read("chain/runtime/src/lib.rs")
     powlib = read("chain/pallets/fl-pow/src/lib.rs")
@@ -50,6 +50,14 @@ def test_runtime_and_lean_assumptions():
         cn("MaxChallengeCommittee"),
         cn("ChallengeCommitteeMultiplier"),
     ) == (7, 14, 2)
+    assert cn("AnomalyAuditTimeoutBlocks") == 2000
+    assert cn("AnomalyAuditTimeoutBlocks") > (
+        cn("AuditEntropyDelayBlocks")
+        + cn("AuditVoteDeadlineBlocks")
+        + cn("ChallengeWindowBlocks")
+        + cn("MaxChallengeAttempts") * (cn("AuditVoteDeadlineBlocks") + 300)
+    )
+    assert cn("BlocksPerYear") == 10_512_000
     assert "let threshold = members.saturating_mul(2).div_ceil(3).max(1);" in powlib
     assert (cn("MinTrainSteps"), cn("MaxTrainSteps")) == (50, 500)
     assert (
@@ -87,6 +95,7 @@ def test_runtime_and_lean_assumptions():
         minRobustCohort=cn("MinRobustCohort"),
         minAuditCommitteeSize=cn("MinAuditCommitteeSize"),
         challengeWindowBlocks=cn("ChallengeWindowBlocks"),
+        anomalyAuditTimeoutBlocks=cn("AnomalyAuditTimeoutBlocks"),
     )
     lean = {
         k: int(v)
@@ -96,7 +105,7 @@ def test_runtime_and_lean_assumptions():
             re.M,
         )
     }
-    assert lean == params and len(lean) == 13, (lean, params)
+    assert lean == params and len(lean) == 14, (lean, params)
 
 
 # Independent mathematical representation: include the window, then

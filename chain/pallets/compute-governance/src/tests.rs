@@ -997,3 +997,228 @@ fn preimage_entry_rejects_business_before_expensive_related_party_reads() {
         assert_eq!(REVIEW_READS.get(), reads);
     });
 }
+
+#[test]
+fn non_member_recipients_do_not_overflow_conflicts_and_cannot_self_execute() {
+    ext().execute_with(|| {
+        System::set_block_number(1);
+        // 12 recipients exceeds MaxMembers (8): 1 council member (2) + 11 non-members.
+        let mut recipients: Vec<(u64, u128)> = vec![(2, 10)];
+        for acct in 101u64..=111 {
+            recipients.push((acct, 5));
+        }
+        let action = Action::AttestSession {
+            session: 9,
+            pool: 3,
+            recipients: recipients.try_into().unwrap(),
+            evidence: [2; 32],
+        };
+        assert_ok!(Governance::propose(
+            RuntimeOrigin::signed(1),
+            [80; 32],
+            action,
+            [1; 32],
+            BoundedVec::default()
+        ));
+        let p = Proposals::<Test>::get([80; 32]).unwrap();
+        assert_eq!(p.conflicts.into_inner(), vec![2]);
+        assert_noop!(
+            Governance::approve(RuntimeOrigin::signed(2), [80; 32]),
+            Error::<Test>::ConflictOfInterest
+        );
+        approve(80, 3);
+        approve(80, 4);
+        System::set_block_number(6);
+        // Non-member recipient is still barred from executing its own payout.
+        assert_noop!(
+            Governance::execute(RuntimeOrigin::signed(101), [80; 32]),
+            Error::<Test>::ConflictOfInterest
+        );
+        assert_ok!(Governance::execute(RuntimeOrigin::signed(5), [80; 32]));
+    });
+}
+
+#[test]
+fn protected_accounts_rechecked_against_proposer_and_approvals_at_execute() {
+    for become_protected in [1u64, 2u64] {
+        ext().execute_with(|| {
+            System::set_block_number(1);
+            ready(81, simple());
+            System::set_block_number(6);
+            PROTECTED.set(become_protected);
+            assert_noop!(
+                Governance::execute(RuntimeOrigin::signed(99), [81; 32]),
+                Error::<Test>::ConflictOfInterest
+            );
+            assert_eq!(
+                Proposals::<Test>::get([81; 32]).unwrap().status,
+                Status::Approved
+            );
+        });
+    }
+}
+
+#[test]
+fn genesis_rejects_emergency_without_recovery_and_overlapping_councils() {
+    let invalid = [
+        // Emergency without Recovery would allow irreversible HaltRewards bricking.
+        GenesisConfig::<Test> {
+            rewards_halted: false,
+            council_members: vec![1, 2, 3, 4],
+            safety_members: vec![11, 12, 13, 14],
+            track_policies: vec![
+                (
+                    Track::Ordinary,
+                    TrackPolicy {
+                        threshold: 2,
+                        delay: 5,
+                        lifetime: 100,
+                    },
+                ),
+                (
+                    Track::Emergency,
+                    TrackPolicy {
+                        threshold: 2,
+                        delay: 0,
+                        lifetime: 100,
+                    },
+                ),
+            ],
+        },
+        // Overlapping council_members and safety_members (account 4 in both).
+        GenesisConfig::<Test> {
+            rewards_halted: false,
+            council_members: vec![1, 2, 3, 4, 5],
+            safety_members: vec![4, 12, 13, 14],
+            track_policies: vec![
+                (
+                    Track::Ordinary,
+                    TrackPolicy {
+                        threshold: 2,
+                        delay: 5,
+                        lifetime: 100,
+                    },
+                ),
+                (
+                    Track::Emergency,
+                    TrackPolicy {
+                        threshold: 2,
+                        delay: 0,
+                        lifetime: 100,
+                    },
+                ),
+                (
+                    Track::Recovery,
+                    TrackPolicy {
+                        threshold: 3,
+                        delay: 10,
+                        lifetime: 100,
+                    },
+                ),
+            ],
+        },
+    ];
+    for genesis in invalid {
+        let result = std::panic::catch_unwind(|| {
+            let storage = frame_system::GenesisConfig::<Test>::default()
+                .build_storage()
+                .unwrap();
+            sp_io::TestExternalities::new(storage).execute_with(|| genesis.build());
+        });
+        assert!(result.is_err());
+    }
+}
+
+#[test]
+fn extend_emergency_requires_active_pause_and_max_pause_bound() {
+    // Cannot extend after Resume cleared NewWorkPauseUntil.
+    ext().execute_with(|| {
+        emergency(
+            1,
+            Action::EmergencyPause {
+                incident: [3; 32],
+                duration: 10,
+            },
+        );
+        assert_ok!(Governance::execute(RuntimeOrigin::signed(99), [1; 32]));
+        major(
+            2,
+            Action::ExtendEmergency {
+                incident: [3; 32],
+                duration: 5,
+            },
+        );
+        System::set_block_number(5);
+        emergency(3, Action::Resume { incident: [3; 32] });
+        assert_ok!(Governance::execute(RuntimeOrigin::signed(99), [3; 32]));
+        System::set_block_number(10);
+        assert_noop!(
+            Governance::execute(RuntimeOrigin::signed(99), [2; 32]),
+            Error::<Test>::InvalidPause
+        );
+    });
+
+    // Cannot extend strictly after the pause window expired.
+    ext().execute_with(|| {
+        emergency(
+            1,
+            Action::EmergencyPause {
+                incident: [3; 32],
+                duration: 10,
+            },
+        );
+        assert_ok!(Governance::execute(RuntimeOrigin::signed(99), [1; 32]));
+        major(
+            2,
+            Action::ExtendEmergency {
+                incident: [3; 32],
+                duration: 5,
+            },
+        );
+        System::set_block_number(11);
+        assert_noop!(
+            Governance::execute(RuntimeOrigin::signed(99), [2; 32]),
+            Error::<Test>::InvalidPause
+        );
+    });
+
+    // Cannot extend with duration > proposal.max_pause.
+    ext().execute_with(|| {
+        emergency(
+            1,
+            Action::EmergencyPause {
+                incident: [3; 32],
+                duration: 10,
+            },
+        );
+        assert_ok!(Governance::execute(RuntimeOrigin::signed(99), [1; 32]));
+        major(
+            2,
+            Action::ExtendEmergency {
+                incident: [3; 32],
+                duration: 7,
+            },
+        );
+        Proposals::<Test>::mutate([2; 32], |p| {
+            p.as_mut().unwrap().max_pause = 5;
+        });
+        System::set_block_number(10);
+        assert_noop!(
+            Governance::execute(RuntimeOrigin::signed(99), [2; 32]),
+            Error::<Test>::InvalidPause
+        );
+    });
+}
+
+#[test]
+fn execute_with_preimage_uses_operational_class_and_realistic_weight() {
+    use frame_support::dispatch::GetDispatchInfo;
+    let info = Call::<Test>::execute_with_preimage {
+        id: [1; 32],
+        code: vec![1u8; 64].try_into().unwrap(),
+    }
+    .get_dispatch_info();
+    assert_eq!(info.class, DispatchClass::Operational);
+    assert!(info.call_weight.ref_time() >= 250_000_000 + 64 * 2_000);
+    assert!(info.call_weight.proof_size() >= 32_000 + 64);
+}

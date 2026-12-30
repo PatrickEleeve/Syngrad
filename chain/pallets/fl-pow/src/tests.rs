@@ -5370,3 +5370,270 @@ fn anomaly_collateral_is_atomic_on_insufficient_balance_and_queue_overflow() {
         assert_eq!(Balances::free_balance(1), 1_000);
     });
 }
+
+#[test]
+fn reveal_audit_vote_and_challenge_vote_reject_score_above_10000() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        const WORKER: u64 = 7;
+        let _ = bond_verifiers(12);
+        let key = crate::audit_key(0, &WORKER, 1, 0);
+        assert!(FlPow::schedule_audit(0, &WORKER, 1, 0, 0, 1));
+        crate::AuditBeacons::<Test>::insert(key, ([0x31; 32], 50));
+        assert!(FlPow::draw_audit_committee(0, &WORKER, 1, 0));
+        let committee = FlPow::audit_committee_members(key)
+            .expect("base committee")
+            .into_inner();
+        let voter = committee[0];
+        let nonce = [0x11; 32];
+        let bad_commit = crate::audit_vote_commitment(&voter, &key, 0, true, 10_001, &None, &nonce);
+        assert_ok!(FlPow::commit_audit_vote(
+            RuntimeOrigin::signed(voter),
+            0,
+            WORKER,
+            1,
+            0,
+            bad_commit
+        ));
+        System::set_block_number(11);
+        assert_noop!(
+            FlPow::reveal_audit_vote(
+                RuntimeOrigin::signed(voter),
+                0,
+                WORKER,
+                1,
+                0,
+                true,
+                10_001,
+                None,
+                nonce
+            ),
+            crate::Error::<Test>::InvalidAuditScore
+        );
+    });
+
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        const WORKER: u64 = 8;
+        let verifiers = bond_verifiers(12);
+        let key = settle_verdict(WORKER, true, &[(verifiers[11], true)]);
+        assert_ok!(FlPow::challenge_audit_verdict(
+            RuntimeOrigin::signed(verifiers[0]),
+            0,
+            WORKER,
+            1,
+            0
+        ));
+        let challenge = crate::challenge_key(&key);
+        let committee = FlPow::audit_committee_members(challenge)
+            .expect("challenge committee")
+            .into_inner();
+        let voter = committee[0];
+        let nonce = [0x22; 32];
+        let bad_commit =
+            crate::audit_vote_commitment(&voter, &challenge, 0, false, 10_001, &None, &nonce);
+        assert_ok!(FlPow::commit_audit_challenge_vote(
+            RuntimeOrigin::signed(voter),
+            0,
+            WORKER,
+            1,
+            0,
+            bad_commit
+        ));
+        System::set_block_number(11);
+        assert_noop!(
+            FlPow::reveal_audit_challenge_vote(
+                RuntimeOrigin::signed(voter),
+                0,
+                WORKER,
+                1,
+                0,
+                false,
+                10_001,
+                None,
+                nonce
+            ),
+            crate::Error::<Test>::InvalidAuditScore
+        );
+    });
+}
+
+#[test]
+fn submit_commitment_rejects_dangling_audit_policy_id() {
+    new_test_ext().execute_with(|| {
+        let pair = test_vrf_keypair();
+        setup_worker1_v1_task(&pair);
+        System::set_block_number(1);
+        // DefaultAuditPolicy points to 0; removing AuditPolicies[0] leaves a
+        // dangling id that must fail closed at submission time.
+        crate::AuditPolicies::<Test>::remove(0);
+        assert_noop!(
+            FlPow::submit_commitment(RuntimeOrigin::signed(1), worker1_shard0_commitment(&pair)),
+            crate::Error::<Test>::AuditPolicyNotFound
+        );
+    });
+}
+
+#[test]
+fn draw_challenge_committee_excludes_prior_challenger_and_prior_committee() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        const WORKER: u64 = 48;
+        let verifiers = bond_verifiers(12);
+        let first_challenger = verifiers[0];
+        let second_challenger = verifiers[1];
+        let original = verifiers[11];
+        let key = settle_verdict(WORKER, true, &[(original, true)]);
+        let challenge = crate::challenge_key(&key);
+
+        assert_ok!(FlPow::challenge_audit_verdict(
+            RuntimeOrigin::signed(first_challenger),
+            0,
+            WORKER,
+            1,
+            0
+        ));
+        let first_committee = FlPow::audit_committee_members(challenge)
+            .expect("attempt 1 committee")
+            .into_inner();
+        assert!(!first_committee.contains(&first_challenger));
+
+        System::set_block_number(21);
+        assert_ok!(FlPow::close_audit_challenge(
+            RuntimeOrigin::signed(999),
+            0,
+            WORKER,
+            1,
+            0
+        ));
+
+        assert_ok!(FlPow::challenge_audit_verdict(
+            RuntimeOrigin::signed(second_challenger),
+            0,
+            WORKER,
+            1,
+            0
+        ));
+        let second_committee = FlPow::audit_committee_members(challenge)
+            .expect("attempt 2 committee")
+            .into_inner();
+        assert!(!second_committee.contains(&first_challenger));
+        assert!(!second_committee.contains(&second_challenger));
+        for member in &first_committee {
+            assert!(
+                !second_committee.contains(member),
+                "retry committee must exclude prior-attempt committee members"
+            );
+        }
+    });
+}
+
+#[test]
+fn zero_audit_probability_never_selects_and_on_initialize_caps_drain_per_block() {
+    assert!(!FlPow::should_select_audit(
+        Perbill::from_parts(0),
+        Perbill::from_parts(0)
+    ));
+    assert!(FlPow::should_select_audit(
+        Perbill::from_parts(0),
+        Perbill::from_percent(1)
+    ));
+
+    new_test_ext().execute_with(|| {
+        System::set_block_number(9);
+        for idx in 0..6u64 {
+            assert_ok!(FlPow::queue_audit_selection(
+                10,
+                crate::AuditSelectionOf::<Test> {
+                    worker: 10 + idx,
+                    task_id: 0,
+                    epoch: 1,
+                    shard_index: idx as u16,
+                    vrf_pre_output: [idx as u8; 32],
+                    submitted_at: 9,
+                    num_leaves: 50,
+                }
+            ));
+        }
+        assert_eq!(FlPow::pending_selections_by_task(0), 6);
+
+        System::set_block_number(10);
+        let _ = <FlPow as Hooks<u64>>::on_initialize(10);
+        // Only MAX_AUDIT_SELECTIONS_PER_BLOCK (4) resolve at block 10; the
+        // remaining 2 roll forward cleanly to block 11.
+        assert_eq!(FlPow::pending_selections_by_task(0), 2);
+        assert!(FlPow::pending_audit_selections(10).is_empty());
+        assert_eq!(FlPow::pending_audit_selections(11).len(), 2);
+
+        System::set_block_number(11);
+        let _ = <FlPow as Hooks<u64>>::on_initialize(11);
+        assert_eq!(FlPow::pending_selections_by_task(0), 0);
+        assert!(FlPow::pending_audit_selections(11).is_empty());
+    });
+}
+
+#[test]
+fn settle_commitment_collateral_emits_actual_burned_amount_only() {
+    use frame_support::traits::NamedReservableCurrency;
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        let key_partial = crate::audit_key(0, &1u64, 1, 0);
+        assert_ok!(Balances::reserve_named(
+            &flchain_task_registry::COMMITMENT_COLLATERAL_ID,
+            &1,
+            40,
+        ));
+        crate::CommitmentCollaterals::<Test>::insert(key_partial, (1, 100));
+        System::reset_events();
+        FlPow::settle_commitment_collateral(key_partial, true);
+        assert!(System::events().iter().any(|record| matches!(
+            record.event,
+            RuntimeEvent::FlPow(crate::Event::CommitmentCollateralForfeited {
+                worker: 1,
+                key,
+                amount: 40,
+            }) if key == key_partial
+        )));
+
+        // When nothing is reserved, burning emits no CommitmentCollateralForfeited event.
+        let key_empty = crate::audit_key(0, &1u64, 1, 1);
+        crate::CommitmentCollaterals::<Test>::insert(key_empty, (1, 100));
+        System::reset_events();
+        FlPow::settle_commitment_collateral(key_empty, true);
+        assert!(!System::events().iter().any(|record| matches!(
+            record.event,
+            RuntimeEvent::FlPow(crate::Event::CommitmentCollateralForfeited { .. })
+        )));
+    });
+}
+
+#[test]
+fn audit_policy_below_quantization_floor_is_rejected() {
+    new_test_ext().execute_with(|| {
+        // 1e-18 < 2^-40 (~9.09e-13): below the finest valid transcript grid.
+        assert_noop!(
+            FlPow::set_audit_execution_policy(
+                RuntimeOrigin::root(),
+                crate::AuditExecutionPolicyData {
+                    epsilon_quantized: 1,
+                    epsilon_scale: 18,
+                    min_reexecuted_steps: 3,
+                    model_runtime_fingerprint: [1u8; 32],
+                    calibration_manifest_hash: [2u8; 32],
+                }
+            ),
+            crate::Error::<Test>::InvalidAuditPolicy
+        );
+        // 1e-12 >= 2^-40: accepted.
+        assert_ok!(FlPow::set_audit_execution_policy(
+            RuntimeOrigin::root(),
+            crate::AuditExecutionPolicyData {
+                epsilon_quantized: 1,
+                epsilon_scale: 12,
+                min_reexecuted_steps: 3,
+                model_runtime_fingerprint: [1u8; 32],
+                calibration_manifest_hash: [2u8; 32],
+            }
+        ));
+    });
+}

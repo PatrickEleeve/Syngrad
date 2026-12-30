@@ -8452,6 +8452,8 @@ def _decode_completion_record(payload: bytes):
         response.ParseFromString(raw[response_offset:])
     except Exception as exc:  # noqa: BLE001 - durable protobuf corruption
         raise ValueError("completion receipt record protobuf is corrupt") from exc
+    from .receipts import COMPLETION_RECEIPT_PROTOCOL_VERSION
+
     if (
         not request.worker_id
         or request.opening.worker_id != request.worker_id
@@ -8460,7 +8462,7 @@ def _decode_completion_record(payload: bytes):
         or not response.accepted
         or not response.completion_receipt
         or int(response.receipt_protocol_version)
-        != THRESHOLD_UNMASK_PROTOCOL_VERSION
+        != COMPLETION_RECEIPT_PROTOCOL_VERSION
         or len(response.payload_root) != 32
         or len(response.masked_payload_hash) != 32
         or len(response.receipt_signature) != 64

@@ -1116,6 +1116,14 @@ pub mod pallet {
         pub fn set_worker_active(origin: OriginFor<T>, active: bool) -> DispatchResult {
             let who = ensure_signed(origin)?;
             if active {
+                ensure!(
+                    WorkerCapabilities::<T>::contains_key(&who),
+                    Error::<T>::NoWorkersRegistered
+                );
+                ensure!(
+                    Self::worker_bond_is_sufficient(&who),
+                    Error::<T>::InsufficientBond
+                );
                 ActiveWorkers::<T>::try_mutate(|workers| -> DispatchResult {
                     if !workers.contains(&who) {
                         workers
@@ -1307,6 +1315,10 @@ pub mod pallet {
         #[pallet::call_index(3)]
         #[pallet::weight(T::WeightInfo::assign_task(T::MaxAssignmentsPerTask::get())
             .saturating_add(Pallet::<T>::runtime_fingerprint_filter_weight(1)))]
+        // `workers_for_task` pins `TaskAuditPolicies` before `assign_shards`
+        // validates a full cohort; roll back the pin on `NotEnoughWorkers` or
+        // `TooManyAssignments`.
+        #[frame_support::transactional]
         pub fn assign_task(origin: OriginFor<T>, task_id: TaskId) -> DispatchResult {
             Self::ensure_root_or_task_creator(origin, task_id)?;
 
@@ -1520,6 +1532,13 @@ pub mod pallet {
             // roll the task status and every cleanup write back instead of
             // deleting the only metadata that can recover the stranded funds.
             TaskAssignments::<T>::remove(task_id);
+            // Reclaim per-task dataset pre-commitments once the drain guard
+            // has proven no audit or challenge remains for this task.
+            let _ = WorkerDatasetCommitments::<T>::clear_prefix(
+                task_id,
+                T::MaxAssignmentsPerTask::get(),
+                None,
+            );
             // spec 46: terminal state has no current epoch; reclaim the
             // epoch-start stamp alongside the other per-task index storage.
             TaskEpochStartedAt::<T>::remove(task_id);
@@ -2037,7 +2056,10 @@ pub mod pallet {
         pub fn set_aggregator_endpoint(origin: OriginFor<T>, endpoint: Vec<u8>) -> DispatchResult {
             let who = ensure_signed(origin)?;
             ensure!(
-                AggregatorBonds::<T>::contains_key(&who),
+                AggregatorBonds::<T>::contains_key(&who)
+                    && !PendingAggregatorUnbonds::<T>::contains_key(&who)
+                    && !EvictedAggregators::<T>::contains_key(&who)
+                    && AggregatorList::<T>::get().contains(&who),
                 Error::<T>::NotBondedAggregator
             );
             let bounded =
@@ -2382,18 +2404,21 @@ pub mod pallet {
             if amount.is_zero() {
                 return Zero::zero();
             }
-            let (_imbalance, _remainder) =
+            let (_imbalance, remainder) =
                 <T::Currency as frame_support::traits::NamedReservableCurrency<T::AccountId>>::slash_reserved_named(
                     &VERIFIER_RESERVE_ID,
                     who,
                     amount,
                 );
-            VerifierBonds::<T>::insert(who, reserved.saturating_sub(amount));
-            Self::deposit_event(Event::VerifierSlashed {
-                account: who.clone(),
-                amount,
-            });
-            amount
+            let actual = amount.saturating_sub(remainder);
+            VerifierBonds::<T>::insert(who, reserved.saturating_sub(actual));
+            if !actual.is_zero() {
+                Self::deposit_event(Event::VerifierSlashed {
+                    account: who.clone(),
+                    amount: actual,
+                });
+            }
+            actual
         }
 
         /// Slash `bps` of a worker's remaining `WORKER_RESERVE_ID` bond
@@ -2500,6 +2525,9 @@ pub mod pallet {
             ActiveWorkers::<T>::get()
                 .into_iter()
                 .filter_map(|worker_id| {
+                    if !Self::worker_bond_is_sufficient(&worker_id) {
+                        return None;
+                    }
                     WorkerCapabilities::<T>::get(&worker_id).filter(|worker| worker.active)
                 })
                 .collect()
@@ -2714,38 +2742,37 @@ pub mod pallet {
                     Self::deposit_event(Event::TaskAssignmentFailed { task_id });
                     continue;
                 };
-                let Some(eligible) = Self::workers_for_task(task_id, workers.clone()) else {
-                    // Policy unreadable: leave the task Pending.
-                    continue;
-                };
-                let Some(assignments) =
-                    assign_shards(&task, &eligible, T::MinWorkersPerShard::get())
-                else {
-                    // No complete distinct-worker matching exists. Leave the
-                    // task Pending so a later capacity/worker change can make
-                    // it schedulable; never store a partial cohort.
-                    continue;
-                };
-                if assignments.len() as u32 != expected_assignments {
-                    // Codex P2: not every model shard could be placed (every
-                    // remaining worker is at its concurrency cap). Leave the
-                    // task Pending so it can be retried once capacity frees up
-                    // rather than running with shards that can never commit.
-                    continue;
-                }
-
                 let bounded =
-                    match BoundedVec::<ShardAssignmentOf<T>, T::MaxAssignmentsPerTask>::try_from(
-                        assignments,
-                    ) {
+                    match frame_support::storage::with_storage_layer::<_, DispatchError, _>(|| {
+                        let eligible = Self::workers_for_task(task_id, workers.clone())
+                            .ok_or(Error::<T>::NotEnoughWorkers)?;
+                        let assignments =
+                            assign_shards(&task, &eligible, T::MinWorkersPerShard::get())
+                                .ok_or(Error::<T>::NotEnoughWorkers)?;
+                        if assignments.len() as u32 != expected_assignments {
+                            return Err(Error::<T>::NotEnoughWorkers.into());
+                        }
+                        BoundedVec::<ShardAssignmentOf<T>, T::MaxAssignmentsPerTask>::try_from(
+                            assignments,
+                        )
+                        .map_err(|_| Error::<T>::TooManyAssignments.into())
+                    }) {
                         Ok(bounded) => bounded,
-                        Err(_) => {
+                        Err(err) if err == DispatchError::from(Error::<T>::TooManyAssignments) => {
                             // Cannot happen while `num_shards *
                             // MinWorkersPerShard <= MaxAssignmentsPerTask`, but
                             // if it does, drop the task from the index so it is
                             // not retried forever (LOW-10).
                             Self::remove_pending_task(epoch, task_id);
                             Self::deposit_event(Event::TaskAssignmentFailed { task_id });
+                            continue;
+                        }
+                        Err(_) => {
+                            // Policy unreadable, no complete distinct-worker
+                            // matching, or partial cohort: the storage layer rolled
+                            // back any `TaskAuditPolicies` pin; leave the task
+                            // Pending so a later capacity/worker change can make it
+                            // schedulable without storing a partial cohort.
                             continue;
                         }
                     };

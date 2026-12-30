@@ -1909,11 +1909,15 @@ class SubstrateRPCClient:
     #: Spec 53 hardens admission, collateral retries and reward quality (ADR 0087).
     #: Spec 54 adds the on-chain governance reward kill switch (ADR 0088). Unknown
     #: reward-switch state must never authorize a reward-bearing task.
-    MIN_SUPPORTED_SPEC_VERSION = 54
+    #: Spec 55 bumps FL protocol to 14, unblocks SelectiveOmissionV3 at current
+    #: FL protocol versions, scales WeightToFee, aligns ComputeEconomics::BlocksPerYear
+    #: to 3s slots, and raises AnomalyAuditTimeoutBlocks above the 1805-block
+    #: worst-case retryable challenge horizon.
+    MIN_SUPPORTED_SPEC_VERSION = 55
     #: Newer runtimes may change DP-policy bounds or commitment semantics.
     #: Refuse unknown versions until this client has been reviewed against
     #: their capability manifest.
-    MAX_SUPPORTED_SPEC_VERSION = 54
+    MAX_SUPPORTED_SPEC_VERSION = 55
 
     def _check_runtime_capability(self) -> None:
         mode = normalize_deployment_mode(os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local"))
@@ -2916,9 +2920,11 @@ class SubstrateRPCClient:
             ):
                 raise TypeError("SelectiveOmissionV3 protocol_version must be an int")
             if protocol_version not in COMPLETION_RECEIPT_PROTOCOL_VERSIONS:
+                lo = min(COMPLETION_RECEIPT_PROTOCOL_VERSIONS)
+                hi = max(COMPLETION_RECEIPT_PROTOCOL_VERSIONS)
                 raise ValueError(
-                    "SelectiveOmissionV3 protocol_version must be a protocol-6, "
-                    "-7 or -8 completion-receipt version"
+                    "SelectiveOmissionV3 protocol_version must be a supported "
+                    f"completion-receipt version ({lo}..={hi})"
                 )
             chunk_index = payload["chunk_index"]
             if isinstance(chunk_index, bool) or not isinstance(chunk_index, int):

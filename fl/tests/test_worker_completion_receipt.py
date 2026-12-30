@@ -404,7 +404,7 @@ def test_plain_response_object_cannot_bypass_explicit_acceptance():
     response = SimpleNamespace(
         accepted=1,
         completion_receipt=True,
-        receipt_protocol_version=8,
+        receipt_protocol_version=COMPLETION_RECEIPT_PROTOCOL_VERSION,
         payload_root=PAYLOAD_ROOT,
         masked_payload_hash=MASKED_PAYLOAD_HASH,
     )

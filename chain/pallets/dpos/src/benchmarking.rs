@@ -74,7 +74,7 @@ mod benchmarks {
         #[extrinsic_call]
         _(RawOrigin::Root);
 
-        assert!(ElectionRound::<T>::get() >= 1);
+        assert!(PlannedDelegates::<T>::get().is_some());
     }
 
     #[benchmark]

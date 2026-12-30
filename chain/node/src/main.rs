@@ -100,8 +100,16 @@ fn main() -> Result<()> {
             let runner = cli.create_runner(cmd)?;
             runner.async_run(|config| {
                 let partial = service::new_partial(&config)?;
+                let aux_revert = Box::new(|client, _, blocks| {
+                    sc_consensus_grandpa::revert(client, blocks)?;
+                    Ok(())
+                });
                 Ok((
-                    cmd.run::<service::Block, _, _>(partial.client, partial.backend, None),
+                    cmd.run::<service::Block, _, _>(
+                        partial.client,
+                        partial.backend,
+                        Some(aux_revert),
+                    ),
                     partial.task_manager,
                 ))
             })

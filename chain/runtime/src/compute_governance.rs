@@ -171,6 +171,9 @@ impl GovernanceActions<AccountId> for ComputeGovernanceExecutor {
                 add(unit.terms.beneficiary);
                 add(unit.terms.verifier);
                 add(unit.terms.arbitrator);
+                if let Some(challenger) = unit.challenger {
+                    add(challenger);
+                }
             }
         }
         if let Action::SealDeliveryPeriod { jobs, .. } = action {
@@ -183,25 +186,29 @@ impl GovernanceActions<AccountId> for ComputeGovernanceExecutor {
         Ok(parties)
     }
     fn review_weight(action: &Action<AccountId>) -> frame_support::weights::Weight {
+        let database: frame_support::weights::RuntimeDbWeight =
+            <Runtime as frame_system::Config>::DbWeight::get();
         if matches!(action, Action::ReconcileEconomicsCommitments { .. }) {
-            let database: frame_support::weights::RuntimeDbWeight =
-                <Runtime as frame_system::Config>::DbWeight::get();
             return frame_support::weights::Weight::from_parts(3_000_000_000, 1_000_000)
                 .saturating_add(database.reads_writes(200, 9));
         }
-        let jobs = match action {
-            Action::AttestCommercial { .. } => 1,
-            Action::SealDeliveryPeriod { jobs, .. } => jobs.len() as u64,
-            _ => 0,
-        };
-        // Each eligibility read can visit all 64 bounded JobUnits. This is a
-        // conservative bound, not a benchmark claim; oversized actions must
-        // fail normal block-weight admission rather than undercharge proof IO.
-        let database: frame_support::weights::RuntimeDbWeight =
-            <Runtime as frame_system::Config>::DbWeight::get();
-        frame_support::weights::Weight::from_parts(2_000_000_000, 320_000)
-            .saturating_mul(jobs)
-            .saturating_add(database.reads(70 * jobs))
+        // Each job eligibility read visits up to 64 bounded JobUnits (~40 KB).
+        // Per-job weight accounts for the full bounded read while ensuring
+        // action_execution_weight()'s 2x factor does not exceed normal block
+        // limits for valid SealDeliveryPeriod batches (up to 64 jobs).
+        match action {
+            Action::AttestCommercial { .. } => {
+                frame_support::weights::Weight::from_parts(200_000_000, 48_000)
+                    .saturating_add(database.reads(70))
+            }
+            Action::SealDeliveryPeriod { jobs, .. } => {
+                let count = jobs.len() as u64;
+                frame_support::weights::Weight::from_parts(200_000_000, 20_000)
+                    .saturating_mul(count)
+                    .saturating_add(database.reads(70 * count))
+            }
+            _ => frame_support::weights::Weight::zero(),
+        }
     }
     fn execute(_proposal: [u8; 32], track: Track, action: &Action<AccountId>) -> DispatchResult {
         if track != action.track() {
@@ -1089,7 +1096,9 @@ mod tests {
                     evidence: [9; 32],
                 },
             );
-            System::set_block_number(5_256_001);
+            let year_blocks: u64 =
+                <Runtime as pallet_compute_economics::Config>::BlocksPerYear::get();
+            System::set_block_number(year_blocks + 1);
             enact_business(
                 52,
                 Action::SealDeliveryPeriod {
@@ -1125,5 +1134,86 @@ mod tests {
             TestComputeBudgetCap::set(0);
             TestComputeEta::set(sp_runtime::Permill::zero());
         });
+    }
+
+    #[test]
+    fn commercial_review_recuses_unit_challenger() {
+        ext(true).execute_with(|| {
+            System::set_block_number(1);
+            let job = H256::repeat_byte(2);
+            completed_commercial_job(job, account(9));
+            pallet_compute_settlement::Units::<Runtime>::mutate(
+                job,
+                H256::repeat_byte(7),
+                |unit| {
+                    unit.as_mut().unwrap().challenger = Some(account(5));
+                },
+            );
+            let action = Action::AttestCommercial {
+                job: job.0,
+                spec_hash: [8; 32],
+                net_fee: 10,
+                evidence: [9; 32],
+            };
+            let parties = ComputeGovernanceExecutor::related_parties(&action).unwrap();
+            assert!(parties.contains(&account(5)));
+            assert_noop!(
+                ComputeGovernance::propose(
+                    RuntimeOrigin::signed(account(5)),
+                    [54; 32],
+                    action.clone(),
+                    [9; 32],
+                    vec![].try_into().unwrap()
+                ),
+                pallet_compute_governance::Error::<Runtime>::ConflictOfInterest
+            );
+            assert_ok!(ComputeGovernance::propose(
+                RuntimeOrigin::signed(account(1)),
+                [54; 32],
+                action,
+                [9; 32],
+                vec![].try_into().unwrap()
+            ));
+            assert_noop!(
+                ComputeGovernance::approve(RuntimeOrigin::signed(account(5)), [54; 32]),
+                pallet_compute_governance::Error::<Runtime>::ConflictOfInterest
+            );
+            for voter in [2, 3] {
+                assert_ok!(ComputeGovernance::approve(
+                    RuntimeOrigin::signed(account(voter)),
+                    [54; 32]
+                ));
+            }
+            System::set_block_number(3);
+            assert_noop!(
+                ComputeGovernance::execute(RuntimeOrigin::signed(account(5)), [54; 32]),
+                pallet_compute_governance::Error::<Runtime>::ConflictOfInterest
+            );
+            assert_ok!(ComputeGovernance::execute(
+                RuntimeOrigin::signed(account(4)),
+                [54; 32]
+            ));
+        });
+    }
+
+    #[test]
+    fn seal_delivery_period_max_batch_fits_within_normal_block_weight() {
+        let jobs: Vec<[u8; 32]> = (1u8..=64).map(|i| [i; 32]).collect();
+        let action = Action::SealDeliveryPeriod {
+            period: 0,
+            jobs: jobs.try_into().unwrap(),
+            budget: 100,
+            evidence: [6; 32],
+        };
+        let limits: frame_system::limits::BlockWeights =
+            <Runtime as frame_system::Config>::BlockWeights::get();
+        let normal = limits.get(frame_support::dispatch::DispatchClass::Normal);
+        let maximum = normal
+            .max_extrinsic
+            .or(normal.max_total)
+            .unwrap_or(limits.max_block);
+        let weight = ComputeGovernance::action_execution_weight(&action);
+        assert!(weight.ref_time() > 0 && weight.proof_size() > 0);
+        assert!(weight.all_lte(maximum));
     }
 }

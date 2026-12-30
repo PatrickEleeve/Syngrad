@@ -20,7 +20,7 @@ Required config shape (replace the public examples with actual adopted values):
   "deployment": "controlled-network",
   "rpc_url": "wss://chain.internal.example",
   "genesis_hash": "0x<64 lowercase hex>",
-  "expected_spec_version": 51,
+  "expected_spec_version": 55,
   "dsn_env": "FLCHAIN_COMPUTE_DSN",
   "contracts_file": "/etc/flchain/contracts.json",
   "registry_image": "registry.internal/flchain-compute@sha256:<actual built digest>",

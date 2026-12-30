@@ -240,7 +240,7 @@ def test_receipt_v3_is_field_sensitive_and_v2_stays_verifiable():
     )
 
 
-def test_completion_receipt_v8_golden_and_reserved_layout():
+def test_completion_receipt_v14_golden_and_reserved_layout():
     worker = bytes(range(32))
     payload_root = bytes(range(32, 64))
     masked_payload_hash = b"\xa6" * 32
@@ -255,12 +255,12 @@ def test_completion_receipt_v8_golden_and_reserved_layout():
     )
     assert (
         digest.hex()
-        == "1bcf39662ab1ee934edb30a9e211635d501e0273b38b5be0e125ffb1fa762eac"
+        == "ee3ed310f95b73e42a83c0d6e40fdc38a293298b438f2bdc45303f6b8d34f05e"
     )
-    assert COMPLETION_RECEIPT_PROTOCOL_VERSION == 8
+    assert COMPLETION_RECEIPT_PROTOCOL_VERSION == 14
     assert COMPLETION_RECEIPT_INDEX == (1 << 32) - 1
     assert digest == receipt_digest_v3(
-        8,
+        14,
         worker,
         0x0102030405060708,
         0x090A,
@@ -270,6 +270,35 @@ def test_completion_receipt_v8_golden_and_reserved_layout():
         payload_root,
         0xFFFFFFFF,
         masked_payload_hash,
+    )
+    # Cross-language Rust twin (chain/pallets/aggregation/src/tests.rs) at v14.
+    assert (
+        completion_receipt_digest(
+            worker,
+            0x0102030405060708,
+            0x090A,
+            0x0B0C0D0E,
+            0x0F101112,
+            payload_root,
+            b"\x5a" * 32,
+        ).hex()
+        == "08fa05c41f1cba1c7b2f54140d38a8a5acc8aded26aefe60b4872829e28b99bf"
+    )
+    # Historical protocol-8 layout remains byte-for-byte unchanged.
+    assert (
+        receipt_digest_v3(
+            8,
+            worker,
+            0x0102030405060708,
+            0x090A,
+            0x0B0C0D0E,
+            0x0F101112,
+            SCOPE_CHUNK,
+            payload_root,
+            0xFFFFFFFF,
+            masked_payload_hash,
+        ).hex()
+        == "1bcf39662ab1ee934edb30a9e211635d501e0273b38b5be0e125ffb1fa762eac"
     )
 
 
@@ -494,11 +523,12 @@ def test_completion_prune_retires_settled_protocol_6_receipts_after_upgrade(
 
 
 def test_completion_prune_retains_future_protocol_receipts(tmp_path):
+    future_version = COMPLETION_RECEIPT_PROTOCOL_VERSION + 1
     store = ReceiptStore(str(tmp_path), max_records=1)
-    store.append(_completion_receipt(protocol_version=9))
+    store.append(_completion_receipt(protocol_version=future_version))
 
     assert store.prune_settled_completion_receipts(lambda _task, _epoch: True) == 0
-    assert [receipt.protocol_version for receipt in store.load()] == [9]
+    assert [receipt.protocol_version for receipt in store.load()] == [future_version]
 
 
 @pytest.mark.parametrize("result", [False, None, "yes", 1])

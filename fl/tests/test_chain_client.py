@@ -197,12 +197,12 @@ def test_task_epoch_settlement_query_uses_task_scoped_marker():
     ]
 
 
-@pytest.mark.parametrize("protocol_version", [6, 7])
+@pytest.mark.parametrize("protocol_version", [6, 7, 8, 14])
 def test_submit_round_challenge_encodes_protocol_6_completion_evidence(
     protocol_version,
 ):
-    # Protocol 7 keeps the protocol-6 completion meaning, so a receipt
-    # journaled before the upgrade stays submittable (runtime accepts 6 | 7).
+    # Protocol 6..=14 share the protocol-6+ completion meaning, and the live
+    # runtime enforces exact equality with FL_PROTOCOL_VERSION (14).
     calls = []
 
     class _Substrate:
@@ -261,7 +261,7 @@ def _protocol_6_completion_evidence():
     return {
         "SelectiveOmissionV3": {
             "worker": "5WorkerAddressThatIsLongEnoughForResolution",
-            "protocol_version": 8,
+            "protocol_version": 14,
             "payload_root": b"p" * 32,
             "chunk_index": (1 << 32) - 1,
             "chunk_hash": b"h" * 32,
@@ -283,7 +283,7 @@ def _validation_only_challenge_client():
         ("protocol_version", 6.0),
         ("protocol_version", "6"),
         ("protocol_version", 5),
-        ("protocol_version", 9),
+        ("protocol_version", 15),
         ("chunk_index", True),
         ("chunk_index", float((1 << 32) - 1)),
         ("chunk_index", str((1 << 32) - 1)),
@@ -336,7 +336,7 @@ def test_protocol_6_completion_evidence_requires_exact_payload_fields():
 
 
 def test_protocol_6_completion_receipt_digest_matches_rust_golden():
-    from flchain_fl.receipts import SCOPE_CHUNK, receipt_digest_v3
+    from flchain_fl.receipts import SCOPE_CHUNK, completion_receipt_digest, receipt_digest_v3
 
     assert (
         receipt_digest_v3(
@@ -352,6 +352,18 @@ def test_protocol_6_completion_receipt_digest_matches_rust_golden():
             b"\x5a" * 32,
         ).hex()
         == "fa1744e74ccf1a28734a24536ff1a1e5de6d8a7dabf31b073fecadbdf8577224"
+    )
+    assert (
+        completion_receipt_digest(
+            bytes(range(32)),
+            0x0102030405060708,
+            0x090A,
+            0x0B0C0D0E,
+            0x0F101112,
+            bytes(range(32, 64)),
+            b"\x5a" * 32,
+        ).hex()
+        == "08fa05c41f1cba1c7b2f54140d38a8a5acc8aded26aefe60b4872829e28b99bf"
     )
 
 
@@ -1762,9 +1774,9 @@ def test_rpc_audit_reveal_digest_read_is_finalized_and_commit_shape_is_strict():
         client.commit_audit_reveal_digest(7, "5Worker", 9, 2, b"short")
 
 
-def test_chain_client_requires_runtime_spec_54():
-    assert SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION == 54
-    assert SubstrateRPCClient.MAX_SUPPORTED_SPEC_VERSION == 54
+def test_chain_client_requires_runtime_spec_55():
+    assert SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION == 55
+    assert SubstrateRPCClient.MAX_SUPPORTED_SPEC_VERSION == 55
 
 
 @pytest.mark.parametrize("value", [True, None, 0, 1, "false", "true", {}, []])
@@ -1877,9 +1889,9 @@ def test_in_memory_skip_empty_task_epoch_gates_on_current_epoch_commitments():
 @pytest.mark.parametrize(
     ("spec_version", "error"),
     [
-        (53, "older than"),
-        (54, None),
-        (55, "newer than"),
+        (54, "older than"),
+        (55, None),
+        (56, "newer than"),
     ],
 )
 def test_runtime_capability_enforces_exact_supported_window(

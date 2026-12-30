@@ -452,6 +452,7 @@ pub mod pallet {
         pub fn bond(origin: OriginFor<T>, amount: u128) -> DispatchResult {
             let who = ensure_signed(origin)?;
             Self::ensure_admission()?;
+            ensure!(amount > 0, Error::<T>::InvalidTerms);
             Self::transfer(&who, &Self::bond_account(), amount)?;
             Bonds::<T>::try_mutate(who, |v| -> DispatchResult {
                 *v = Self::add(*v, amount)?;
@@ -463,6 +464,7 @@ pub mod pallet {
         #[frame_support::transactional]
         pub fn unbond(origin: OriginFor<T>, amount: u128) -> DispatchResult {
             let who = ensure_signed(origin)?;
+            ensure!(amount > 0, Error::<T>::InvalidTerms);
             let left = Bonds::<T>::get(&who)
                 .checked_sub(amount)
                 .ok_or(Error::<T>::BondCoverage)?;
@@ -507,9 +509,12 @@ pub mod pallet {
             ensure!(
                 terms.provider != terms.verifier
                     && terms.provider != terms.arbitrator
+                    && terms.beneficiary != terms.verifier
+                    && terms.beneficiary != terms.arbitrator
                     && terms.verifier != terms.arbitrator
                     && who != terms.verifier
-                    && who != terms.arbitrator,
+                    && who != terms.arbitrator
+                    && !Self::is_sovereign_pot(&terms.beneficiary),
                 Error::<T>::InvalidTerms
             );
             ensure!(
@@ -559,12 +564,15 @@ pub mod pallet {
             );
             if let Some(parent) = terms.parent_unit {
                 let p = Units::<T>::get(job, parent).ok_or(Error::<T>::Unknown)?;
+                ensure!(p.state != State::Refunded, Error::<T>::InvalidState);
                 ensure!(
                     parent != unit
                         && (terms.parent_receipt == H256::zero()
                             || p.receipt_hash == terms.parent_receipt)
                         && p.terms.provider != terms.provider
-                        && terms.audit_scope != H256::zero(),
+                        && terms.audit_scope != H256::zero()
+                        && (terms.maturity != Maturity::SuccessOnly
+                            || terms.arbitrate_by >= p.terms.arbitrate_by),
                     Error::<T>::InvalidTerms
                 );
             }
@@ -649,24 +657,24 @@ pub mod pallet {
                     frame_system::Pallet::<T>::block_number() <= u.terms.submit_by,
                     Error::<T>::Deadline
                 );
-                let children = AuditChildren::<T>::get(job, unit);
-                let mut independent = sp_runtime::Vec::new();
-                for child in children {
-                    let c = Units::<T>::get(job, child).ok_or(Error::<T>::Unknown)?;
-                    if !independent.contains(&c.terms.provider) {
-                        independent.push(c.terms.provider.clone());
+                if u.terms.required_audits > 0 {
+                    let children = AuditChildren::<T>::get(job, unit);
+                    let mut independent = sp_runtime::Vec::new();
+                    for child in children {
+                        let c = Units::<T>::get(job, child).ok_or(Error::<T>::Unknown)?;
+                        if c.state == State::Reserved
+                            && c.terms.submit_by >= u.terms.submit_by
+                            && c.terms.verify_by >= u.terms.verify_by
+                            && !independent.contains(&c.terms.provider)
+                        {
+                            independent.push(c.terms.provider.clone());
+                        }
                     }
                     ensure!(
-                        c.state == State::Reserved
-                            && c.terms.submit_by >= u.terms.submit_by
-                            && c.terms.verify_by >= u.terms.verify_by,
+                        independent.len() >= u.terms.required_audits as usize,
                         Error::<T>::InvalidTerms
                     );
                 }
-                ensure!(
-                    independent.len() >= u.terms.required_audits as usize,
-                    Error::<T>::InvalidTerms
-                );
                 for (role, extra) in [(2u8, u.verifier_liability), (3u8, u.arbitrator_liability)] {
                     ensure!(
                         RoleApprovals::<T>::get(job, (unit, role))
@@ -1006,7 +1014,10 @@ pub mod pallet {
                 Error::<T>::Exists
             );
             ensure!(
-                operator != H256::zero() && island != H256::zero() && signing_key != [0; 32],
+                operator != H256::zero()
+                    && island != H256::zero()
+                    && signing_key != [0; 32]
+                    && !Self::is_sovereign_pot(&beneficiary),
                 Error::<T>::InvalidTerms
             );
             let payload = Self::registration_payload(&who, &beneficiary, operator, island);
@@ -1026,7 +1037,11 @@ pub mod pallet {
         }
         /// Fund all quoted services atomically, before any provider can accept execution.
         #[pallet::call_index(14)]
-        #[pallet::weight(Weight::from_parts(75_000_000, 16_000).saturating_mul(contracts.len() as u64))]
+        #[pallet::weight(
+            Weight::from_parts(20_000_000, 4_000).saturating_add(
+                Weight::from_parts(75_000_000, 16_000).saturating_mul(contracts.len() as u64)
+            )
+        )]
         #[frame_support::transactional]
         pub fn reserve_bundle(
             origin: OriginFor<T>,
@@ -1100,6 +1115,7 @@ pub mod pallet {
                 Ok(())
             })?;
             Self::transfer(&Self::bond_account(), &customer, amount)?;
+            u.outcome = Outcome::Fail;
             u.arbitration_evidence = H256::from(sp_io::hashing::blake2_256(
                 &(first_hash, second_hash).encode(),
             ));
@@ -1381,6 +1397,11 @@ pub mod pallet {
         }
         pub fn dispute_account() -> T::AccountId {
             T::DisputeId::get().into_account_truncating()
+        }
+        fn is_sovereign_pot(who: &T::AccountId) -> bool {
+            who == &Self::escrow_account()
+                || who == &Self::bond_account()
+                || who == &Self::dispute_account()
         }
         pub fn reservation_id(job: H256, unit: H256, generation: u32) -> H256 {
             H256::from(sp_io::hashing::blake2_256(

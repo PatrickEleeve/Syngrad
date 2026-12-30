@@ -1022,3 +1022,151 @@ fn safety_pause_blocks_new_seals_but_preserves_previously_sealed_claims() {
         assert_eq!(Balances::free_balance(2), 25);
     });
 }
+
+#[test]
+fn empty_batch_weights_are_nonzero_and_settle_charges_per_recipient() {
+    use frame_support::dispatch::GetDispatchInfo;
+    let attest_empty = Call::<Test>::attest_session {
+        session: 1,
+        pool: CONSENSUS,
+        evidence: [1; 32],
+        recipients: BoundedVec::default(),
+    }
+    .get_dispatch_info()
+    .call_weight;
+    assert!(attest_empty.ref_time() > 0 && attest_empty.proof_size() > 0);
+
+    let seal_empty = Call::<Test>::seal_delivery_period {
+        period: 0,
+        jobs: BoundedVec::default(),
+        budget: 1,
+        evidence: [1; 32],
+    }
+    .get_dispatch_info()
+    .call_weight;
+    assert!(seal_empty.ref_time() > 0 && seal_empty.proof_size() > 0);
+
+    let settle_delivery_empty = Call::<Test>::settle_delivery {
+        jobs: BoundedVec::default(),
+    }
+    .get_dispatch_info()
+    .call_weight;
+    assert!(settle_delivery_empty.ref_time() > 0 && settle_delivery_empty.proof_size() > 0);
+
+    let settle_delivery_two = Call::<Test>::settle_delivery {
+        jobs: vec![[1; 32], [2; 32]].try_into().unwrap(),
+    }
+    .get_dispatch_info()
+    .call_weight;
+    // Two jobs from distinct periods can hold up to 2 * MaxRecipients transfers.
+    let max_recipients = u64::from(<<Test as Config>::MaxRecipients as Get<u32>>::get());
+    let expected_min_transfer_ref = 2u64 * max_recipients * 40_000_000;
+    assert!(
+        settle_delivery_two.ref_time()
+            >= settle_delivery_empty.ref_time() + expected_min_transfer_ref
+    );
+
+    let settle_session_weight = Call::<Test>::settle_session { session: 1 }
+        .get_dispatch_info()
+        .call_weight;
+    let expected_session_min_ref = 80_000_000 + max_recipients * 40_000_000;
+    assert!(settle_session_weight.ref_time() >= expected_session_min_ref);
+}
+
+#[test]
+fn rewards_halt_blocks_grants_and_team_flows_and_preserves_rights() {
+    ext().execute_with(|| {
+        fund(TREASURY);
+        fund(TEAM);
+        assert_ok!(Economics::approve_grant(
+            RuntimeOrigin::root(),
+            [1; 32],
+            TREASURY,
+            [1; 32],
+            2,
+            10,
+            [9; 32]
+        ));
+        assert_ok!(Economics::allocate_team(RuntimeOrigin::root(), 3, 360));
+        System::set_block_number(200);
+
+        RewardsActive::set(false);
+        assert_noop!(
+            Economics::approve_grant(
+                RuntimeOrigin::root(),
+                [2; 32],
+                TREASURY,
+                [2; 32],
+                2,
+                10,
+                [9; 32]
+            ),
+            Error::<Test>::RewardsHalted
+        );
+        assert_noop!(
+            Economics::execute_grant(RuntimeOrigin::signed(2), [1; 32]),
+            Error::<Test>::RewardsHalted
+        );
+        assert_noop!(
+            Economics::allocate_team(RuntimeOrigin::root(), 4, 100),
+            Error::<Test>::RewardsHalted
+        );
+        assert_noop!(
+            Economics::claim_team(RuntimeOrigin::signed(3)),
+            Error::<Test>::RewardsHalted
+        );
+
+        RewardsActive::set(true);
+        assert_ok!(Economics::execute_grant(RuntimeOrigin::signed(2), [1; 32]));
+        assert_eq!(Balances::free_balance(2), 10);
+        assert_ok!(Economics::claim_team(RuntimeOrigin::signed(3)));
+        assert_eq!(Balances::free_balance(3), 120);
+    });
+}
+
+#[test]
+fn zero_amounts_and_unmigrated_team_allocations_are_rejected() {
+    ext().execute_with(|| {
+        fund(TREASURY);
+        fund(TEAM);
+        fund(CONSENSUS);
+
+        assert_noop!(
+            Economics::fund(RuntimeOrigin::signed(1), TREASURY, 0),
+            Error::<Test>::ZeroAllocation
+        );
+        assert_noop!(
+            Economics::approve_grant(
+                RuntimeOrigin::root(),
+                [1; 32],
+                TREASURY,
+                [1; 32],
+                2,
+                0,
+                [9; 32]
+            ),
+            Error::<Test>::ZeroAllocation
+        );
+        assert_noop!(
+            Economics::allocate_team(RuntimeOrigin::root(), 2, 0),
+            Error::<Test>::ZeroAllocation
+        );
+        assert_noop!(
+            Economics::attest_session(
+                RuntimeOrigin::root(),
+                1,
+                CONSENSUS,
+                [9; 32],
+                vec![(2, 0)].try_into().unwrap()
+            ),
+            Error::<Test>::ZeroAllocation
+        );
+
+        // allocate_team must fail closed when commitment ledger version is missing.
+        CommitmentLedgerVersion::<Test>::kill();
+        assert_noop!(
+            Economics::allocate_team(RuntimeOrigin::root(), 2, 100),
+            Error::<Test>::CommitmentMigrationRequired
+        );
+    });
+}

@@ -2061,31 +2061,41 @@ pub mod pallet {
                 let has_inconclusive =
                     EpochAuditInconclusivePresent::<T>::get(prev_epoch, &account);
                 let audit_inconclusive = Self::live_audit_inconclusive_tasks(prev_epoch, &account);
+                let sketch_failures = Self::v2_sketch_failures(prev_epoch, &account);
                 let task_index_overflow = EpochWorkerTasksOverflow::<T>::get(prev_epoch, &account);
-                if task_index_overflow {
-                    // A contribution spanning more than 16 distinct tasks
-                    // cannot be partitioned safely. The admission path keeps
-                    // aggregate accounting but never creates per-task state
-                    // for the omitted task, so bounded cleanup remains exact.
-                    // Fail the entire worker epoch closed without treating the
-                    // overflow itself as worker fault. A separately proven
-                    // audit failure is still penalized once.
+                let sketch_overflow = EpochSketchTasksOverflow::<T>::get(prev_epoch, &account);
+                if task_index_overflow || sketch_overflow {
+                    // A contribution spanning more than 16 distinct tasks (or
+                    // V2 sketch tasks) cannot be partitioned safely. The
+                    // admission path keeps aggregate accounting but never
+                    // creates per-task state for the omitted task, so bounded
+                    // cleanup remains exact. Fail the entire worker epoch
+                    // closed without treating the overflow itself as worker
+                    // fault — while STILL enforcing any proven audit or V2
+                    // sketch failure at maximum severity so overflowing cannot
+                    // evade 25%–30% sketch slashing.
                     let (_, audit_failures) = EpochAuditStats::<T>::get(prev_epoch, &account);
-                    if !audit_failed.is_empty()
+                    let has_audit_failure = !audit_failed.is_empty()
                         || audit_failures > 0
-                        || EpochAuditFailureOverflowPresent::<T>::get(prev_epoch, &account)
-                    {
+                        || EpochAuditFailureOverflowPresent::<T>::get(prev_epoch, &account);
+                    if has_audit_failure {
                         Self::mark_known_failed_tasks_slashed(prev_epoch, &account);
-                        // Untracked failed-task IDs are recorded in
-                        // EpochAuditOverflowedTasks by the observer. This
-                        // worker-level marker makes their late duplicate
-                        // verdicts idempotent after the single slash below.
-                        EpochAuditFailureOverflowSlashed::<T>::insert(prev_epoch, &account, true);
-                        Self::slash_account_for_reason(
-                            account.clone(),
-                            SlashReason::AuditFailure,
-                            prev_epoch,
-                        );
+                        if task_index_overflow
+                            || EpochAuditFailureOverflowPresent::<T>::get(prev_epoch, &account)
+                        {
+                            // Untracked failed-task IDs are recorded in
+                            // EpochAuditOverflowedTasks by the observer. This
+                            // worker-level marker makes their late duplicate
+                            // verdicts idempotent after the single slash below.
+                            EpochAuditFailureOverflowSlashed::<T>::insert(
+                                prev_epoch, &account, true,
+                            );
+                        }
+                    }
+                    if let Some(reason) =
+                        Self::max_severity_slash_reason(has_audit_failure, &sketch_failures)
+                    {
+                        Self::slash_account_for_reason(account.clone(), reason, prev_epoch);
                     }
                     Self::remove_epoch_worker_state(prev_epoch, &account);
                     continue;
@@ -2093,18 +2103,20 @@ pub mod pallet {
                 if has_inconclusive && audit_inconclusive.is_empty() {
                     // `Present` without an indexed marker is conservative
                     // legacy/corrupt state. No task component can be identified,
-                    // so withhold the whole worker epoch without slashing.
+                    // so withhold the whole worker epoch — while still applying
+                    // any proven audit or sketch failure before discarding.
+                    let has_audit_failure = !audit_failed.is_empty();
+                    if has_audit_failure {
+                        Self::mark_known_failed_tasks_slashed(prev_epoch, &account);
+                    }
+                    if let Some(reason) =
+                        Self::max_severity_slash_reason(has_audit_failure, &sketch_failures)
+                    {
+                        Self::slash_account_for_reason(account.clone(), reason, prev_epoch);
+                    }
                     Self::remove_epoch_worker_state(prev_epoch, &account);
                     continue;
                 }
-                let sketch_overflow = EpochSketchTasksOverflow::<T>::get(prev_epoch, &account);
-                if sketch_overflow && audit_failed.is_empty() {
-                    // Overflowed sketch-task tracking cannot be settled per
-                    // task, so exclude without punishing an honest worker.
-                    Self::remove_epoch_worker_state(prev_epoch, &account);
-                    continue;
-                }
-                let sketch_failures = Self::v2_sketch_failures(prev_epoch, &account);
                 let mut excluded_tasks = audit_failed.clone();
                 for task_id in audit_inconclusive.iter() {
                     if !excluded_tasks.contains(task_id) {
@@ -2128,17 +2140,16 @@ pub mod pallet {
                 }
 
                 if !excluded_tasks.is_empty() {
-                    if !audit_failed.is_empty() {
+                    let has_audit_failure = !audit_failed.is_empty();
+                    if has_audit_failure {
                         // Mark failed tasks BEFORE slashing so a later
                         // duplicate verdict cannot stack another penalty.
                         Self::mark_known_failed_tasks_slashed(prev_epoch, &account);
-                        Self::slash_account_for_reason(
-                            account.clone(),
-                            SlashReason::AuditFailure,
-                            prev_epoch,
-                        );
-                    } else if let Some((_, reason)) = sketch_failures.first() {
-                        Self::slash_account_for_reason(account.clone(), *reason, prev_epoch);
+                    }
+                    if let Some(reason) =
+                        Self::max_severity_slash_reason(has_audit_failure, &sketch_failures)
+                    {
+                        Self::slash_account_for_reason(account.clone(), reason, prev_epoch);
                     }
                     match Self::clean_task_contribution(
                         prev_epoch,
@@ -2158,9 +2169,11 @@ pub mod pallet {
                 if EpochContributions::<T>::iter_prefix(prev_epoch)
                     .next()
                     .is_none()
-                    && Self::mark_epoch_settled(prev_epoch, limit as u32)
                 {
-                    Self::burn_epoch_pool_residue(prev_epoch)?;
+                    EpochSettlementCursor::<T>::remove(prev_epoch);
+                    if Self::mark_epoch_settled(prev_epoch, limit as u32) {
+                        Self::burn_epoch_pool_residue(prev_epoch)?;
+                    }
                 }
                 Self::deposit_event(Event::EpochRewardsSettled {
                     epoch: prev_epoch,
@@ -2310,6 +2323,21 @@ pub mod pallet {
             });
         }
 
+        fn max_severity_slash_reason(
+            has_audit_failure: bool,
+            sketch_failures: &[(flchain_task_registry::TaskId, SlashReason)],
+        ) -> Option<SlashReason> {
+            let mut worst: Option<SlashReason> =
+                has_audit_failure.then_some(SlashReason::AuditFailure);
+            for &(_, reason) in sketch_failures.iter() {
+                worst = match worst {
+                    Some(current) if current.base_bps() >= reason.base_bps() => Some(current),
+                    _ => Some(reason),
+                };
+            }
+            worst
+        }
+
         fn v2_sketch_failures(
             epoch: u32,
             account: &T::AccountId,
@@ -2444,6 +2472,12 @@ impl<T: pallet::Config> flchain_fl_pow::FlPowObserver<T::AccountId> for pallet::
         requires_sketch: bool,
     ) {
         if !<T as pallet::Config>::RewardsActive::get() {
+            return;
+        }
+        // `settle_epoch_rewards_batch_internal` treats `prev_epoch == 0` as a
+        // no-op sentinel; refuse to draw task escrow or record contributions
+        // into an unsettleable epoch-0 pool.
+        if epoch == 0 {
             return;
         }
         // LOW-6 / spec 23: a commitment for an epoch that already finished

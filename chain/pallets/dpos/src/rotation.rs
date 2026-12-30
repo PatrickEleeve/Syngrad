@@ -5,6 +5,7 @@ pub fn delegate_for_slot<AccountId: Clone>(
     if delegate_ids.is_empty() {
         None
     } else {
-        Some(delegate_ids[slot as usize % delegate_ids.len()].clone())
+        let index = (slot % (delegate_ids.len() as u64)) as usize;
+        Some(delegate_ids[index].clone())
     }
 }

@@ -71,8 +71,8 @@ LOWERCASE_DOMAIN_VERSION_TAG = re.compile(r"v\d")
 UNVERSIONED_LOWERCASE_DOMAINS = frozenset(
     {
         # Hash input for the dev/local deterministic DP beacon
-        # (fl/flchain_fl/worker.py); local-mode domains are tracked like the
-        # FLCHAIN-LOCAL-* uppercase ones.
+        # (fl/flchain_fl/worker.py); local-mode domains are tracked alongside
+        # the uppercase local-mode domain separators.
         "flchain-local-dp-beacon",
     }
 )
@@ -89,6 +89,8 @@ def _protocol_token(token: str) -> str | None:
     domain.
     """
 
+    if token.startswith("FLCHAIN-") and token.endswith("-"):
+        return None
     if token.startswith("flchain-"):
         token = token.rstrip("._-")
         if (
@@ -1278,9 +1280,12 @@ def extract_domain_separators() -> list[str]:
                         for part in path.parts
                     )
                 )
+    self_path = Path(__file__).resolve()
     domains: set[str] = set()
     for relative in sorted(paths):
         path = ROOT / relative if not Path(relative).is_absolute() else Path(relative)
+        if path.resolve() == self_path:
+            continue
         try:
             data = path.read_bytes()
         except OSError:
