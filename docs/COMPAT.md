@@ -1,5 +1,30 @@
 # FLChain Interface & Compatibility Inventory
 
+## Current candidate: runtime 55 / FL protocol 13
+
+[ADR 0090](adr/0090-shard-scoped-sketch-rewards.md) binds every V2.1 reward
+commitment to its exact finalized shard. Rewards now stores bounded committed
+and finalized shard sets per `(task, epoch, worker)`, and aggregation passes
+`shard_index` through `SketchStatusNotifier` only for the finalized
+`RoundParticipants`. Settlement requires every counted V2.1 shard to appear in
+that exact set, so one opening cannot authorize an omitted sibling. Fully
+opened multi-shard workers keep their existing payout and reputation behavior;
+legacy V2.0 keeps its bonded-reporter task status.
+
+`EpochSketchCommitmentShards` and `EpochSketchVerifiedShards` are additive
+rewards storage prefixes bounded by `MaxVerifiedCommitmentsPerTask`. Existing
+values are unchanged and no migration runs, but a pre-55 task-wide chain latch
+cannot reconstruct exact history. Drain V2 reward contributions and rounds
+before upgrading, or reset a development/test chain. If legacy in-flight state
+is present, settlement withholds it without slashing. Production and candidate
+genesis remain reward-halted.
+
+Runtime spec 55 and Python spec support 55 are required. FL protocol 13,
+transaction version 2, existing storage-value layouts, call/event/error SCALE
+indices, protobuf payloads, receipts, and signature/proof domains are
+unchanged. Upgrade node and daemons together; runtime fingerprints and
+calibration evidence must be regenerated for the new source.
+
 ## Spec 54 replay and declaration revalidation
 
 [ADR 0089](adr/0089-spec54-revalidation.md) retains runtime 54, FL protocol
@@ -30,7 +55,7 @@ source hash under the existing `substrate-interface` key. Regenerate calibration
 evidence for the exact worker and verifier image. Flower simulations require
 1.46.x and the general model runner requires Transformers 5.27.1.
 
-## Current candidate: runtime 54 / FL protocol 13
+## Runtime 54 / FL protocol 13
 
 See [ADR 0088](adr/0088-onchain-reward-kill-switch.md). Adds
 `ComputeGovernance.RewardsHalted`, genesis `rewardsHalted` and appended Action
@@ -2064,7 +2089,7 @@ election with `pallet_session::SessionManager`.
 - `flchain_rewards::RoundFinalizedProvider` — defined in flchain-rewards, wired in the runtime (`AggregationRoundFinalized`) to `flchain_aggregation::Pallet::is_epoch_round_finalized`; neither pallet crate depends on the other.
 - `flchain_rewards::RoundLossProvider` — **new in spec 14**; defined in flchain-rewards, wired in the runtime (`AggregationRoundLoss`) to `flchain_aggregation::Pallet::epoch_round_loss_delta(task, epoch)` (committee-median `report_round_loss` value of the epoch's finalized round). Same dependency-free pattern as `RoundFinalizedProvider`.
 - `flchain_aggregation::V2CommitmentProvider` — **new in spec 12**; wired in the runtime (`FlPowV2Commitments`) to `flchain_fl_pow::Pallet::v2_commitment_bindings(task, epoch)` (worker, shard, update_root, V2.1 vector_len). No crate dependency in either direction.
-- `flchain_aggregation::SketchStatusNotifier` — **new in spec 12**; wired in the runtime (`RewardsSketchStatus`) to `flchain_rewards::Pallet::note_epoch_sketch_verified(task_id, epoch, worker)`.
+- `flchain_aggregation::SketchStatusNotifier` — **new in spec 12**, extended in spec 55 with `shard_index`; wired in the runtime (`RewardsSketchStatus`) to `flchain_rewards::Pallet::note_epoch_sketch_verified(task_id, epoch, shard_index, worker)`.
 - `flchain_aggregation::AttestationCommitteeProvider` — **new in spec 13**; wired in the runtime (`DposAttestationCommittee`) to the active DPoS delegate set for aggregation-round attestations. This is distinct from FlPow PoTT audits: those use active delegates only during the pre-7-verifier bootstrap fallback and use 7/7 bonded-verifier committees after the one-way latch closes.
 - `flchain_aggregation::LeaderSignatureVerifier` — **new in spec 13**; wired in the runtime (`Sr25519LeaderSignature`) to `sp_io::crypto::sr25519_verify` against the `AccountId32` bytes (mocks inject deterministic verifiers).
 - Task-registry admission constants (spec 12): `MIN_V2_SKETCH_DIM = 64`, `MAX_V2_SKETCH_DIM = 256` (≤ aggregation `MaxOpenedCoords`), `MAX_V2_OPENED_COORDS = 4096`, and `opened_coords_per_round >= sketch_dim` (see docs/V2_DESIGN.md "Sketch parameter admission"). Existing weaker configs are rejected at `create_task` (`InvalidSketchConfig`) — the Python client default `opened_coords_per_round` moved 32 → 128.

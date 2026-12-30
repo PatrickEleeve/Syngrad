@@ -576,7 +576,9 @@ pub mod pallet {
     pub type UnsettledRewardEpochsByTask<T: Config> =
         StorageMap<_, Blake2_128Concat, flchain_task_registry::TaskId, u32, ValueQuery>;
 
-    /// Chain-written sketch verification per `(task, training epoch, worker)`.
+    /// Task-wide latch indicating that V2.1 chain verification wrote at least
+    /// one exact shard outcome. This only blocks the legacy reporter; payout
+    /// authorization comes from [`EpochSketchVerifiedShards`].
     #[pallet::storage]
     #[pallet::getter(fn epoch_sketch_chain_verified)]
     pub type EpochSketchChainVerified<T: Config> = StorageNMap<
@@ -894,13 +896,48 @@ pub mod pallet {
         ValueQuery,
     >;
 
-    /// Overflow marker: set when a worker's distinct V2 sketch tasks for an
-    /// epoch exceeded [`MaxSketchTasksPerEpochWorker`] (the `BoundedVec`
-    /// rejected an extra task id). That worker then has a sketch task whose
-    /// aggregation-round finalization is NOT tracked, so the round-finalized
-    /// gate is unverifiable for the whole contribution — settlement EXCLUDES
-    /// it from payout (no silent settlement of unverifiable work) WITHOUT
-    /// slashing the honest worker .
+    /// Exact shard commitments requiring V2 sketch verification for one
+    /// `(task, training epoch, worker)`.
+    ///
+    /// The fl-pow observer guarantees uniqueness per shard. Keeping the shard
+    /// ids here lets settlement prove that every counted commitment has its
+    /// own finalized opening instead of inheriting a sibling shard's status.
+    #[pallet::storage]
+    #[pallet::getter(fn epoch_sketch_commitment_shards)]
+    pub type EpochSketchCommitmentShards<T: Config> = StorageNMap<
+        _,
+        (
+            NMapKey<Blake2_128Concat, flchain_task_registry::TaskId>,
+            NMapKey<Blake2_128Concat, u32>,
+            NMapKey<Blake2_128Concat, T::AccountId>,
+        ),
+        BoundedVec<u16, <T as flchain_fl_pow::Config>::MaxVerifiedCommitmentsPerTask>,
+        ValueQuery,
+    >;
+
+    /// Shards whose finalized participant set contains this worker, keyed by
+    /// `(task, training epoch, worker)`.
+    ///
+    /// Aggregation writes a shard only after that shard reaches `Finalized`;
+    /// retries and dropped workers therefore cannot authorize its reward.
+    #[pallet::storage]
+    #[pallet::getter(fn epoch_sketch_verified_shards)]
+    pub type EpochSketchVerifiedShards<T: Config> = StorageNMap<
+        _,
+        (
+            NMapKey<Blake2_128Concat, flchain_task_registry::TaskId>,
+            NMapKey<Blake2_128Concat, u32>,
+            NMapKey<Blake2_128Concat, T::AccountId>,
+        ),
+        BoundedVec<u16, <T as flchain_fl_pow::Config>::MaxVerifiedCommitmentsPerTask>,
+        ValueQuery,
+    >;
+
+    /// Overflow marker: set when a worker's distinct V2 sketch tasks exceed
+    /// [`MaxSketchTasksPerEpochWorker`] or exact shard tracking exceeds
+    /// fl-pow's commitment bound. Settlement then EXCLUDES the whole
+    /// contribution (no silent settlement of unverifiable work) WITHOUT
+    /// slashing the honest worker.
     #[pallet::storage]
     #[pallet::getter(fn epoch_sketch_tasks_overflow)]
     pub type EpochSketchTasksOverflow<T: Config> = StorageDoubleMap<
@@ -913,7 +950,9 @@ pub mod pallet {
         ValueQuery,
     >;
 
-    /// Sketch verification status per `(task, training epoch, worker)`.
+    /// Legacy V2.0 sketch status and task-wide V2.1 telemetry per
+    /// `(task, training epoch, worker)`. V2.1 payout authorization uses the
+    /// exact [`EpochSketchVerifiedShards`] set instead.
     #[pallet::storage]
     #[pallet::getter(fn epoch_sketch_status)]
     pub type EpochSketchStatus<T: Config> = StorageNMap<
@@ -1161,14 +1200,15 @@ pub mod pallet {
                 .saturating_add(T::DbWeight::get().reads_writes(
                     // Cursor + contribution walk, O(1) FL-PoW audit-finality
                     // counters, the three bounded task indexes, and the new
-                    // finalized/terminal aggregation gates (at most two extra
-                    // reads for each of 16 V2 task ids per recipient).
+                    // finalized/terminal aggregation gates and exact committed
+                    // /verified shard sets (at most four extra reads for each
+                    // of 16 V2 task ids per recipient).
                     3u64.saturating_add(
-                        u64::from(n).saturating_mul(57u64.saturating_add(cleanup_tasks)),
+                        u64::from(n).saturating_mul(89u64.saturating_add(cleanup_tasks)),
                     ),
                     u64::from(n)
                         .saturating_mul(
-                            25u64.saturating_add(cleanup_tasks.saturating_mul(5)),
+                            25u64.saturating_add(cleanup_tasks.saturating_mul(7)),
                         )
                         .saturating_add(3),
                 ))
@@ -1913,6 +1953,8 @@ pub mod pallet {
                 EpochAuditInconclusive::<T>::remove((task_id, epoch, account.clone()));
                 EpochSketchStatus::<T>::remove((task_id, epoch, account.clone()));
                 EpochSketchChainVerified::<T>::remove((task_id, epoch, account.clone()));
+                EpochSketchCommitmentShards::<T>::remove((task_id, epoch, account.clone()));
+                EpochSketchVerifiedShards::<T>::remove((task_id, epoch, account.clone()));
                 EpochTaskContributions::<T>::remove((task_id, epoch, account.clone()));
             }
             EpochAuditStats::<T>::remove(epoch, account);
@@ -2104,7 +2146,7 @@ pub mod pallet {
                     Self::remove_epoch_worker_state(prev_epoch, &account);
                     continue;
                 }
-                let sketch_failures = Self::v2_sketch_failures(prev_epoch, &account);
+                let sketch_exclusions = Self::v2_sketch_exclusions(prev_epoch, &account);
                 let mut excluded_tasks = audit_failed.clone();
                 for task_id in audit_inconclusive.iter() {
                     if !excluded_tasks.contains(task_id) {
@@ -2121,9 +2163,16 @@ pub mod pallet {
                         account: account.clone(),
                     });
                 }
-                for (task_id, _) in sketch_failures.iter() {
+                for (task_id, reason) in sketch_exclusions.iter() {
                     if !excluded_tasks.contains(task_id) {
                         excluded_tasks.push(*task_id);
+                    }
+                    if reason.is_none() {
+                        Self::deposit_event(Event::AuditContributionWithheld {
+                            task_id: *task_id,
+                            epoch: prev_epoch,
+                            account: account.clone(),
+                        });
                     }
                 }
 
@@ -2137,8 +2186,11 @@ pub mod pallet {
                             SlashReason::AuditFailure,
                             prev_epoch,
                         );
-                    } else if let Some((_, reason)) = sketch_failures.first() {
-                        Self::slash_account_for_reason(account.clone(), *reason, prev_epoch);
+                    } else if let Some(reason) = sketch_exclusions
+                        .iter()
+                        .find_map(|(_, reason)| *reason)
+                    {
+                        Self::slash_account_for_reason(account.clone(), reason, prev_epoch);
                     }
                     match Self::clean_task_contribution(
                         prev_epoch,
@@ -2282,11 +2334,12 @@ pub mod pallet {
         }
 
         /// Record an on-chain-verified V2.1 sketch status for one
-        /// `(task, epoch, worker)`. Idempotent; chain-owned so the legacy
-        /// bonded-aggregator path cannot overwrite it.
+        /// `(task, epoch, shard, worker)`. Idempotent; chain-owned so the
+        /// legacy bonded-aggregator path cannot overwrite it.
         pub fn note_epoch_sketch_verified(
             task_id: flchain_task_registry::TaskId,
             epoch: u32,
+            shard_index: u16,
             worker: &T::AccountId,
         ) {
             // A task omitted after the bounded worker-task index overflow has
@@ -2294,6 +2347,29 @@ pub mod pallet {
             // create an orphan sketch status that bounded settlement cannot
             // reclaim.
             if !EpochTaskContributions::<T>::contains_key((task_id, epoch, worker)) {
+                return;
+            }
+            if !EpochSketchCommitmentShards::<T>::get((task_id, epoch, worker))
+                .contains(&shard_index)
+            {
+                // A finalization callback cannot create reward authority for
+                // a shard the worker never committed to.
+                return;
+            }
+            let inserted = EpochSketchVerifiedShards::<T>::mutate(
+                (task_id, epoch, worker),
+                |shards| {
+                    if shards.contains(&shard_index) {
+                        return false;
+                    }
+                    if shards.try_push(shard_index).is_err() {
+                        EpochSketchTasksOverflow::<T>::insert(epoch, worker, true);
+                        return false;
+                    }
+                    true
+                },
+            );
+            if !inserted {
                 return;
             }
             let status = SketchVerificationStatus::Verified;
@@ -2310,12 +2386,15 @@ pub mod pallet {
             });
         }
 
-        fn v2_sketch_failures(
+        /// Return task exclusions and their attributable reason. `None` means
+        /// legacy/in-flight state lacks exact shard evidence: withhold without
+        /// turning unknown state into worker fault.
+        fn v2_sketch_exclusions(
             epoch: u32,
             account: &T::AccountId,
-        ) -> Vec<(flchain_task_registry::TaskId, SlashReason)> {
+        ) -> Vec<(flchain_task_registry::TaskId, Option<SlashReason>)> {
             let sketch_tasks = EpochSketchTasks::<T>::get(epoch, account);
-            let mut failures = Vec::new();
+            let mut exclusions = Vec::new();
 
             for task_id in sketch_tasks.iter() {
                 // Non-finalized tasks were either deferred or classified as
@@ -2324,23 +2403,41 @@ pub mod pallet {
                 if !T::RoundFinalized::is_finalized(*task_id, epoch) {
                     continue;
                 }
-                let reason = match EpochSketchStatus::<T>::get((*task_id, epoch, account)) {
-                    Some(SketchVerificationStatus::Verified) => None,
-                    Some(SketchVerificationStatus::SketchMismatch) => {
-                        Some(SlashReason::SketchMismatch)
+                let exclusion = if EpochSketchChainVerified::<T>::get((*task_id, epoch, account)) {
+                    let committed =
+                        EpochSketchCommitmentShards::<T>::get((*task_id, epoch, account));
+                    let verified =
+                        EpochSketchVerifiedShards::<T>::get((*task_id, epoch, account));
+                    if committed.is_empty() {
+                        // A pre-spec-55 chain latch has no exact shard record.
+                        // It cannot authorize payout or prove worker fault.
+                        Some(None)
+                    } else if committed.iter().all(|shard| verified.contains(shard)) {
+                        None
+                    } else {
+                        Some(Some(SlashReason::MissingSketchOpening))
                     }
-                    Some(SketchVerificationStatus::PayloadInconsistency) => {
-                        Some(SlashReason::PayloadInconsistency)
-                    }
-                    Some(SketchVerificationStatus::MissingOpening) | None => {
-                        Some(SlashReason::MissingSketchOpening)
+                } else {
+                    // Legacy V2.0 has no chain-verifiable openings and keeps
+                    // the bonded-reporter task-wide status until retirement.
+                    match EpochSketchStatus::<T>::get((*task_id, epoch, account)) {
+                        Some(SketchVerificationStatus::Verified) => None,
+                        Some(SketchVerificationStatus::SketchMismatch) => {
+                            Some(Some(SlashReason::SketchMismatch))
+                        }
+                        Some(SketchVerificationStatus::PayloadInconsistency) => {
+                            Some(Some(SlashReason::PayloadInconsistency))
+                        }
+                        Some(SketchVerificationStatus::MissingOpening) | None => {
+                            Some(Some(SlashReason::MissingSketchOpening))
+                        }
                     }
                 };
-                if let Some(reason) = reason {
-                    failures.push((*task_id, reason));
+                if let Some(reason) = exclusion {
+                    exclusions.push((*task_id, reason));
                 }
             }
-            failures
+            exclusions
         }
 
         /// Return `(has_pending_round, terminal_failures)` for this worker's
@@ -2438,7 +2535,7 @@ impl<T: pallet::Config> flchain_fl_pow::FlPowObserver<T::AccountId> for pallet::
         task_id: flchain_task_registry::TaskId,
         epoch: u32,
         worker: &T::AccountId,
-        _shard_index: u16,
+        shard_index: u16,
         num_samples: u32,
         num_steps: u32,
         requires_sketch: bool,
@@ -2516,6 +2613,18 @@ impl<T: pallet::Config> flchain_fl_pow::FlPowObserver<T::AccountId> for pallet::
         );
         if requires_sketch {
             if task_tracked {
+                let shard_tracked = pallet::EpochSketchCommitmentShards::<T>::mutate(
+                    (task_id, epoch, worker),
+                    |shards| {
+                        shards.contains(&shard_index) || shards.try_push(shard_index).is_ok()
+                    },
+                );
+                if !shard_tracked {
+                    // This should be unreachable because fl-pow applies the
+                    // same commitment bound. Fail closed if the runtime is
+                    // misconfigured instead of losing shard authorization.
+                    pallet::EpochSketchTasksOverflow::<T>::insert(epoch, worker, true);
+                }
                 pallet::EpochSketchTasks::<T>::mutate(epoch, worker, |tasks| {
                     if !tasks.contains(&task_id) {
                         // On overflow (>16 distinct V2 tasks per worker-epoch)

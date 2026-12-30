@@ -2086,7 +2086,7 @@ fn legacy_sketch_report_cannot_clobber_chain_verified_status() {
         let task = create_funded_task(100_000);
         note_commitment(task, 1, 10, 0, 256, 90, true);
         mark_round_finalized(task, 1);
-        Rewards::note_epoch_sketch_verified(task, 1, &10);
+        Rewards::note_epoch_sketch_verified(task, 1, 0, &10);
 
         assert_noop!(
             Rewards::record_epoch_sketch_status(
@@ -2232,8 +2232,8 @@ fn settlement_reads_round_loss_from_provider() {
         note_commitment(task_b, 1, 20, 0, 256, 90, true);
         mark_round_finalized(task_a, 1);
         mark_round_finalized(task_b, 1);
-        Rewards::note_epoch_sketch_verified(task_a, 1, &10);
-        Rewards::note_epoch_sketch_verified(task_b, 1, &20);
+        Rewards::note_epoch_sketch_verified(task_a, 1, 0, &10);
+        Rewards::note_epoch_sketch_verified(task_b, 1, 0, &20);
         // Task A's round worsened validation loss; task B is neutral.
         set_round_loss(task_a, 1, -800);
 
@@ -2266,7 +2266,7 @@ fn sketch_status_is_per_task_and_clean_task_still_settles() {
 
         // Only task A opened and verified on chain. Task B must fail on its
         // own key and cannot inherit A's Verified latch.
-        Rewards::note_epoch_sketch_verified(task_a, 1, &7);
+        Rewards::note_epoch_sketch_verified(task_a, 1, 0, &7);
         assert_eq!(
             Rewards::epoch_sketch_status((task_a, 1, 7)),
             Some(SketchVerificationStatus::Verified),
@@ -3185,9 +3185,9 @@ fn note_epoch_sketch_verified_settles_v21_contributor_without_aggregator_report(
         note_commitment(task, 1, 7, 0, 256, 90, true);
         mark_round_finalized(task, 1);
 
-        Rewards::note_epoch_sketch_verified(task, 1, &7);
+        Rewards::note_epoch_sketch_verified(task, 1, 0, &7);
         // Idempotent: a second report is a no-op.
-        Rewards::note_epoch_sketch_verified(task, 1, &7);
+        Rewards::note_epoch_sketch_verified(task, 1, 0, &7);
         assert_eq!(
             Rewards::epoch_sketch_status((task, 1, 7)),
             Some(SketchVerificationStatus::Verified),
@@ -3200,6 +3200,54 @@ fn note_epoch_sketch_verified_settles_v21_contributor_without_aggregator_report(
         ));
         assert!(Rewards::reward_balances(7) > 0);
         assert_eq!(Rewards::slash_count(7), 0);
+    });
+}
+
+#[test]
+fn one_verified_shard_cannot_authorize_an_omitted_sibling_commitment() {
+    new_test_ext().execute_with(|| {
+        let task = create_funded_task(100_000);
+
+        // Worker 7 omits shard 1 after committing to both shards. Worker 8
+        // supplies the legitimate multi-shard control and opens both shards.
+        note_commitment(task, 1, 7, 0, 256, 90, true);
+        note_commitment(task, 1, 7, 1, 256, 90, true);
+        note_commitment(task, 1, 8, 2, 256, 90, true);
+        note_commitment(task, 1, 8, 3, 256, 90, true);
+        mark_round_finalized(task, 1);
+
+        Rewards::note_epoch_sketch_verified(task, 1, 0, &7);
+        // A callback for an uncommitted shard cannot manufacture authority.
+        Rewards::note_epoch_sketch_verified(task, 1, 3, &7);
+        Rewards::note_epoch_sketch_verified(task, 1, 2, &8);
+        Rewards::note_epoch_sketch_verified(task, 1, 3, &8);
+
+        assert_eq!(
+            Rewards::epoch_sketch_commitment_shards((task, 1, 7)).to_vec(),
+            vec![0, 1],
+        );
+        assert_eq!(
+            Rewards::epoch_sketch_verified_shards((task, 1, 7)).to_vec(),
+            vec![0],
+        );
+        assert_eq!(
+            Rewards::epoch_sketch_verified_shards((task, 1, 8)).to_vec(),
+            vec![2, 3],
+        );
+
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+
+        assert_eq!(Rewards::reward_balances(7), 0);
+        assert_eq!(
+            Rewards::slash_history(7)[0].reason,
+            SlashReason::MissingSketchOpening,
+        );
+        assert!(Rewards::reward_balances(8) > 0);
+        assert_eq!(Rewards::slash_count(8), 0);
     });
 }
 

@@ -72,10 +72,11 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
         // limit and worker/task DP spend.
         // Writes: pending audits, audit selections and both reward-escrow
         // counters, the task-level completion counter, verified commitments,
-        // the lightweight V2 shard index, dedup key, epoch range and DP
-        // spend. Plus the VRF verification ref_time and proof size.
+        // the lightweight V2 shard index, the rewards-side exact sketch-shard
+        // index, dedup key, epoch range and DP spend. Plus the VRF
+        // verification ref_time and proof size.
         T::DbWeight::get()
-            .reads_writes(11, 10)
+            .reads_writes(12, 11)
             .saturating_add(Weight::from_parts(
                 SUBMIT_VERIFY_REF_TIME,
                 SUBMIT_PROOF_SIZE,

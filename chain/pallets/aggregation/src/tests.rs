@@ -208,7 +208,7 @@ std::thread_local! {
     static V2_COMMITMENTS: std::cell::RefCell<
         Vec<(u64, u32, crate::V2CommitmentInfo<u64>)>,
     > = const { std::cell::RefCell::new(Vec::new()) };
-    static SKETCH_VERIFIED: std::cell::RefCell<Vec<(u64, u32, u64)>> =
+    static SKETCH_VERIFIED: std::cell::RefCell<Vec<(u64, u32, u16, u64)>> =
         const { std::cell::RefCell::new(Vec::new()) };
     static FULL_COMMITMENT_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static SHARD_PRESENCE_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -247,8 +247,11 @@ impl crate::V2CommitmentProvider<u64> for MockCommitments {
 
 pub struct MockSketchStatus;
 impl crate::SketchStatusNotifier<u64> for MockSketchStatus {
-    fn note_sketch_verified(task_id: u64, epoch: u32, worker: &u64) {
-        SKETCH_VERIFIED.with(|cell| cell.borrow_mut().push((task_id, epoch, *worker)));
+    fn note_sketch_verified(task_id: u64, epoch: u32, shard_index: u16, worker: &u64) {
+        SKETCH_VERIFIED.with(|cell| {
+            cell.borrow_mut()
+                .push((task_id, epoch, shard_index, *worker))
+        });
     }
 }
 
@@ -310,7 +313,7 @@ fn ensure_legacy_commitment_for(task_id: u64, shard: u16, worker: u64) {
     }
 }
 
-fn sketch_verified_log() -> Vec<(u64, u32, u64)> {
+fn sketch_verified_log() -> Vec<(u64, u32, u16, u64)> {
     SKETCH_VERIFIED.with(|cell| cell.borrow().clone())
 }
 
@@ -2820,7 +2823,7 @@ fn v21_openings_flow_verifies_and_reports_status() {
         // Verified is reported only for the attempt that actually finalized.
         assert_eq!(
             sketch_verified_log(),
-            vec![(task, epoch, 1), (task, epoch, 2)]
+            vec![(task, epoch, 0, 1), (task, epoch, 0, 2)]
         );
     });
 }

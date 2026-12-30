@@ -97,9 +97,13 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 
     fn finalize_unattested() -> Weight {
         // Worst case includes completion-snapshot reads, barrier progress,
-        // and the O(1) drain frontier/status update.
+        // the O(1) drain frontier/status update, and two reads plus one write
+        // per participant for the exact rewards shard latch.
         T::DbWeight::get()
-            .reads_writes(12, 10)
+            .reads_writes(
+                12u64.saturating_add(2 * MAX_ASSUMED_OPENERS),
+                10u64.saturating_add(MAX_ASSUMED_OPENERS),
+            )
             .saturating_add(Weight::from_parts(60_000_000, 16 * 1024))
     }
 
@@ -149,9 +153,13 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
     fn attest_round() -> Weight {
         // Committee membership read + vote write + quorum evaluation. At
         // quorum this includes the same barrier and completion-cache writes
-        // as `finalize_unattested`.
+        // and exact per-participant rewards shard latch as
+        // `finalize_unattested`.
         T::DbWeight::get()
-            .reads_writes(13, 10)
+            .reads_writes(
+                13u64.saturating_add(2 * MAX_ASSUMED_OPENERS),
+                10u64.saturating_add(MAX_ASSUMED_OPENERS),
+            )
             .saturating_add(Weight::from_parts(80_000_000, 16 * 1024))
     }
 

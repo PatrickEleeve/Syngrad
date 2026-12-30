@@ -6,6 +6,14 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Security
+
+- Bind V2.1 reward authorization to exact `(task, epoch, shard, worker)`
+  commitments and finalized participant sets. A worker dropped from one shard
+  can no longer inherit a sibling shard's `Verified` latch, while workers that
+  open every assigned shard retain normal multi-shard rewards. Runtime and
+  Python support move to spec 55; FL protocol 13 and wire formats are unchanged.
+
 ## [v0.5.0] - 2026-12-12
 
 ### Testnet candidate scope
