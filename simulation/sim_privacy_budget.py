@@ -58,8 +58,8 @@ def rdp_to_dp(rdp_epsilon: float, alpha: float, delta: float) -> float:
     """
     if alpha <= 1:
         return float("inf")
-    if delta <= 0.0:
-        return float("inf")
+    if not math.isfinite(delta) or delta <= 0.0 or delta >= 1.0:
+        raise ValueError(f"delta must satisfy 0 < delta < 1, got {delta!r}")
     return rdp_epsilon - math.log(delta) / (alpha - 1) + math.log(1.0 - 1.0 / alpha)
 
 
@@ -250,6 +250,12 @@ def main():
 
     if args.sigma <= 0:
         parser.error("--sigma must be > 0 (RDP formulas divide by sigma^2)")
+    if not math.isfinite(args.delta) or args.delta <= 0.0 or args.delta >= 1.0:
+        parser.error("--delta must satisfy 0 < delta < 1")
+    if not math.isfinite(args.target_epsilon) or args.target_epsilon <= 0.0:
+        parser.error("--target-epsilon must be > 0")
+    if args.rounds < 1:
+        parser.error("--rounds must be >= 1")
     if args.dataset_size <= 0:
         parser.error("--dataset-size must be > 0 (subsampling rate q = batch/size)")
     if args.batch_size <= 0:

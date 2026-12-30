@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -44,6 +46,47 @@ def test_round_codec_replays_exactly(config, trained):
     )
     assert result.verdict.value == "pass"
     assert result.steps_reexecuted == 3 and result.max_deviation == 0
+
+
+def test_saved_trial_replays_with_committed_update(config, tmp_path):
+    # Use fresh processes as the campaign does. PyTorch configures its thread
+    # pools only once per process.
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(config))
+
+    def cli(module, *args):
+        return json.loads(
+            subprocess.check_output(
+                [sys.executable, "-m", f"experiments.audit_campaign.{module}", *args],
+                cwd=f.ROOT,
+                env={**os.environ, **config["numeric_environment"]},
+                text=True,
+                timeout=180,
+            )
+        )
+
+    row = cli(
+        "run",
+        "--phase",
+        "e0",
+        "--trial",
+        "500",
+        "--config",
+        config_path,
+        "--output",
+        tmp_path,
+    )
+    assert row["verdict"] == "PASS", row
+    path = tmp_path / row["artifact_name"]
+    context = f.cal.read_json_artifact(path)["chain_context"]
+    assert len(bytes.fromhex(context["update_root"])) == 32
+    assert context["vector_len"] > 0
+    assert context["audit_beacon"] == f.seed_for(config, 500, "audit-beacon").hex()
+    result = cli("replay", path)
+    assert result["verdict"] == row["verdict"]
+    assert result["reason"] == row["reason"]
+    assert result["max_deviation"] == row["max_deviation"]
+    assert result["steps_reexecuted"] == config["m"]
 
 
 @pytest.mark.parametrize(

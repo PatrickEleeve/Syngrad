@@ -203,11 +203,11 @@ digest is always `AuditRevealDigestConflict`.
 `FlPow.AuditRevealDigests[audit_key]` is retained
 with the audit bindings until terminal base/challenge cleanup.
 
-At runtime spec 37 the envelope still uses schema
+At runtime spec 37 the envelope used schema
 `flchain-dp-audit-reveal-v3` and signature domain
-`FLCHAIN-AUDIT-REVEAL-ENVELOPE-V2`, but both the outer envelope and canonical
-context bind current `protocol_version=6`. Therefore its exact signed bytes and
-digest are not protocol-5-compatible: the pinned digest changes from
+`FLCHAIN-AUDIT-REVEAL-ENVELOPE-V2`. The envelope and canonical context both
+bound `protocol_version=6`. This changed the signed bytes and the pinned
+digest from
 `393deaec61476a5dc3e4b4791bc83dbaaaab3d49855ed70c8df1d0a82ecc0694` to
 `4eb4c97dfd0d6677f7cdc98ac01853b4280c4c492a59160c4848dbb76cace850`.
 Runtime spec 41 binds `protocol_version=7` (PoTT v3, ADR 0049) with the same
@@ -215,9 +215,12 @@ schema and domain, so the pinned digest rolls again to
 `cf3fec0e8913dc755755c56d81c1ce078d48e6f1df03942c05e8170a64ac87e0`.
 Runtime spec 43 binds `protocol_version=8` (PoTT v4, ADR 0052), rolling it to
 `c39f95e54f3103bbbb2325b20350911e38df4a81679a000645698bc696916f27`.
-Runtime spec 44 binds `protocol_version=9` (VSS removed, ADR 0055); the
-pinned digest rolls with it (`protocol/current-capabilities.json` holds the
-current value).
+The V5 audit reveal envelope and its canonical context still bind
+`protocol_version=8`, as defined in [audit_reveal_v5.py](../fl/flchain_fl/audit_reveal_v5.py).
+Runtime spec 44 raised the network protocol to 9 (ADR 0055) without changing
+this field. Use the [capability manifest](../protocol/current-capabilities.json)
+for the network version and [receipts.py](../fl/flchain_fl/receipts.py) for
+the version emitted on a full-payload completion receipt.
 
 The Python chain clients expose:
 
@@ -235,23 +238,27 @@ payload root and any anchored reveal digest. Absent state returns `None`;
 malformed or contradictory state raises `AuditRevealContextError`. Callers must
 treat both as unverifiable, never PASS.
 
-Production `S3AuditRevealStore` uses genesis-scoped, opaque-worker object keys
-and exact encoded-byte operations. `publish_encoded` conditionally creates and
-then reads back the object; `peek_encoded` is non-destructive; `delete` is
-janitor-only. The client requires HTTPS verification, expected bucket owner,
-provider checksum plus digest metadata, bounded bodies and the configured
-SSE-KMS key. These checks provide exact-byte integrity and role separation when
-matched by bucket/IAM policy; they do not provide a cryptographic availability
-receipt or committee-only encryption. Store/RPC/KMS failure is
-`INCONCLUSIVE`/abstention.
+Production supports both `S3AuditRevealStore` (`FLCHAIN_AUDIT_REVEAL_STORE=s3`)
+and `GcsAuditRevealStore` (`FLCHAIN_AUDIT_REVEAL_STORE=gcs`) using
+genesis-scoped, opaque-worker object keys and exact encoded-byte operations.
+`publish_encoded` conditionally creates and then reads back the object;
+`peek_encoded` is non-destructive; `delete` is janitor-only. Both clients
+require HTTPS verification, explicit project/account owner pinning, integrity
+checksums plus digest metadata, bounded bodies and customer-managed KMS
+encryption (SSE-KMS on S3; CMEK + UBLA + locked retention on GCS). These checks
+provide exact-byte integrity and role separation when matched by bucket/IAM
+policy; they do not provide a cryptographic availability receipt or
+committee-only encryption. Store/RPC/KMS failure is `INCONCLUSIVE`/abstention.
 
-The production bucket policy must enforce conditional creation with both
+The production S3 bucket policy must enforce conditional creation with both
 `s3:if-none-match` and `s3:ObjectCreationOperation`; client-side
 `IfNoneMatch="*"` is not sufficient against direct credential use. `delete`
-passes the observed `VersionId`. With COMPLIANCE Object Lock it is expected to
-fail with 403 until retention expires, and the durable janitor queue must retry
-later. Omitting `VersionId` would only add a delete marker (ordinary GET then
-returns 404) and is not permanent deletion of the retained version.
+passes the observed `VersionId` (or GCS object generation with
+`if_generation_match`). With locked retention (S3 COMPLIANCE Object Lock or
+GCS locked retention policy) deletion is expected to fail until retention
+expires, and the durable janitor queue must retry later. On S3, omitting
+`VersionId` would only add a delete marker (ordinary GET then returns 404) and
+is not permanent deletion of the retained version.
 
 ## Chain Bridge gRPC
 

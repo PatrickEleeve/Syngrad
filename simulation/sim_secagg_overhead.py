@@ -13,16 +13,21 @@ Two variants:
 
   * ``malicious`` — full Bonawitz et al. (CCS'17) with double-masking (pairwise
     mask + self-mask), Shamir shares of *both* secret seeds, per-share signatures,
-    and a signed consistency-check round.
-  * ``semi_honest`` — FLChain's variant. Because the VSS layer pre-validates that
-    every worker input is a well-formed bounded integer, aggregation only needs
-    semi-honest security: a single pairwise mask, Shamir shares of the *one*
-    X25519 key for dropout recovery, and no malicious-input consistency round.
+    a separate Ed25519 signing identity, and a signed consistency-check round.
+  * ``semi_honest`` — FLChain's current v6 threshold-unmasking variant. Scalar
+    VSS was retired in protocol 9 (ADR 0055); input binding and sampled PoTT
+    audits live outside the masking layer. Like the double-masked design, each
+    worker uses both a pairwise DH mask key (``PAIRWISE_MASK_KEY``) and a
+    self-mask seed (``SELF_MASK_SEED``) and distributes *both* secrets as
+    signed Shamir shares so surviving peers can cancel dropped pairwise
+    masks or reconstruct surviving self-masks, while omitting the separate
+    malicious-consistency check round.
 
 The masked-vector payload itself (``d * int_bytes``) is identical for both
-variants, so the honest comparison reports the *control-plane* overhead (all
-bytes except that unavoidable payload), where the simplification actually saves
-communication. The total-bytes columns are reported too, for context.
+variants. The model compares selected *control-plane* costs using a common
+41-byte reference reveal. It excludes transport framing, encrypted envelope
+overhead and the actual number of signed reveals. The total columns add the
+masked vector to these modeled costs.
 
 Usage:
     python simulation/sim_secagg_overhead.py
@@ -80,18 +85,13 @@ def model_variant(n: int, d: int, int_bytes: int, variant: str) -> dict:
     if variant == "malicious":
         pubkey_up += ED25519_PUBKEY_BYTES  # separate signing key
 
-    # Secret-sharing round for dropout recovery.
-    if variant == "malicious":
-        # Shares of BOTH the pairwise seed and the self-mask seed, signed.
-        share_up = _shamir_share_round_bytes(n, num_secrets=2, signed=True)
-    else:
-        # Semi-honest: shares of the single X25519 key, signed for share integrity.
-        share_up = _shamir_share_round_bytes(n, num_secrets=1, signed=True)
+    # Both variants send one signed share per secret and peer. FLChain
+    # encrypts share + signature in the dealer envelope (worker.py).
+    share_up = _shamir_share_round_bytes(n, num_secrets=2, signed=True)
 
-    # Unmask/reveal round (assume a modest dropout fraction handled off the
-    # critical path): a survivor reveals the authenticated unmask-share payload
-    # for each dropped peer — version(1) + drop-index(8) + nonce(32), matching
-    # fl/flchain_fl/secure_agg.py UNMASK_SHARE_PAYLOAD_BYTES (41, not 64).
+    # Use the same 41-byte reference reveal allowance in both columns.
+    # The comparison excludes transport envelopes, framing and the variable
+    # number of signed threshold reveals in an actual round.
     reveal = UNMASK_SHARE_PAYLOAD_BYTES
 
     # Consistency-check round (malicious-secure only): sign the participant set.

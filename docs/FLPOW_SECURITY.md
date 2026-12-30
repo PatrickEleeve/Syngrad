@@ -16,7 +16,7 @@ The collateral inequality for full fabrication assumes an effective
 audit and a credible cost bound. Partial work and correlated committees
 require separate analysis.
 
-Since runtime 53, candidate no-reward mode is enforced through governance-owned
+Since runtime 54, candidate no-reward mode is enforced through governance-owned
 `RewardsHalted`, not the seed audit policy or operator configuration: verified
 commitments while halted create no reward contribution or escrow draw (see
 [ADR 0088](adr/0088-onchain-reward-kill-switch.md)).
@@ -69,8 +69,9 @@ What that does and does not buy, precisely:
 
 * **Detection is probabilistic, by design.** A worker skipping a fraction
   `j/k` of its steps evades all `m` probes with probability `((k−j)/k)^m`.
-  With `m = 3` that is not a proof of computation, it is a spot check whose
-  evasion probability is bounded and priced.
+  With `m = 5` (three uniform anchors plus a 3-step continuous rollout window)
+  that is still a spot check, not a proof of computation, whose evasion
+  probability is bounded and priced.
 * **There is no public norm any more.** Its VSS proof bound a worker-selected
   scalar without showing that training produced it; spec 39 removed it from
   every decision and spec 44 removed it from the commitment (ADR 0055).
@@ -83,22 +84,25 @@ What that does and does not buy, precisely:
   deployed fleet. The harness now enforces cross-host calibration, frozen
   candidate and disjoint held-out validation with per-stratum confidence
   bounds, but operators must still run that campaign before rollout.
-* **Byzantine updates are excluded; fail-closed in production.** S6b removes
-  flagged workers from the aggregate by treating them as DROPPED (pairwise
-  masks cancel only over the exact survivor set, so exclusion has to be a
-  drop). In production mode enforcement is mandatory and a round whose
-  verdict is late is held and, at the hard abort cap, abandoned rather than
-  folded unvetted. Outside production it stays opt-in and degrades to
-  observe-only if the verdict does not arrive in time.
+* **Byzantine outlier labels trigger a whole-cohort evidence gate; fail-closed
+  in production.** In spec 52+, non-empty S6a MAD outlier labels trigger
+  `RoundAuditPending` for every frozen cohort member rather than authorizing
+  individual exclusion, mask recovery, or punishment; on the data plane, a
+  non-empty label set holds/aborts rather than turning flagged workers into an
+  individual dropout list. In production mode enforcement is mandatory and a
+  round whose verdict is late is held and, at the hard abort cap, abandoned
+  rather than folded unvetted. Outside production it stays opt-in and degrades
+  to observe-only if the verdict does not arrive in time.
 * **Data authenticity remains unprovable.** S2 shows the records predate
   audit selection; nothing shows they are real rather than plausible
   synthetic. That is a permanent limit of FL, not a roadmap item.
-* **The audit leaks raw records.** T1's bargain: ~192 records per audited
-  round (`AuditedStepsPerRound × batch_size`), not the "≤ 64" earlier drafts
-  of this document claimed. Bounded, enforced, and now COUNTED per worker
-  (`dp.AuditDisclosureLedger`) — but deliberately never folded into ε,
-  because a full disclosure of a subsample does not compose like a Gaussian
-  mechanism. See docs/PRIVACY.md.
+* **The audit leaks raw records.** T1's bargain: up to
+  `MAX_AUDIT_RECORDS_PER_ROUND = 256` records per audited round
+  (`AuditedStepsPerRound × batch_size`; with `m = 5`, `batch_size` is capped at
+  ≤ 51), not the "≤ 64" earlier drafts of this document claimed. Bounded,
+  enforced, and now COUNTED per worker (`dp.AuditDisclosureLedger`) — but
+  deliberately never folded into ε, because a full disclosure of a subsample
+  does not compose like a Gaussian mechanism. See docs/PRIVACY.md.
 
 Once at least seven eligible bonded verifiers remain after excluding the
 audited worker, the one-way bootstrap latch closes and audit verdict-makers are
@@ -151,7 +155,7 @@ the task profile, because it changes what the network promises data owners.
 | **`num_steps` training steps were performed** | **Partly** — P2a/P2b | The transcript binds the whole trajectory and an audit re-executes `m` of `k` steps. Not a proof of *all* `k`: skipping a fraction `j/k` evades all probes with probability `((k−j)/k)^m` |
 | **`num_samples` is bounded by committed work** | **Yes, spec 48** — admission | `num_samples <= num_leaves × MaxBatchSizePerStep` (256) whenever the commitment carries the PoTT binding, alongside `MaxSamplesPerRound` and `n_records`. A conservative cap, not a recount: audited steps are re-executed, sample counts are not — a worker can still under-train WITHIN the budget |
 | **The update came from the worker's real data** | **Partly** — S2 | `data_root` is pre-committed and audits resolve it from the chain, so records provably predate selection. Cannot show the data is *authentic* rather than plausible synthetic — a permanent limit, see S2 |
-| **The update is not adversarial** | **Yes** — S6a+S6b (mandatory in production) | The chain runs a robust statistic on the opened projection and publishes who it flags; the aggregator drops them from the fold. Production holds and then abandons a round whose verdict is late; dev (`AGGREGATOR_ENFORCE_EXCLUSION`, opt-in) degrades to observe-only |
+| **The update is not adversarial** | **Partly** — S6a+S6b whole-cohort evidence gate (mandatory in production) | The chain runs a robust statistic on the opened projection (`MinRobustCohort = 5`); non-empty labels trigger a whole-cohort `RoundAuditPending` evidence gate (not individual exclusion), and the data plane holds/aborts rather than dropping individual workers. Production holds and then abandons a round whose verdict is late; dev (`AGGREGATOR_ENFORCE_EXCLUSION`, opt-in) degrades to observe-only |
 | **The audit verdict reflects re-execution** | **Yes** — P2b | `TranscriptAuditor` re-executes beacon-selected steps; the committee votes that result and commits an evidence hash. Verdicts are challengeable (S3.3) |
 | **The verdict-makers are accountable** | **Yes** — P1 + S3.3 | After seven eligible bonded verifiers remain once the audited worker is excluded and the bootstrap latch closes, 7/7 committees are sampled from that bonded pool rather than block producers; before then active DPoS delegates are the fallback. Votes use commit–reveal and a wrong verdict is slashable via the enumerable second-opinion challenge path. This is role separation, not proof that operators are statistically independent. |
 | **The reward's α-term reflects individual work** | **Yes** — S5 | Leave-one-out alignment scales the round loss delta per worker, so a near-zero update forfeits the performance bonus |
@@ -603,22 +607,27 @@ affected task contribution nonpayable without a FAIL statistic or an
 audit-failure slash — and since spec 47, when the inconclusive close was
 caused by the worker's own missing reveal digest, the worker additionally
 absorbs the attributable-miss price (`MissedAuditReveals` + reliability +
-`MissedAuditRevealSlashBps` bond slash), which is strictly below the
-failure penalty and never tallied as a FAIL. An inconclusive close whose
+`MissedAuditRevealSlashBps` bond slash, raised from 500 bps to **1,000 bps** in
+spec 52 so `MissingAuditReveal` matches `AuditFailure`'s base rate and shared
+offence escalation rather than making silence cheaper than failing an audit,
+while still never tallied as a FAIL). An inconclusive close whose
 digest WAS committed stays fully penalty-free. Therefore a terminal FAIL follows
 the normal pre-settlement exclusion path rather than receiving a clean payout
 and losing only the late-audit percentage slash.
 
-Production uses the S3-compatible reveal store, not a shared POSIX mailbox.
+Production uses the S3-compatible or Google Cloud Storage (GCS) reveal store
+(`FLCHAIN_AUDIT_REVEAL_STORE=s3|gcs`), not a shared POSIX mailbox.
 Object names are scoped by the connected chain's genesis hash and an opaque,
-domain-separated worker prefix. The client requires HTTPS certificate
-verification, expected bucket owner, one exact SSE-KMS key, provider checksum
-plus its own digest metadata, bounded reads and `If-None-Match: *`; the worker,
-verifier and cleanup processes have distinct writer, reader and janitor roles.
-Bucket/IAM policy must independently enforce create-only writes with both
-`s3:if-none-match` and `s3:ObjectCreationOperation`, because the SDK header does
+domain-separated worker prefix. The clients require HTTPS certificate
+verification, explicit bucket-owner / GCS project-number pinning, customer-managed
+KMS encryption (SSE-KMS on S3; CMEK + UBLA on GCS), provider checksums plus
+exact digest metadata, bounded reads, locked retention, and conditional create
+(`If-None-Match: *` / generation match); the worker, verifier and cleanup
+processes have distinct writer, reader and janitor roles.
+Bucket/IAM policy must independently enforce create-only writes (on S3 with both
+`s3:if-none-match` and `s3:ObjectCreationOperation`), because the SDK header does
 not constrain a credential used outside this client.
-SSE-KMS is server-side encryption, not committee-only client-side encryption:
+Server-side KMS encryption is not committee-only client-side encryption:
 the storage/KMS control plane and every principal granted reader access remain
 trusted with the raw records. The object store also supplies no cryptographic
 proof of availability or attribution for a missing object. Production launch
@@ -666,12 +675,12 @@ whatever it submitted. With it, the revealed records provably predate the
 selection.
 
 **Privacy cost, stated plainly.** An audited worker reveals up to
-`MAX_AUDIT_RECORDS_PER_ROUND` (256) records — ~192 at the deployed
-`m = 3` and batch 64. This must be charged to the privacy
-budget: extend the RDP accountant with a reveal term and refuse further
-participation when the combined budget is exhausted. `docs/PRIVACY.md` must
-say that under the default profile, data leaves the silo *under audit*,
-bounded and accounted — not never.
+`MAX_AUDIT_RECORDS_PER_ROUND` (256) records — with the deployed `m = 5`,
+`batch_size` is bounded to at most 51 records per step (e.g., 160 records at
+batch size 32). This disclosure is tracked separately by
+`dp.AuditDisclosureLedger` rather than folded into ε (see `docs/PRIVACY.md`),
+which states plainly that under the default T1 profile, data leaves the silo
+*under audit*, bounded and accounted — not never.
 
 **Accepted residual.** No protocol can verify that committed data is
 *authentic* rather than plausible synthetic data. FL can verify data
@@ -955,9 +964,10 @@ exclude i from the vector aggregation if outlier_i > OutlierCoordBudget
 member of the frozen cohort. `RoundAuditPending` keeps the phase at
 SeedFinalized, so neither a proposal nor a data-plane recovery plan is allowed.
 Only final PASS for every participant (after the challenge lifecycle) releases
-the unchanged cohort. A final FAIL or unresolved 1600-block deadline closes
-this round. MAD labels never authorize individual exclusion, mask recovery or
-punishment. Existing auditable misconduct is sanctioned by the audit path.
+the unchanged cohort. A final FAIL or expiry of the runtime's
+`AnomalyAuditTimeoutBlocks` closes the round. This timeout is 1,600 blocks
+at spec 54 and 2,000 at spec 55. MAD labels never authorize individual
+exclusion, mask recovery or punishment. Existing auditable misconduct is sanctioned by the audit path.
 `AbortedAuditEpochs` prevents a released epoch barrier from masquerading as a
 successful aggregate at reward settlement; unresolved evidence and subsequent
 delivery timeout do not imply leader or worker misconduct.
@@ -1079,7 +1089,7 @@ surface against the real code; each is stated.
 | **S6a — Exclusion, observe-only** ✅ | Chain-side robust statistic + `RoundExcluded` | Outliers are identified and published; no data-plane behaviour change |
 | **P4 — Make rewards mean something** ✅ | S5 (leave-one-out alignment); S4 norm anomaly retired in spec 39 | A free-rider submitting a near-zero update loses the independently evaluated performance bonus; no worker-selected norm is used |
 | **P3 — Make cheating unprofitable** ✅ | S8 (bond condition, raised `P_audit`), S3.3 (verdict fraud proofs) | The inequality holds with λ ≥ 3 under production parameters and is CI-asserted |
-| **S6b — Exclusion, enforced** ✅ | Data-plane removal | A flagged worker's vector is masked out of the finalized aggregate; all four unblock conditions resolved |
+| **S6b — Whole-cohort evidence gate, enforced** ✅ | Evidence gate + data-plane hold/abort | Non-empty MAD outlier labels trigger `RoundAuditPending` whole-cohort audit gate (never individual exclusion); data plane holds/aborts on non-empty labels |
 | **S7 — Tier declared + T1 enforced** ✅ | `PrivacyTier` on the task; reveal budget | Workers see the tier before joining; T2/T3 are REJECTED at creation rather than silently run as T1 |
 | **P6 — T2/T3 verifiers** | Attestation + ZK step verification | A T2 task completes a round with no raw record leaving the silo |
 
@@ -1139,14 +1149,13 @@ State these plainly; they do not go away.
    too-generous ε silently weakens S1.
 6. **Beacon grinding by consecutive colluding authors** (already documented
    in `THREAT_MODEL.md`) also biases S1's step selection.
-7. **Exclusion trades liveness for safety in production.** Production
-   enforces S6b unconditionally; a verdict that misses the bounded wait holds
-   the round, and the round is abandoned at the hard abort cap, so a chain
-   that stops publishing verdicts stalls aggregation instead of folding
+7. **Whole-cohort evidence gating trades liveness for safety in production.**
+   Production enforces S6b unconditionally; a verdict that misses the bounded
+   wait holds the round, and the round is abandoned at the hard abort cap, so a
+   chain that stops publishing verdicts stalls aggregation instead of folding
    unvetted updates. Outside production enforcement is opt-in and a late
    verdict degrades to observe-only. A worker that registered no chain pubkey
-   can never be joined to a chain account and so can never be excluded at
-   all.
+   can never be joined to a chain account.
 8. **The bond condition rests on a declared cost.** `expected_round_cost` is
    creator-supplied and unverifiable on-chain; λ = 3 is a convention, not a
    derivation. See docs/TOKENOMICS.md §§1–4.
@@ -1172,29 +1181,31 @@ State these plainly; they do not go away.
 
 ## 7. Parameter appendix
 
-Deployed values, as of spec 34 (the spec-34 reward change did not alter these
-audit parameters).
+For the runtime and network protocol versions, see the
+[capability manifest](../protocol/current-capabilities.json).
 
 | Parameter | Deployed | Rationale |
 |---|---|---|
 | `AuditProbability` | **25%** (was 5%) | Replay cost is profile-dependent (S1) |
-| `AuditedStepsPerRound` (`m`) | **5** of `k` | Three uniform anchors plus a continuous window; see S1 |
+| `AuditedStepsPerRound` (`m`) | **5** of `k` | Three uniform anchors plus a continuous 3-step rollout window; see S1 |
+| `AuditEntropyDelayBlocks` | **5** | Delayed post-submission entropy before audit selection |
 | `AuditCommitPhaseBlocks` | **100** | Commit interval `[open, open + 100)`; no reveal is accepted yet |
 | `AuditVoteDeadlineBlocks` | **200 total** | Reveal interval `[open + 100, open + 200)`; permissionless close starts at `open + 200`. Base and challenge windows use the same split |
 | `ε` (state tolerance) | **8.0 public-testnet seed** | Genesis placeholder only, not production evidence. The separate development replay floor is `8 · 2^-scale_log2` = 1.22e-4; see §6.9 |
-| `MAX_AUDIT_RECORDS_PER_ROUND` | 256 | The REAL T1 leak bound (`m × batch_size`, ~192 deployed). The legacy `AUDIT_SAMPLE_SIZE = 64` never matched the code. DP accounting still outstanding. Spec 48 reuses the same figure as `MaxBatchSizePerStep`, the on-chain per-step sample ceiling: `num_samples <= num_leaves × 256` whenever the commitment carries the PoTT binding (ADR 0059) |
-| `AGGREGATOR_ENFORCE_EXCLUSION` | **forced on in production**; off elsewhere | S6b enforcement; needs a chain-backed refresher to be useful. Production rejects any value other than `1` |
+| `MAX_AUDIT_RECORDS_PER_ROUND` | 256 | The REAL T1 leak bound (`m × batch_size`; with `m = 5`, caps `batch_size` at ≤ 51). The legacy `AUDIT_SAMPLE_SIZE = 64` never matched the code. Spec 48 reuses the same figure as `MaxBatchSizePerStep`, the on-chain per-step sample ceiling: `num_samples <= num_leaves × 256` whenever the commitment carries the PoTT binding (ADR 0059) |
+| `AGGREGATOR_ENFORCE_EXCLUSION` | **forced on in production**; off elsewhere | S6b whole-cohort evidence gate enforcement; needs a chain-backed refresher to be useful. Production rejects any value other than `1` |
 | `AGGREGATOR_EXCLUSION_WAIT_SECONDS` | 45 | How long a round waits for the chain's verdict. After it, dev folds unexcluded; production keeps holding until `AGGREGATOR_ROUND_ABORT_SECONDS` (600) and then abandons the round |
 | `commit_grace_seconds` / cap | 20 / 180 | Open-phase commit quiescence (S6b-1) |
 | `MaxAuditCommittee` / `MinAuditCommitteeSize` | **7 / 7** | Before seven eligible bonded verifiers remain after excluding the audited worker, active DPoS delegates are the bootstrap fallback; the latch then closes permanently and base committees contain exactly seven eligible non-worker verifiers. This separates roles conditionally but does not prove operator independence. |
 | `MaxChallengeCommittee` / `ChallengeCommitteeMultiplier` | 14 / 2× | Larger disjoint second opinion, enumerated by `OpenAuditChallenges` and voted through calls 16–17 under the challenge key |
 | `MaxChallengeAttempts` | 2 | One attempt-number-rotated retry after an inconclusive challenge; the second inconclusive result terminally applies the provisional base verdict without slashing the challenger |
+| `MissedAuditRevealSlashBps` | **1,000 bps** (10%) | Raised from 500 bps in spec 52 so attributable missing audit reveals match `AuditFailure` base slash (10% + 2.5% repeat escalation) |
 | `MinWorkerBond` | `15_000` — secures `C_round ≤ 125` | Enforced against `λ · C_round / (P_audit · f_slash)` at task creation (S8); expected penalty 0.25·0.10·15 000 = 375 > 3× `BaseRewardPerCommitment` |
 | `EconomicSafetyMarginX100` (λ) | 300 (= 3.0) | Convention, not a derivation |
 | `TaskCompletionCooldownBlocks` | **1,400** | Minimum observation window after creator/Root closes commitment admission; cross-pallet aggregation/audit/reward drain remains mandatory afterward |
 | `MaxCohortZX100` | 350 (= 3.5) | Legacy metadata/config compatibility; inert since spec 39 |
 | `MinCohortSize` | 5 | Legacy metadata/config compatibility; inert since spec 39 |
-| `OutlierCoordBudgetBps` | 2 000 (20% of opened coords) | Robust-projection flagging, observe-only (S6a) |
+| `OutlierCoordBudgetBps` | 2 000 (20% of opened coords) | Robust-projection flagging; triggers whole-cohort evidence gate (S6a/S6b) |
 | `ChallengeWindowBlocks` | 600 (~30 min) | Must exceed independent re-execution time (S3.3) |
 | `ChallengeCommitteeMultiplier` | 2× | The second opinion must be harder to capture than the first |
 

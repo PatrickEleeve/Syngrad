@@ -9,7 +9,11 @@ authors:
     alias: PatrickEleeve
 repository-code: "https://github.com/PatrickEleeve/Syngrad"
 url: "https://github.com/PatrickEleeve/Syngrad"
-license: Apache-2.0
+# Workspace crates and Python packages are licensed under Apache-2.0;
+# the Substrate node binary crate under chain/node/ is licensed under GPL-3.0-or-later.
+license:
+  - Apache-2.0
+  - GPL-3.0-or-later
 version: "0.5.0"
 date-released: "2026-12-12"
 keywords:

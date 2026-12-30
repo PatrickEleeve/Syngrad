@@ -8,9 +8,10 @@ storage, and the generated protocol manifest are authoritative; this document
 explains the economic relationship between the bond, slash, audit rate, task
 budget, and backed reward liability.
 
-Runtime 53's governance reward halt blocks settlement, maturation, claims and
-new reward contributions without erasing pre-halt rights; unsettled liabilities
-still block unbonding until resumption and settlement (see
+Runtime 54 introduced a governance reward
+halt (`computeGovernance.rewardsHalted`) that blocks settlement, maturation,
+claims and new reward contributions without erasing pre-halt rights; unsettled
+liabilities still block unbonding until resumption and settlement (see
 [ADR 0088](adr/0088-onchain-reward-kill-switch.md)).
 
 ---
@@ -53,7 +54,7 @@ only because P2b made auditing cheap.
 | | before P2b | after P2b |
 |---|---|---|
 | what an audit does | a committee votes | re-executes `m` of `k` steps |
-| cost of one audit | ~100% of a round (full re-execution) or nothing at all | **~0.6%** (`m=3`, `k=500`) |
+| cost of one audit | ~100% of a round (full re-execution) or nothing at all | **~1.0%** (`m=5`, `k=500`) |
 | affordable `P_audit` | 5% | **25%** |
 | bond required for the same deterrence | `B` | **`B / 5`** |
 

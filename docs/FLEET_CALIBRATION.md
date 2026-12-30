@@ -626,11 +626,12 @@ and archived, fleet calibration remains a launch gate.
 
 ## FL13 state and rollout coverage
 
-Runtime 52 audits five distinct steps: the original three uniform anchors plus
-a three-step continuous replay window. Calibrate this exact predicate using
-schema-2 reports, frozen epsilon candidates and manifests. The five correlated
-openings are not five uniform independent probes. The raw-record limit remains
-256 per round (batch size at most 51 for this profile).
+Runtime 52 and later audit five distinct steps: the original
+three uniform anchors plus a three-step continuous replay window. Calibrate
+this exact predicate using schema-2 reports, frozen epsilon candidates and
+manifests. The five correlated openings are not five uniform independent
+probes. The raw-record limit remains 256 per round (batch size at most 51 for
+this profile).
 
 Use a separate campaign for each state regime. `--warmup-steps N` runs honest
 synthetic training before measurement; `--parameter-scale S` stresses trainable

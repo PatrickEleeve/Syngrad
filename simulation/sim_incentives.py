@@ -359,6 +359,11 @@ def main():
     )
     args = parser.parse_args()
 
+    if args.honest < 0 or args.free_riders < 0 or args.byzantine < 0:
+        parser.error("worker counts must be >= 0")
+    if args.epochs < 1:
+        parser.error("--epochs must be >= 1")
+
     config = IncentiveConfig(
         num_honest=args.honest,
         num_free_riders=args.free_riders,

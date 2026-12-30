@@ -42,13 +42,17 @@ Workers register on-chain by staking \CMP{} tokens, which serves both as a Sybil
 
 \subsection{Layer 2: Blockchain}
 
-The blockchain layer provides the trust anchor for the entire system. It is implemented as a Substrate-based chain with four custom pallets:
+The blockchain layer provides the trust anchor for the entire system. It is implemented as a Substrate-based chain with eight custom pallets:
 
 \begin{description}
-    \item[\texttt{fl-pow}] Manages gradient commitment storage, structural, policy and binding admission checks, adaptive difficulty adjustment, and VRF-based probabilistic audits.
-    \item[\texttt{task-registry}] Handles the lifecycle of training tasks: creation, shard-to-worker assignment, progress tracking, and completion.
-    \item[\texttt{rewards}] Implements per-commitment payouts scaled by a worker-local quality factor, reputation scoring, and slashing execution. A Shapley-style helper exists but is not used by current settlement.
-    \item[\texttt{dpos}] Manages delegate election via stake-weighted voting, round-robin block authoring among the top 21 delegates, and epoch transitions.
+    \item[\texttt{dpos}] Manages delegate election via stake-weighted voting, session authority handoff for Aura/GRANDPA among the top 21 delegates, and epoch transitions.
+    \item[\texttt{task-registry}] Handles the lifecycle of training tasks: creation, shard-to-worker assignment, bond management, runtime fingerprints, progress tracking, and drained completion.
+    \item[\texttt{fl-pow}] Manages gradient commitment storage, structural, policy and binding admission checks, adaptive difficulty adjustment, VRF-based delayed audit selection, and PoTT committee commit--reveal voting.
+    \item[\texttt{rewards}] Implements per-commitment payouts scaled by a worker-local quality factor, reputation scoring, reward maturity/claiming, and progressive slashing execution. A Shapley-style helper exists but is not used by current settlement.
+    \item[\texttt{aggregation}] Enforces the per-shard aggregation round state machine (commit, mask, opening, propose, attest, settle) and the non-bypassable per-shard epoch barrier.
+    \item[\texttt{compute-settlement}] Settles general-compute job leases, unit receipts, verified claims, disputes, and idempotent customer refunds.
+    \item[\texttt{compute-economics}] Tracks compute-tier pricing, fee splits, and economic safety parameters for general-compute workloads.
+    \item[\texttt{compute-governance}] Manages compute-plane governance controls, including the ADR~0088 \texttt{RewardsHalted} kill-switch and policy parameters.
 \end{description}
 
 The chain authors blocks with Aura slots over the DPoS-elected delegate set and finalizes them with GRANDPA; session keys rotate atomically with the DPoS election. Before finalization best-chain blocks are not yet BFT-final. The WASM runtime enables forkless upgrades, which is critical for a research chain where consensus parameters and verification logic evolve rapidly.

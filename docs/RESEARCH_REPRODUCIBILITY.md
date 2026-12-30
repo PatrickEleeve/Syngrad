@@ -134,7 +134,7 @@ Anyone with a clean checkout can reproduce each verification tier directly:
 ```bash
 python3 -m venv .run/repro
 .run/repro/bin/python -m pip install ./fl numpy==2.3.5
-.run/repro/bin/python -m pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cpu
+.run/repro/bin/python -m pip install torch==2.13.0 --index-url https://download.pytorch.org/whl/cpu
 .run/repro/bin/python scripts/demo_verifiable_training.py --no-color
 ```
 

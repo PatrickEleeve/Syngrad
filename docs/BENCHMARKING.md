@@ -44,9 +44,9 @@ and structural validation, measures ~0.5 ms native and ~1.1 ms in wasm32 (the
 "residual" line of the same example). The non-storage weight is now 20 ms.
 The measurement below is kept as the basis for that decision.
 
-Before spec 40, `submit_commitment` verified one range proof and two mod proofs. Measured at
-the production 2048-bit modulus width with
-`privacy/examples/verify_cost.rs`:
+Before spec 40, `submit_commitment` verified one range proof and two mod proofs.
+Measured historically at the 2048-bit modulus width (before `privacy/examples/verify_cost.rs`
+and the VSS modules were removed in spec 44 / ADR 0055):
 
 | Environment | Range proof | Mod proof ×2 | Total |
 |---|---:|---:|---:|
@@ -72,16 +72,8 @@ extrinsics. So, before spec 40:
   parameters, whose modexps are orders of magnitude cheaper.
 
 This was a launch blocker that needed a design decision, not just a weight
-update. Spec 40 removed the on-chain verification (ADR 0047).
-
-Reproduce:
-
-```bash
-cargo run -p flchain-privacy --release --example verify_cost
-rustup target add wasm32-wasip1
-cargo build -p flchain-privacy --release --example verify_cost --target wasm32-wasip1
-node scripts/run_wasi.mjs target/wasm32-wasip1/release/examples/verify_cost.wasm
-```
+update. Spec 40 removed the on-chain verification (ADR 0047), and spec 44
+(ADR 0055) removed the VSS crates and `verify_cost.rs` example from the tree.
 
 ## Generating production weights
 

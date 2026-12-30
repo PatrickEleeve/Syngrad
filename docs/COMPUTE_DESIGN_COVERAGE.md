@@ -1,6 +1,10 @@
 # General compute design coverage and acceptance evidence
 
 This ledger maps the 2026-10-31 v0.1 distributed-compute design to this checkout.
+The [capability manifest](../protocol/current-capabilities.json) identifies
+the runtime. Production rewards remain halted via
+`computeGovernance.rewardsHalted` per ADR 0088. Historical tests retain
+their original `spec_version` below.
 It is an implementation review, not approval of production parameters, issuance,
 deployment, hardware compatibility, or economic security. Existing FL semantics
 and the local compute foundation are separate from the new compute contracts.

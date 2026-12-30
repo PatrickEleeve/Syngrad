@@ -7,14 +7,21 @@ universal proof for arbitrary computation.
 
 ## Architecture and current boundaries
 
+> The table below records
+> the initial milestone boundary alongside the subsequent native compute market
+> (`compute-settlement`, `compute-economics`, `compute-governance`, PostgreSQL
+> scheduler, fenced OCI execution, and `byte-lm-13m-replay-v1` /
+> `byte-lm-13m-cuda-replay-v2` verifiers). Open production admission and live
+> reward payouts remain halted under ADR 0088 (`computeGovernance.rewardsHalted`).
+
 | Layer | Responsibility | Current milestone |
 | --- | --- | --- |
-| Job API | Immutable image/model/data identity, command, resource request, budget | Design only; no arbitrary remote code execution added |
-| Scheduler | Inventory, gang admission, leases, topology, retries | Offline placement planner implemented; no live leases or dispatch |
-| Executor | Isolation, GPU allocation, distributed rendezvous, checkpoints | Local PyTorch training and checkpoint prototype |
-| Workload adapters | Text, vision, audio, multimodal, simulation, inference | Explicit local trainer registry; byte-LM pretraining added |
-| Verification | Workload-specific evidence, replay, calibration, disputes | Existing FL verification retained; new workloads uncalibrated |
-| Settlement | Escrow, accepted work, rewards, penalties | Existing chain unchanged; no generic-job payment path |
+| Job API | Immutable image/model/data identity, command, resource request, budget | Versioned JobSpec/manifest contracts implemented (`COMPUTE_API.md`); no arbitrary remote code execution |
+| Scheduler | Inventory, gang admission, leases, topology, retries | Offline placement planner + durable PostgreSQL scheduler/inventory implemented; multi-host fleet acceptance pending |
+| Executor | Isolation, GPU allocation, distributed rendezvous, checkpoints | Local PyTorch trainer + fenced OCI/GPU worker executor implemented |
+| Workload adapters | Text, vision, audio, multimodal, simulation, inference | Explicit trainer registry + `byte-lm` pretraining + fixed 13M replay fixture |
+| Verification | Workload-specific evidence, replay, calibration, disputes | Existing FL PoTT retained + `cpu-batch-full-v1`, `byte-lm-13m-replay-v1`, and `byte-lm-13m-cuda-replay-v2`; arbitrary workloads remain `INCONCLUSIVE` |
+| Settlement | Escrow, accepted work, rewards, penalties | `compute-settlement`, `compute-economics`, `compute-governance` pallets implemented; production payouts halted (`RewardsHalted`) |
 
 Synchronous data/tensor/pipeline parallel training needs suitable bandwidth and
 latency. Treat a verified fast interconnect domain as one compute pool. WAN

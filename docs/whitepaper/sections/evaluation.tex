@@ -54,11 +54,12 @@ production accountant (\texttt{fl/flchain\_fl/dp.py}) tracks.
 
 Table~\ref{tab:secagg-overhead} gives the analytic per-worker \emph{control-plane}
 communication overhead of the chosen semi-honest aggregation variant versus a
-malicious-secure full-Bonawitz protocol. The
-masked-vector payload itself is identical for both variants, so the comparison
-isolates the setup, secret-sharing, and consistency-check messages that the
-semi-honest simplification removes; the payload dominates total bytes for
-large models.
+malicious-secure full-Bonawitz protocol. Both columns count two signed
+shares per peer and the same masked-vector payload. The modeled difference
+is a separate 32-byte signing key and a 64-byte consistency signature.
+Both columns use a common 41-byte reference reveal and exclude envelope
+framing and the variable number of signed threshold reveals in live rounds.
+The payload dominates total bytes for large models.
 
 \input{sections/generated/secagg_overhead}
 

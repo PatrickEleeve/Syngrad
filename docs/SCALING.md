@@ -19,7 +19,7 @@ different fixes. Keep them separate:
 | Axis | Question | Current status |
 |---|---|---|
 | **Verification** | Does on-chain/audit cost grow with model size d? | ✅ Already O(sketch_dim), independent of d |
-| **Network** | How many workers n can aggregate together? | ~100 (pairwise masking + single aggregator) |
+| **Network** | How many workers n can aggregate together? | ≤64 per task (`MaxAssignmentsPerTask` / `MaxAttestationCommitteeSize` = 64; pairwise masking + single aggregator) |
 | **Model** | How many parameters d can one round move? | ~1M dense (bandwidth + dense-delta path) |
 
 ### Axis 1: Verification — the part that already scales

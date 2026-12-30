@@ -176,17 +176,28 @@ def print_summary(results: list[RoundResult], config: ConvergenceConfig) -> None
     print(f"    Initial:   {initial_loss:>10.4f}")
     print(f"    Final:     {final_loss:>10.4f}")
     print(f"    Minimum:   {min_loss:>10.4f}")
-    print(f"    Reduction: {(1 - final_loss / initial_loss) * 100:>9.1f}%")
+    if initial_loss > 0.0:
+        print(f"    Reduction: {(1 - final_loss / initial_loss) * 100:>9.1f}%")
+    else:
+        print("    Reduction:        N/A")
     print()
 
     # Convergence rate (epochs to reach 50% loss reduction)
     target_50 = initial_loss * 0.5
-    rounds_to_50 = next((r.round_num for r in results if r.loss < target_50), None)
+    rounds_to_50 = (
+        next((r.round_num for r in results if r.loss < target_50), None)
+        if initial_loss > 0.0
+        else None
+    )
     print("  Convergence Speed:")
     print(f"    Rounds to 50% reduction: {rounds_to_50 if rounds_to_50 is not None else 'N/A'}")
 
     target_90 = initial_loss * 0.1
-    rounds_to_90 = next((r.round_num for r in results if r.loss < target_90), None)
+    rounds_to_90 = (
+        next((r.round_num for r in results if r.loss < target_90), None)
+        if initial_loss > 0.0
+        else None
+    )
     print(f"    Rounds to 90% reduction: {rounds_to_90 if rounds_to_90 is not None else 'N/A'}")
     print()
 
@@ -195,7 +206,10 @@ def print_summary(results: list[RoundResult], config: ConvergenceConfig) -> None
     total_byzantine = config.num_byzantine * config.num_rounds
     print("  Byzantine Defense:")
     print(f"    Total Byzantine attempts: {total_byzantine}")
-    print(f"    Filtered in simulation:  {total_filtered} ({total_filtered / total_byzantine:.0%})")
+    if total_byzantine > 0:
+        print(f"    Filtered in simulation:  {total_filtered} ({total_filtered / total_byzantine:.0%})")
+    else:
+        print(f"    Filtered in simulation:  {total_filtered} (N/A)")
     print(f"    Slipped through:          {total_byzantine - total_filtered}")
     print()
 
@@ -206,7 +220,7 @@ def print_summary(results: list[RoundResult], config: ConvergenceConfig) -> None
     print(f"    Final param:         {results[-1].param:.4f} (optimal: {config.optimal_param})")
     print(f"    Param error:         {abs(results[-1].param - config.optimal_param):.4f}")
 
-    converged = final_loss < initial_loss * 0.05
+    converged = final_loss <= initial_loss * 0.05
     print()
     print(f"  Result: {'CONVERGED' if converged else 'DID NOT CONVERGE'} (threshold: 95% loss reduction)")
     print("=" * 60)
@@ -225,6 +239,8 @@ def main():
 
     if args.rounds < 1:
         parser.error("--rounds must be >= 1")
+    if args.honest < 0 or args.byzantine < 0:
+        parser.error("--honest and --byzantine must be >= 0")
 
     random.seed(args.seed)
 

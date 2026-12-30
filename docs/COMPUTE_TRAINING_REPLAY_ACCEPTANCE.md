@@ -6,7 +6,7 @@ model weights and loss are within tolerance, but six SGD momentum buffers are
 outside it. A fresh same-GPU diagnostic reproduced the entire historical
 checkpoint byte-for-byte; it is not an accepted CPU-policy observation. See
 [the hardware evidence](evidence/fixed-13m-cuda-replay-2026-11-01/README.md).
-That result remains the historical v1 verdict. The separate CUDA v2 policy is
+That result remains the historical v1 verdict. The separate CUDA v2 policy
 now passes the original checkpoint on the reviewed WSL2 profile without widening
 tolerance; the actual 49-step forgery remains INCONCLUSIVE. See the
 [v2 evidence](evidence/fixed-13m-cuda-v2-2026-11-01/README.md) and repeatable
@@ -17,8 +17,9 @@ policy tolerance to pass a single checkpoint.
 
 ## Run the CUDA v2 acceptance
 
-Use a pinned checkout of PR #134 and an isolated CPU-only PyTorch 2.10.0 test
-installation. Preserve the original CUDA interpreter, config and output files.
+Use a pinned checkout of PR #134 and an isolated CPU-only `torch==2.13.0+cpu`
+test installation (while preserving the `torch==2.10.0+cu128` CUDA 12.8
+reference interpreter, config, and output files).
 The opt-in test checks the original checksum, requires legacy v1 INCONCLUSIVE,
 requires v2 PASS, then actually trains 49 CUDA steps and forges steps, loss and
 file bindings. A fresh 50-step reference must still reject that result.
@@ -61,7 +62,8 @@ bash /path/to/training-replay-wsl/verify_13m_cuda_baseline.sh \
 
 The runner requires bash, Git, Python 3 with venv support and package-index
 access. It creates a new `/tmp/flchain-training-verify.*` directory, checks out
-the bundled revision, installs a separate CPU-only PyTorch 2.10.0 environment,
+the bundled revision, installs a separate CPU-only `torch==2.13.0+cpu`
+environment (preserving the historical `torch==2.10.0+cu128` CUDA baseline),
 and checks the historical checkpoint SHA256 before full replay. It preserves
 the original checkout, CUDA environment and outputs. The shipped configuration
 has the historical CUDA digest

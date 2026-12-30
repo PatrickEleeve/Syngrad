@@ -96,10 +96,10 @@ The minimum number of training steps $k$ serves as \flchain{}'s analog of Bitcoi
 
 \begin{equation}
 \label{eq:difficulty}
-k_{n+1} = \text{clamp}\!\left(k_n \cdot \frac{t_{\text{actual}}}{t_{\text{target}}},\; k_{\min},\; k_{\max}\right)
+k_{n+1} = \text{clamp}\!\left(k_n \cdot \frac{t_{\text{target}}}{t_{\text{actual}}},\; k_{\min},\; k_{\max}\right)
 \end{equation}
 
-where $t_{\text{actual}}$ is the measured round time for epoch $n$, $t_{\text{target}} = 30\,\text{s}$, $k_{\min} = 50$, and $k_{\max} = 500$. The adjustment ratio is clamped to $[0.75, 1.25]$ per epoch to prevent oscillation. This ensures that as the network's aggregate compute power grows, workers perform more training per round, directly increasing the useful ML output of the network.
+where $t_{\text{actual}}$ is the measured round time for epoch $n$, $t_{\text{target}} = 30\,\text{s}$, $k_{\min} = 50$, and $k_{\max} = 500$. The adjustment ratio is clamped to $[0.75, 1.25]$ per epoch to prevent oscillation. When rounds finish faster than $t_{\text{target}}$, $k$ increases; when rounds run slower, $k$ decreases. This ensures that as the network's aggregate compute power grows, workers perform more training per round, directly increasing the useful ML output of the network.
 
 \subsection{VRF-Based Probabilistic Audit}
 
@@ -111,10 +111,10 @@ The audit process works as follows:
     \item Each worker registers an sr25519 VRF public key on-chain before submitting commitments.
     \item Each commitment includes a VRF proof over a submission-context hash derived from the parent block hash and the submission block number, plus the task ID, epoch, and shard index.
     \item Validators verify the VRF proof during extrinsic execution, but do not make the audit decision immediately. The verified VRF pre-output is stored in a pending-selection queue.
-    \item At the next block, the chain derives delayed audit randomness from the stored VRF pre-output, worker identity, task context, submission block, and post-submission block entropy. This prevents workers from choosing a favorable submit-time block hash.
-    \item Selected commitments are re-executed by the validator pool using a deterministic seed and a sample of 64 data points.
-    \item The cosine similarity between the re-executed gradient statistics and the submitted values must exceed a threshold $\tau = 0.95$.
-    \item Failed audits are recorded on-chain and become slashable by the rewards pallet. The current base penalty for \texttt{AuditFailure} is 10\% of the worker's reward balance, escalating by 2.5 percentage points for repeat offences and capped at 80\%.
+    \item After \texttt{AuditEntropyDelayBlocks} $= 5$ blocks, the chain derives delayed audit randomness from the stored VRF pre-output, worker identity, task context, submission block, and post-submission block entropy. This prevents workers from choosing a favorable submit-time block hash.
+    \item Selected commitments are audited by an exact seven-member eligible committee (after the verifier bootstrap latch closes) under Proof-of-Training-Transcript (PoTT): the delayed beacon selects $m = 5$ steps per round (including a 3-step continuous rollout window), and verifiers deterministically re-execute every selected step against the committed dataset root, transcript Merkle paths, and optimizer states.
+    \item Re-executed parameter and optimizer states must agree with the worker's committed transitions within the chain-snapshotted quantized $L_\infty$ tolerance $\varepsilon$ (and committed update coordinates must match under ADR~0045 update binding). Infrastructure faults or runtime mismatches yield \texttt{INCONCLUSIVE} (abstention) rather than worker failure.
+    \item Failed audits (and missed audit reveals) are recorded on-chain and become slashable by the rewards pallet. The current base penalty for \texttt{AuditFailure} and \texttt{MissingAuditReveal} is 10\% of the worker's reward balance and reserved bond, escalating by 2.5 percentage points for repeat offences and capped at 80\%.
 \end{enumerate}
 
 The audit probability is calibrated so that the expected slashing loss from cheating exceeds the expected reward from submitting fabricated gradients, making honest computation the dominant strategy for rational workers.
