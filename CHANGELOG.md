@@ -6,6 +6,17 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Authenticated aggregator scalar submissions
+
+- Require the registered worker's sr25519 signature over each complete scalar
+  request plus chain genesis and finalized task/epoch/shard/attempt context
+  before duplicate lookup or durable state mutation.
+- Persist authenticated scalar provenance in active-round journal schema 3 and
+  refuse legacy schema-2 journals whose scalar rows cannot be reverified.
+- Move the candidate to runtime spec 55 / FL protocol 14 and require an atomic
+  node, worker and aggregator upgrade after draining active rounds; no on-chain
+  storage migration or testnet reset is required.
+
 ## [v0.5.0] - 2026-12-12
 
 ### Testnet candidate scope

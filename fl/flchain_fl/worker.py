@@ -23,7 +23,12 @@ try:
 except ImportError:  # pragma: no cover - exercised when the wheel is not installed
     _rust_privacy = None
 
-from ._encoding import worker_registration_digest, vector_prepare_digest
+from ._encoding import (
+    masked_gradient_context_bytes,
+    masked_gradient_submission_digest,
+    vector_prepare_digest,
+    worker_registration_digest,
+)
 from .audit_reveal_state import (
     DISCLOSURE_BASE_AUDITS_FIELD,
     DISCLOSURE_BASE_RECORDS_FIELD,
@@ -1907,7 +1912,7 @@ class AggregatorClient:
                     "submit_masked_gradient",
                     lambda request=request: self._stub.SubmitMaskedGradient(
                         request,
-                        **self._rpc_call_kwargs(),
+                        **self._masked_gradient_kwargs(request, shard_index),
                     ),
                 )
             except grpc.RpcError as exc:
@@ -3159,6 +3164,96 @@ class AggregatorClient:
                 ("flchain-vector-prepare-signature-bin", bytes(signer(vector_prepare_digest(request, genesis)))),
             ])
             kwargs["metadata"] = metadata
+        return kwargs
+
+    def _masked_gradient_kwargs(
+        self, request, shard_index: int
+    ) -> dict[str, Any]:
+        """Authenticate the exact scalar request and finalized round context."""
+
+        kwargs = self._rpc_call_kwargs()
+        signer = self._registration_signers.get(request.worker_id) or getattr(
+            self._chain_client, "sign_audit_reveal", None
+        )
+        if not callable(signer):
+            return kwargs
+
+        genesis = hashlib.sha256(b"FLCHAIN-LOCAL-GENESIS\x00").digest()
+        round_id = 0
+        attempt = 0
+        chain = self._chain_client
+        if chain is not None:
+            genesis_reader = getattr(chain, "get_genesis_hash", None)
+            if callable(genesis_reader):
+                genesis = bytes(genesis_reader())
+            elif self._production_mode:
+                raise RuntimeError(
+                    "production scalar submission requires a genesis resolver"
+                )
+            if len(genesis) != 32:
+                raise RuntimeError("chain client returned a malformed genesis hash")
+
+            authority_reader = getattr(
+                chain, "get_finalized_receipt_authority", None
+            )
+            authority = None
+            if callable(authority_reader):
+                authority = authority_reader(
+                    int(request.task_id), shard_index=int(shard_index)
+                )
+            elif self._production_mode:
+                raise RuntimeError(
+                    "production scalar submission requires finalized receipt authority"
+                )
+            if authority is not None:
+                if not isinstance(authority, dict):
+                    raise RuntimeError(
+                        "finalized scalar submission authority is malformed"
+                    )
+                round_id = authority.get("round_id")
+                attempt = authority.get("attempt")
+                task_epoch = authority.get("task_epoch")
+                authority_shard = authority.get("shard_index", int(shard_index))
+                if (
+                    type(round_id) is not int
+                    or not 0 <= round_id < 2**32
+                    or type(attempt) is not int
+                    or not 0 <= attempt < 2**32
+                    or type(task_epoch) is not int
+                    or task_epoch != int(request.epoch)
+                    or type(authority_shard) is not int
+                    or authority_shard != int(shard_index)
+                ):
+                    raise RuntimeError(
+                        "finalized scalar submission authority does not match the request"
+                    )
+            elif self._production_mode:
+                raise RuntimeError(
+                    "finalized scalar submission authority is unavailable"
+                )
+
+        context_bytes = masked_gradient_context_bytes(
+            int(shard_index), int(round_id), int(attempt)
+        )
+        digest = masked_gradient_submission_digest(
+            request,
+            genesis,
+            shard_index=int(shard_index),
+            round_id=int(round_id),
+            attempt=int(attempt),
+        )
+        metadata = list(kwargs.get("metadata", ()))
+        metadata.extend(
+            [
+                ("flchain-masked-gradient-genesis-bin", genesis),
+                ("flchain-masked-gradient-context-bin", context_bytes),
+                (
+                    "flchain-masked-gradient-signature-bin",
+                    bytes(signer(digest)),
+                ),
+            ]
+        )
+        kwargs["metadata"] = metadata
         return kwargs
 
     def _rpc_call_kwargs(self) -> dict[str, Any]:

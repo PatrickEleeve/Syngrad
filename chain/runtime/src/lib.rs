@@ -181,7 +181,11 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // 54: FL_PROTOCOL_VERSION 13 (unchanged). On-chain reward kill switch (ADR 0088):
     // ComputeGovernance.RewardsHalted, HaltRewards/ResumeRewards actions;
     // upgrading from <54 halts rewards until governance explicitly resumes them.
-    spec_version: 54,
+    // 55: FL_PROTOCOL_VERSION 14 (ADR 0090). Aggregator scalar submissions
+    // require the registered worker's genesis- and finalized-attempt-bound
+    // signature before duplicate lookup or durable mutation. No SCALE,
+    // storage, pallet-call, event or error layout changes.
+    spec_version: 55,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 2,
@@ -242,7 +246,10 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
 /// must refuse each other on the evidence plane.
 /// Protocol 11 adds genesis-bound worker signatures to vector preparation
 /// (ADR 0061). Payload, threshold and receipt subprotocols stay at version 8.
-pub const FL_PROTOCOL_VERSION: u32 = 13;
+/// Protocol 14 authenticates the complete off-chain scalar submission and its
+/// finalized shard/round attempt (ADR 0090). Older sidecars cannot safely
+/// share an aggregator with protocol-14 workers.
+pub const FL_PROTOCOL_VERSION: u32 = 14;
 
 /// A one-block post-settlement boundary keeps reward settlement and maturity
 /// independently observable. Audit/challenge finality is enforced before

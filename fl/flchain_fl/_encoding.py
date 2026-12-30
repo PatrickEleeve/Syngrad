@@ -102,3 +102,70 @@ def vector_prepare_digest(request: Any, genesis_hash: bytes) -> bytes:
         raise ValueError("dh_public_key must be 32 bytes")
     out.extend(key)
     return hashlib.sha256(out).digest()
+
+
+MASKED_GRADIENT_SUBMISSION_DOMAIN = b"FLCHAIN-MASKED-GRADIENT-SUBMISSION-V1\x00"
+MASKED_GRADIENT_SIGNATURE_PROTOCOL_VERSION = 14
+
+
+def masked_gradient_context_bytes(
+    shard_index: int, round_id: int, attempt: int
+) -> bytes:
+    """Encode the finalized shard/round authority used by scalar admission."""
+
+    values = (
+        ("shard_index", shard_index),
+        ("round_id", round_id),
+        ("attempt", attempt),
+    )
+    encoded = bytearray()
+    for name, value in values:
+        if type(value) is not int or not 0 <= value < 2**32:
+            raise ValueError(f"{name} must be a canonical u32")
+        encoded.extend(value.to_bytes(4, "big"))
+    return bytes(encoded)
+
+
+def parse_masked_gradient_context(value: bytes) -> tuple[int, int, int]:
+    """Decode a canonical scalar-admission shard/round authority."""
+
+    raw = bytes(value)
+    if len(raw) != 12:
+        raise ValueError("masked-gradient context must be exactly 12 bytes")
+    return (
+        int.from_bytes(raw[0:4], "big"),
+        int.from_bytes(raw[4:8], "big"),
+        int.from_bytes(raw[8:12], "big"),
+    )
+
+
+def masked_gradient_submission_digest(
+    request: Any,
+    genesis_hash: bytes,
+    *,
+    shard_index: int,
+    round_id: int,
+    attempt: int,
+) -> bytes:
+    """Bind a complete scalar request to one finalized chain round attempt."""
+
+    genesis = bytes(genesis_hash)
+    if len(genesis) != 32:
+        raise ValueError("genesis_hash must be 32 bytes")
+    try:
+        request_bytes = request.SerializeToString(deterministic=True)
+    except TypeError:
+        request_bytes = request.SerializeToString()
+    request_bytes = bytes(request_bytes)
+    if not request_bytes:
+        raise ValueError("masked-gradient request must not be empty")
+
+    out = bytearray(MASKED_GRADIENT_SUBMISSION_DOMAIN)
+    out.extend(MASKED_GRADIENT_SIGNATURE_PROTOCOL_VERSION.to_bytes(4, "big"))
+    out.extend(genesis)
+    out.extend(int(request.task_id).to_bytes(8, "big"))
+    out.extend(int(request.epoch).to_bytes(4, "big"))
+    out.extend(masked_gradient_context_bytes(shard_index, round_id, attempt))
+    out.extend(len(request_bytes).to_bytes(8, "big"))
+    out.extend(request_bytes)
+    return hashlib.sha256(out).digest()

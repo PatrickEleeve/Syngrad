@@ -25,7 +25,9 @@ from .aggregator_round_state import (
     DurableRound,
 )
 from ._encoding import (
+    masked_gradient_submission_digest as _masked_gradient_submission_digest,
     model_hash_bytes as _model_hash_bytes,
+    parse_masked_gradient_context as _parse_masked_gradient_context,
 )
 from ._encoding import (
     signed_i64_from_bytes as _signed_i64_from_bytes,
@@ -352,6 +354,16 @@ class RegisteredWorker:
     # the aggregator's registration-order guess — the two orderings disagree
     # on multi-worker deployments. None = legacy registration-order mode.
     declared_shard: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _MaskedGradientAuthentication:
+    authenticated: bool
+    genesis_hash: bytes
+    shard_index: int
+    round_id: int
+    attempt: int
+    signature: bytes
 
 
 class SecureAggregator:
@@ -1449,9 +1461,17 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                     )
 
             for encoded in durable.submissions:
+                try:
+                    request_bytes, authentication = (
+                        _decode_masked_gradient_submission_record(encoded)
+                    )
+                except ValueError as exc:
+                    raise RuntimeError(
+                        "durable scalar submission lacks authenticated provenance"
+                    ) from exc
                 request = worker_pb2.MaskedGradientRequest()
                 try:
-                    request.ParseFromString(encoded)
+                    request.ParseFromString(request_bytes)
                 except Exception as exc:  # noqa: BLE001 - corrupt journal
                     raise RuntimeError(
                         "durable scalar submission protobuf is corrupt"
@@ -1461,6 +1481,50 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 if request.worker_id not in workers:
                     raise RuntimeError(
                         "durable scalar submission worker is outside the frozen context"
+                    )
+                worker_record = workers[request.worker_id]
+                expected_shard = int(self._expected_shard_for(worker_record) or 0)
+                if (
+                    authentication.shard_index != expected_shard
+                    or not self._shard_index_acceptable(
+                        int(request.commitment.shard_index), worker_record
+                    )
+                ):
+                    raise RuntimeError(
+                        "durable scalar submission shard binding disagrees"
+                    )
+                if (
+                    request.commitment.worker_id != request.worker_id
+                    or int(request.commitment.task_id) != int(request.task_id)
+                    or int(request.commitment.epoch) != int(request.epoch)
+                    or int(request.commitment.num_samples)
+                    != int(request.num_samples)
+                ):
+                    raise RuntimeError(
+                        "durable scalar submission commitment binding disagrees"
+                    )
+                account = bytes(worker_record.chain_pubkey or b"")
+                if len(account) == 32:
+                    if not authentication.authenticated:
+                        raise RuntimeError(
+                            "durable scalar submission is missing its worker signature"
+                        )
+                    digest = _masked_gradient_submission_digest(
+                        request,
+                        authentication.genesis_hash,
+                        shard_index=authentication.shard_index,
+                        round_id=authentication.round_id,
+                        attempt=authentication.attempt,
+                    )
+                    if not _verify_sr25519_binding(
+                        account, digest, authentication.signature
+                    ):
+                        raise RuntimeError(
+                            "durable scalar submission worker signature is invalid"
+                        )
+                elif authentication.authenticated or self._require_payload_commitment:
+                    raise RuntimeError(
+                        "durable scalar submission has no verifiable worker identity"
                     )
                 submissions = self._submissions_by_round.setdefault(key, {})
                 if request.worker_id in submissions:
@@ -2315,6 +2379,163 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             updated_min_steps=self.min_steps,
         )
 
+    def _masked_gradient_authentication_metadata(
+        self, context
+    ) -> _MaskedGradientAuthentication | None:
+        metadata = dict(context.invocation_metadata() or [])
+        values = (
+            metadata.get("flchain-masked-gradient-genesis-bin"),
+            metadata.get("flchain-masked-gradient-context-bin"),
+            metadata.get("flchain-masked-gradient-signature-bin"),
+        )
+        if all(value is None for value in values):
+            return None
+        if any(value is None for value in values):
+            context.abort(
+                grpc.StatusCode.PERMISSION_DENIED,
+                "complete signed masked-gradient metadata is required",
+            )
+        try:
+            genesis = bytes(values[0])
+            encoded_context = bytes(values[1])
+            signature = bytes(values[2])
+            shard_index, round_id, attempt = _parse_masked_gradient_context(
+                encoded_context
+            )
+        except (TypeError, ValueError):
+            context.abort(
+                grpc.StatusCode.PERMISSION_DENIED,
+                "signed masked-gradient metadata is malformed",
+            )
+        if len(genesis) != 32 or len(signature) != 64:
+            context.abort(
+                grpc.StatusCode.PERMISSION_DENIED,
+                "signed masked-gradient metadata is malformed",
+            )
+
+        genesis_reader = getattr(self._chain_reader, "get_genesis_hash", None)
+        if callable(genesis_reader):
+            try:
+                expected_genesis = bytes(genesis_reader())
+            except Exception as exc:  # noqa: BLE001 - finalized chain read
+                _log_exception("aggregator_scalar_genesis_lookup_error", exc)
+                context.abort(
+                    grpc.StatusCode.UNAVAILABLE,
+                    "masked-gradient genesis lookup failed",
+                )
+            if len(expected_genesis) != 32:
+                context.abort(
+                    grpc.StatusCode.UNAVAILABLE,
+                    "masked-gradient genesis resolver returned malformed data",
+                )
+            if not hmac.compare_digest(genesis, expected_genesis):
+                context.abort(
+                    grpc.StatusCode.PERMISSION_DENIED,
+                    "masked-gradient signature belongs to another chain",
+                )
+        elif self._require_payload_commitment:
+            context.abort(
+                grpc.StatusCode.UNAVAILABLE,
+                "masked-gradient genesis resolver is unavailable",
+            )
+        return _MaskedGradientAuthentication(
+            authenticated=True,
+            genesis_hash=genesis,
+            shard_index=shard_index,
+            round_id=round_id,
+            attempt=attempt,
+            signature=signature,
+        )
+
+    def _authenticate_masked_gradient_locked(
+        self,
+        request,
+        context,
+        worker_record: RegisteredWorker,
+        shard_index: int,
+        authentication: _MaskedGradientAuthentication | None,
+    ) -> _MaskedGradientAuthentication:
+        receipt_context = (
+            self._require_current_receipt_context_locked(
+                request.task_id,
+                shard_index,
+                context,
+                task_epoch=int(request.epoch),
+            )
+            if self._threshold_unmask_enabled or self._require_payload_commitment
+            else self._receipt_context.get((int(request.task_id), int(shard_index)))
+        )
+        if receipt_context is None:
+            expected_round_id = 0
+            expected_attempt = 0
+        else:
+            expected_round_id = int(receipt_context[0])
+            expected_attempt = int(receipt_context[1])
+            authoritative_epoch = receipt_context[2]
+            if (
+                authoritative_epoch is not None
+                and int(authoritative_epoch) != int(request.epoch)
+            ):
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "request epoch is not the current finalized chain task epoch",
+                )
+
+        account = bytes(getattr(worker_record, "chain_pubkey", b"") or b"")
+        if len(account) == 32:
+            if authentication is None or not authentication.authenticated:
+                context.abort(
+                    grpc.StatusCode.PERMISSION_DENIED,
+                    "registered worker signature is required for masked-gradient submission",
+                )
+            if authentication.shard_index != int(shard_index):
+                context.abort(
+                    grpc.StatusCode.PERMISSION_DENIED,
+                    "masked-gradient signature shard does not match registration",
+                )
+            if (
+                authentication.round_id,
+                authentication.attempt,
+            ) != (expected_round_id, expected_attempt):
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "masked-gradient signature does not match the current finalized round attempt",
+                )
+            digest = _masked_gradient_submission_digest(
+                request,
+                authentication.genesis_hash,
+                shard_index=int(shard_index),
+                round_id=expected_round_id,
+                attempt=expected_attempt,
+            )
+            if not _verify_sr25519_binding(
+                account, digest, authentication.signature
+            ):
+                context.abort(
+                    grpc.StatusCode.PERMISSION_DENIED,
+                    "masked-gradient signature does not prove the registered worker identity",
+                )
+            return authentication
+
+        if authentication is not None and authentication.authenticated:
+            context.abort(
+                grpc.StatusCode.PERMISSION_DENIED,
+                "signed masked-gradient submission requires a 32-byte registered identity",
+            )
+        if self._require_payload_commitment:
+            context.abort(
+                grpc.StatusCode.PERMISSION_DENIED,
+                "registered chain identity required for masked-gradient submission",
+            )
+        return _MaskedGradientAuthentication(
+            authenticated=False,
+            genesis_hash=bytes(32),
+            shard_index=int(shard_index),
+            round_id=expected_round_id,
+            attempt=expected_attempt,
+            signature=b"",
+        )
+
     def SubmitMaskedGradient(self, request, context):  # noqa: N802
         self._authorize(context)
         if self._threshold_unmask_enabled:
@@ -2354,14 +2575,17 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         ):
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "DP noise commitment is missing or invalid")
         key = (request.task_id, request.epoch)
+        supplied_authentication = self._masked_gradient_authentication_metadata(
+            context
+        )
         validated_cohort: set[str] | None = None
         threshold_state: dict[str, Any] | None = None
         validated_shard = 0
+        submission_authentication: _MaskedGradientAuthentication
         with self._lock:
             self._ensure_round_not_settled_locked(
                 request.task_id, request.epoch, context
             )
-            self._prepare_epoch_locked(request.epoch, context)
             workers = self._workers_by_epoch.get(request.epoch, {})
             worker_record = workers.get(request.worker_id)
             if worker_record is None:
@@ -2384,6 +2608,28 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                     grpc.StatusCode.INVALID_ARGUMENT,
                     f"commitment shard_index mismatch: expected {expected_shard}",
                 )
+            submission_authentication = self._authenticate_masked_gradient_locked(
+                request,
+                context,
+                worker_record,
+                validated_shard,
+                supplied_authentication,
+            )
+            self._prepare_epoch_locked(request.epoch, context)
+            workers = self._workers_by_epoch.get(request.epoch, {})
+            prepared_worker_record = workers.get(request.worker_id)
+            if (
+                prepared_worker_record is None
+                or bytes(prepared_worker_record.chain_pubkey or b"")
+                != bytes(worker_record.chain_pubkey or b"")
+                or int(self._expected_shard_for(prepared_worker_record) or 0)
+                != validated_shard
+            ):
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "worker registration changed during authenticated admission",
+                )
+            worker_record = prepared_worker_record
             if self._secure_agg_protocol == "dh" and self._threshold_unmask_enabled:
                 threshold_shard = validated_shard
                 self._require_current_receipt_context_locked(
@@ -2508,7 +2754,6 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             self._ensure_round_not_settled_locked(
                 request.task_id, request.epoch, context
             )
-            self._prepare_epoch_locked(request.epoch, context)
             live_workers = self._workers_by_epoch.get(request.epoch, {})
             live_worker_record = live_workers.get(request.worker_id)
             if live_worker_record is None:
@@ -2522,6 +2767,28 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                     grpc.StatusCode.FAILED_PRECONDITION,
                     "worker shard changed during proof verification",
                 )
+            submission_authentication = self._authenticate_masked_gradient_locked(
+                request,
+                context,
+                live_worker_record,
+                live_shard,
+                submission_authentication,
+            )
+            self._prepare_epoch_locked(request.epoch, context)
+            live_workers = self._workers_by_epoch.get(request.epoch, {})
+            prepared_live_worker = live_workers.get(request.worker_id)
+            if (
+                prepared_live_worker is None
+                or bytes(prepared_live_worker.chain_pubkey or b"")
+                != bytes(live_worker_record.chain_pubkey or b"")
+                or int(self._expected_shard_for(prepared_live_worker) or 0)
+                != live_shard
+            ):
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "worker registration changed during proof verification",
+                )
+            live_worker_record = prepared_live_worker
             if self._threshold_unmask_enabled:
                 self._require_current_receipt_context_locked(
                     request.task_id,
@@ -2612,7 +2879,9 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                         int(request.task_id),
                         int(request.epoch),
                         str(request.worker_id),
-                        _proto_bytes(request),
+                        _encode_masked_gradient_submission_record(
+                            request, submission_authentication
+                        ),
                     ),
                     context,
                 )
@@ -8414,6 +8683,77 @@ def _proto_bytes(message) -> bytes:
         return message.SerializeToString(deterministic=True)
     except TypeError:
         return message.SerializeToString()
+
+
+_MASKED_GRADIENT_RECORD_MAGIC = b"MGS1"
+
+
+def _encode_masked_gradient_submission_record(
+    request, authentication: _MaskedGradientAuthentication
+) -> bytes:
+    request_bytes = _proto_bytes(request)
+    signature = bytes(authentication.signature)
+    genesis = bytes(authentication.genesis_hash)
+    if (
+        not request_bytes
+        or len(request_bytes) >= 2**32
+        or len(genesis) != 32
+        or (authentication.authenticated and len(signature) != 64)
+        or (not authentication.authenticated and signature)
+    ):
+        raise ValueError("masked-gradient durable authentication is malformed")
+    padded_signature = signature if authentication.authenticated else bytes(64)
+    return b"".join(
+        (
+            _MASKED_GRADIENT_RECORD_MAGIC,
+            bytes([int(authentication.authenticated)]),
+            genesis,
+            int(authentication.shard_index).to_bytes(4, "big"),
+            int(authentication.round_id).to_bytes(4, "big"),
+            int(authentication.attempt).to_bytes(4, "big"),
+            padded_signature,
+            len(request_bytes).to_bytes(4, "big"),
+            request_bytes,
+        )
+    )
+
+
+def _decode_masked_gradient_submission_record(
+    encoded: bytes,
+) -> tuple[bytes, _MaskedGradientAuthentication]:
+    raw = bytes(encoded)
+    header_size = 4 + 1 + 32 + 4 + 4 + 4 + 64 + 4
+    if len(raw) <= header_size or raw[:4] != _MASKED_GRADIENT_RECORD_MAGIC:
+        raise ValueError("durable masked-gradient authentication is missing")
+    authenticated = raw[4]
+    if authenticated not in (0, 1):
+        raise ValueError("durable masked-gradient authentication flag is invalid")
+    offset = 5
+    genesis = raw[offset : offset + 32]
+    offset += 32
+    shard_index = int.from_bytes(raw[offset : offset + 4], "big")
+    offset += 4
+    round_id = int.from_bytes(raw[offset : offset + 4], "big")
+    offset += 4
+    attempt = int.from_bytes(raw[offset : offset + 4], "big")
+    offset += 4
+    stored_signature = raw[offset : offset + 64]
+    offset += 64
+    request_length = int.from_bytes(raw[offset : offset + 4], "big")
+    offset += 4
+    if request_length == 0 or len(raw) - offset != request_length:
+        raise ValueError("durable masked-gradient request length is invalid")
+    if not authenticated and any(stored_signature):
+        raise ValueError("unsigned durable masked-gradient record carries a signature")
+    authentication = _MaskedGradientAuthentication(
+        authenticated=bool(authenticated),
+        genesis_hash=genesis,
+        shard_index=shard_index,
+        round_id=round_id,
+        attempt=attempt,
+        signature=stored_signature if authenticated else b"",
+    )
+    return raw[offset:], authentication
 
 
 def _encode_completion_record(request, response, chain_pubkey: bytes) -> bytes:

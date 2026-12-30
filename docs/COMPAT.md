@@ -1,5 +1,23 @@
 # FLChain Interface & Compatibility Inventory
 
+## Spec 55 authenticated scalar admission
+
+[ADR 0090](adr/0090-authenticated-scalar-submissions.md) moves the current
+candidate to runtime 55 and FL protocol 14. Every scalar aggregator submission
+from a registered 32-byte chain identity now carries an sr25519 signature over
+the deterministic complete request, chain genesis, task epoch, shard and the
+current finalized round/attempt. The aggregator verifies that proof before
+duplicate lookup or durable mutation, so possession of the shared deployment
+bearer token no longer permits one worker to occupy another worker's slot.
+
+The protocol-v6 active-round journal is schema 3 and stores the authenticated
+request envelope. Schema-2 journals are refused because their scalar rows have
+no retained possession proof. Drain active rounds before rollout, stop the old
+aggregator, archive or remove its empty schema-2 active-round journal, then
+upgrade the node, aggregator and workers together. There is no on-chain storage
+migration, SCALE change, call-index change or testnet reset. Python accepts
+spec 55 only. Runtime execution and deployment acceptance remain outstanding.
+
 ## Spec 54 replay and declaration revalidation
 
 [ADR 0089](adr/0089-spec54-revalidation.md) retains runtime 54, FL protocol
@@ -30,7 +48,7 @@ source hash under the existing `substrate-interface` key. Regenerate calibration
 evidence for the exact worker and verifier image. Flower simulations require
 1.46.x and the general model runner requires Transformers 5.27.1.
 
-## Current candidate: runtime 54 / FL protocol 13
+## Prior candidate: runtime 54 / FL protocol 13
 
 See [ADR 0088](adr/0088-onchain-reward-kill-switch.md). Adds
 `ComputeGovernance.RewardsHalted`, genesis `rewardsHalted` and appended Action
