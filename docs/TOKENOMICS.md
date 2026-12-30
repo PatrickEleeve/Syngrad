@@ -226,7 +226,9 @@ worse than none:
 Attributable missing reveals use the same shared offence escalation as failed
 audits (1000 + 250*prior bps, capped at 8000), but remain INCONCLUSIVE rather
 than fabricating a fraud verdict. A present digest with unavailable replay does
-not imply a missing-reveal offence. Admission uses checked arithmetic and the
+not imply a missing-reveal offence; since spec 55 it does forfeit that
+commitment's collateral unless threshold signed vote receipts prove
+availability. Admission uses checked arithmetic and the
 larger of declared cost and unaudited reward gain; overflow rejects.
 The per-commitment formula assumes detectably invalid full fabrication and an
 effective honest audit. Partial cheating and simultaneous liabilities need

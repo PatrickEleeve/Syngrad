@@ -175,10 +175,9 @@ python3 scripts/check_prod_spec.py --require-calibration-provenance <generated-r
 
 Tracked transparently in [`docs/OPEN_ISSUES_2026-11-12.md`](OPEN_ISSUES_2026-11-12.md):
 
-1. **Digest-only withholding**: an audited worker can withhold raw reveal
-   payloads to force `INCONCLUSIVE` until an availability receipt with
-   attributable fault exists (mitigated at initial launch by permissioned worker
-   admission).
+1. **Availability receipt trust**: spec 55 requires a 2/3 threshold of signed
+   base vote reveals before collateral release; this closes worker-only digest
+   withholding but still relies on committee independence.
 2. **Committee collusion & silent non-committers**: detection and deterrence
    assume an honest committee majority; verifiers who never commit votes are not
    yet slashed for silence.

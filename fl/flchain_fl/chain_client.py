@@ -1909,11 +1909,14 @@ class SubstrateRPCClient:
     #: Spec 53 hardens admission, collateral retries and reward quality (ADR 0087).
     #: Spec 54 adds the on-chain governance reward kill switch (ADR 0088). Unknown
     #: reward-switch state must never authorize a reward-bearing task.
-    MIN_SUPPORTED_SPEC_VERSION = 54
+    #: Spec 55 requires threshold signed base-vote reveals before a
+    #: digest-present INCONCLUSIVE audit may release commitment collateral
+    #: (ADR 0090). Existing vote and envelope encodings are unchanged.
+    MIN_SUPPORTED_SPEC_VERSION = 55
     #: Newer runtimes may change DP-policy bounds or commitment semantics.
     #: Refuse unknown versions until this client has been reviewed against
     #: their capability manifest.
-    MAX_SUPPORTED_SPEC_VERSION = 54
+    MAX_SUPPORTED_SPEC_VERSION = 55
 
     def _check_runtime_capability(self) -> None:
         mode = normalize_deployment_mode(os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local"))
@@ -4176,6 +4179,34 @@ class SubstrateRPCClient:
             "verdict": bool(verdict),
             "challenge_deadline": int(deadline),
         }
+
+    def settled_audit_availability_receipts(
+        self, key: bytes
+    ) -> dict[str, Any] | None:
+        """Retention metadata for threshold receipts without a verdict."""
+        raw = self._query_value(
+            "FlPow", "SettledAuditAvailabilityReceipts", ["0x" + key.hex()]
+        )
+        if raw is None:
+            return None
+        if isinstance(raw, dict):
+            deadline = raw.get("retention_deadline", raw.get("1"))
+            if deadline is None:
+                values = list(raw.values())
+                if len(values) >= 2:
+                    deadline = values[1]
+        else:
+            values = list(raw)
+            if len(values) < 2:
+                raise ValueError(
+                    "SettledAuditAvailabilityReceipts returned a malformed tuple"
+                )
+            deadline = values[1]
+        if deadline is None:
+            raise ValueError(
+                "SettledAuditAvailabilityReceipts is missing its retention deadline"
+            )
+        return {"retention_deadline": int(deadline)}
 
     def audit_challenge_open(self, key: bytes) -> bool:
         """Whether a second committee still needs the original reveal."""

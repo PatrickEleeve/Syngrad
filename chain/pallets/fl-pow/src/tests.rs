@@ -3293,6 +3293,14 @@ fn a_base_quorum_is_provisional_until_call_15_finalizes_it() {
         assert!(FlPow::audit_results(0).is_empty());
         assert_eq!(FlPow::settled_audit_score(key), Some(8_500));
         assert_eq!(FlPow::audit_reveal_digest(key), Some([0x47; 32]));
+        let (settled, availability_receipts, retain_until) =
+            FlPow::settled_audit_votes(key).expect("settled receipt set");
+        assert!(settled);
+        assert_eq!(availability_receipts.len(), 2);
+        assert_eq!(retain_until, 71);
+        assert!(votes.iter().all(|(voter, _, _)| availability_receipts
+            .iter()
+            .any(|(holder, _)| holder == voter)));
         assert_eq!(
             FlPow::settled_audit_committee(key).expect("retained full committee"),
             committee
@@ -3516,11 +3524,11 @@ fn a_missing_reveal_digest_is_an_attributable_worker_miss_not_free_silence() {
 
 #[test]
 fn a_present_digest_with_no_quorum_stays_a_pure_inconclusive() {
-    // The OTHER inconclusive subpath is not attributable and must stay
-    // penalty-free: the digest was committed on chain, but the committee
-    // could not fetch/re-execute the envelope — off-chain transport state,
-    // never worker evidence. Only the missing-digest case may charge the
-    // worker.
+    // A present digest with no accountable vote-reveal receipts remains
+    // infrastructure INCONCLUSIVE: it is not a worker FAIL and must not touch
+    // the worker bond or reliability. Spec 55 separately forfeits only this
+    // commitment's audit collateral, which this worker-only fixture does not
+    // lock; digest bytes alone can no longer prove disclosure.
     new_test_ext().execute_with(|| {
         System::set_block_number(1);
         const WORKER: u64 = 47;
@@ -5166,7 +5174,7 @@ fn audit_outcomes_release_or_forfeit_collateral() {
         bond_verifiers(3);
         System::set_block_number(1);
         let collateral = TaskRegistry::commitment_collateral(0).expect("known task");
-        for shard in 0..4u16 {
+        for shard in 0..6u16 {
             assert_ok!(FlPow::lock_commitment_collateral(0, &1, 1, shard));
             assert!(FlPow::schedule_audit(0, &1, 1, shard, 0, 1));
             crate::AuditBeacons::<Test>::insert(
@@ -5175,7 +5183,11 @@ fn audit_outcomes_release_or_forfeit_collateral() {
             );
             assert!(FlPow::draw_audit_committee(0, &1, 1, shard));
         }
-        // Shard 0: digest present, no quorum (not attributable) -> released.
+        // Shard 0: a bare digest has no availability receipt. Shard 4: one
+        // colluding receipt is below the 2/3 threshold. Neither can release
+        // collateral. Shard 5: two independently signed receipts prove
+        // threshold availability, but split PASS/FAIL votes leave the verdict
+        // INCONCLUSIVE and release collateral without inventing either verdict.
         assert_ok!(FlPow::commit_audit_reveal(
             RuntimeOrigin::signed(1),
             0,
@@ -5184,8 +5196,59 @@ fn audit_outcomes_release_or_forfeit_collateral() {
             0,
             [0x47; 32]
         ));
+        let mut receipt_votes = Vec::new();
+        for (shard, outcomes) in [(4u16, vec![true]), (5u16, vec![true, false])] {
+            assert_ok!(FlPow::commit_audit_reveal(
+                RuntimeOrigin::signed(1),
+                0,
+                1,
+                1,
+                shard,
+                [0x47u8 + shard as u8; 32]
+            ));
+            let key = crate::audit_key(0, &1u64, 1, shard);
+            let committee = FlPow::audit_committee_members(key).expect("base committee");
+            for (index, passed) in outcomes.into_iter().enumerate() {
+                let voter = committee[index];
+                let nonce = [shard as u8 + index as u8 + 1; 32];
+                let score = if passed { 9_000 } else { 1_000 };
+                let commitment = crate::audit_vote_commitment(
+                    &voter,
+                    &key,
+                    0,
+                    passed,
+                    score,
+                    &None,
+                    &nonce,
+                );
+                assert_ok!(FlPow::commit_audit_vote(
+                    RuntimeOrigin::signed(voter),
+                    0,
+                    1,
+                    1,
+                    shard,
+                    commitment
+                ));
+                receipt_votes.push((shard, voter, passed, score, nonce));
+            }
+        }
+        System::set_block_number(11);
+        for (shard, voter, passed, score, nonce) in receipt_votes {
+            assert_ok!(FlPow::reveal_audit_vote(
+                RuntimeOrigin::signed(voter),
+                0,
+                1,
+                1,
+                shard,
+                passed,
+                score,
+                None,
+                nonce
+            ));
+        }
         // Shard 1: no digest (attributable silence) -> forfeited.
         System::set_block_number(21);
+        let issuance = Balances::total_issuance();
         assert_ok!(FlPow::close_audit_vote(
             RuntimeOrigin::signed(999),
             0,
@@ -5193,8 +5256,25 @@ fn audit_outcomes_release_or_forfeit_collateral() {
             1,
             0
         ));
-        assert_eq!(collateral_reserved(1), 3 * collateral);
-        let issuance = Balances::total_issuance();
+        assert_eq!(collateral_reserved(1), 5 * collateral);
+        assert_eq!(
+            Balances::total_issuance(),
+            issuance - collateral,
+            "a bare digest cannot bypass collateral"
+        );
+        assert_ok!(FlPow::close_audit_vote(
+            RuntimeOrigin::signed(999),
+            0,
+            1,
+            1,
+            4
+        ));
+        assert_eq!(collateral_reserved(1), 4 * collateral);
+        assert_eq!(
+            Balances::total_issuance(),
+            issuance - 2 * collateral,
+            "a digest plus one receipt cannot bypass collateral"
+        );
         assert_ok!(FlPow::close_audit_vote(
             RuntimeOrigin::signed(999),
             0,
@@ -5202,11 +5282,48 @@ fn audit_outcomes_release_or_forfeit_collateral() {
             1,
             1
         ));
-        assert_eq!(collateral_reserved(1), 2 * collateral);
+        assert_eq!(collateral_reserved(1), 3 * collateral);
         assert!(
-            Balances::total_issuance() <= issuance - collateral,
+            Balances::total_issuance() <= issuance - 3 * collateral,
             "silence forfeits"
         );
+        let issuance = Balances::total_issuance();
+        assert_ok!(FlPow::close_audit_vote(
+            RuntimeOrigin::signed(999),
+            0,
+            1,
+            1,
+            5
+        ));
+        assert_eq!(collateral_reserved(1), 2 * collateral);
+        assert_eq!(
+            Balances::total_issuance(),
+            issuance,
+            "threshold availability receipts release split-vote collateral"
+        );
+        let split_key = crate::audit_key(0, &1u64, 1, 5);
+        let (receipts, retain_until) = FlPow::settled_audit_availability_receipts(split_key)
+            .expect("retained split-vote receipts");
+        assert_eq!(receipts.len(), 2);
+        assert_eq!(retain_until, 71);
+        assert_eq!(FlPow::audit_reveal_digest(split_key), Some([0x4c; 32]));
+        System::set_block_number(70);
+        assert_noop!(
+            FlPow::prune_settled_audit_votes(RuntimeOrigin::signed(999), 0, 1, 1, 5),
+            crate::Error::<Test>::AuditVoteOpen
+        );
+        System::set_block_number(71);
+        assert_ok!(FlPow::prune_settled_audit_votes(
+            RuntimeOrigin::signed(999),
+            0,
+            1,
+            1,
+            5
+        ));
+        assert!(
+            FlPow::settled_audit_availability_receipts(split_key).is_none()
+        );
+        assert!(FlPow::audit_reveal_digest(split_key).is_none());
         let issuance = Balances::total_issuance();
         // Shard 2: final FAIL -> forfeited. Shard 3: final PASS -> released.
         assert_ok!(FlPow::finalize_audit(0, 1, 1, 2, false, 0));

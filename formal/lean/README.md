@@ -1,7 +1,10 @@
 # FLChain FL-PoW economics in Lean 4
 
-The current entry points model runtime spec 54 and FL protocol 13
-(runtime sources at `b4a5dee`). Some unchanged arithmetic and the proof
+The latest complete entry points model runtime spec 54 and FL protocol 13
+(runtime sources at `b4a5dee`). Runtime spec 55 changes digest-present
+INCONCLUSIVE collateral settlement to require threshold signed vote receipts;
+that lifecycle delta is source- and regression-test-backed but is not yet
+incorporated into these historical models. Some unchanged arithmetic and the proof
 history cite the original spec 52 revision. The `Spec52/` namespace
 keeps the earlier lifecycle and alignment counterexamples separate.
 The current modules reuse the common voting, challenge and scoring primitives.

@@ -67,6 +67,7 @@ def table(manifest: dict) -> str:
         "| Audit vote total window (blocks) | `{audit_vote_total_blocks}` |\n"
         "| Audit outcomes | `{audit_outcomes}` |\n"
         "| `INCONCLUSIVE` reward policy | `{inconclusive_reward_policy}` |\n"
+        "| Audit reveal availability | `{audit_reveal_availability_policy}` |\n"
         "| `retry_audit_committee` call index | "
         "`{retry_audit_committee_call_index}` |\n"
         "| Reward funding model | `{reward_funding_model}` |\n"

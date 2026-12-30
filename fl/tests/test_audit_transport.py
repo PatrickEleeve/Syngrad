@@ -1231,6 +1231,72 @@ def test_operator_registers_cleanup_before_permissionless_external_close(tmp_pat
     assert store.peek("alice", TASK_ID, 3, 2) is None
 
 
+def test_operator_retains_split_vote_envelope_through_receipt_deadline(tmp_path):
+    class _SplitVoteChain:
+        def __init__(self) -> None:
+            self.block = 30
+            self.pending = [{"worker": "alice", "epoch": 3, "shard_index": 2}]
+            self.receipts = None
+            self.pruned = []
+
+        def get_block_number(self):
+            return self.block
+
+        def list_pending_audits(self, task_id):
+            assert task_id == TASK_ID
+            return list(self.pending)
+
+        def account_pubkey(self, worker):
+            assert worker == "alice"
+            return b"a" * 32
+
+        def audit_vote_deadline(self, key):
+            assert len(key) == 32
+            return 40
+
+        def close_audit_vote(self, *_args):
+            raise AssertionError("base vote is still open")
+
+        def settled_audit_vote(self, key):
+            assert len(key) == 32
+            return None
+
+        def settled_audit_availability_receipts(self, key):
+            assert len(key) == 32
+            return self.receipts
+
+        def audit_challenge_open(self, key):
+            assert len(key) == 32
+            return False
+
+        def prune_settled_audit_votes(self, task_id, worker, epoch, shard_index):
+            self.pruned.append((task_id, worker, epoch, shard_index))
+            self.receipts = None
+
+    chain = _SplitVoteChain()
+    store = AuditRevealStore(tmp_path / "split-receipt-reveals")
+    store.publish("alice", TASK_ID, 3, 2, _reveal())
+    state = tmp_path / "ops" / "audit-cleanup.json"
+
+    assert close_elapsed_audit_votes(
+        chain, task_id=TASK_ID, cleanup_state_path=str(state)
+    ) == (0, 1)
+    chain.pending = []
+    chain.receipts = {"retention_deadline": 70}
+    chain.block = 69
+    assert prune_terminal_audit_reveals(
+        chain, reveal_store=store, cleanup_state_path=str(state)
+    ) == (0, 1)
+    assert store.peek("alice", TASK_ID, 3, 2) == _reveal()
+
+    chain.block = 70
+    assert prune_terminal_audit_reveals(
+        chain, reveal_store=store, cleanup_state_path=str(state)
+    ) == (1, 0)
+    assert chain.pruned == [(TASK_ID, "alice", 3, 2)]
+    assert store.peek("alice", TASK_ID, 3, 2) is None
+
+
 def test_operator_retains_one_cycle_on_call15_not_found_with_stale_pending(tmp_path):
     class _RacingChain:
         def __init__(self) -> None:

@@ -1,4 +1,4 @@
-"""Spec 54 audit economics. Probability checks assume ideal distinct draws."""
+"""Spec 54 audit economics retained by spec 55; draws remain ideally distinct."""
 
 import hashlib
 import json
@@ -30,7 +30,7 @@ def number(pat, s):
 def test_runtime_and_lean_assumptions():
     manifest = json.loads(read("protocol/current-capabilities.json"))
     assert (manifest["runtime_spec_version"], manifest["fl_protocol_version"]) == (
-        54,
+        55,
         13,
     )
     rt = read("chain/runtime/src/lib.rs")

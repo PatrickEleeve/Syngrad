@@ -1,6 +1,7 @@
 # FL-PoW Security Analysis and Remediation Design
 
-[Spec 54 revalidation](adr/0089-spec54-revalidation.md) covers the current
+[Spec 55 availability receipts](adr/0090-quorum-audit-reveal-availability-receipts.md)
+close the digest-only collateral-release path. [Spec 54 revalidation](adr/0089-spec54-revalidation.md) covers the underlying
 [Lean entry points](../formal/lean/README.md), [bounded lifecycle](../formal/tla/Spec54.tla)
 and [sampling regression tests](../fl/tests/test_spec54_math.py). Under ideal
 distinct draws, for a fixed step covered by the three-step window with
@@ -528,7 +529,20 @@ EMA, and a bond sanction. Spec 52 supersedes the original 500-bps discount:
 `MissingAuditReveal` shares the rewards offence counter and AuditFailure's
 1000-bps base, 250-bps increments and 8000-bps cap. Silence is attributable
 non-performance, not a failed re-execution: the verdict remains INCONCLUSIVE.
-A present digest with unavailable transport or quorum does not take this path.
+A present digest with unavailable transport or quorum does not take this
+worker-fault path. Since spec 55, however, digest presence alone cannot release
+the commitment collateral. Each signed base vote reveal is an accountable
+availability receipt bound by the audit key to the worker, exact immutable
+digest and replay context. `close_audit_vote` requires the same 2/3 threshold
+of receipts as the verdict. A bare digest or minority receipts keep the outcome
+`INCONCLUSIVE` and leave bond/reliability untouched, but forfeit that
+commitment's collateral. Threshold split votes prove availability without
+proving PASS or FAIL, so they remain penalty-free `INCONCLUSIVE` and release
+collateral. Determinate receipt identities stay in `SettledAuditVotes` with the
+digest through the challenge lifecycle. Split receipt tuples stay in
+`SettledAuditAvailabilityReceipts` with the immutable digest, beacon and policy
+until call 15 prunes them after the same retention interval; the operator queue
+keeps the remote object until that deadline.
 
 A production verifier pins all context reads to one finalized block, fetches
 the object non-destructively, requires its SHA-256 to equal
@@ -620,9 +634,11 @@ Bucket/IAM policy must independently enforce create-only writes with both
 not constrain a credential used outside this client.
 SSE-KMS is server-side encryption, not committee-only client-side encryption:
 the storage/KMS control plane and every principal granted reader access remain
-trusted with the raw records. The object store also supplies no cryptographic
-proof of availability or attribution for a missing object. Production launch
-therefore still requires reviewed IAM/KMS/bucket policy, retention/versioning,
+trusted with the raw records. The object store itself still supplies no
+cryptographic provider proof of availability or attribution for a missing
+object. The chain instead requires threshold signed verifier receipts before
+releasing collateral. Production launch therefore still requires reviewed
+IAM/KMS/bucket policy, retention/versioning,
 multi-host failure testing and operational evidence; storage failure remains
 an abstention. Local POSIX is admitted only with the explicit
 single-host-rehearsal acknowledgement.

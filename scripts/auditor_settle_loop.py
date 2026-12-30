@@ -559,9 +559,11 @@ def prune_terminal_audit_reveals(
     its key. A determinate base close deliberately remains in `PendingAudits`
     while its verdict is provisional, so settled state takes precedence over
     that queue: once the deadline expires, this janitor drives call 15 to
-    finalize before deleting the reveal. An open challenge retains it until
-    adjudication. An inconclusive base close has no challengeable verdict and
-    is terminal as soon as `PendingAudits` disappears.
+    finalize before deleting the reveal. Threshold split votes similarly keep
+    their availability receipts and exact envelope until the receipt deadline,
+    when call 15 prunes both. An open challenge retains a determinate verdict
+    until adjudication. An inconclusive close without threshold receipts is
+    terminal as soon as `PendingAudits` disappears.
     """
     entries = _load_cleanup_entries(cleanup_state_path)
     if not entries:
@@ -585,9 +587,22 @@ def prune_terminal_audit_reveals(
             }
         key = bytes.fromhex(entry["audit_key"])
         settled = chain.settled_audit_vote(key)
+        availability_reader = getattr(
+            chain, "settled_audit_availability_receipts", None
+        )
+        availability = (
+            availability_reader(key) if callable(availability_reader) else None
+        )
         challenge_open = chain.audit_challenge_open(key)
-        if settled is not None:
-            deadline = int(settled["challenge_deadline"])
+        retained_receipts = settled if settled is not None else availability
+        if retained_receipts is not None:
+            deadline_value = retained_receipts.get(
+                "challenge_deadline", retained_receipts.get("retention_deadline")
+            )
+            if deadline_value is None:
+                retained.append(entry)
+                continue
+            deadline = int(deadline_value)
             if challenge_open or now < deadline:
                 retained.append(entry)
                 continue

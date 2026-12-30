@@ -181,7 +181,13 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // 54: FL_PROTOCOL_VERSION 13 (unchanged). On-chain reward kill switch (ADR 0088):
     // ComputeGovernance.RewardsHalted, HaltRewards/ResumeRewards actions;
     // upgrading from <54 halts rewards until governance explicitly resumes them.
-    spec_version: 54,
+    // 55: FL_PROTOCOL_VERSION 13 (unchanged). Base committee vote reveals now
+    // double as accountable audit-envelope availability receipts. A bare
+    // digest or fewer than the 2/3 receipt threshold cannot release the
+    // commitment collateral on an INCONCLUSIVE close (ADR 0090). Split-vote
+    // receipts use one additive retained-receipt map; no existing call, stored
+    // SCALE value, envelope, signature-domain or proof-domain shape changes.
+    spec_version: 55,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 2,

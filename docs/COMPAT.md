@@ -1,5 +1,32 @@
 # FLChain Interface & Compatibility Inventory
 
+## Current candidate: runtime 55 / FL protocol 13
+
+[ADR 0090](adr/0090-quorum-audit-reveal-availability-receipts.md) makes each
+signed base vote reveal an accountable receipt for the exact immutable audit
+digest and context. `close_audit_vote` now requires the existing 2/3 committee
+threshold of those receipts before an `INCONCLUSIVE` audit may release its
+commitment collateral. A bare digest or minority receipt set forfeits only that
+commitment's collateral; the verdict stays `INCONCLUSIVE`, and worker bond and
+reliability sanctions remain limited to a genuinely missing worker digest.
+Threshold split votes preserve the legitimate no-verdict path while proving
+that the envelope reached an accountable quorum. Their signer/vote tuples,
+exact digest, beacon and policy snapshot remain in the additive
+`SettledAuditAvailabilityReceipts` lifecycle until call 15 permissionlessly
+prunes them after the challenge-length retention window. The operator cleanup
+queue keeps the remote envelope through that same deadline.
+
+No call index, extrinsic argument, existing stored SCALE value, envelope,
+signature domain or proof domain changes. The new retained-receipt map is
+additive and starts empty, so no storage rewrite is required.
+`FL_PROTOCOL_VERSION` remains 13; runtime `spec_version` is 55 and Python
+accepts spec 55 only. Because the client and operator source contribute to the
+runtime fingerprint, rebuild matching workers/verifiers and regenerate
+calibration evidence. Drain all pending, provisional and challenged audits
+before upgrade, or reset a development/test chain. No migration can
+manufacture availability receipts for an audit opened under the old collateral
+rule.
+
 ## Spec 54 replay and declaration revalidation
 
 [ADR 0089](adr/0089-spec54-revalidation.md) retains runtime 54, FL protocol
@@ -30,7 +57,7 @@ source hash under the existing `substrate-interface` key. Regenerate calibration
 evidence for the exact worker and verifier image. Flower simulations require
 1.46.x and the general model runner requires Transformers 5.27.1.
 
-## Current candidate: runtime 54 / FL protocol 13
+## Previous candidate: runtime 54 / FL protocol 13
 
 See [ADR 0088](adr/0088-onchain-reward-kill-switch.md). Adds
 `ComputeGovernance.RewardsHalted`, genesis `rewardsHalted` and appended Action
@@ -1969,12 +1996,12 @@ reimplementations must match byte-for-byte.
 | 7 | `prune_audit_results(task, before_epoch)` | Root, or any signed after retention |
 | 8 | `commit_audit_vote(task, worker, epoch, shard, commitment)` | sampled audit-committee member; accepted only before `AuditVoteCommitDeadlines[key]` |
 | 9 | `reveal_audit_vote(task, worker, epoch, shard, passed, score_bps, evidence_hash, nonce)` | sampled audit-committee member with a matching commitment; accepted only after commit phase and before `AuditVoteDeadlines[key]` |
-| 10 | `close_audit_vote(task, worker, epoch, shard)` | any signed at/after the reveal deadline; stores a determinate PASS/FAIL as provisional `AuditVerdictSettled`, or closes without quorum as terminal `INCONCLUSIVE` and withholds the affected task contribution without worker punishment. **Spec 47 (ADR 0058)**: the inconclusive branch splits — a MISSING `AuditRevealDigests` entry is attributable worker silence (call 19 is worker-only and its whole first-write window is provably closed before this call may run), so the close now also increments `MissedAuditReveals[worker]` (saturating u32), feeds `note_worker_audit(false)` into the reliability EMA and slashes `MissedAuditRevealSlashBps` (runtime: 500 bps) of the `WORKER_RESERVE_ID` reserve, emitting `AuditRevealMissed`; a COMMITTED digest that never reaches quorum stays a pure penalty-free inconclusive (envelope fetch/re-execution is off-chain infrastructure) |
+| 10 | `close_audit_vote(task, worker, epoch, shard)` | any signed at/after the reveal deadline; stores a determinate PASS/FAIL as provisional `AuditVerdictSettled`, or closes without quorum as terminal `INCONCLUSIVE` and withholds the affected task contribution. **Spec 47 (ADR 0058)**: a MISSING `AuditRevealDigests` entry is attributable worker silence, so close increments `MissedAuditReveals`, applies reliability and missing-reveal bond sanctions, and forfeits the commitment collateral without inventing FAIL. **Spec 55 (ADR 0090)**: a COMMITTED digest releases collateral only after at least `ceil(2c/3)` signed base vote reveals provide accountable availability receipts. A bare digest or minority receipt set forfeits only that commitment's collateral while remaining `INCONCLUSIVE` with no worker-bond or reliability sanction; threshold split votes remain penalty-free `INCONCLUSIVE` and release collateral. |
 | 11 | `challenge_audit_verdict(task, worker, epoch, shard)` | bonded non-worker verifier before the challenge deadline; draws a larger committee from the retained base beacon, disjoint from the worker, challenger and complete base committee; at most two successfully opened attempts |
 | 12 | `close_audit_challenge(task, worker, epoch, shard)` | any signed after the challenge-vote deadline; a determinate result uniquely finalizes the second verdict; the first inconclusive attempt retains evidence for one rotated retry, while the second uniquely finalizes the stored base verdict without slashing its challenger |
 | 13 | `set_audit_execution_policy(policy)` | Root; stores an immutable validated execution policy |
 | 14 | `assign_task_audit_policy(task, policy_id)` | Root or task creator while the task is `Pending` |
-| 15 | `prune_settled_audit_votes(task, worker, epoch, shard)` | **new in spec 33** — any signed after the fraud-challenge deadline and only when no challenge is open; uniquely finalizes the provisional base verdict (including the Rewards observer), then removes `SettledAuditVotes`, `SettledAuditScores`, `SettledAuditCommittees`, `AuditChallengeAttempts`, `AuditBeacons`, `AuditPolicySnapshots` and the protocol-5 `AuditRevealDigests` entry so chain state does not grow without bound |
+| 15 | `prune_settled_audit_votes(task, worker, epoch, shard)` | **new in spec 33** — any signed after the fraud-challenge deadline and only when no challenge is open; uniquely finalizes the provisional base verdict (including the Rewards observer), then removes its retained bindings. **Spec 55** also prunes a threshold split vote's additive `SettledAuditAvailabilityReceipts`, exact digest, beacon and policy snapshot after the same bounded retention interval so accountable no-verdict receipts do not grow state without bound |
 | 16 | `commit_audit_challenge_vote(task, worker, epoch, shard, commitment)` | **new in spec 33** — sampled second-opinion member before its commit deadline; commits under `challenge_key(base_audit_key)` so challenge votes cannot enter the settled base verdict |
 | 17 | `reveal_audit_challenge_vote(task, worker, epoch, shard, passed, score_bps, evidence_hash, nonce)` | **new in spec 33** — matching challenge-domain commitment, accepted only during its disjoint reveal phase; uses the retained base policy snapshot |
 | 18 | `retry_audit_committee(task, worker, epoch, shard)` | **new in spec 33** — any signed account, for the exact pending audit after its beacon/policy snapshot exists and only before any committee/deadline/provisional verdict/challenge exists; sampling reuses the frozen audit beacon, an unavailable draw leaves the audit pending without worker failure, and success opens the normal commit/reveal window |
