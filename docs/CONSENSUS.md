@@ -72,80 +72,35 @@ training step. This document specifies both tracks and their interaction.
 | Property | Block Consensus | FL Verification |
 |---|---|---|
 | Purpose | Block production, tx ordering | Probabilistic, challengeable contribution evidence |
-| Cycle time | ~3 seconds (Aura slot) | ~30 seconds (training round) |
-| Participants | 21 elected delegates | All registered workers |
-| Finality | GRANDPA, DPoS-rotated session voter keys | Per-epoch aggregation |
-| Output | Authored block | Admitted commitment with verified scalar proofs |
-| Pallet | `dpos` | `fl-pow` |
+| Timing | 3-second Aura slots and 200-block sessions | Task-specific epochs, with a 30-second difficulty target |
+| Participants | Up to 21 elected delegates | Assigned workers, aggregators, attesters and audit verifiers |
+| Decision | GRANDPA finality | Per-shard attestation and separate audit verdicts |
+| Output | Ordered transactions | Bound updates and sampled replay evidence |
+| Pallets | `Dpos`, `Session`, `Aura`, `Grandpa` | `TaskRegistry`, `FlPow`, `Aggregation`, `Rewards` |
 
 ---
 
 ## Epoch Lifecycle
 
-The DPoS/Session election epoch and each task's training epoch are distinct
-counters. Session rotation controls Aura/GRANDPA keys; a task epoch advances
-only through its own aggregation state machine and all-shards barrier. They
-may have similar operator-facing cadence, but neither counter is substituted
-for the other.
+Sessions rotate Aura and GRANDPA keys independently of each task's epoch.
+The [whitepaper](whitepaper/) illustrates the two clocks and the normal
+contribution path.
 
-```
-Session epoch N / task training epoch E
-│
-├─ [DPoS] Delegate election
-│     Dpos::run_election() selects top-21 candidates by stake weight.
-│     Candidates registered via Dpos::register_candidate(stake, performance_score).
-│
-├─ [DPoS] Block production
-│     Aura: round-robin among 21 delegates, one slot per 3 s.
-│     ~200 blocks produced this epoch, containing FL-PoW submissions.
-│
-├─ [FL-PoW] Task scheduling
-│     TaskRegistry::assign_task() distributes model shards to workers.
-│     Assignment considers GPU memory, reputation, and geographic locality.
-│
-├─ [FL-PoW] Worker training
-│     Each worker trains for k local SGD steps on private data; per-sample
-│     DP-SGD is an optional profile capability, not chain-enforced.
-│     k is adaptive (see Difficulty Adjustment below).
-│
-├─ [FL-PoW] Commitment submission
-│     Workers call FlPow::submit_commitment() with:
-│       - V2 update_root / payload_root / vector metadata and params_id
-│       - PoTT transcript metadata (training commitment, transcript root)
-│       - Bounded num_samples/num_steps claims
-│       - DP noise attestation H(seed ‖ σ) and committed dp_sigma_quantized
-│       - VRF output (for audit selection)
-│
-├─ [FL-PoW] On-chain commitment checks
-│     verify_commitment() runs the phases below.
-│     Accepted commitments stored in VerifiedCommitments[task_id].
-│
-├─ [FL-PoW] Probabilistic audit
-│     25% of commitments selected via VRF. The DP policy/seed reveal is
-│     verified against its pre-commitment; sampled verifiers re-execute
-│     PoTT-selected transcript steps and vote commit–reveal
-│     (ceil(2c/3) of the sampled committee).
-│
-├─ [Aggregation] Secure aggregation
-│     Aggregator collects masked gradients and reconstructs Σ g_i.
-│     Requires ≥ ⌈2n/3⌉ workers to survive to Phase 2.
-│
-├─ [Aggregation] Model checkpoint
-│     New model weights uploaded to IPFS; CID recorded on-chain.
-│
-└─ [Rewards] Distribution
-      Rewards::settle_epoch_rewards_batch() (permissionless crank) pays a base
-      amount per admitted commitment, scaled by a worker-local quality factor
-      from audit pass rate, reliability, and clipped round-loss/alignment
-      performance. It does not currently split the pool by ContributionWeight.
-      A worker is deferred while its delayed audit draw or any
-      scheduled/provisional audit remains unresolved; other ready workers in
-      the bounded batch may settle.
-      Awards enter a one-block-delayed pending queue; a bounded permissionless
-      maturity crank makes them claimable, then only the beneficiary can claim
-      a real transfer from the reward pot. Slashing burns matching pot backing.
-      The task advances to E+1 only after every active shard finalizes.
-```
+1. **Commit.** Assigned workers bind the quantized update, prepared masked
+   payload and PoTT transcript. The runtime checks context, policy, limits
+   and the VRF proof. A delayed audit draw runs separately.
+2. **Mask.** Workers transmit the prepared masked chunks once the aggregator
+   can check the exact finalized commitment.
+3. **Opening.** Workers open seed-selected coordinates. A MAD anomaly holds
+   the frozen cohort for evidence under [ADR 0084](adr/0084-math-review-economic-and-statistical-boundaries.md).
+4. **Propose.** The leader submits the result for the shard and attempt.
+   The aggregate sketch must match the opened-coordinate sum.
+5. **Attest.** The round's delegate snapshot votes on the proposal. The
+   per-shard barrier accounts for every active shard before advancing the
+   task. Releasing a terminally failed shard creates no successful result.
+6. **Settle.** When rewards are active, resolution of audit selections,
+   votes and challenges gates eligibility. The candidate halts rewards
+   on chain under [ADR 0088](adr/0088-onchain-reward-kill-switch.md).
 
 ---
 
@@ -207,7 +162,7 @@ The verification pipeline in `chain/pallets/fl-pow/src/verification.rs`:
 1. model_hash matches task.model_hash
 2. `shard_index < task.model.num_shards`; for V2 tasks `params_id` equals the
    task's `SketchConfig::params_id`
-3. `num_steps >= MinTrainSteps` (default 50)
+3. `max(adaptive_floor, task.min_train_steps) <= num_steps <= MaxTrainSteps` (50–500 runtime bounds)
 4. commitment epoch matches the task epoch
 5. worker is registered (`WorkerRecords` contains an entry)
 6. worker was assigned to the submitted shard by `task-registry`
@@ -233,22 +188,21 @@ if VRF.evaluate(delayed_output) <= AuditProbability (0.25):
     enqueue pending audit(task_id, worker, epoch, shard_index)
 ```
 
-A scheduled audit derives `AuditedStepsPerRound` (3) step indices from the
-same delayed beacon (`AuditBeacons` pins it, so worker and committee cannot
-disagree about scope) and the worker opens those steps of its committed
-training transcript: `θ_{i-1}`, the optimizer state, `θ_i`, the batch
-records with Merkle paths into the pre-committed `data_root`, and the round
-seed. Each committee member RE-EXECUTES one optimizer step and accepts iff
-the recomputed state matches within `ε` (docs/FLPOW_SECURITY.md S1).
+FL protocol 13 derives five distinct indices from the pinned beacon. Three
+anchors and their added neighbors guarantee a three-step window, with overlaps
+filled from the remaining draws. Verifiers authenticate the selected batches
+and transcript paths, then re-execute all five steps. They also carry the
+recomputed model and optimizer state through the canonical continuous window.
+Each prefix must satisfy the same policy tolerance. Unavailable replay calls
+for abstention. See [PoTT replay](FLPOW_SECURITY.md).
 
-Before seven eligible bonded verifiers remain after excluding the audited
-worker, the active DPoS delegates are the audit bootstrap fallback. The
-one-way latch then closes permanently and the base committee is sampled 7/7
-from the eligible bonded-verifier pool. This conditionally separates the
-roles; it does not prove operator independence. If an already scheduled audit
-cannot draw that minimum, it remains pending and reward-escrowed; any signed
-operator can use call 18 to retry the exact draw after the immutable beacon and
-policy snapshot exist, without re-rolling an opened voting window.
+Until seven fingerprint-compatible bonded verifiers remain after excluding
+the audited worker, the active DPoS delegates are the audit bootstrap fallback. The
+one-way latch then closes permanently and the base committee has seven
+members drawn from the eligible pool. This does not prove operator independence.
+Any signer can retry an unavailable committee (call 18) with the same beacon
+and policy. Expiry without a committee releases the worker's collateral and
+withholds the contribution without a penalty.
 The committee votes commit–reveal (`commit_audit_vote` /
 `reveal_audit_vote` / `close_audit_vote`) across two chain-enforced phases:
 all commitments close before any reveal is accepted, and close is allowed only
@@ -268,9 +222,10 @@ verifiers fsync the vote nonce before commit and reuse it across commit/reveal
 until the chain explicitly proves no commitment exists. Unknown inclusion is a
 liveness park, never permission to overwrite an opening or rotate a live vote.
 
-A terminal no-quorum result is `INCONCLUSIVE`, not worker `FAIL`. It releases
-the lifecycle counter only after Rewards marks the affected task component
-nonpayable without a slash or reliability change. A persistent bounded
+When the digest is timely, no quorum leads to `INCONCLUSIVE`. The affected
+task component is withheld without slashing or changing worker reliability.
+Missing the on-chain digest deadline when a worker was obliged to submit
+incurs the separate `MissingAuditReveal` penalty. A persistent bounded
 settlement cursor skips unresolved entries fairly, so they cannot starve ready
 workers later in the storage prefix.
 
@@ -304,18 +259,18 @@ deployed proof bound it to the training run.
 compatibility telemetry. They are not verified onboarding state and do not
 override audit selection; workers receive the ordinary delayed-VRF audit
 probability. `StatisticalAnomaly` and cohort metadata remain decodable
-historical discriminants but are not emitted by spec-39 execution. See ADR
-0041.
+historical discriminants but are not emitted by spec-39 execution. The current MAD evidence gate in aggregation is
+separate from this retired norm detector. See ADRs 0041 and 0084.
 
 ---
 
 ## Adaptive Difficulty
 
-The minimum training steps `k` is adjusted each epoch to target a 30-second
-FL-PoW round. When rounds finish *faster* than target, `k` (work per round)
-*increases* (multiply by `target/actual > 1`); when they run slow, `k`
-decreases. The runtime is integer-only (floating point is a determinism hazard
-in the WASM consensus path):
+The controller targets 30 seconds using the inclusive span from the first
+to the last submission block in a completed task epoch, clipped to 15–60
+seconds. A shorter span raises the adaptive step floor and a longer one lowers
+it. The observation excludes work before the first submission and is not a
+measurement of the whole training round. The runtime uses integer arithmetic to keep the controller deterministic.
 
 ```rust
 // chain/pallets/fl-pow/src/difficulty.rs (integer-only)
@@ -348,6 +303,10 @@ pub enum SlashReason {
     ByzantineGradient,  // 35.0% base, +5.0pp per prior offence
     MalformedProof,     // 15.0% base, +3.0pp per prior offence
     Inactivity,         //  2.0% base, +0.5pp per prior offence
+    SketchMismatch,      // 25.0% base, +4.0pp per prior offence
+    PayloadInconsistency,// 30.0% base, +5.0pp per prior offence
+    MissingSketchOpening,// 10.0% base, +2.5pp per prior offence
+    MissingAuditReveal,  // 10.0% base, +2.5pp per prior offence
 }
 ```
 
@@ -364,17 +323,20 @@ no pot burn.
 
 ## Reward Distribution
 
-Current settlement pays each eligible worker in deterministic account order:
+The candidate blocks contribution creation, escrow draws, settlement, maturation
+and claims while halted. When active, settlement processes eligible workers
+in deterministic account order.
 
 ```
 R_i = min(pool_remaining,
-          BaseRewardPerCommitment × admitted_commitments_i × quality_i / 10_000)
+          BaseRewardPerCommitment × eligible_commitments_i × quality_i / 10_000)
 ```
 
 `quality_i` is batch-size independent. It combines the worker's audit pass
-rate, task-registry reliability, and a clipped performance factor. The latter
-multiplies the committee-median **round** loss delta by the worker's
-leave-one-out alignment with the opened-coordinate consensus direction. Stake
+rate, task-registry reliability, and a clipped performance factor. The performance
+discount depends on the sign and magnitude of the committee-median round
+loss change and the worker's leave-one-out alignment on opened coordinates.
+It cannot raise the award above the funded base. Stake
 is not an additive reward term. Failed or unresolved audit/task components are
 excluded or withheld according to the finality gates above.
 
@@ -390,10 +352,9 @@ validation-set-backed Shapley mechanism remains a future design target.
 ### Custody, maturity, and claim
 
 Task creation reserves the creator's reward budget under the task reserve ID.
-When a protocol-admitted commitment becomes reward-eligible, task-registry moves only the amount
-actually available from that reserve into the rewards pallet's stable
-`PalletId(*b"fl/rewar")` account. Rewards records the epoch-pool liability only
-after that currency movement succeeds. Because a creator's tasks share one
+When rewards are active, a contribution requires a full base-reward draw
+from that reserve into the rewards pallet's `PalletId(*b"fl/rewar")` account.
+An exhausted or partially funded task creates no unbacked award. Because a creator's tasks share one
 named reserve, `CreatorRewardEscrowTotal` must match its aggregate currency
 reserve; a corrupt task ledger cannot draw or refund a sibling's backing.
 
@@ -431,35 +392,15 @@ authorized Root receives `LegacyRewardFundingRetired`; signed callers remain
 unclaimable. There is no storage migration: spec 34 requires a testnet reset.
 On an accidental live upgrade, any historical non-zero epoch pool has zero
 local backing and settlement fails closed even if another epoch funds the pot;
-operators must reset/rollback rather than bypass the guard. `FL_PROTOCOL_VERSION`
-stays 3 because wire bytes and proof/signature domains did not change.
+operators must reset/rollback rather than bypass the guard. That historical spec-34 change kept FL protocol 3. The current version is listed above.
 
 ---
 
 ## Key Protocol Constants
 
-```rust
-pub const EPOCH_DURATION_BLOCKS: u32  = 200;       // ~10 min at 3s blocks
-pub const BLOCK_TIME_MS:          u64  = 3_000;    // Aura slot duration
-pub const NUM_DELEGATES:          u32  = 21;        // Active DPoS set
-pub const MIN_TRAIN_STEPS:        u32  = 50;        // Adaptive k lower bound
-pub const MAX_TRAIN_STEPS:        u32  = 500;       // Adaptive k upper bound
-pub const AUDIT_PROBABILITY:      f64  = 0.25;      // 25% (raised in S8; an
-                                                    // audit costs ~0.6% of a
-                                                    // round since P2b)
-// SUPERSEDED: the real T1 reveal is AuditedStepsPerRound * batch_size
-// records (~192), bounded by pott.MAX_AUDIT_RECORDS_PER_ROUND = 256.
-pub const AUDIT_SAMPLE_SIZE:      usize= 64;        // (superseded, unused)
-// SUPERSEDED by P2b. The audit no longer compares gradient statistics by
-// cosine similarity — it re-executes `AuditedStepsPerRound` (3) of the
-// worker's committed transcript steps and compares the recomputed parameter
-// state under an L-inf tolerance epsilon. See docs/FLPOW_SECURITY.md S1.
-pub const COSINE_SIM_THRESHOLD:   f64  = 0.95;      // (superseded, unused)
-pub const MAX_GRADIENT_NORM:      f64  = 10.0;      // Worker telemetry clip bound
-pub const QUANTIZATION_BITS:      u32  = 32;        // float → fixed-point
-// RSA_MODULUS_BITS / SECURITY_SLACK_BITS / SLASH_FRACTION_RANGE belonged to
-// the VSS layer removed in spec 44 (ADR 0055).
-```
+The generated table above tracks the [capability manifest](../protocol/current-capabilities.json).
+The separate [T1 disclosure limit](PRIVACY.md#the-audit-reveals-raw-records--bounded-but-real)
+is 256 raw record occurrences across all five selected batches.
 
 ---
 
@@ -467,25 +408,16 @@ pub const QUANTIZATION_BITS:      u32  = 32;        // float → fixed-point
 
 ### FL-PoW Soundness
 
-**Claim**: a worker cannot have a commitment admitted unless it is structurally
-bound to its task, shard, epoch, account and VRF key, and a worker that skipped
-training is caught with the stated sampling probability.
+The runtime checks task, assignment, epoch, model, parameter identity and
+worker VRF key. The update and payload roots bind different representations.
+Sketch equality tests the opened coordinates. It leaves discrepancies elsewhere
+outside the scope of that test.
 
-**Argument**:
-1. Structural checks bind the commitment to the task model hash, the assigned
-   shard, the task epoch, the task `params_id` and the worker's registered VRF
-   key; a commitment for another context is rejected.
-2. V2 tasks bind the exact quantized update vector (`update_root`) and the
-   masked payload chunks (`payload_root`); delayed-randomness sketch openings
-   and the aggregate-sum check catch a payload that differs from the committed
-   vector (`docs/V2_DESIGN.md`).
-3. The 25% probabilistic audit plus PoTT re-execution catches non-training:
-   a worker that skipped a fraction `j/k` of steps evades all `m` probes with
-   probability `((k−j)/k)^m`, and across `n` audited opportunities the chance
-   that no audit ever runs is `0.75^n`. For `n = 20` that background evasion
-   probability is already below 1%.
-
-None of this proves that every claimed step ran: PoTT is a sampled spot check.
+An ordinary audit draw selects a commitment with probability 25%. Given
+selection and ideal distinct draws, the probability of missing a fixed set
+of `j` detectable bad steps among `k` is at most `C(k-j,3)/C(k,3)` from the
+three anchors. The window adds correlated openings. Detection also depends on
+availability, tolerance and committee behavior. See [the analysis](FLPOW_SECURITY.md).
 
 ### DPoS Liveness
 
@@ -513,6 +445,7 @@ secure aggregation stack provides distinct, conditional properties:
 - `(ε, δ)` example-level DP only when the worker explicitly executes the
   supported Opacus DP-SGD profile; the chain binds declarations but does not
   prove that execution
-- Semantic security for individual gradient vectors (secure aggregation)
+- Conditional confidentiality under the threshold and operator assumptions in
+  `docs/PRIVACY.md`. Opened coordinates and selected raw batches are disclosed.
 - Binding of the committed update vector through salted Merkle roots, checked
   by sampled openings rather than a zero-knowledge proof

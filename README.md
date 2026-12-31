@@ -5,8 +5,8 @@
 settlement, cryptographically auditable execution, and native support for
 large-scale collaborative and federated AI training.
 
-Today's `v0.5.0` release candidate implements the hardest foundational layer
-first: an independent Substrate chain (DPoS + Aura + GRANDPA) paired with
+The [v0.5.0 release](https://github.com/PatrickEleeve/Syngrad/releases/tag/v0.5.0)
+pairs an independent Substrate chain (DPoS + Aura + GRANDPA) with
 **Proof-of-Training-Transcript (PoTT)** deterministic step re-execution,
 **Bonawitz secure aggregation**, and on-chain escrow/slashing — alongside early
 general-compute pallets (`ComputeSettlement`, `ComputeEconomics`,
@@ -18,7 +18,7 @@ an independent security audit. Use synthetic data and keep real funds off
 the network. See [security boundaries](docs/THREAT_MODEL.md) and
 [private reporting](SECURITY.md).
 
-[Quick start](#quick-start) · [Roadmap](ROADMAP.md) ·
+[Quick start](#quick-start) · [Whitepaper](docs/whitepaper/) · [Roadmap](ROADMAP.md) ·
 [Research & reproducibility](docs/RESEARCH_REPRODUCIBILITY.md) ·
 [Architecture](docs/ARCHITECTURE.md) ·
 [General compute](docs/GENERAL_COMPUTE.md) ·
@@ -132,10 +132,9 @@ recovery, on-chain audits and settlement require the full stack. For a long-run
 Byzantine filtering simulation, run `scripts/long_run_convergence.py --rounds 1000`
 with the same interpreter.
 
-**Running the full stack.** Use the [source build](#developer-source-build-explicit-opt-in)
-until the [v0.5.0 release](https://github.com/PatrickEleeve/Syngrad/releases)
-and public images are available. The [prebuilt installers](#prebuilt-installation)
-pin that version. Older releases are incompatible with the current client.
+**Running the full stack.** The [prebuilt installers](#prebuilt-installation)
+pin v0.5.0. Older releases are incompatible with the current client.
+For local changes, use the [source build](#developer-source-build-explicit-opt-in).
 
 ## Vision & Roadmap
 
@@ -236,11 +235,10 @@ worker-chosen scalar and nothing in production verified it after spec 40.
 
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:END -->
 
-The table above is generated from `protocol/current-capabilities.json` and
-describes this unreleased source tree. The release being prepared is `v0.5.0`;
-its freeze target is stated in `docs/RELEASE.md` and resolves to the
-`spec_version` / `FL_PROTOCOL_VERSION` recorded in
-`protocol/current-capabilities.json` on the tag commit.
+The table above is generated from `protocol/current-capabilities.json` in
+this checkout. The [v0.5.0 release manifest](https://github.com/PatrickEleeve/Syngrad/releases/download/v0.5.0/release-manifest.json)
+identifies runtime 54 and FL protocol 13. The [whitepaper](docs/whitepaper/)
+explains which capabilities are active in the no-reward candidate.
 
 </details>
 
@@ -496,13 +494,11 @@ for ports, Compose project names (`-p`) and memory notes.
 
 ## Prebuilt Installation
 
-Use this path only after **v0.5.0** is published. It verifies the
-release manifest, runtime/protocol compatibility, and SHA-256 before using any
-node or Python artifact. It never invokes Cargo or `maturin`, never installs an
-editable package from the checkout, never uses a mutable latest-release
-endpoint, and never writes a repository `target/` directory. (If you are
-developing locally or before the `v0.5.0` release artifacts are published, use
-[Developer Source Build](#developer-source-build-explicit-opt-in).)
+The prebuilt installer checks the pinned release manifest, runtime and
+protocol compatibility, and SHA-256 before using a node or Python artifact.
+It requires neither Cargo nor `maturin` and leaves the repository's `target/`
+directory untouched. To work with local changes, use the
+[Developer Source Build](#developer-source-build-explicit-opt-in).
 
 Setup is role-specific so a node operator never downloads the machine-learning
 stack:
@@ -649,9 +645,8 @@ does not fall back to a compiler.
 blocks; export `CHAIN_AUTO_SEAL=1` only if you want to force legacy
 `engine_createBlock` behavior.
 
-The single-node Docker Compose path pulls the release images. Until `v0.5.0`
-is published, add `-f docker/docker-compose.build.yml` and `--build` instead
-of `pull` (see [Developer Source Build](#developer-source-build-explicit-opt-in)):
+The single-node Docker Compose path pulls the release images. To build locally,
+see [Developer Source Build](#developer-source-build-explicit-opt-in).
 
 ```bash
 # Pull and start the hardened single-node stack from v0.5.0 images.

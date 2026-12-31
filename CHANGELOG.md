@@ -6,6 +6,12 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+- Update the [Syngrad whitepaper](docs/whitepaper/) for the v0.5.0
+  no-reward candidate (runtime 54, FL protocol 13). Document sampled
+  replay, cohort checks, recovery, settlement and general compute. Separate
+  local observations from archived GPU experiments and regenerate all four
+  simulation and cost tables.
+
 ## [v0.5.0] - 2026-12-12
 
 ### Testnet candidate scope

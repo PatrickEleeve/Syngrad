@@ -3,7 +3,7 @@ r"""
 Generate the whitepaper evaluation tables from reproducible CSV data.
 
 Reads CSVs produced by the simulations and the benchmark harness from
-``docs/whitepaper/data/`` and writes LaTeX ``table`` floats to
+``docs/whitepaper/data/`` and writes captioned LaTeX tables to
 ``docs/whitepaper/sections/generated/``. ``evaluation.tex`` ``\input``s these
 files, so every published number traces back to a command anyone can re-run:
 
@@ -52,9 +52,10 @@ def _write(out_name: str, body: str) -> None:
 
 
 def _placeholder(out_name: str, missing_csv: str) -> None:
+    filename = missing_csv.replace("_", r"\_")
     body = (
-        "\\begin{center}\\itshape Table pending: run the data-generation command for "
-        f"\\texttt{{{missing_csv}}} and re-run \\texttt{{scripts/make\\_whitepaper\\_tables.py}}.\\end{{center}}"
+        "\\begin{center}\\itshape Missing data for this table. Regenerate "
+        f"\\texttt{{{filename}}} and rebuild the tables.\\end{{center}}"
     )
     _write(out_name, body)
     print(f"  ! {missing_csv} missing — wrote placeholder {out_name}")
@@ -69,24 +70,22 @@ def gen_consensus() -> None:
     k = [int(r["k"]) for r in rows]
     active = [int(r["active_workers"]) for r in rows]
     last10 = rt[-10:]
-    body = f"""\\begin{{table}}[htbp]
-\\centering
-\\caption{{FL contribution-cycle dynamics (discrete-event \\emph{{simulation}}, \\texttt{{sim\\_consensus.py}}; {len(rows)} epochs). Not a hardware testnet measurement.}}
+    body = f"""\\centering
+\\captionof{{table}}{{Timing simulation, {len(rows)} rounds}}
 \\label{{tab:consensus-perf}}
 \\begin{{tabular}}{{@{{}}lr@{{}}}}
 \\toprule
 \\textbf{{Metric}} & \\textbf{{Value}} \\\\
 \\midrule
-Mean FL-PoW round time (s) & {statistics.mean(rt):.2f} \\\\
-Median round time (s) & {statistics.median(rt):.2f} \\\\
-Round-time std (s) & {statistics.pstdev(rt):.2f} \\\\
-Final adaptive difficulty $k$ & {k[-1]} \\\\
-Difficulty $k$ range & [{min(k)}, {max(k)}] \\\\
+Mean time (s) & {statistics.mean(rt):.2f} \\\\
+Median time (s) & {statistics.median(rt):.2f} \\\\
+Population SD (s) & {statistics.pstdev(rt):.2f} \\\\
+Last round $k$ & {k[-1]} \\\\
+Range of $k$ & [{min(k)}, {max(k)}] \\\\
 Mean active workers & {statistics.mean(active):.1f} \\\\
-Converged mean round time, last 10 epochs (s) & {statistics.mean(last10):.2f} \\\\
+Last 10, mean (s) & {statistics.mean(last10):.2f} \\\\
 \\bottomrule
-\\end{{tabular}}
-\\end{{table}}"""
+\\end{{tabular}}"""
     _write("consensus_perf.tex", body)
 
 
@@ -108,18 +107,16 @@ def gen_privacy_budget() -> None:
             f"{m} & {fmt(float(r['rdp_epsilon']))} & {fmt(float(r['simple_epsilon']))} \\\\"
         )
     rows_tex = "\n".join(lines)
-    body = f"""\\begin{{table}}[htbp]
-\\centering
-\\caption{{Cumulative privacy budget $\\varepsilon$ vs.\\ training rounds (\\emph{{simulation}}, \\texttt{{sim\\_privacy\\_budget.py}}): RDP (Mironov subsampled-Gaussian) vs.\\ naive sequential composition.}}
+    body = f"""\\centering
+\\captionof{{table}}{{Simulated privacy accounting}}
 \\label{{tab:privacy-budget}}
 \\begin{{tabular}}{{@{{}}rrr@{{}}}}
 \\toprule
-\\textbf{{Round}} & \\textbf{{RDP $\\varepsilon$}} & \\textbf{{Sequential $\\varepsilon$}} \\\\
+\\textbf{{Round}} & \\textbf{{RDP $\\varepsilon$}} & \\textbf{{Linear sum}} \\\\
 \\midrule
 {rows_tex}
 \\bottomrule
-\\end{{tabular}}
-\\end{{table}}"""
+\\end{{tabular}}"""
     _write("privacy_budget.tex", body)
 
 
@@ -132,23 +129,21 @@ def gen_secagg() -> None:
     for r in rows:
         lines.append(
             f"{r['workers']} & {int(r['malicious_control_bytes']):,} & "
-            f"{int(r['semi_honest_control_bytes']):,} & {r['control_reduction_pct']}\\% \\\\".replace(
+            f"{int(r['semi_honest_control_bytes']):,} & {float(r['total_reduction_pct']):.2f}\\% \\\\".replace(
                 ",", "{,}"
             )
         )
     rows_tex = "\n".join(lines)
-    body = f"""\\begin{{table}}[htbp]
-\\centering
-\\caption{{Secure-aggregation control-plane overhead per worker (\\emph{{analytic}} model, \\texttt{{sim\\_secagg\\_overhead.py}}). Excludes the identical masked-vector payload; this measures a semi-honest design tradeoff and does not claim that scalar VSS proves malicious-input validity.}}
+    body = f"""\\centering
+\\captionof{{table}}{{Modeled traffic per worker}}
 \\label{{tab:secagg-overhead}}
 \\begin{{tabular}}{{@{{}}rrrr@{{}}}}
 \\toprule
-\\textbf{{Workers}} & \\textbf{{Malicious (B)}} & \\textbf{{Semi-honest (B)}} & \\textbf{{Reduction}} \\\\
+$n$ & \\textbf{{Two (B)}} & \\textbf{{One (B)}} & \\textbf{{Total saved}} \\\\
 \\midrule
 {rows_tex}
 \\bottomrule
-\\end{{tabular}}
-\\end{{table}}"""
+\\end{{tabular}}"""
     _write("secagg_overhead.tex", body)
 
 
@@ -160,23 +155,20 @@ def gen_convergence() -> None:
     losses = [float(r["loss"]) for r in rows]
     filtered = sum(int(r["num_filtered"]) for r in rows)
     accepted = sum(int(r["num_accepted"]) for r in rows)
-    body = f"""\\begin{{table}}[htbp]
-\\centering
-\\caption{{Convergence under Byzantine workers (\\emph{{simulation}}, \\texttt{{sim\\_convergence.py}}; scalar quadratic toy objective with DP noise and a synthetic Byzantine filter --- \\emph{{not}} a deployed security proof or 7B-parameter LLM run).}}
+    body = f"""\\centering
+\\captionof{{table}}{{Simulated scalar training}}
 \\label{{tab:convergence}}
 \\begin{{tabular}}{{@{{}}lr@{{}}}}
 \\toprule
 \\textbf{{Metric}} & \\textbf{{Value}} \\\\
 \\midrule
 Rounds simulated & {len(rows)} \\\\
-Initial loss & {losses[0]:.4f} \\\\
+Loss after round 1 & {losses[0]:.4f} \\\\
 Final loss & {losses[-1]:.4f} \\\\
-Loss reduction & {100.0 * (losses[0] - losses[-1]) / losses[0]:.1f}\\% \\\\
-Byzantine updates filtered & {filtered} \\\\
-Honest updates accepted & {accepted} \\\\
+Adversarial updates filtered & {filtered} \\\\
+Accepted (all sources) & {accepted} \\\\
 \\bottomrule
-\\end{{tabular}}
-\\end{{table}}"""
+\\end{{tabular}}"""
     _write("convergence.tex", body)
 
 

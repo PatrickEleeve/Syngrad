@@ -1,17 +1,11 @@
 # Privacy Architecture
 
-FLChain's privacy stack has four defence layers, each targeting a distinct threat model.
-The layers are independent and composable: removing one layer degrades a specific privacy
-guarantee without breaking the others.
+Syngrad combines optional differential privacy, threshold secure aggregation
+and sampled training audits. Audits test computation and disclose selected raw
+records. The historical layer numbers below preserve existing links. Runtime
+spec 44 removed the scalar VSS layer.
 
 ## Layers
-
-```
-Layer 4 — Probabilistic Audit          (computation integrity)
-Layer 3 — Verifiable Secret Sharing    (scalar binding and range validity)
-Layer 2 — Secure Aggregation           (individual gradient confidentiality)
-Layer 1 — Optional DP-SGD profile      (conditional data-point confidentiality)
-```
 
 ### Layer 1: Differential Privacy
 
@@ -291,9 +285,8 @@ registered account.
 
 Implemented in `chain/pallets/fl-pow/src/vrf.rs` + `verification.rs`.
 
-- VRF output from each commitment is compared against a block-hash-derived threshold
-- 25% of submissions are selected for committee audit under the current
-  production manifest (off-chain evidence)
+- The runtime combines the verified VRF output with delayed block entropy.
+  The ordinary selection probability is 25% per commitment.
 - Selected submissions are written to the pallet's pending-audit queue
 - The worker publishes only that selected round's authenticated DP + PoTT
   envelope; auditors read the authoritative commitment, beacon and policy from chain
@@ -315,16 +308,13 @@ committee receives the raw batches and optimizer/model state needed for that
 replay; this is a bounded but real privacy disclosure. A colluding committee can
 still lie, subject to the larger second-opinion challenge and slashing path.
 
-**Training-correctness claim (final wording, M7).** FLChain does NOT prove
-training correctness cryptographically (there is no ZK proof of SGD). The
-guarantee is *probabilistic audit + economic security*: every commitment is
-audit-eligible with the probability recorded in the protocol capability
-manifest (currently 25%); a detected fabrication burns
-reserved stake (15% `AuditFailure` tier) and destroys the offender's future
-reward stream, so sustained cheating has negative expected value whenever
-`audit_probability × slash ≥ per-round cheating gain`. Parties that need
-stronger guarantees must treat model quality as attested by the attestation
-committee + loss reporting (spec 14), not as a cryptographic fact.
+A final audit failure forfeits commitment collateral and invokes the
+`AuditFailure` schedule (10% base). An attributable missed on-chain reveal
+digest has its own penalty. An unavailable off-chain object with a timely
+digest calls for abstention. The economic argument assumes effective audits
+and declared costs. See [ADR 0084](adr/0084-math-review-economic-and-statistical-boundaries.md)
+and [ADR 0087](adr/0087-audit-risk-fixes.md). Candidate rewards are halted
+under [ADR 0088](adr/0088-onchain-reward-kill-switch.md).
 
 ---
 
@@ -335,6 +325,7 @@ committee + loss reporting (spec 14), not as a cryptographic fact.
 | Worker | Own data, own gradient | Untrusted; structural/policy checks, vector openings + probabilistic/economic audit |
 | Aggregator | Sum of masked gradients; encrypted share envelopes and authorized reveal material | May be malicious for relay/unmask scheduling; confidentiality relies on AEAD, immutable finalized plans, one-secret-class enforcement and fewer than threshold colluding holders. V2 openings/committee attest aggregate consistency |
 | Blockchain | Commitments, vector roots and openings | Trustless for what it checks |
+| Audit committee | Selected raw batches, membership paths and replay state | Access to a T1 reveal exposes these records independently of the DP accountant |
 | Other workers | Their encrypted dealer-to-holder shares; plan-authorized plaintext only at reveal | Fewer than the reconstruction threshold may collude with the aggregator; holder state must be private and durable |
 
 ---
@@ -382,9 +373,10 @@ committee + loss reporting (spec 14), not as a cryptographic fact.
 3. **Malicious Worker Inputs**
    Threshold unmasking protects confidentiality and recovery authorization; it
    does not by itself stop malicious workers from sending bounded but
-   directionally wrong updates. V2 combines random sketch consistency,
-   probabilistic audits, robust scoring, and stake slashing to make those
-   attacks detectable and negative EV.
+   directionally wrong updates. V2 checks opened coordinates.
+   With at least five participants, a MAD flag requests audits of the entire
+   frozen cohort. A flag alone cannot authorize exclusion or slashing.
+   Poisoned data and changes outside the projection remain possible.
 
 ---
 
@@ -393,7 +385,7 @@ committee + loss reporting (spec 14), not as a cryptographic fact.
 | Parameter | Value | Rationale |
 |---|---|---|
 | Quantization bits | 16 (V1 norm path; 24 for V2 sketch) | Fixed-point precision (`PrivacyConfig.quantization_bits`) |
-| Audit probability | 25% | Raised from 5% once P2b made an audit cost ~0.6% of a round (S8) |
+| Audit probability | 25% | Ordinary delayed selection. Replay cost depends on the profile and search work. |
 | DP noise multiplier | 0.8 default | Configurable; enforced through RDP accountant with default target ε = 100 and δ = 1e-5 |
 | Audit reveal budget | 256 records / audited round | `pott.MAX_AUDIT_RECORDS_PER_ROUND`; see "The audit reveals raw records" below |
 | Privacy tier | T1 SpotCheck | The only tier `create_task` accepts (S7); T2/T3 are declared but unenforceable |
@@ -412,26 +404,19 @@ training records of the audited steps to the sampled committee: for each of
 paths into the pre-committed `data_root`. These are raw records, not
 gradients and not noised statistics.
 
-**Why it cannot be sampled down.** Check 4 re-executes an optimizer step and
-compares the recomputed parameter state. Re-execution needs the WHOLE batch
-that produced the step — a subsample recomputes a different gradient and the
-comparison becomes meaningless. So "reveal fewer records per step" is not
-available; only "audit fewer steps" is, and that directly weakens detection
-(evasion probability `((k−j)/k)^m` rises with smaller `m`).
+**Why the whole batch is needed.** Replaying a step on only part of its
+batch changes the gradient. Protocol 13 requires five distinct steps,
+including a continuous three-step window. The windows and individual checks
+reuse the same records.
 
-**The real bound.** `AuditedStepsPerRound × batch_size` records per audited
-round. With the deployed `m = 3` and a batch of 64 that is **192 records** —
-not the "≤ 64" this document and `FLPOW_SECURITY.md` previously claimed by
-reusing the legacy `AUDIT_SAMPLE_SIZE` constant. The old figure was never
-what the code did. The bound is now enforced rather than asserted:
-`pott.MAX_AUDIT_RECORDS_PER_ROUND = 256` is checked in two places, because
-they do different jobs —
+**Disclosure limit.** The per-round cap is 256 record occurrences across
+all selected batches. Five equal batches of 51 fit (255). Five batches of
+52 do not (260). The on-chain per-step sample-count ceiling is a separate
+admission check. The disclosure cap has two enforcement points.
 
-* the **worker refuses to build** an over-budget reveal, which is the only
-  point at which the leak can actually be prevented (after publication the
-  records are out); and
-* the **auditor rejects** one, which makes a worker that ignores the cap
-  fail its audit instead of quietly leaking more than the tier promised.
+* The worker refuses to build an over-budget reveal before publication.
+* The auditor rejects a reveal that exceeds the cap. This check cannot undo
+  a disclosure that already happened.
 
 **It is now counted — and deliberately kept out of ε.**
 `dp.AuditDisclosureLedger` tracks, per worker and across restarts, how many
@@ -457,7 +442,7 @@ committed ones. There is no σ to charge. Folding a count into an ε would
 produce a single number that reads as an end-to-end privacy guarantee and is
 not one — strictly worse than reporting the two side by side. An operator who
 needs a bound on this channel should cap lifetime disclosure per worker from
-the ledger, or route the silo to a tier where records never leave.
+the ledger. A silo requiring zero disclosure must decline T1.
 
 **What is still NOT done.** The ledger is per-worker and local, with the same
 rollback caveat as the ε state: a fresh process cannot detect host-level

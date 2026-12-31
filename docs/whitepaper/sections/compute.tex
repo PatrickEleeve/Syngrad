@@ -1,0 +1,64 @@
+\papersection{compute}{General compute}
+
+A customer may want a completed job, such as a checkpoint from a fixed
+training run, without joining a federated round. Syngrad gives that job a
+separate contract. The customer and provider must agree in advance on the
+inputs, execution profile, deliverable and acceptance test. Sampling another
+worker's training transcript cannot resolve this contract.
+
+\subsection*{A controlled job from request to receipt}
+\begin{enumerate}
+\item \textbf{Specify the job.} An operator registers a supported adapter,
+immutable image, allowed arguments and input identities. A request chooses
+from those bindings. The service does not accept arbitrary executable code.
+
+\item \textbf{Reserve resources.} The scheduler uses PostgreSQL to track
+inventory, attempts and leases. A distributed training job needs the whole
+group of ranks and suitable connectivity. Adding two distant GPUs to an
+inventory does not establish that they can train synchronously.
+
+\item \textbf{Execute and recover.} Identified workers pull assignments over
+mutually authenticated HTTPS and run the pinned workload in OCI containers.
+Checkpoint recovery must agree on the same state across ranks and respect
+the original execution deadline. A retry cannot extend its own lease.
+
+\item \textbf{Check the deliverable.} An authorized verifier applies the
+workload's acceptance rule. A signed receipt identifies the job, output and
+signer. Whether the output is correct depends on the test behind that receipt.
+For example, integer addition permits full recomputation. A floating-point
+checkpoint needs a specified comparator and a reproducible environment.
+\end{enumerate}
+
+\subsection*{Which contracts the runtime enforces}
+{\small
+\begin{tabularx}{\linewidth}{@{}l L@{}}
+\toprule
+\textbf{Pallet} & \textbf{Responsibility} \\
+\midrule
+\texttt{ComputeSettlement} & Job admission, escrow, provider acceptance,
+receipts, verification, disputes, claims and refunds. \\[3pt]
+\texttt{ComputeEconomics} & Funding pools, approved budgets, session and
+delivery accounting, and bounded distributions. \\[3pt]
+\texttt{ComputeGovernance} & Governance actions, including the Emergency
+and Recovery decisions controlling the reward halt. \\
+\bottomrule
+\end{tabularx}\par}
+
+\note{\textbf{Two independent controls.} The candidate sets
+\texttt{computeSettlement.enabled} to false. Separately, the reward halt
+blocks protocol-funded admission and incentive payments. The halt preserves
+existing contract rights. A development-chain payment exercises a contract
+under a different configuration.}
+
+\subsection*{What a retry has to preserve}
+Consider a worker that loses the reply to a successful lease request. It must
+reuse its durable request identifier when polling again. Otherwise the
+scheduler might start a second copy. The same principle applies after a
+successful job. Reconciliation must inspect finalized state before attempting
+another claim. Section~\ref{sec:evaluation} describes the link failure and
+duplicate claim tested on a development chain.
+
+\sources{\source{docs/COMPUTE_SERVICE.md}{Service architecture}
+\quad / \quad \source{docs/COMPUTE_REMOTE.md}{Remote workload scope}
+\quad / \quad \source{docs/COMPUTE_API.md}{Pilot API}
+\quad / \quad \source{chain/pallets/compute-settlement/src/lib.rs}{Settlement contract}}

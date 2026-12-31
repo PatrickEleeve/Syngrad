@@ -1,86 +1,97 @@
 \documentclass[11pt,a4paper]{article}
-
-% --- Packages ---
-\usepackage[utf8]{inputenc}
 \usepackage[T1]{fontenc}
-\usepackage{amsmath,amssymb,amsfonts}
-\usepackage{graphicx}
-\usepackage[ruled,vlined,linesnumbered]{algorithm2e}
-\usepackage{listings}
-\usepackage{hyperref}
-\usepackage{booktabs}
-\usepackage{tabularx}
-\usepackage{geometry}
-\usepackage{xcolor}
-\usepackage{caption}
-\usepackage{subcaption}
-\usepackage{enumitem}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb}
+\usepackage[margin=24mm,top=25mm,bottom=24mm,headheight=22pt,headsep=15pt]{geometry}
+\usepackage{booktabs,tabularx,enumitem,caption}
 \usepackage{tikz}
-\usepackage{cite}
+\usetikzlibrary{arrows.meta}
+\usepackage{fancyhdr,titlesec}
+\usepackage{hyperref}
 
-\geometry{margin=1in}
-
-% --- Hyperref setup ---
+\definecolor{ink}{HTML}{142F43}
+\definecolor{accent}{HTML}{006F69}
+\definecolor{muted}{HTML}{455D6B}
+\definecolor{rulegray}{HTML}{C7D6D9}
+\definecolor{pale}{HTML}{EDF6F4}
 \hypersetup{
-    colorlinks=true,
-    linkcolor=blue!70!black,
-    citecolor=green!50!black,
-    urlcolor=blue!60!black,
-    pdftitle={FLChain: A Decentralized Federated Learning Network with Commitment Checks and Sampled Audits},
-    pdfauthor={Research Team},
+  colorlinks=true,linkcolor=accent,citecolor=accent,urlcolor=accent,
+  pdftitle={Syngrad | Verifiable training and distributed compute},
+  pdfauthor={Syngrad contributors},
+  pdfsubject={Technical whitepaper for v0.5.0, runtime 54 and FL protocol 13},
+  bookmarksnumbered=true
 }
+\newcommand{\release}{v0.5.0}
+\newcommand{\source}[2]{\href{https://github.com/PatrickEleeve/Syngrad/blob/v0.5.0/#1}{#2}}
+\newcommand{\project}[2]{\href{https://github.com/PatrickEleeve/Syngrad/blob/main/#1}{#2}}
+\newcommand{\pass}{\textsf{\textbf{PASS}}}
+\newcommand{\fail}{\textsf{\textbf{FAIL}}}
+\newcommand{\inc}{\textsf{\textbf{INCONCLUSIVE}}}
+\newcommand{\subhead}[1]{\par\medskip{\large\sffamily\bfseries\color{ink}#1}\par\nobreak}
+\newcommand{\note}[1]{\par\medskip\begingroup
+  \setlength{\fboxsep}{10pt}\noindent\colorbox{pale}{%
+  \parbox{\dimexpr\linewidth-2\fboxsep\relax}{\raggedright\color{ink}#1}}%
+  \par\endgroup}
+\newcommand{\sources}[1]{\par\vfill{\color{rulegray}\hrule}\smallskip
+  {\footnotesize\sffamily\color{muted}\raggedright #1\par}}
+\newcommand{\papersection}[2]{\clearpage\section{#2}\label{sec:#1}}
+\newcommand{\reading}[2]{\hyperref[sec:#1]{#2}\hfill\pageref{sec:#1}\par}
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt plus 1pt}
+\setlength{\emergencystretch}{1.5em}
+\setlist{leftmargin=1.6em,nosep,itemsep=5pt,topsep=4pt}
+\setlist[enumerate]{label=\textcolor{accent}{\sffamily\bfseries\arabic*.}}
+\renewcommand{\arraystretch}{1.22}
+\captionsetup{hypcap=false,font={small,sf},labelfont=bf,justification=raggedright,
+              singlelinecheck=false,skip=6pt,labelsep=quad}
+\titleformat{\section}{\sffamily\bfseries\color{ink}\LARGE}
+  {\textcolor{accent}{\thesection}}{.7em}{}
+\titlespacing*{\section}{0pt}{0pt}{9pt}
+\titleformat{\subsection}{\sffamily\bfseries\color{ink}\large}{}{0pt}{}
+\titlespacing*{\subsection}{0pt}{9pt}{2pt}
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\sffamily\small\bfseries\color{ink}SYNGRAD\quad
+  \normalfont\sffamily\small\color{muted}Technical whitepaper}
+\fancyhead[R]{\sffamily\small\color{muted}Distributed compute\quad / \quad\release}
+\fancyfoot[L]{\sffamily\footnotesize\color{muted}Runtime 54\quad / \quad FL protocol 13}
+\fancyfoot[R]{\sffamily\small\bfseries\color{ink}\thepage}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{rulegray}\leaders\hrule height .5pt\hfill}}
+\raggedbottom
 
-% --- Listings setup ---
-\lstset{
-    basicstyle=\ttfamily\small,
-    breaklines=true,
-    frame=single,
-    captionpos=b,
-    numbers=left,
-    numberstyle=\tiny\color{gray},
-    keywordstyle=\color{blue!70!black},
-    commentstyle=\color{green!50!black},
-    stringstyle=\color{red!60!black},
-}
-
-% --- Custom commands ---
-\newcommand{\Zp}{\mathbb{Z}_p}
-\newcommand{\CMP}{\textsc{\$CMP}}
-\newcommand{\flchain}{\textsc{FLChain}}
-
-% --- Title ---
-\title{
-    \textbf{FLChain: A Decentralized Federated Learning Network \\
-    with Commitment Checks and Sampled Audits}
-}
-
-\author{
-    Research Team \\
-    \texttt{research@flchain.network}
-}
-
-\date{\today}
-
-% --- Document ---
 \begin{document}
-
-\maketitle
-
 \input{sections/abstract}
-
-\newpage
-\tableofcontents
-\newpage
-
 \input{sections/introduction}
 \input{sections/architecture}
 \input{sections/consensus}
 \input{sections/privacy}
 \input{sections/incentives}
+\input{sections/compute}
 \input{sections/evaluation}
 \input{sections/conclusion}
 
+\clearpage
+\phantomsection\label{sec:references}
+\pdfbookmark[1]{References}{references}
+\renewcommand{\refname}{References}
 \bibliographystyle{plain}
 \bibliography{references}
 
+\subhead{Implementation and reproduction}
+The software snapshot is \href{https://github.com/PatrickEleeve/Syngrad/tree/v0.5.0}
+{Syngrad \release} (\texttt{f4e5d00}). The
+\source{CITATION.cff}{software citation} credits Patrick Pan.
+The \source{protocol/current-capabilities.json}{capability manifest},
+\source{docs/COMPAT.md}{compatibility inventory} and
+\source{chain/specs/production-genesis-patch.json}{genesis patch}
+identify the interfaces and deployment settings discussed here.
+
+See the whitepaper directory and \project{docs/BENCHMARKING.md}{benchmark guide}
+for reproduction commands, local observations, simulation inputs and the PDF
+build.
+The \source{docs/RESEARCH_REPRODUCIBILITY.md}{research guide} links to model
+checks, experimental archives and known limitations. Section links throughout
+the paper point to the tagged release. The benchmark guide and table
+generator follow the current development branch.
 \end{document}
