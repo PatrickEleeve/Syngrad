@@ -1,10 +1,21 @@
 import FlchainFormal.Params
+import FlchainFormal.Rewards
 
 /-!
 # Per-commitment collateral and the task-admission safety inequality
 
 Verified against commit `22d75cffca3e59922edfa3c8cf82b55a0dc6c469`
-(branch `fix/math-audit-findings`, runtime spec 52 / FL protocol 13).
+(branch `fix/math-audit-findings`, runtime spec 52 / FL protocol 13). Line
+numbers below refer to that commit.
+
+Rechecked against runtime spec 54 / FL protocol 13 at `91bc0ea` (the chain
+sources are unchanged since `b4a5dee`). The four transcribed functions are
+byte-identical to `22d75cf` and the runtime constants have the same values.
+Spec 53 and 54 change two things around them, covered in section 6: the
+anomaly re-audit now locks collateral when none is held (closing the spec 52
+break in `Spec52/Lifecycle.lean`, re-proved in `Lifecycle.lean`), and a
+commitment earns either the full base reward or nothing (full-base escrow
+precheck and the ADR 0088 reward kill switch).
 
 Sources transcribed here:
 
@@ -36,6 +47,10 @@ Sources transcribed here:
    admissible tasks, and the bond-only concurrency gap. The trailing
    `saturated_into` is shown to be a latent hazard only.
 5. The bond inequality at runtime constants and the largest admissible `C`.
+6. Spec 54: the reward a commitment is credited is `R` or zero, so the
+   section 2 deterrence results apply to it unchanged; while rewards are
+   halted, fabrication loses exactly the expected forfeit
+   (`spec54_fabrication_never_beats_abstaining`, `halted_fabrication_loses`).
 
 ## What the model does NOT cover (read before citing any theorem)
 
@@ -1641,6 +1656,70 @@ example (slash : (Nat → Bool) → Nat) (hslash : ∀ a, slash a ≤ minWorkerB
   (break_bond_only_concurrency correlatedWorlds (by decide) correlatedWorlds_marginal slash
     hslash 201).1 (Nat.le_refl _)
 
+/-! ## 6. Spec 54: the credited reward is `R` or nothing
+
+`on_verified_commitment` (`chain/pallets/rewards/src/lib.rs:2437-2544` at
+`91bc0ea`) records a contribution only while rewards are active
+(`:2446-2448`, the ADR 0088 kill switch) and only when the task escrow holds
+the full base reward (`:2459-2477`). Otherwise the commitment earns nothing.
+Spec 52 credited a draw that was short of the base. The collateral path in
+`fl-pow` does not read the kill switch: a commitment still locks `K` at
+submission (`fl-pow/src/lib.rs:1829-1834`) and a failed audit still forfeits
+it. So the fabricator's reward `rf` of section 2 is `R` or `0`. The runtime
+sets `MaxRewardPerCommitment` to `BaseRewardPerCommitment`, which is the `R`
+priced by `commitment_collateral`. -/
+
+/-- The reward credited to one commitment in spec 54: the full-base draw of
+`Rewards.draw` while rewards are active, nothing while they are halted. -/
+def creditedReward (rewardsActive : Bool) (R escrow : Nat) : Nat :=
+  if rewardsActive then FlchainFormal.Rewards.draw R escrow else 0
+
+theorem creditedReward_cases (a : Bool) (R escrow : Nat) :
+    creditedReward a R escrow = 0 ∨ creditedReward a R escrow = R := by
+  unfold creditedReward FlchainFormal.Rewards.draw
+  split
+  · split
+    · exact Or.inr rfl
+    · exact Or.inl rfl
+  · exact Or.inl rfl
+
+theorem creditedReward_le (a : Bool) (R escrow : Nat) : creditedReward a R escrow ≤ R := by
+  rcases creditedReward_cases a R escrow with h | h <;> omega
+
+/-- Section 2's deterrence result holds for the spec 54 credited reward, for
+every escrow balance and in both reward modes. -/
+theorem spec54_fabrication_never_beats_abstaining (P m R C K S escrow : Nat) (a : Bool)
+    (hm : 100 ≤ m) (hK : Sufficient P m R C K) :
+    fabPayoffGen P 0 (creditedReward a R escrow) K S ≤ 0 :=
+  fabrication_never_beats_abstaining P m R C K S _ hm (creditedReward_le a R escrow) hK
+
+/-- Strict version, as in `fabrication_strictly_loses_money`. -/
+theorem spec54_fabrication_strictly_loses_money (P m R C K S escrow : Nat) (a : Bool)
+    (hP : P < 10000) (hR : 0 < R) (hm : 100 < m) (hK : Sufficient P m R C K) :
+    fabPayoffGen P 0 (creditedReward a R escrow) K S < 0 :=
+  fabrication_strictly_loses_money P m R C K S _ hP hR hm (creditedReward_le a R escrow) hK
+
+/-- While rewards are halted a fabricator earns nothing and still loses the
+expected forfeit `P * (K + S)`. -/
+theorem halted_fabrication_payoff (P R K S escrow : Nat) :
+    fabPayoffGen P 0 (creditedReward false R escrow) K S = -((P * (K + S) : Nat) : Int) := by
+  simp [fabPayoffGen, creditedReward]
+
+theorem halted_fabrication_loses (P R K S escrow : Nat) (hP : 0 < P) (hK : 0 < K) :
+    fabPayoffGen P 0 (creditedReward false R escrow) K S < 0 := by
+  rw [halted_fabrication_payoff]
+  have : 0 < P * (K + S) := Nat.mul_pos hP (by omega)
+  omega
+
+/-- At runtime constants: the largest admissible declared cost, any escrow,
+either reward mode. -/
+example (a : Bool) (escrow : Nat) :
+    fabPayoffGen auditProbabilityBps 0 (creditedReward a baseRewardPerCommitment escrow) 1500
+      wholeMinBond ≤ 0 :=
+  spec54_fabrication_never_beats_abstaining auditProbabilityBps marginX100 baseRewardPerCommitment
+    125 1500 wholeMinBond escrow a (by decide)
+    (commitmentCollateral_isLeast _ _ _ _ _ runtime_collateral_max_cost).1
+
 /-! ## Axiom audit -/
 
 #print axioms commitmentCollateral_isLeast
@@ -1677,5 +1756,10 @@ example (slash : (Nat → Bool) → Nat) (hslash : ∀ a, slash a ≤ minWorkerB
 #print axioms runtime_admission_iff
 #print axioms runtime_admitted_collateral
 #print axioms bond_inequality_deters_single_commitment
+
+#print axioms creditedReward_cases
+#print axioms spec54_fabrication_never_beats_abstaining
+#print axioms spec54_fabrication_strictly_loses_money
+#print axioms halted_fabrication_loses
 
 end FlchainFormal.Collateral

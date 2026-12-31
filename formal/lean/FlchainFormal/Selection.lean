@@ -5,7 +5,23 @@ import FlchainFormal.Params
 
 Slice of the FL-PoW audit-economics formalisation. Transcribed from
 `chain/pallets/fl-pow/src/{vrf.rs,lib.rs}` and `chain/runtime/src/lib.rs` at
-commit `22d75cffca3e59922edfa3c8cf82b55a0dc6c469` (runtime spec 52).
+commit `22d75cffca3e59922edfa3c8cf82b55a0dc6c469` (runtime spec 52). Line
+numbers refer to that commit.
+
+Rechecked against runtime spec 54 / FL protocol 13 at `91bc0ea` (the chain
+sources are unchanged since `b4a5dee`). `derive_delayed_audit_output`,
+`resolve_audit_selections`, `audit_entropy`, `draw_audit_committee`,
+`draw_challenge_committee`, `close_audit_vote`, `close_audit_challenge`,
+`challenge_audit_verdict`, `commit_audit_reveal`, `finalize_audit` and
+`prune_settled_audit_votes` are byte-identical to `22d75cf`, and the runtime
+constants have the same values, so every theorem here holds for spec 54.
+Two spec 53 changes touch the exits of §4 without changing their
+classification: `retry_audit_committee` now checks the timeout before it
+requires the beacon and policy snapshot, so `committeeTimeout` is also
+reached by an audit with no pinned entropy (spec 52 kept it pending, see
+`Lifecycle.retry_without_policy`), and `on_audit_resolved` tallies a
+verdict only for a task with a recorded contribution
+(`Slashing.tally54_failures`).
 
 Citation convention: a bare `lib.rs:N` means `chain/pallets/fl-pow/src/lib.rs`;
 the runtime file is always written `runtime lib.rs:N`.
@@ -1418,5 +1434,17 @@ theorem one_bit_grind_exhausts_margin :
 #print axioms margin_exhausted_pools
 #print axioms capture_based_thresholds
 #print axioms one_bit_grind_exhausts_margin
+
+/- Spec 54 funnel for one cohort of attempted forgeries. Counts are nested
+   observations, so the bound needs no independence assumption. Selection
+   uses the single-submit VRF here. Batch leaf selection needs its own model.
+   In particular a digest alone cannot supply replay evidence (issue 7.1). -/
+theorem recovered_le_selected (selected available replayed decided recovered : Nat)
+    (ha : available ≤ selected) (hr : replayed ≤ available)
+    (hd : decided ≤ replayed) (hc : recovered ≤ decided) :
+    recovered ≤ selected ∧ (available = 0 → recovered = 0) := by
+  omega
+
+#print axioms recovered_le_selected
 
 end FlchainFormal.Selection
