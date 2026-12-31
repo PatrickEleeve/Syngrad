@@ -150,17 +150,49 @@ for wasm measurements on target hardware; do not copy it into `weights.rs`.
 
 ## Whitepaper evaluation reproduction pipeline
 
-Every table in the whitepaper's evaluation section is regenerated from CSV data,
-so no number is hand-written. The tables are `\input` from
-`docs/whitepaper/sections/generated/` and are produced by
-`scripts/make_whitepaper_tables.py`, which reads CSVs from
-`docs/whitepaper/data/`.
+The [Syngrad whitepaper](whitepaper/) separates experiments in section 8
+from simulations and analytic estimates in section 9. The four tables in
+section 9 come from the CSVs under `docs/whitepaper/data/`.
+`scripts/make_whitepaper_tables.py` regenerates their LaTeX fragments in
+`docs/whitepaper/sections/generated/`. Missing inputs produce explicit
+placeholders. Review any placeholder before distributing a build.
 
-Each table is labelled by provenance: **measured** (real micro-benchmark),
-**simulation** (discrete-event / surrogate model), or **analytic** (cost model).
-There is intentionally **no** large-scale GPU-testnet data — the convergence
-study uses a small surrogate objective, and any table whose data CSV is absent
-renders as a visible "pending" placeholder rather than shipping stale numbers.
+### Local observations in section 8
+
+From the repository root, use the [Python demo setup](../README.md#quick-start)
+and run the two commands below. The [observation record](whitepaper/data/local_demos.json)
+preserves the tested commit, actual environment, selected output fields and
+per-round losses. Its Windows CPU environment used PyTorch 2.15.0+cpu.
+This single run leaves the qualified runtime profiles and replay tolerances
+unchanged.
+
+```sh
+python scripts/demo_verifiable_training.py --json
+python scripts/phase4_chaos.py
+```
+
+Compare verdicts, abstention and dropout recovery separately from elapsed
+times. The training fixture uses an in-memory chain and eight steps per
+round. The scalar recovery fixture uses loopback gRPC. The GPU evidence is
+archived separately in the [two-host report](GENERAL_TWO_HOST_GPU_CANDIDATE.md)
+and [recovery report](WAN_SERVICE_RECOVERY.md).
+
+### Release configuration in section 8
+
+The [v0.5.0 assets](https://github.com/PatrickEleeve/Syngrad/releases/tag/v0.5.0)
+include `release-manifest.json` and `flchain-public-testnet-raw-v0.5.0.json`.
+Check the raw file's SHA-256 against its manifest entry and the recorded
+Git revision against the tag. Run the following from the repository root,
+using the local path to the downloaded raw specification.
+
+```sh
+python scripts/check_prod_spec.py --allow-seed-audit-policy chain/specs/production-genesis-patch.json
+python scripts/check_prod_spec.py --allow-seed-audit-policy flchain-public-testnet-raw-v0.5.0.json
+```
+
+Repeating each command without the exception rejects the seed placeholders.
+These checks establish the candidate settings only. The [fleet procedure](FLEET_CALIBRATION.md)
+requires independently validated calibration artifacts.
 
 ### 1. Produce the data CSVs
 
@@ -173,16 +205,25 @@ python simulation/sim_privacy_budget.py  --csv docs/whitepaper/data/sim_privacy_
 python simulation/sim_secagg_overhead.py --csv docs/whitepaper/data/sim_secagg_overhead.csv
 ```
 
-The VSS proof benchmark tables (`benchmark.csv`, `benchmark_breakdown.csv`)
-left with VSS in FL protocol 9 (ADR 0055).
+The consensus and convergence defaults use seed 42. The timing CSV records
+completed rounds. Its table reports the population standard deviation. The
+training CSV starts *after* the first update. Derive the pre-training loss
+from `L(0) = (0 - 5)² / 2`. Accepted updates include any adversarial ones the
+synthetic filter missed. The accounting example uses a hypothetical sample
+rate of 64/10,000. Five batches of this size cannot fit a T1 audit.
+The byte model compares two hypothetical message sets. Its control columns
+exclude the common vector, while the final column uses total bytes.
 
 ### 2. Regenerate the tables
 
 ```bash
 python scripts/make_whitepaper_tables.py
-# then build the PDF:
-cd docs/whitepaper && pdflatex main.tex   # (or tectonic main.tex)
+mkdir -p output/pdf
+tectonic --outdir output/pdf docs/whitepaper/main.tex
 ```
+
+Tectonic runs BibTeX and resolves cross-references. For a TeX Live build, run
+`latexmk -pdf main.tex` inside `docs/whitepaper/`.
 
 > **Release note.** Any change to the simulations or analytic models
 > invalidates the generated tables — regenerate the CSVs and re-run

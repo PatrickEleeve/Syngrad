@@ -1,4 +1,6 @@
 *.sh text eol=lf
+# Python's csv writer produces CRLF on every platform. Keep reproduction byte-stable.
+docs/whitepaper/data/*.csv text eol=crlf
 # The replay contract binds the actual bytes, including the final newline.
 fl/examples/compute-workloads/train.txt text eol=lf
 docker/.python-version text eol=lf

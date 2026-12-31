@@ -1,5 +1,62 @@
-\begin{abstract}
-Proof-of-Work blockchains expend enormous computational resources on cryptographic hash puzzles that produce no useful output beyond consensus. Meanwhile, the growing demand for large-scale machine learning faces two critical barriers: the concentration of training compute in centralized data centers, and the inability to leverage distributed private datasets without compromising data sovereignty. We present \flchain{}, a decentralized compute network for Federated Learning (FL) training tasks. Workers can earn rewards for protocol-admitted masked updates backed by commitment checks and sampled audit evidence. These controls do not prove every claimed training step. Training data normally remains local, but a bounded sample from a selected PoTT audit is disclosed to that audit's verifier committee.
+\thispagestyle{empty}
+\pdfbookmark[1]{Syngrad}{cover}
+{\sffamily\bfseries\color{accent}TECHNICAL WHITEPAPER \hfill DECEMBER 2026\par}
+\smallskip{\color{accent}\hrule height 1.6pt}
+\vspace{12mm}
 
-\flchain{} uses Aura/GRANDPA consensus over a DPoS-elected session set and a separate FL-PoW contribution-verification protocol, decoupling block production from compute verification. Commitments are admitted after structural, policy and binding checks; an earlier scalar VSS commitment layer, which proved only the range of a worker-selected norm, was removed in protocol 9. Vector Merkle/sketch bindings and probabilistic, challengeable PoTT re-execution provide separate update-integrity and sampled-computation evidence, but do not prove that every claimed training step ran. Per-sample Opacus DP-SGD is optional rather than chain-enforced, and the currently admitted calibration profiles are CPU demo/MNIST workloads, not evidence of 7B--70B production readiness.
-\end{abstract}
+{\sffamily\bfseries\color{ink}\fontsize{44}{48}\selectfont Syngrad\par}
+{\sffamily\color{ink}\fontsize{21}{25}\selectfont
+Verifiable training and distributed compute\par}
+\medskip
+{\sffamily\color{muted}Software \release \quad / \quad Runtime 54 \quad / \quad FL protocol 13\par}
+
+\vspace{7mm}
+\subhead{Abstract}
+A worker can commit to a model update without having trained the model.
+Syngrad lets a verifier test that claim after the worker has fixed both the
+update and a record of the training run. The verifier re-executes five selected
+steps, including a continuous three-step sequence. Carrying the optimizer
+state through that sequence exposes some errors that isolated checks can miss.
+
+The protocol combines this sampled evidence with masked aggregation and
+separate checks on the proposed sum. An independent Substrate chain orders
+commitments and records decisions. A slow or inconclusive audit can delay
+settlement while block production continues. General compute jobs use their
+own execution receipts and workload-specific checks.
+
+The distinction matters in practice. In a local CPU demonstration, a fabricated
+trajectory passed structural checks but failed replay. A verifier outage led to
+abstention. Neither outcome tells us how often an audit would catch a worker
+who omitted just one step in a long run.
+
+\note{\textbf{Release boundary.} The public-testnet candidate is for synthetic
+workloads and rehearsals. Governance halts rewards, general compute admission
+is disabled and the seed audit policy lacks a calibrated verifier fleet.
+The project operates no standing public bootnodes for this release and has
+yet to undergo independent security review.}
+
+\vfill
+{\sffamily\small\bfseries\color{ink}CONTENTS\par}
+{\color{rulegray}\hrule}
+\smallskip
+\begin{minipage}[t]{.47\linewidth}
+\sffamily\small\setlength{\parskip}{4pt}
+\reading{introduction}{1\quad What a commitment proves}
+\reading{architecture}{2\quad A training round}
+\reading{consensus}{3\quad Sampled replay}
+\reading{decisions}{4\quad Committees and verdicts}
+\reading{privacy}{5\quad Privacy and recovery}
+\reading{incentives}{6\quad Collateral and rewards}
+\end{minipage}\hfill
+\begin{minipage}[t]{.47\linewidth}
+\sffamily\small\setlength{\parskip}{4pt}
+\reading{compute}{7\quad General compute}
+\reading{evaluation}{8\quad Experimental evidence}
+\reading{models}{9\quad Simulations and cost models}
+\reading{conclusion}{10\quad Deployment requirements}
+\reading{references}{References and reproduction}
+\end{minipage}
+
+\vfill
+{\small\sffamily\color{muted}Syngrad contributors \hfill
+\href{https://github.com/PatrickEleeve/Syngrad}{github.com/PatrickEleeve/Syngrad}\par}

@@ -1,134 +1,125 @@
-\section{Aura/GRANDPA Consensus and FL Contribution Verification}
-\label{sec:consensus}
+\papersection{consensus}{Sampled replay}
 
-\flchain{} separates Aura/GRANDPA block consensus over DPoS-elected session authorities from the slower FL contribution-verification protocol. FL verification can gate contribution rewards but does not choose or finalize blocks. The two tracks run asynchronously and coordinate through on-chain epoch state.
+Before training, a worker commits to its dataset root and record count.
+A round seed determines batch indices. During training, the worker records
+each step's state transition and optimizer context in a Merkle transcript.
+The on-chain submission binds the transcript root to the round. The
+\texttt{update\_root} covers the quantized update, while the
+\texttt{payload\_root} covers the masked chunks sent to the aggregator.
 
-\subsection{Design Rationale}
+\subsection*{How the sample is drawn}
+The runtime queues the verified sr25519 VRF output. Five blocks after
+submission it combines that output and the submission context with entropy
+from recent blocks. The ordinary selection probability is $p=0.25$ per
+commitment. The chain stores the resulting beacon and leaf count so both
+sides derive the same steps. Correlated block authors can bias the entropy.
 
-Tying block production directly to FL training would limit the chain's transaction throughput to the cadence of training rounds ($\sim$1 block per 30 seconds), which is insufficient for the high-frequency operations required by task dispatch, reward settlement, staking, and governance. Conversely, Aura authoring over a DPoS-elected authority set with GRANDPA finality provides fast block production but, on its own, has no mechanism to verify useful computation.
+For a selected $k$-step run, FL protocol 13 retains three distinct anchors.
+It adds neighbors of the first anchor, moving the window back at the end of
+the run, then fills overlaps from the remaining draws to obtain exactly five
+distinct steps.
 
-Our hybrid design assigns each track to its strength:
+\begin{center}
+\begin{tikzpicture}[x=.27cm,y=1cm,font=\sffamily\footnotesize]
+  \foreach \i in {0,...,49}{\fill[rulegray] (\i,0) rectangle ++(.79,.37);}
+  \foreach \i in {12,13}{\fill[accent!55] (\i,0) rectangle ++(.79,.37);}
+  \foreach \i in {11,30,43}{
+    \fill[accent] (\i,0) rectangle ++(.79,.37);
+    \node[above,text=ink] at (\i+.4,.37) {\i};}
+  \node[below,text=muted] at (.4,0) {0};
+  \node[below,text=muted] at (49.4,0) {49};
+  \draw[accent,thick] (11,-.07)--(11,-.15)--(13.79,-.15)--(13.79,-.07);
+  \node[below,text=accent] at (12.4,-.17) {Replay 11--13 continuously};
+\end{tikzpicture}
+\captionof{figure}{A 50-step example with anchors 11, 30 and 43. Steps 12
+and 13 complete the window. The other 45 transitions receive no direct replay.}
+\label{fig:sample}
+\end{center}
 
-\begin{table}[htbp]
-\centering
-\caption{Comparison of block consensus and FL contribution verification.}
-\label{tab:consensus-tracks}
-\begin{tabular}{@{}lll@{}}
+\subsection*{What replay checks}
+The auditor authenticates the reveal and checks the committed paths, batch
+selection and trajectory continuity. It maps sampled update coordinates to
+the start and final model states using the model layout. It then re-executes
+every selected step. In the first contiguous triple in sorted order, it also
+carries the recomputed parameters and optimizer state forward. Every prefix
+must fit the same maximum absolute error tolerance $\varepsilon_{\rm replay}$. Resetting to
+the worker's state at each boundary could conceal accumulated error.
+
+\subsection*{How much can one sample cover?}
+Under ideal uniform draws, let $b$ of the $k$ steps contain fixed, detectable
+errors. The anchors alone give the conditional bound
+\[
+  \Pr(\text{open at least one such step}\mid\text{selected})
+  \ \geq\ 1-\frac{\binom{k-b}{3}}{\binom{k}{3}}.
+\]
+The five openings are correlated. The first step is in the generated window
+with probability $1/k$. Otherwise, two draws remain outside that window.
+Its exposure per ordinary submission is therefore
+$p[1/k+(1-1/k)\,2/(k-3)]$. At $k=500$ this is about $0.1504\%$, versus
+$p(5/k)=0.25\%$ averaged over all positions. Detection also requires a
+reproducible discrepancy and a working committee.
+
+\sources{\source{chain/pallets/fl-pow/src/lib.rs}{On-chain selection}
+\quad / \quad \source{fl/flchain_fl/pott.py}{Transcript and sampling}
+\quad / \quad \source{fl/flchain_fl/transcript_audit.py}{Replay}
+\quad / \quad \source{fl/tests/test_spec54_math.py}{Sampling arithmetic}}
+
+\papersection{decisions}{Committees and verdicts}
+
+A proposal attestation concerns the aggregate. A PoTT vote concerns one
+worker's training record. The same operator may hold several roles, so counting
+accounts alone cannot establish independence.
+
+\subsection*{From selection to a final decision}
+The chain snapshots a policy with a model and runtime fingerprint, a replay
+tolerance and a minimum replay count. The normal base committee contains
+seven bonded verifiers who declare the matching fingerprint, excluding the
+worker. During bootstrap, active delegates can provide a fallback. Once the
+eligible pool reaches seven at a draw, the fallback closes permanently.
+A later shortage can leave the audit pending. Retrying uses the same beacon.
+If the deadline for obtaining a committee expires, the affected contribution
+is withheld and its collateral released without a worker penalty.
+
+Members commit to votes for the first 100 blocks, then reveal them before
+block 200 relative to opening. Five matching votes out of seven give a
+provisional verdict. Three silent members can block it. A 600-block challenge
+period permits a second vote. A full 14-member challenge committee needs ten
+matching votes and must be disjoint from the original committee. Even 21
+registered verifiers can be insufficient after eligibility exclusions.
+
+\subsection*{How a verifier classifies evidence}
+{\small
+\begin{tabularx}{\linewidth}{@{}l L L@{}}
 \toprule
-\textbf{Property} & \textbf{Block Consensus} & \textbf{FL Verification} \\
+\textbf{Outcome} & \textbf{Evidence} & \textbf{Consequence} \\
 \midrule
-Purpose & Block production, tx ordering & Probabilistic contribution evidence \\
-Cycle time & $\sim$3 seconds (block) & $\sim$30 seconds (training round) \\
-Participants & 21 elected delegates & All registered workers \\
-Finality & GRANDPA & Per-epoch aggregation \\
-Output & Authored block & Admitted commitment (structural, policy and binding checks) \\
+\pass & All five steps and the continuous window replay within policy.
+Required bindings match. & A verifier can vote to accept. Other aggregation
+and settlement conditions still apply. \\[3pt]
+\fail & Authenticated evidence contradicts a commitment or establishes an
+out-of-tolerance replay. & A verifier can vote to reject. A final failure
+excludes the affected contribution and triggers penalties. \\[3pt]
+\inc & A required object is unavailable, authentication is uncertain, or the
+runtime cannot reproduce the test. & The verifier abstains. Unresolved
+evidence at expiry withholds the affected reward without assigning worker fault. \\
 \bottomrule
-\end{tabular}
-\end{table}
+\end{tabularx}\par}
 
-\subsection{Epoch Structure}
+\smallskip
+Numerical ties can produce several possible continuations. The auditor
+prioritizes the path with the smallest worst deviation so far and allows
+at most 64 expansions. A guided
+match still requires real execution. A guided miss or an exhausted search
+leaves the result inconclusive.
 
-Time in \flchain{} is divided into \emph{epochs}, each spanning 200 blocks ($\sim$10 minutes at 3-second block intervals). An epoch is the fundamental unit of FL training coordination. The lifecycle of epoch $n$ proceeds as follows:
+\subsection*{When a whole cohort must be checked}
+At five or more participants, median absolute deviation (MAD) on opened
+coordinates can trigger audits of the entire frozen cohort. Three- and
+four-worker cohorts receive no MAD score. A flag alone cannot exclude or
+penalize a worker. Recovery and proposal wait for a final \pass{} from every
+participant. A final \fail{} or expiry of the 1,600-block wait aborts the
+round and blocks reward settlement for that task epoch.
 
-\begin{algorithm}[htbp]
-\SetAlgoLined
-\KwIn{Epoch $n$, current global model $\mathcal{M}_{n-1}$, registered workers $\mathcal{W}$}
-\KwOut{Updated model $\mathcal{M}_n$, reward distribution $\mathbf{R}$}
-
-\tcp{DPoS Track: Delegate Election}
-$\mathcal{D} \leftarrow \textsc{ElectDelegates}(\text{stake-weighted top-}21)$\;
-Begin round-robin block production at 3s intervals\;
-
-\tcp{FL-PoW Track: Task Assignment}
-$\mathcal{A} \leftarrow \textsc{AssignShards}(\mathcal{W}, \text{task.shard\_config})$\;
-Broadcast shard assignments and minimum training steps $k$\;
-
-\tcp{FL-PoW Track: Local Training}
-\ForEach{worker $w_i \in \mathcal{W}$}{
-    $g_i \leftarrow \textsc{TrainLocal}(\mathcal{M}_{n-1}[\text{shard}_{w_i}], \mathcal{D}_i^{\text{local}}, k)$ (optional profile-enabled DP-SGD)\;
-    $\rho_i \leftarrow \textsc{PayloadRoot}(\textsc{Quantize}(g_i))$ \tcp*{Salted root and sketch}
-    Submit $\langle \rho_i, \text{transcript root}, \text{metadata} \rangle$ to chain\;
-}
-
-\tcp{On-Chain Verification}
-\ForEach{submitted commitment}{
-    Check task epoch, shard assignment, DP policy and VRF proof\;
-    \If{VRF audit selected (25\% probability in the current runtime)}{
-        Schedule off-chain re-execution audit\;
-    }
-}
-
-\tcp{Secure Aggregation (Semi-Honest)}
-$\bar{g} \leftarrow \textsc{SecureAggregate}(\{g_i\}_{i \in \text{admitted}})$ \tcp*{Masks cancel}
-$\mathcal{M}_n \leftarrow \mathcal{M}_{n-1} - \eta \cdot \bar{g}$\;
-
-\tcp{Rewards}
-$\mathbf{R} \leftarrow \textsc{SettlePerCommitmentRewards}(\{w_i\})$ \tcp*{Worker-local quality factor}
-Upload $\mathcal{M}_n$ checkpoint to IPFS\;
-
-\Return{$\mathcal{M}_n, \mathbf{R}$}
-\caption{Epoch lifecycle in \flchain{}.}
-\label{alg:epoch}
-\end{algorithm}
-
-\subsection{DPoS Block Production}
-
-The DPoS track uses a stake-weighted election to select the top 21 delegates at the start of each epoch. Delegates produce blocks in a deterministic round-robin order with 3-second slots, yielding approximately 200 blocks per epoch.
-
-The current implementation runs Aura slot authoring with GRANDPA finality over the DPoS-elected validator set; consensus keys rotate atomically with the DPoS session. Finalized blocks carry BFT safety as long as fewer than $1/3$ of delegates are malicious. Because DPoS delegates are economically bonded through staking, the cost of a finality attack scales linearly with the total staked value. Before finalization, best-chain blocks are not yet BFT-final.
-
-DPoS blocks contain standard transactions (token transfers, staking operations, governance votes) as well as FL-PoW gradient commitment extrinsics. Commitments are verified as part of extrinsic execution: validators check task epoch, shard assignment, DP attestation, payload and transcript bindings, and the worker's VRF proof before accepting them into on-chain storage. The expensive part that remains asynchronous is the off-chain re-execution audit selected after submission.
-
-\subsection{FL-PoW Contribution Checks and Sampled Audits}
-
-The FL-PoW track operates at a coarser granularity than block production. Each FL-PoW ``round'' corresponds to one training iteration across all active workers and takes approximately 30 seconds, encompassing:
-
-\begin{enumerate}
-    \item \textbf{Local training} ($\sim$20s in the historical benchmark): Each worker performs $k$ steps of SGD on its local data shard. Per-sample clipping and Gaussian DP-SGD are optional profile capabilities and are not proven by the chain.
-    \item \textbf{Commitment generation}: The worker quantizes its update and binds it with a salted payload root, a sketch and its training-transcript root. This binds what was submitted; it is not evidence that training produced it.
-    \item \textbf{On-chain submission and verification} ($\sim$5s): The commitment is submitted as a blockchain extrinsic and admitted after structural, policy and binding checks.
-    \item \textbf{Secure aggregation} ($\sim$5s): Admitted workers participate in the four-phase Bonawitz protocol to compute the aggregate update without revealing individual contributions under the stated semi-honest/collusion assumptions.
-\end{enumerate}
-
-\subsection{Adaptive Difficulty}
-
-The minimum number of training steps $k$ serves as \flchain{}'s analog of Bitcoin's mining difficulty. It is adjusted at each epoch boundary to target a 30-second FL-PoW round time:
-
-\begin{equation}
-\label{eq:difficulty}
-k_{n+1} = \text{clamp}\!\left(k_n \cdot \frac{t_{\text{actual}}}{t_{\text{target}}},\; k_{\min},\; k_{\max}\right)
-\end{equation}
-
-where $t_{\text{actual}}$ is the measured round time for epoch $n$, $t_{\text{target}} = 30\,\text{s}$, $k_{\min} = 50$, and $k_{\max} = 500$. The adjustment ratio is clamped to $[0.75, 1.25]$ per epoch to prevent oscillation. This ensures that as the network's aggregate compute power grows, workers perform more training per round, directly increasing the useful ML output of the network.
-
-\subsection{VRF-Based Probabilistic Audit}
-
-Full re-execution of every gradient submission is computationally infeasible ($O(n \cdot k)$ training cost per epoch). Instead, the current runtime uses delayed VRF-derived selection to audit 25\% of submissions off chain.
-
-The audit process works as follows:
-
-\begin{enumerate}
-    \item Each worker registers an sr25519 VRF public key on-chain before submitting commitments.
-    \item Each commitment includes a VRF proof over a submission-context hash derived from the parent block hash and the submission block number, plus the task ID, epoch, and shard index.
-    \item Validators verify the VRF proof during extrinsic execution, but do not make the audit decision immediately. The verified VRF pre-output is stored in a pending-selection queue.
-    \item At the next block, the chain derives delayed audit randomness from the stored VRF pre-output, worker identity, task context, submission block, and post-submission block entropy. This prevents workers from choosing a favorable submit-time block hash.
-    \item Selected commitments are re-executed by the validator pool using a deterministic seed and a sample of 64 data points.
-    \item The cosine similarity between the re-executed gradient statistics and the submitted values must exceed a threshold $\tau = 0.95$.
-    \item Failed audits are recorded on-chain and become slashable by the rewards pallet. The current base penalty for \texttt{AuditFailure} is 10\% of the worker's reward balance, escalating by 2.5 percentage points for repeat offences and capped at 80\%.
-\end{enumerate}
-
-The audit probability is calibrated so that the expected slashing loss from cheating exceeds the expected reward from submitting fabricated gradients, making honest computation the dominant strategy for rational workers.
-
-\subsection{Gradient Commitment Structure}
-
-Each gradient commitment submitted to the chain contains:
-
-\begin{itemize}
-    \item \textbf{Identity}: worker account, task ID, shard index, epoch number.
-    \item \textbf{Update binding}: vector metadata with the salted payload root of the quantized update, and the training-transcript root.
-    \item \textbf{Worker-declared telemetry}: bounded sample count and bounded step count. These fields are not proof that every sample or step was used.
-    \item \textbf{DP attestation}: $H(\text{noise\_seed} \| \sigma)$ committing to the DP noise parameters.
-    \item \textbf{Audit data}: VRF output for probabilistic audit selection.
-\end{itemize}
-
-Since protocol 9 removed the 4--6 KB of NIZK proofs, a commitment consists of fixed-size identifiers, hashes and roots plus small bounded metadata, so per-epoch commitment data is well within the capacity of a Substrate chain producing 200 blocks per epoch.
+\sources{\source{docs/adr/0084-math-review-economic-and-statistical-boundaries.md}{Cohort evidence gate}
+\quad / \quad \source{docs/adr/0085-best-first-continuous-rollout-replay.md}{Continuous replay}
+\quad / \quad \source{docs/adr/0087-audit-risk-fixes.md}{Timeout and challenge assumptions}}

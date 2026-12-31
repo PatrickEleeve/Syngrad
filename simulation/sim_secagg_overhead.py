@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Secure-aggregation communication-overhead model for FLChain.
+Illustrative secure-aggregation communication model for the Syngrad whitepaper.
 
 This is an *analytic* model (not a live network measurement): it computes the
 per-worker and total bytes exchanged by two secure-aggregation variants from the
@@ -9,15 +9,16 @@ micro-benchmark. It backs the whitepaper ``tab:secagg-overhead`` — every deriv
 number is labelled ``analytic`` so it is never mistaken for a wall-clock testnet
 measurement.
 
-Two variants:
+Two hypothetical variants (the CSV column names are historical):
 
-  * ``malicious`` — full Bonawitz et al. (CCS'17) with double-masking (pairwise
+  * ``malicious`` — a Bonawitz-style model with double-masking (pairwise
     mask + self-mask), Shamir shares of *both* secret seeds, per-share signatures,
     and a signed consistency-check round.
-  * ``semi_honest`` — FLChain's variant. Because the VSS layer pre-validates that
-    every worker input is a well-formed bounded integer, aggregation only needs
-    semi-honest security: a single pairwise mask, Shamir shares of the *one*
-    X25519 key for dropout recovery, and no malicious-input consistency round.
+  * ``semi_honest`` — one shared secret and no consistency round.
+
+Syngrad's threshold recovery uses two secret classes, a finalized plan and
+authenticated exchanges. Neither model counts all those wire messages. The
+comparison cannot establish the deployed overhead or input validity.
 
 The masked-vector payload itself (``d * int_bytes``) is identical for both
 variants, so the honest comparison reports the *control-plane* overhead (all

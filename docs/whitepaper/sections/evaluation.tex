@@ -1,92 +1,119 @@
-\section{Evaluation}
-\label{sec:evaluation}
+\papersection{evaluation}{Experimental evidence}
 
-We evaluate \flchain{} along three axes: consensus dynamics, model-training convergence under Byzantine workers, and
-privacy-budget consumption.
+\subsection*{Local training and replay}
+On Windows 11, we ran the default
+\source{scripts/demo_verifiable_training.py}{training demonstration} at
+\texttt{91bc0ea} with Python 3.12.10, NumPy 2.3.5 and PyTorch 2.15.0+cpu.
+The training and replay code matches \release. Three honest workers and one
+fabricating worker used synthetic linear regression with seed 42. Each round
+scheduled eight SGD steps per active worker. The harness sampled five steps
+from \emph{every} active worker, using an in-memory chain and local ledger.
+The runtime's minimum of 50 steps and its 25\% draw did not apply.
 
-\paragraph{Methodology and honesty caveat.} All results below are
-\emph{simulation} or \emph{analytic}, and every table is labelled accordingly.
-(Earlier versions also reported micro-benchmarks of the VSS proof primitives;
-those were dropped with VSS in protocol 9.) They come from the discrete-event and cost models under
-\texttt{simulation/} (round timing, adaptive difficulty, Byzantine-filtered
-convergence on a small surrogate objective, RDP privacy accounting, and
-secure-aggregation message sizes). We have \emph{not} run a large-scale GPU
-testnet, and we do not report wall-clock training numbers for a 7B-parameter
-LLM; the convergence study uses a small surrogate model that exercises the
-protocol's Byzantine-filtering and DP machinery, not the target-scale workload.
-All tables are regenerated from reproducible CSV data by
-\texttt{scripts/make\_whitepaper\_tables.py}; see \texttt{docs/BENCHMARKING.md}
-for the exact commands.
+\begin{itemize}
+\item \textbf{Honest work.} All 15 honest worker-rounds passed. Over five
+rounds the mean squared error on 64 separate synthetic examples fell from
+8.8846 to 0.0110. This describes one small regression problem.
+\item \textbf{Fabrication.} Four structurally consistent submissions failed
+re-execution. The local ledger evicted the fabricating worker before round
+five. A separate post-commit modification failed a Merkle path check before
+replay.
+\item \textbf{Verifier outage.} An injected execution failure produced
+\inc{} with zero slash. The demo read the reward halt from the genesis
+patch. It did not submit a payment to a node.
+\end{itemize}
 
-\subsection{Consensus Dynamics}
+In a separate \source{scripts/phase4_chaos.py}{loopback gRPC experiment},
+one of four workers dropped out. The aggregator rejected a modified opening
+and recovered the expected scalar average from three survivors, with reported
+absolute error zero. This fixture omits the chain-authorized vector recovery
+path in Section~\ref{sec:privacy}.
 
-Table~\ref{tab:consensus-perf} presents FL-PoW round timing and the behaviour of
-the adaptive-difficulty controller from the discrete-event simulation. The
-controller matches the on-chain law (faster-than-target rounds raise the
-training-step count $k$; see Section~\ref{sec:consensus}). DPoS block production
-runs at the fixed 3-second Aura slot cadence and is independent of FL-PoW round
-timing.
+\subsection*{What the release configuration permits}
+The \href{https://github.com/PatrickEleeve/Syngrad/releases/tag/v0.5.0}{published
+raw chain specification} matched the SHA-256 in the release manifest. Both
+the raw specification and the repository's genesis patch passed the
+no-reward structural check with the seed exception. Without the exception,
+the checker rejected both for placeholder audit provenance. This check
+reads configuration files and makes no claim about a live network.
 
-\input{sections/generated/consensus_perf}
+\subsection*{What the archived GPU experiments add}
+\textbf{One host, two GPUs.} On 12 November 2026, the
+\source{docs/evidence/dual-gpu-2026-11-12/README.md}{dual RTX 3090 campaign}
+reported 20 of 20 functional checks across small GPT-2 and Llama fixtures
+using Distributed Data Parallel (DDP) and Fully Sharded Data Parallel (FSDP).
+The checks covered reference execution, checkpoint
+restoration, a false step count, rank cleanup and recovery after failure.
+These functional checks share one host and cannot establish a fleet error rate.
 
-\subsection{Model Training Convergence}
+\textbf{Two hosts.} The
+\source{docs/GENERAL_TWO_HOST_GPU_CANDIDATE.md}{tiny GPT-2 development run}
+used two RTX 3090 hosts. A 49-step checkpoint presented as 50 steps passed
+structural validation, but complete replay returned \inc{} under that
+compute policy. This differs from the PoTT fabrication test above.
 
-We study convergence under Byzantine workers using a small surrogate objective
-(a scalar quadratic loss with per-round DP noise and a synthetic Byzantine
-filter), \emph{not} a full LLM training run. This isolates the exploratory
-question --- does this toy filtering rule preserve convergence when a
-fraction of workers submit adversarial updates? --- from the orthogonal
-engineering cost of training a large model. Table~\ref{tab:convergence}
-summarises the simulated run.
+On 17 November, a \source{docs/WAN_SERVICE_RECOVERY.md}{separate link-outage
+test} interrupted the two-rank job for 91 seconds after step 25. Both ranks
+resumed and reached step 50. Replay accepted the result and the development
+chain rejected a duplicate claim. An earlier timeout received a full refund.
+The \source{docs/evidence/vast-gpu-disconnect-2026-11-17/acceptance.json}{archive}
+identifies runtime 51. This result cannot qualify the runtime 54 candidate.
 
-\input{sections/generated/convergence}
+\sources{Local record in \texttt{docs/whitepaper/data/local\_demos.json}
+\quad / \quad \source{docs/evidence/general-two-host-gpu-2026-11-12/acceptance.json}{Two-host record}
+\quad / \quad \source{docs/RESEARCH_REPRODUCIBILITY.md}{Research evidence index}}
 
-\subsection{Privacy Budget Consumption}
+% Keep each interpretation beside the generated data, including on pdfLaTeX.
+\newcommand{\resultpair}[3]{%
+  \par\medskip
+  \begin{minipage}[t]{.495\linewidth}\raggedright
+  {\sffamily\bfseries\color{ink}#1\par}\smallskip #2
+  \end{minipage}\hfill
+  \begin{minipage}[t]{.465\linewidth}\small
+    \setlength{\tabcolsep}{4pt}\renewcommand{\arraystretch}{1.06}%
+    \input{sections/generated/#3}
+  \end{minipage}\par}
+\newcommand{\dividepairs}{\par\vfill{\color{rulegray}\hrule}\smallskip}
 
-Table~\ref{tab:privacy-budget} tracks the cumulative $(\varepsilon,\delta)$-DP
-budget over training rounds under the RDP accountant (Mironov subsampled-Gaussian
-bound), compared against naive sequential composition. The RDP curve is what the
-production accountant (\texttt{fl/flchain\_fl/dp.py}) tracks.
+\papersection{models}{Simulations and cost models}
+These four models isolate individual assumptions. Each table comes from a
+checked-in CSV. The two stochastic runs use seed 42.
 
-\input{sections/generated/privacy_budget}
+\resultpair{Round time and adaptive work}{
+The timing simulation uses the slowest active worker among 20 with 5\%
+dropout. The runtime instead measures the inclusive span of submission
+blocks, clipped to 15--60 seconds. It multiplies the step floor $k$ by
+$30/t$ for a span of $t$ seconds, limiting the change to roughly 25\% and
+the result to 50--500 steps. A shorter span raises the floor. The 30-second
+target is no guarantee of end-to-end latency.
+}{consensus_perf}
+\dividepairs
+\resultpair{A filter with a known error rate}{
+On $L(x)=(x-5)^2/2$, 15 workers add noise to clipped updates and five reverse
+the gradient. The model \emph{assumes} 90\% detection. It lets 87 of 1,000
+adversarial updates through. From $L(0)=12.5$, loss falls 61.5\%, short of
+the script's 95\% convergence criterion. This run cannot estimate the
+effectiveness of the on-chain MAD rule.
+}{convergence}
+\dividepairs
+\resultpair{A hypothetical Gaussian mechanism}{
+The R\'enyi accountant~\cite{mironov2017renyi,mironov2019sgm} uses
+$q=64/10{,}000$, noise multiplier $1.1$ and $\delta=10^{-5}$. The linear
+column sums an unsubsampled single-step estimate for comparison.
+A batch of 64 would exceed the five-step disclosure cap. These are
+illustrative accounting inputs, independent of the T1 profile.
+}{privacy_budget}
+\dividepairs
+\resultpair{How much traffic is saved?}{
+The columns compare control bytes for two shared secrets with a consistency
+round and one secret without it. Each worker also sends a 16-million-byte
+vector. Halving control traffic saves at most 0.03\% overall in these
+examples. Neither cost model includes the complete signed exchanges and
+finalized recovery plan used by Syngrad.
+}{secagg_overhead}
 
-\subsection{Secure Aggregation Overhead}
-
-Table~\ref{tab:secagg-overhead} gives the analytic per-worker \emph{control-plane}
-communication overhead of the chosen semi-honest aggregation variant versus a
-malicious-secure full-Bonawitz protocol. The
-masked-vector payload itself is identical for both variants, so the comparison
-isolates the setup, secret-sharing, and consistency-check messages that the
-semi-honest simplification removes; the payload dominates total bytes for
-large models.
-
-\input{sections/generated/secagg_overhead}
-
-\subsection{Discussion}
-
-The evaluation supports several properties of the \flchain{} design, within the
-scope of what we measured and simulated:
-
-\begin{enumerate}
-    \item \textbf{Adaptive difficulty}: The simulated controller drives the
-    training-step count $k$ toward the target round time in the correct
-    direction and saturates at the configured bound when the surrogate workload
-    is far from target, matching the on-chain integer-only law.
-
-    \item \textbf{Byzantine resilience (surrogate)}: On the surrogate objective,
-    vector-opening filtering and contribution-weighted aggregation preserve
-    convergence as the Byzantine fraction rises toward the $1/3$ threshold, with
-    slashing providing economic deterrence. Validating this at LLM scale is
-    future work.
-
-    \item \textbf{Aggregation tradeoff}: The chosen semi-honest
-    secure-aggregation variant removes a measurable slice of control-plane
-    communication relative to a malicious-secure protocol, while leaving
-    malicious-input validity to separate controls and assumptions.
-\end{enumerate}
-
-\paragraph{Threats to validity.} The convergence and consensus results are
-simulations of small surrogate models and idealised timing distributions, not a
-production deployment; the secure-aggregation figures are analytic. A multi-machine,
-multi-validator, GPU-scale evaluation --- including GRANDPA finality behaviour
-under faults and reorgs --- remains future work.
+\sources{\source{simulation/sim_consensus.py}{Timing model}
+\quad / \quad \source{simulation/sim_convergence.py}{Scalar training}
+\quad / \quad \source{simulation/sim_privacy_budget.py}{Privacy accounting}
+\quad / \quad \source{simulation/sim_secagg_overhead.py}{Byte model}
+\quad / \quad \project{scripts/make_whitepaper_tables.py}{Table generator}}

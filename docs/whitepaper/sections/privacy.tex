@@ -1,96 +1,61 @@
-\section{Privacy Stack}
-\label{sec:privacy}
+\papersection{privacy}{Privacy and dropout recovery}
 
-\flchain{} employs three complementary privacy and integrity layers: differential privacy, secure aggregation and probabilistic audit. Each has its own trust boundary, and none of them proves that every claimed training step ran.
+A worker shares different information with the chain, the aggregator and the
+audit committee. The example below assumes a semi-honest aggregator and fewer than a
+reconstruction threshold of colluding share holders.
 
-\paragraph{Design history.} Earlier protocol versions also carried a scalar commitment layer (called ``VSS'' in earlier documentation): an integer commitment over an RSA group with range and modular-consistency NIZKs. It bound and bounded only a worker-selected norm scalar, so it validated neither the update vector nor training provenance. Runtime spec~40 stopped verifying its proofs on chain because they exceeded the block budget, and protocol~9 (runtime spec~44) removed it from the production profile (ADR~0055). The integrity controls described below never depended on it.
-
-\subsection{Layer 1: Differential Privacy}
-
-The shipped default path clips and noises a scalar norm, binds its declared policy on chain, and maintains an RDP accountant; this is a policy attestation rather than enforced per-sample DP-SGD. An optional Opacus DP-SGD profile~\cite{abadi2016dpsgd} can provide the following when explicitly enabled, but the chain does not prove that execution:
-
-\begin{itemize}
-    \item \textbf{Per-sample gradient clipping}: Each per-sample gradient $g_i^{(j)}$ is clipped to a maximum $\ell_2$ norm $C$:
-    \begin{equation}
-        \bar{g}_i^{(j)} = g_i^{(j)} \cdot \min\!\left(1, \frac{C}{\|g_i^{(j)}\|_2}\right)
-    \end{equation}
-
-    \item \textbf{Calibrated Gaussian noise}: After clipping, isotropic Gaussian noise is added to the average gradient:
-    \begin{equation}
-        \tilde{g}_i = \frac{1}{B}\sum_{j=1}^{B} \bar{g}_i^{(j)} + \mathcal{N}(0, \sigma^2 C^2 \mathbf{I})
-    \end{equation}
-    where $B$ is the mini-batch size and $\sigma$ is the noise multiplier.
-
-    \item \textbf{R\'enyi Differential Privacy (RDP) accounting}: We use the RDP accountant~\cite{mironov2017renyi}, with the integer-order binomial bound for the sampled Gaussian mechanism~\cite{mironov2019sgm}, for tight composition, tracking the cumulative privacy budget $(\varepsilon, \delta)$ across all training epochs. The accountant converts between RDP of order $\alpha$ and standard $(\varepsilon, \delta)$-DP via:
-    \begin{equation}
-        \varepsilon(\delta) = \min_{\alpha > 1} \left( \varepsilon_{\text{RDP}}(\alpha) + \frac{\log(1/\delta)}{\alpha - 1} \right)
-    \end{equation}
-\end{itemize}
-
-The values $C = 1.0$, $\sigma = 1.1$, $\varepsilon = 8.0$, and $\delta = 10^{-5}$ are illustrative policy parameters, not fleet-calibrated production evidence.
-
-\subsection{Layer 2: Secure Aggregation}
-
-The second layer protects individual gradient vectors during aggregation. We implement the Bonawitz et al.\ protocol~\cite{bonawitz2017secure} under the documented semi-honest confidentiality and threshold-collusion assumptions.
-
-\subsubsection{Protocol Overview}
-
-The protocol proceeds in four phases per epoch:
-
-\begin{enumerate}
-    \item \textbf{Phase 0 (Advertise)}: Workers register their intent to participate in this epoch's aggregation. Minimum $n \geq 10$ workers required.
-
-    \item \textbf{Phase 1 (ShareKeys)}: Each pair of workers $(w_i, w_j)$ performs a Diffie-Hellman key exchange using Curve25519. The shared secret $s_{ij} = \text{DH}(sk_i, pk_j)$ seeds a pseudorandom generator $\text{PRG}(s_{ij})$ that produces a mask vector of the same dimension as the gradient.
-
-    \item \textbf{Phase 2 (MaskedInput)}: Each worker $w_i$ submits a masked gradient:
-    \begin{equation}
-        \hat{g}_i = g_i + \sum_{j > i} \text{PRG}(s_{ij}) - \sum_{j < i} \text{PRG}(s_{ij})
-    \end{equation}
-    The masks are anti-symmetric: worker $i$'s contribution from the $(i,j)$ pair cancels worker $j$'s contribution.
-
-    \item \textbf{Phase 3 (Unmasking)}: If some workers drop out after Phase~1 but before Phase~2, surviving workers reveal their pairwise seeds for the dropped workers, allowing mask reconstruction and cancellation.
-
-    \item \textbf{Phase 4 (Aggregate)}: The aggregator sums all masked inputs. Because the masks are anti-symmetric, they cancel in the sum:
-    \begin{equation}
-        \sum_{i} \hat{g}_i = \sum_{i} g_i
-    \end{equation}
-\end{enumerate}
-
-
-\subsubsection{Semi-Honest Confidentiality and Separate Input Controls}
-
-In the original Bonawitz protocol, a malicious worker could submit an arbitrary value as their ``gradient,'' potentially poisoning the aggregate. Defending against this inside the masking protocol requires expensive consistency checks: commitments to the input values, zero-knowledge proofs that the masked input matches the committed value, and abort/blame protocols when inconsistencies are detected.
-
-\flchain{} does not add those checks to the masking protocol. Instead:
-
-\begin{itemize}
-    \item Each commitment binds the update through a salted payload root and a sketch, and the aggregator checks sampled opened coordinates against it.
-    \item Malicious-update filtering and sampled training audits remain separate controls.
-    \item Pairwise masking protects confidentiality only under the stated semi-honest/collusion assumptions; it does not make malicious inputs valid.
-\end{itemize}
-
-The semi-honest design has communication complexity $O(n^2 \cdot \kappa + n \cdot d)$; its lower overhead is a design tradeoff, not a security property.
-
-\subsection{Layer 3: Probabilistic Audit}
-
-The final privacy-adjacent layer provides probabilistic computation-integrity checks. The current runtime selects 25\% of submissions and pins delayed audit entropy. Before seven eligible bonded verifiers remain after excluding the audited worker, active DPoS delegates are the bootstrap audit fallback; a one-way latch then closes and exact seven-member eligible non-worker committees are sampled from the bonded pool. This is conditional role separation, not proof of operator independence. Committee members authenticate the worker-signed, resource-bounded reveal and commit--reveal votes after re-executing every selected PoTT step under the audit's chain-snapshotted epsilon policy. Unsupported execution, missing data availability, invalid reveal authentication, parser-limit excess, or a runtime-fingerprint mismatch is \texttt{INCONCLUSIVE} and causes abstention rather than worker failure. Explicit failed audits are recorded on-chain and trigger the rewards pallet's escalating \texttt{AuditFailure} penalty, currently 10\% base slashing plus 2.5 percentage points per repeat offence, capped at 80\%.
-
-\paragraph{Relation to Proof-of-Learning.} PoTT is closest to Proof-of-Learning (PoL)~\cite{jia2021pol}, in which a prover logs training checkpoints and a verifier re-executes a few segments within a tolerance. PoTT keeps that core idea and changes who controls what the verifier sees. (1) Every step's state, optimizer state and gradient norm is committed as a Merkle transcript root on chain before any audit is decided, and the final update is bound to the transcript's last state. A PoL proof is checked off chain, after the fact. (2) The audited steps come from a delayed on-chain beacon pinned after submission. In PoL the verifier picks the segments with the largest updates. (3) The dataset is pre-committed per task, and each step's batch indices are derived from the round seed, so the worker cannot choose which records a step used. (4) Optimizer state is carried across steps and re-checked, and tolerance $\varepsilon$ is calibrated per hardware class and pinned on chain. (5) Verdicts come from a bonded committee whose votes can be challenged, and failures are slashed. These changes narrow, but do not close, the spoofing attacks shown against PoL~\cite{zhang2022adversarialpol}. A worker that fabricates a trajectory consistent at the sampled steps still evades detection with probability $((k-j)/k)^m$, and the beacon itself is only as unbiasable as its entropy source (ADR~0053).
-
-\subsection{Trust Model Summary}
-
-\begin{table}[htbp]
-\centering
-\caption{Trust assumptions for each party in \flchain{}.}
-\label{tab:trust}
-\begin{tabular}{@{}llp{7cm}@{}}
+\subsection*{What each party can observe}
+{\small
+\begin{tabularx}{\linewidth}{@{}p{.24\linewidth} L@{}}
 \toprule
-\textbf{Party} & \textbf{Sees} & \textbf{Trust Assumption} \\
+\textbf{Recipient} & \textbf{Information available} \\
 \midrule
-Worker & Own data, own gradient & Potentially malicious; checked by structural admission, payload bindings and sampled audits \\
-Aggregator & Sum of masked gradients & Semi-honest confidentiality assumption; input validity is separate \\
-Blockchain & Commitments, roots, audit votes & Trustless for the structural, policy and binding checks it runs \\
-Other workers & Nothing about peer data & No trust required \\
+Chain observers & Account and task metadata, commitments, declared counts,
+opened sketch coordinates, votes and audit digests. \\[3pt]
+Aggregator & Cohort identities, masked chunks, openings, authorized
+recovery material and the reconstructed sum. \\[3pt]
+Audit committee & Selected raw mini-batches with dataset paths, model and
+optimizer state, and the material needed to replay the sampled work. \\
 \bottomrule
-\end{tabular}
-\end{table}
+\end{tabularx}\par}
+
+\subsection*{How a sum survives a dropout}
+Syngrad uses Bonawitz-style pairwise masking~\cite{bonawitz2017secure}.
+For a quantized input $x_i$, self mask $s_i$ and pair masks $r_{ij}=r_{ji}$,
+worker $i$ sends the following vector in the configured integer ring.
+\[
+    y_i = x_i+s_i+\sum_{j>i}r_{ij}-\sum_{j<i}r_{ij}\pmod{2^\ell}.
+\]
+In a sum over survivors, the masks between survivors cancel. If a peer
+drops out, its missing term leaves an unmatched mask. Workers therefore
+distribute encrypted threshold shares of two independent secrets before
+upload. Holders acknowledge durable storage before the cohort proceeds.
+
+A finalized plan authorizes one kind of disclosure per participant. For a
+dropped worker, holders can reconstruct the pairwise masking key. A survivor
+releases only its self-mask seed, directly or through threshold recovery.
+For $n$ workers and reconstruction threshold $t$, the plan requires at least
+$\max(\lceil 2n/3\rceil,t+1)$ survivors with durable openings. A coalition
+holding enough shares can break confidentiality. Malicious inputs remain
+possible even if everyone follows the masking protocol.
+
+\subsection*{How much data leaves a worker?}
+A T1 spot check needs the full batch for every selected step. Five batches
+of 51 disclose 255 record occurrences, within the 256-record cap. Five
+batches of 52 exceed it. The local disclosure ledger counts these releases
+separately from the differential privacy (DP) accountant. Repeated audits can
+expose additional records. A precommitted dataset can still be synthetic or
+poisoned.
+
+The default policy attestation and scalar noise do not establish example-level
+DP for the model. That requires an appropriate training mechanism, such as
+per-sample clipping and noise in an explicitly enabled Opacus DP-SGD
+profile~\cite{abadi2016dpsgd}. The chain cannot prove that it ran.
+Its privacy budget cannot cover direct
+disclosure of raw records. Tasks that forbid such disclosure have no
+compatible T1 audit path.
+
+\sources{\source{fl/flchain_fl/secure_agg.py}{Masking and recovery}
+\quad / \quad \source{fl/flchain_fl/dp.py}{Accounting and disclosure}
+\quad / \quad \source{docs/THREAT_MODEL.md}{Trust assumptions}
+\quad / \quad \source{docs/adr/0055-vss-in-the-production-profile.md}{Scalar VSS removal}}

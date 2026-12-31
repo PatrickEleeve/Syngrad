@@ -1,97 +1,60 @@
-\section{Architecture}
-\label{sec:architecture}
+\papersection{architecture}{A training round}
 
-\flchain{} is organized as a five-layer stack, where each layer provides well-defined interfaces to the layers above and below. This separation of concerns allows independent evolution of the blockchain consensus, privacy infrastructure, and machine learning components.
+The chain keeps two clocks. Delegated proof of stake (DPoS) elects up to
+21 active delegates. Sessions rotate Aura and GRANDPA keys every 200 blocks.
+Aura slots last three seconds. GRANDPA finalizes the chain. Training work
+neither determines the next author nor changes fork choice.
 
-\subsection{Layer Overview}
+A \emph{task epoch} records progress on one model. Each active shard
+has its own round and may need several attempts. Consider a task with two
+shards, A and B, and at least three assigned workers per shard.
 
-\begin{figure}[htbp]
-\centering
-\begin{tikzpicture}[
-    layer/.style={draw, minimum width=12cm, minimum height=1.2cm, align=center, font=\small},
-    label/.style={font=\footnotesize\itshape, text=gray},
-]
-    \node[layer, fill=blue!8] (l4) at (0, 5.0) {\textbf{Layer 4: Application} \\ Task submission $\cdot$ Model marketplace $\cdot$ REST/gRPC API};
-    \node[layer, fill=green!8] (l3) at (0, 3.4) {\textbf{Layer 3: Coordination} \\ Task scheduler $\cdot$ Secure aggregator $\cdot$ Validator pool};
-    \node[layer, fill=orange!8] (l2) at (0, 1.8) {\textbf{Layer 2: Blockchain} \\ Aura/GRANDPA consensus $\cdot$ FL verification $\cdot$ State ledger};
-    \node[layer, fill=red!8] (l1) at (0, 0.2) {\textbf{Layer 1: Compute Nodes} \\ GPU workers $\cdot$ CPU workers $\cdot$ Edge devices $\cdot$ Storage};
-    \node[layer, fill=purple!8] (l0) at (0, -1.4) {\textbf{Layer 0: Private Data Silos} \\ Data normally stays local; selected T1 records go to the audit committee};
-\end{tikzpicture}
-\caption{Five-layer architecture of \flchain{}. Training data normally stays in Layer~0; selected T1 audit records may be disclosed to an authorized committee under the documented audit policy.}
-\label{fig:architecture}
-\end{figure}
+\subsection*{One contribution on shard A}
+We follow the V2.1 vector profile. The capability manifest also names
+\texttt{v1-dev} and \texttt{v2-legacy} for compatibility. Neither describes
+the opening sequence below.
+\begin{enumerate}
+\item \textbf{Commit.} The worker checks its assignment and dataset eligibility
+at a finalized head. After training, it prepares the masked chunks locally.
+It commits once for its account, task, epoch and shard. The runtime checks
+identity, policy, step and sample limits, and the worker's verifiable random
+function (VRF) proof. The step count must reach the higher of the task
+minimum and the adaptive floor, and cannot exceed 500. Sample counts
+remain declarations within the enforced limits.
 
-\subsection{Layer 0: Private Data Silos}
+\item \textbf{Mask.} The worker uploads the prepared masked chunks. The
+aggregator checks the unique finalized commitment, the chunk proofs and the
+ordered payload hash. Preparing the masks before commitment makes it possible
+to bind the upload even though transmission follows admission.
 
-The foundation of \flchain{} is the recognition that the most valuable training data should normally remain at its origin. Layer~0 represents the physical locations where data resides: hospital electronic health record systems, bank transaction databases, IoT sensor networks, and enterprise data warehouses. Model updates leave the silo under secure-aggregation masking. Per-sample DP-SGD is an optional profile capability, not a default or chain-proven property. A selected T1 PoTT audit can disclose a bounded set of raw records to its authorized committee; deployments that cannot accept that channel must use a future T2/T3 profile, neither of which is admitted today.
+\item \textbf{Opening.} Workers open the coordinates selected by the round
+seed against the salted update root. A separate audit beacon selects
+training steps. The round freezes the participant set. The leader cannot
+drop a worker with a valid opening for this attempt.
 
-Each data silo runs a lightweight \flchain{} agent that handles local data loading, preprocessing, and privacy-preserving batch sampling. The agent exposes a standardized interface to the worker daemon at Layer~1, abstracting away the heterogeneity of underlying data storage systems.
+\item \textbf{Propose.} Once the opening and evidence checks permit recovery,
+the leader proposes the aggregate. Its projection must agree with the sum
+of the participants' opened coordinates. This check leaves the other
+coordinates unobserved.
 
-\subsection{Layer 1: Compute Nodes}
+\item \textbf{Attest.} The active delegate roster is captured at round open.
+For a roster of size $c$, the proposal requires $\lceil 2c/3\rceil$ approvals.
+The candidate forbids unattested finalization.
 
-Compute nodes are the workers of the \flchain{} network. They range from high-end GPU servers in data centers to consumer-grade machines and edge devices. Each compute node runs:
+\item \textbf{Settle.} A finalized result for A waits at the epoch barrier.
+If B is still retrying, A cannot start the next epoch on its own. Reward
+eligibility also depends on audit resolution and the governance switch
+(Section~\ref{sec:incentives}).
+\end{enumerate}
 
-\begin{itemize}
-    \item A \textbf{worker daemon} that manages the training loop, gradient computation, and commitment generation.
-    \item A \textbf{round-commitment} module that quantizes the update to fixed-point integers and binds it with a salted payload root and sketch for on-chain submission.
-    \item A \textbf{secure aggregation client} that participates in the pairwise masking protocol for privacy-preserving gradient summation.
-    \item A \textbf{chain client} that communicates with the blockchain via RPC for task assignment, commitment submission, and reward collection.
-\end{itemize}
+\subsection*{What happens when B stalls?}
+Ordinary phases have a 40-block timeout and a round allows at most four
+attempts. A terminal failure can release a stalled shard under the barrier
+rules without creating a successful result. A separate recovery call can
+advance an assigned, open task after a 100-block grace period only if the
+current epoch has zero verified commitments. It cannot skip the work on A.
 
-Workers register on-chain by staking \CMP{} tokens, which serves both as a Sybil defense and as collateral for slashing in case of misbehavior. The minimum stake requirement is a protocol parameter adjustable through governance.
-
-\subsection{Layer 2: Blockchain}
-
-The blockchain layer provides the trust anchor for the entire system. It is implemented as a Substrate-based chain with four custom pallets:
-
-\begin{description}
-    \item[\texttt{fl-pow}] Manages gradient commitment storage, structural, policy and binding admission checks, adaptive difficulty adjustment, and VRF-based probabilistic audits.
-    \item[\texttt{task-registry}] Handles the lifecycle of training tasks: creation, shard-to-worker assignment, progress tracking, and completion.
-    \item[\texttt{rewards}] Implements per-commitment payouts scaled by a worker-local quality factor, reputation scoring, and slashing execution. A Shapley-style helper exists but is not used by current settlement.
-    \item[\texttt{dpos}] Manages delegate election via stake-weighted voting, round-robin block authoring among the top 21 delegates, and epoch transitions.
-\end{description}
-
-The chain authors blocks with Aura slots over the DPoS-elected delegate set and finalizes them with GRANDPA; session keys rotate atomically with the DPoS election. Before finalization best-chain blocks are not yet BFT-final. The WASM runtime enables forkless upgrades, which is critical for a research chain where consensus parameters and verification logic evolve rapidly.
-
-\subsection{Layer 3: Coordination}
-
-The coordination layer orchestrates the interaction between workers and the blockchain. Its primary components are:
-
-\begin{description}
-    \item[Task Scheduler] Assigns model shards to workers based on GPU memory capacity, network bandwidth, and on-chain reputation scores. The scheduler uses a capacity-aware algorithm that ensures each shard has sufficient redundancy (multiple workers per shard) for dropout tolerance.
-
-    \item[Secure Aggregator] Runs the four-phase Bonawitz secure aggregation protocol~\cite{bonawitz2017secure}: registration, key exchange, masked input collection, and unmasking. Pairwise masking provides confidentiality under the documented semi-honest and threshold-collusion assumptions. Masking does not validate update vectors, so payload binding, sampled openings, robust filtering, and abort handling remain separate controls.
-
-    \item[Validator Pool] Maintains the set of active validators that verify gradient commitments on-chain. Validators run the admission checks (structural, policy and binding) and, when sampled for a committee, perform probabilistic re-execution audits.
-\end{description}
-
-\subsection{Layer 4: Application}
-
-The application layer exposes \flchain{}'s capabilities to end users through:
-
-\begin{itemize}
-    \item A \textbf{task submission API} (REST and gRPC) for creating training tasks, specifying model architectures, datasets, hyperparameters, and privacy budgets.
-    \item A \textbf{model marketplace} where trained model checkpoints (stored on IPFS) can be published, licensed, and monetized.
-    \item A \textbf{monitoring dashboard} providing real-time visibility into training progress, privacy budget consumption, worker participation, and chain health.
-\end{itemize}
-
-\subsection{Cross-Layer Data Flow}
-
-The architecture deliberately separates data-plane confidentiality from on-chain proof scope. Masked model-update vectors flow between workers and the aggregator, while vector-root and transcript-root commitments reach Layer~2. Optional Opacus profiles can add per-sample DP-SGD, but the chain does not prove that execution. Selected T1 audit records are a separate, explicitly bounded disclosure channel. The result keeps on-chain verification narrow without claiming end-to-end privacy beyond the controls that actually ran.
-
-\begin{table}[htbp]
-\centering
-\caption{Data types crossing each layer boundary.}
-\label{tab:data-flow}
-\begin{tabular}{@{}lll@{}}
-\toprule
-\textbf{Boundary} & \textbf{Upward Data} & \textbf{Downward Data} \\
-\midrule
-L0 $\to$ L1 & Mini-batches (local only) & Model weights (from IPFS) \\
-L1 $\to$ L2 & Commitments (update and transcript roots) & Shard assignments, difficulty $k$ \\
-L1 $\to$ L3 & Masked gradients & Aggregated global gradient \\
-L2 $\to$ L3 & Verification results & Task parameters \\
-L3 $\to$ L4 & Model checkpoints (IPFS CIDs) & Task specifications \\
-\bottomrule
-\end{tabular}
-\end{table}
+\sources{\source{chain/runtime/src/lib.rs}{Runtime composition and timing}
+\quad / \quad \source{chain/pallets/task-registry/src/lib.rs}{Task registry}
+\quad / \quad \source{chain/pallets/aggregation/src/lib.rs}{Shard state machine}
+\quad / \quad \source{proto/worker.proto}{Worker transport}}

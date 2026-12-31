@@ -1,0 +1,121 @@
+{
+  "scope": "Local CPU demonstrations using synthetic data, in-memory accounting and loopback gRPC. No live chain or fleet.",
+  "source_commit": "91bc0ea8f6b15a526737f3ade18f5091027c1cdf",
+  "environment": {
+    "os": "Windows-11-10.0.26300-SP0",
+    "architecture": "AMD64",
+    "python": "3.12.10",
+    "torch": "2.15.0+cpu",
+    "numpy": "2.3.5"
+  },
+  "training": {
+    "command": "python scripts/demo_verifiable_training.py --json",
+    "defaults": {
+      "seed": 42,
+      "steps": 8,
+      "audited_steps": 5
+    },
+    "guarantees": {
+      "fabricated_training": {
+        "action": "excluded_and_slashed",
+        "findings": [
+          "reexecution_mismatch"
+        ],
+        "status": "FAIL"
+      },
+      "honest_training": {
+        "detail": "all honest rounds re-executed within tolerance",
+        "status": "PASS"
+      },
+      "real_onchain_rewards": {
+        "detail": "ADR 0088 kill-switch halted in public-testnet candidate; local ledger only",
+        "source": "chain/specs/production-genesis-patch.json",
+        "status": "DISABLED"
+      },
+      "tampered_transcript": {
+        "action": "excluded_and_slashed",
+        "evidence_hash": "cc519f89c1fa38eef7bb794146de61cb6f0f309f25b5b5794560ddf44b92bcff",
+        "findings": [
+          "transcript_path_invalid"
+        ],
+        "status": "FAIL"
+      },
+      "verifier_infra_fault": {
+        "action": "abstain_no_slash",
+        "findings": [
+          "update_binding_unavailable",
+          "not_reexecutable"
+        ],
+        "slashed": 0.0,
+        "status": "INCONCLUSIVE"
+      }
+    },
+    "rounds": [
+      {
+        "accepted_workers": 3,
+        "epoch": 1,
+        "eval_mse_loss": 0.7293338775634766,
+        "evicted_workers": 0,
+        "rejected_workers": 1
+      },
+      {
+        "accepted_workers": 3,
+        "epoch": 2,
+        "eval_mse_loss": 0.1410100758075714,
+        "evicted_workers": 0,
+        "rejected_workers": 1
+      },
+      {
+        "accepted_workers": 3,
+        "epoch": 3,
+        "eval_mse_loss": 0.04524919390678406,
+        "evicted_workers": 0,
+        "rejected_workers": 1
+      },
+      {
+        "accepted_workers": 3,
+        "epoch": 4,
+        "eval_mse_loss": 0.035506561398506165,
+        "evicted_workers": 0,
+        "rejected_workers": 1
+      },
+      {
+        "accepted_workers": 3,
+        "epoch": 5,
+        "eval_mse_loss": 0.010969135910272598,
+        "evicted_workers": 1,
+        "rejected_workers": 0
+      }
+    ],
+    "summary": {
+      "all_cheaters_caught": true,
+      "all_honest_passed": true,
+      "cheater_reexecution_catches": 4,
+      "cheating_workers": 1,
+      "elapsed_seconds": 2.344,
+      "final_eval_mse_loss": 0.010969135910272598,
+      "honest_workers": 3,
+      "initial_eval_mse_loss": 8.884560585021973,
+      "loss_reduction_pct": 99.87653710270415,
+      "real_rewards_disabled": true,
+      "rounds": 5,
+      "success": true,
+      "tampered_transcript_caught": true,
+      "verifier_fault_inconclusive": true
+    }
+  },
+  "dropout": {
+    "command": "python scripts/phase4_chaos.py",
+    "summary": {
+      "aggregate_error": 0.0,
+      "dropout_rate": 0.25,
+      "dropouts": 1,
+      "duration_seconds": 0.047,
+      "minimum_survivors": 3,
+      "success": true,
+      "survivors": 3,
+      "tamper_rejected": true,
+      "workers": 4
+    }
+  }
+}
