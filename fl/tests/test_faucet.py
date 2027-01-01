@@ -339,3 +339,91 @@ def test_failed_dispense_uses_request_local_nonce(tmp_path):
     substrate.fail_submit = False
     assert service.dispense(BOB)["ok"] is True
     assert service.dispense(ALICE)["ok"] is True
+
+
+def test_http_get_drip_returns_405_and_post_scrubs_502_errors(tmp_path):
+    from http.server import ThreadingHTTPServer
+    import json
+    import threading
+    import urllib.error
+    import urllib.request
+
+    from scripts.faucet import REQUEST_TIMEOUT_SECONDS, _make_handler
+
+    clock = _Clock()
+    service, substrate = _make_service(tmp_path, clock)
+    handler = _make_handler(service)
+    assert handler.timeout == REQUEST_TIMEOUT_SECONDS
+    assert hasattr(service, "_conn_lock")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    try:
+        # GET /healthz remains 200 OK
+        with urllib.request.urlopen(f"{base}/healthz", timeout=5) as resp:
+            assert resp.status == 200
+            assert json.loads(resp.read()) == {"status": "ok"}
+
+        # GET /drip must be rejected with 405 Method Not Allowed (POST-only)
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            urllib.request.urlopen(f"{base}/drip?address={ALICE}", timeout=5)
+        assert excinfo.value.code == 405
+        assert excinfo.value.headers.get("Allow") == "POST"
+        assert substrate.submitted == []
+
+        # POST /drip succeeds
+        req = urllib.request.Request(
+            f"{base}/drip",
+            data=json.dumps({"address": ALICE}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            assert resp.status == 200
+            assert json.loads(resp.read())["ok"] is True
+
+        # Upstream transfer failure returns 502 without leaking raw exception text
+        substrate.fail_submit = True
+        req_fail = urllib.request.Request(
+            f"{base}/drip",
+            data=json.dumps({"address": BOB}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as err:
+            urllib.request.urlopen(req_fail, timeout=5)
+        assert err.value.code == 502
+        payload = json.loads(err.value.read().decode("utf-8"))
+        assert payload["error"] == "transfer_failed"
+        assert "temporary submit failure" not in payload["message"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_faucet_startup_guards_reject_production_and_fail_closed_on_import_error(
+    monkeypatch,
+):
+    import builtins
+    from scripts.faucet import validate_faucet_startup
+
+    cfg = FaucetConfig(signer_uri="private-test-signer")
+    with pytest.raises(RuntimeError, match="FLCHAIN_DEPLOYMENT_MODE=production"):
+        validate_faucet_startup(cfg, env={"FLCHAIN_DEPLOYMENT_MODE": "production"})
+
+    with pytest.raises(RuntimeError, match="unsupported FLCHAIN_DEPLOYMENT_MODE"):
+        validate_faucet_startup(cfg, env={"FLCHAIN_DEPLOYMENT_MODE": "staging"})
+
+    # Fail closed if flchain_fl.chain_client cannot be imported.
+    real_import = builtins.__import__
+
+    def blocked_import(name, *args, **kwargs):
+        if name == "flchain_fl.chain_client":
+            raise ImportError("simulated missing dependency")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", blocked_import)
+    with pytest.raises(RuntimeError, match="cannot validate FAUCET_SIGNER_URI"):
+        validate_faucet_startup(cfg, env={"FLCHAIN_DEPLOYMENT_MODE": "devnet"})

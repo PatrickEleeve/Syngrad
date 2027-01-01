@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 from collections import Counter
 from pathlib import Path
 from statistics import mean, median
@@ -83,13 +84,14 @@ def summarize(directory):
                 "median": median(values),
                 "min": min(values),
                 "max": max(values),
-                "sum": sum(values),
+                # Keep byte counts exact and float totals stable across Python versions.
+                "sum": math.fsum(values) if any(isinstance(v, float) for v in values) else sum(values),
             }
     summary["costs"] = costs
     if manifest["phase"] == "e0" and completion["experiment_exceptions"] == 0:
         q, committee = manifest["config"]["q"], manifest["config"]["committee_size"]
         # Sampling does not remove the worker's obligation to record all k steps.
-        worker = sum(
+        worker = math.fsum(
             costs[name]["mean"]
             for name in [
                 "prepare_cpu_s",
@@ -98,7 +100,7 @@ def summarize(directory):
             ]
         )
         audit = (
-            sum(
+            math.fsum(
                 costs[name]["mean"]
                 for name in [
                     "build_reveal_cpu_s",

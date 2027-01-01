@@ -63,14 +63,28 @@ def generate_crt_primes(num_shards: int) -> tuple[int, ...]:
 
 
 def resolve_signer_uri(value: str | None, env_name: str) -> str:
+    mode = os.getenv("FLCHAIN_DEPLOYMENT_MODE", "").strip().lower()
+    allow_dev = os.getenv("CHAIN_ALLOW_DEV_KEYS", "0").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    if mode == "production" and allow_dev:
+        raise SystemExit(
+            "CHAIN_ALLOW_DEV_KEYS=1 is forbidden when FLCHAIN_DEPLOYMENT_MODE=production"
+        )
     uri = value or os.getenv(env_name)
     if not uri:
         raise SystemExit(
             f"{env_name} is required. Pass the corresponding CLI flag or set {env_name}; "
             "for local dev keys, also set CHAIN_ALLOW_DEV_KEYS=1 explicitly."
         )
-    if uri in PUBLIC_DEV_KEY_URIS and os.getenv("CHAIN_ALLOW_DEV_KEYS", "0") != "1":
-        raise SystemExit(f"{env_name} uses a public dev key; set CHAIN_ALLOW_DEV_KEYS=1 only for local tests")
+    is_dev_key = uri.startswith("//") or uri in PUBLIC_DEV_KEY_URIS
+    if is_dev_key and not allow_dev:
+        raise SystemExit(
+            f"{env_name} uses a public dev key; set CHAIN_ALLOW_DEV_KEYS=1 only for local tests"
+        )
     return uri
 
 
@@ -86,7 +100,11 @@ def main() -> int:
                         help="Task reward escrow (use 0 while rewards are halted)")
     parser.add_argument("--threshold", type=int, default=2, help="Legacy shard threshold field")
     parser.add_argument("--signer", default=None, help="Worker signer URI, or CHAIN_SIGNER_URI")
-    parser.add_argument("--sudo", default=None, help="Sudo signer URI, or CHAIN_SUDO_URI; defaults to signer")
+    parser.add_argument(
+        "--sudo",
+        default=None,
+        help="Optional sudo signer URI, or CHAIN_SUDO_URI (not defaulted to signer)",
+    )
     parser.add_argument(
         "--params-id",
         default=None,
@@ -103,7 +121,12 @@ def main() -> int:
     crt_primes = generate_crt_primes(args.num_shards)
     threshold = args.threshold
     signer_uri = resolve_signer_uri(args.signer, "CHAIN_SIGNER_URI")
-    sudo_uri = resolve_signer_uri(args.sudo or os.getenv("CHAIN_SUDO_URI") or signer_uri, "CHAIN_SUDO_URI")
+    raw_sudo_uri = args.sudo or os.getenv("CHAIN_SUDO_URI") or None
+    sudo_uri = (
+        resolve_signer_uri(raw_sudo_uri, "CHAIN_SUDO_URI")
+        if raw_sudo_uri is not None
+        else None
+    )
 
     client = SubstrateRPCClient(
         args.rpc,

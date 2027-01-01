@@ -4,6 +4,11 @@
 services:
   worker:
     environment:
+      FLCHAIN_DEPLOYMENT_MODE: production
+      FLCHAIN_ALLOW_INSECURE_GRPC: "0"
+      CHAIN_ALLOW_DEV_KEYS: "0"
+      FLCHAIN_POTT: "1"
+      FLCHAIN_PULL_GLOBAL: "1"
       AGGREGATOR_AUTH_TOKEN: ${AGGREGATOR_AUTH_TOKEN:?set the worker's aggregator authentication token}
       AGGREGATOR_CA_CERT_PATH: /run/flchain-secrets/aggregator-ca.crt
       FLCHAIN_THRESHOLD_UNMASK: "1"

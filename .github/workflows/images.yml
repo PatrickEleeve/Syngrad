@@ -31,6 +31,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Validate immutable image tags
         shell: bash
@@ -383,7 +385,7 @@ jobs:
           }[os.environ["FLCHAIN_SMOKE_COMPONENT"]]
           missing = [name for name in required if not callable(getattr(flchain_privacy, name, None))]
           if missing:
-              raise SystemExit(f"missing protocol-v6 flchain_privacy symbols: {missing}")
+              raise SystemExit(f"missing required flchain_privacy symbols: {missing}")
           component = os.environ["FLCHAIN_SMOKE_COMPONENT"]
           if component == "worker":
               import torch
@@ -394,7 +396,7 @@ jobs:
                   raise SystemExit(f"worker image must use CPU-only Torch, got CUDA {torch.version.cuda}")
           elif importlib.util.find_spec("torch") is not None:
               raise SystemExit("aggregator image must not contain Torch")
-          print("protocol-v6 flchain_privacy symbols ok")
+          print("required flchain_privacy symbols ok")
           '
               ;;
             *)

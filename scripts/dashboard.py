@@ -109,8 +109,75 @@ def _query_map(substrate: Any, module: str, storage: str) -> list[tuple[Any, Any
         return []
 
 
+def _query_value_at(
+    substrate: Any,
+    module: str,
+    storage: str,
+    params: list[Any] | None = None,
+    *,
+    block_hash: str | None = None,
+) -> Any:
+    try:
+        if block_hash:
+            try:
+                return _value_of(
+                    substrate.query(
+                        module=module,
+                        storage_function=storage,
+                        params=params or [],
+                        block_hash=block_hash,
+                    )
+                )
+            except TypeError:
+                pass
+        return _value_of(
+            substrate.query(
+                module=module, storage_function=storage, params=params or []
+            )
+        )
+    except Exception:
+        return None
+
+
+def _classify_audit_result(result: Any) -> str:
+    entry = _value_of(result)
+    if not isinstance(entry, dict):
+        raise ValueError("AuditResults entry did not decode to a mapping")
+    if "outcome" in entry or "verdict" in entry:
+        raw_outcome = _value_of(entry.get("outcome", entry.get("verdict")))
+        if isinstance(raw_outcome, dict):
+            raw_outcome = next(iter(raw_outcome.keys()), None)
+        if isinstance(raw_outcome, str):
+            norm = raw_outcome.strip().lower()
+            if norm in {"pass", "passed"}:
+                return "passed"
+            if norm in {"fail", "failed"}:
+                return "failed"
+            if norm == "inconclusive":
+                return "inconclusive"
+    if "passed" in entry:
+        passed = _value_of(entry["passed"])
+        if passed is None:
+            return "inconclusive"
+        if isinstance(passed, dict):
+            variant = next(iter(passed.keys()), "")
+            if str(variant).strip().lower() == "inconclusive":
+                return "inconclusive"
+        if isinstance(passed, str):
+            norm = passed.strip().lower()
+            if norm == "inconclusive":
+                return "inconclusive"
+            if norm in {"pass", "passed"}:
+                return "passed"
+            if norm in {"fail", "failed"}:
+                return "failed"
+        if isinstance(passed, bool):
+            return "passed" if passed else "failed"
+    raise ValueError("AuditResults did not decode a valid verdict")
+
+
 def _collect_audit_counts(substrate: Any, head: str) -> dict[str, Any]:
-    counts = {"pending": 0, "passed": 0, "failed": 0}
+    counts = {"pending": 0, "passed": 0, "failed": 0, "inconclusive": 0}
     try:
         if not head:
             raise ValueError("Audit statistics require a chain head")
@@ -129,12 +196,20 @@ def _collect_audit_counts(substrate: Any, head: str) -> dict[str, Any]:
                     counts["pending"] += len(entries)
                     continue
                 for result in entries:
-                    passed = _value_of(_value_of(result)["passed"])
-                    if not isinstance(passed, bool):
-                        raise ValueError("AuditResults did not decode a boolean verdict")
-                    counts["passed" if passed else "failed"] += 1
+                    counts[_classify_audit_result(result)] += 1
+        chain_inconclusive = _query_value_at(
+            substrate, "FlPow", "InconclusiveAudits", block_hash=head
+        )
+        if chain_inconclusive is not None and not isinstance(chain_inconclusive, bool):
+            counts["inconclusive"] = max(counts["inconclusive"], int(chain_inconclusive))
     except Exception:
-        return {"available": False, "pending": None, "passed": None, "failed": None}
+        return {
+            "available": False,
+            "pending": None,
+            "passed": None,
+            "failed": None,
+            "inconclusive": None,
+        }
     return {"available": True, **counts}
 
 
@@ -369,11 +444,45 @@ def poller(
         time.sleep(interval)
 
 
-def serve(host: str, port: int, snapshot: Snapshot) -> None:
-    html = _HTML_PATH.read_bytes()
+_CSP_POLICY = (
+    "default-src 'none'; "
+    "script-src 'unsafe-inline'; "
+    "style-src 'unsafe-inline'; "
+    "connect-src 'self'; "
+    "base-uri 'none'; "
+    "frame-ancestors 'none'; "
+    "form-action 'none'"
+)
 
+
+def _allowed_hosts(host: str, port: int) -> set[str]:
+    normalized = host.strip().lower().strip("[]")
+    if normalized in {"127.0.0.1", "localhost", "::1", ""}:
+        names = {"127.0.0.1", "localhost", "[::1]", "::1"}
+    elif ":" in normalized:
+        names = {f"[{normalized}]", normalized}
+    else:
+        names = {normalized}
+    allowed = set(names)
+    for name in names:
+        allowed.add(f"{name}:{port}")
+    return allowed
+
+
+def _make_handler(
+    html: bytes, snapshot: Snapshot, allowed_hosts: set[str]
+) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
+        timeout = 10.0
+
+        def _is_allowed_host(self) -> bool:
+            raw_host = (self.headers.get("Host") or "").strip().lower()
+            return bool(raw_host) and raw_host in allowed_hosts
+
         def do_GET(self) -> None:  # noqa: N802
+            if not self._is_allowed_host():
+                self._send(HTTPStatus.FORBIDDEN, b"invalid host", "text/plain")
+                return
             if self.path in ("/", "/index.html"):
                 self._send(HTTPStatus.OK, html, "text/html; charset=utf-8")
             elif self.path == "/api/status":
@@ -390,11 +499,23 @@ def serve(host: str, port: int, snapshot: Snapshot) -> None:
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Security-Policy", _CSP_POLICY)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
             self.end_headers()
             self.wfile.write(body)
 
-    server = ThreadingHTTPServer((host, port), Handler)
-    print(f"dashboard: http://{host}:{port}/")
+    return Handler
+
+
+def serve(host: str, port: int, snapshot: Snapshot) -> None:
+    html = _HTML_PATH.read_bytes()
+    allowed_hosts: set[str] = set()
+    handler = _make_handler(html, snapshot, allowed_hosts)
+    server = ThreadingHTTPServer((host, port), handler)
+    allowed_hosts.update(_allowed_hosts(host, server.server_port))
+    print(f"dashboard: http://{host}:{server.server_port}/")
     server.serve_forever()
 
 

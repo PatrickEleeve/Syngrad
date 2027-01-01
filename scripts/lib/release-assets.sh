@@ -148,40 +148,114 @@ flchain_release_cache_dir() {
   printf '%s/%s\n' "${cache_root%/}" "$version"
 }
 
+FLCHAIN_RELEASE_MAX_BYTES="${FLCHAIN_RELEASE_MAX_BYTES:-536870912}"
+
 flchain_require_release_url() {
   local url="$1"
   case "$url" in
     https://*) ;;
-    *)
+    http://*)
       if [[ "${FLCHAIN_ALLOW_INSECURE_RELEASE_URL:-0}" != "1" ]]; then
         echo "Release downloads require HTTPS; set FLCHAIN_ALLOW_INSECURE_RELEASE_URL=1 only for a trusted local test mirror" >&2
         return 1
       fi
       ;;
+    *)
+      echo "Release downloads require an HTTPS URL (got: $url)" >&2
+      return 1
+      ;;
   esac
+}
+
+flchain_release_max_bytes() {
+  local max_bytes="${FLCHAIN_RELEASE_MAX_BYTES:-536870912}"
+  if [[ ! "$max_bytes" =~ ^[1-9][0-9]*$ ]]; then
+    echo "FLCHAIN_RELEASE_MAX_BYTES must be a positive integer (got: $max_bytes)" >&2
+    return 1
+  fi
+  printf '%s\n' "$max_bytes"
 }
 
 flchain_download_file() {
   local python_bin="$1" url="$2" destination="$3"
-  flchain_require_release_url "$url"
-  "$python_bin" - "$url" "$destination" <<'PY'
+  local allow_insecure="${FLCHAIN_ALLOW_INSECURE_RELEASE_URL:-0}"
+  local max_bytes
+  flchain_require_release_url "$url" || return $?
+  max_bytes="$(flchain_release_max_bytes)" || return $?
+  "$python_bin" - "$url" "$destination" "$allow_insecure" "$max_bytes" <<'PY'
 import pathlib
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
-url, destination = sys.argv[1:]
-request = urllib.request.Request(url, headers={"User-Agent": "FLChain-release-installer/1"})
+url, destination, allow_insecure_raw, max_bytes_raw = sys.argv[1:]
+allow_insecure = allow_insecure_raw == "1"
+max_bytes = int(max_bytes_raw)
+allowed_schemes = {"https", "http"} if allow_insecure else {"https"}
+
+
+def check_scheme(target: str, *, context: str) -> None:
+    scheme = urllib.parse.urlsplit(target).scheme.lower()
+    if scheme not in allowed_schemes:
+        raise SystemExit(
+            f"release download refused non-HTTPS {context}: {target}"
+        )
+
+
+class StrictRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        scheme = urllib.parse.urlsplit(resolved).scheme.lower()
+        if scheme not in allowed_schemes:
+            raise urllib.error.URLError(
+                f"refusing non-HTTPS redirect to {resolved}"
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+check_scheme(url, context="URL")
+opener = urllib.request.build_opener(StrictRedirectHandler())
+request = urllib.request.Request(
+    url, headers={"User-Agent": "FLChain-release-installer/1"}
+)
+dest_path = pathlib.Path(destination)
+total = 0
 try:
-    with urllib.request.urlopen(request, timeout=60) as response:
-        data = response.read()
+    with opener.open(request, timeout=60) as response:
+        check_scheme(response.geturl(), context="final URL")
+        raw_length = response.headers.get("Content-Length")
+        if raw_length is not None:
+            try:
+                content_length = int(raw_length)
+            except ValueError:
+                content_length = None
+            if content_length is not None and content_length > max_bytes:
+                raise SystemExit(
+                    f"release download exceeds size limit ({content_length} > {max_bytes} bytes): {url}"
+                )
+        with dest_path.open("wb") as handle:
+            while True:
+                chunk = response.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise SystemExit(
+                        f"release download exceeds size limit ({max_bytes} bytes): {url}"
+                    )
+                handle.write(chunk)
 except urllib.error.HTTPError as exc:
+    dest_path.unlink(missing_ok=True)
     if exc.code == 404:
         sys.exit(3)
     raise SystemExit(f"release download failed (HTTP {exc.code}): {url}")
-if not data:
+except BaseException:
+    dest_path.unlink(missing_ok=True)
+    raise
+if total == 0:
+    dest_path.unlink(missing_ok=True)
     raise SystemExit(f"release download was empty: {url}")
-pathlib.Path(destination).write_bytes(data)
 PY
   local rc=$?
   if [[ "$rc" == "$FLCHAIN_RELEASE_MISSING_RC" ]]; then
@@ -192,31 +266,51 @@ PY
 
 flchain_download_file_curl() {
   local url="$1" destination="$2"
-  flchain_require_release_url "$url"
+  local allow_insecure="${FLCHAIN_ALLOW_INSECURE_RELEASE_URL:-0}"
+  local max_bytes proto_args=()
+  flchain_require_release_url "$url" || return $?
+  max_bytes="$(flchain_release_max_bytes)" || return $?
   if ! command -v curl >/dev/null 2>&1; then
     echo "curl is required for the Python-free node installer; use the digest-pinned Docker image if curl is unavailable" >&2
     return 1
   fi
+  if [[ "$allow_insecure" == "1" ]]; then
+    proto_args=(--proto '=http,https' --proto-redir '=http,https')
+  else
+    proto_args=(--proto '=https' --proto-redir '=https' --tlsv1.2)
+  fi
   local status
   if ! status="$(curl --location --silent --show-error \
-    --proto '=https' --tlsv1.2 \
+    "${proto_args[@]}" \
+    --max-filesize "$max_bytes" \
     --connect-timeout 15 --max-time 120 \
     --user-agent 'FLChain-release-installer/1' \
     --write-out '%{http_code}' \
     --output "$destination" "$url")"; then
+    rm -f "$destination"
     echo "release download failed: $url" >&2
     return 1
   fi
   if [[ "$status" == "404" ]]; then
+    rm -f "$destination"
     flchain_report_missing_release "$url"
     return "$FLCHAIN_RELEASE_MISSING_RC"
   fi
   if [[ "$status" != "200" ]]; then
+    rm -f "$destination"
     echo "release download failed (HTTP $status): $url" >&2
     return 1
   fi
   if [[ ! -s "$destination" ]]; then
+    rm -f "$destination"
     echo "release download was empty: $url" >&2
+    return 1
+  fi
+  local actual_size
+  actual_size="$(wc -c < "$destination" | tr -d '[:space:]')"
+  if (( actual_size > max_bytes )); then
+    rm -f "$destination"
+    echo "release download exceeds size limit ($actual_size > $max_bytes bytes): $url" >&2
     return 1
   fi
 }

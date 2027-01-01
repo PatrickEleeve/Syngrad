@@ -1827,3 +1827,405 @@ def test_production_aggregator_env_rejects_disabling_s6b(tmp_path, overrides, fi
 
     assert finding in findings_for(overrides)
     assert finding not in findings_for({})
+
+
+def test_security_audit_scans_dockerfiles_compose_and_workflows(tmp_path):
+    from scripts import security_audit
+
+    files = security_audit.iter_files()
+    names = {path.name for path in files}
+    assert "Dockerfile.worker" in names
+    assert "Dockerfile.general-operator" in names
+    assert "docker-compose.host.yml" in names
+    assert "ci.yml" in names
+
+    # FROM --platform=... parsing and USER root check
+    df = tmp_path / "Dockerfile.sample"
+    df_text = "FROM --platform=linux/amd64 python:latest\nUSER root\n"
+    df_findings = security_audit.check_docker_images(df, df_text)
+    assert any("latest tag" in f for f in df_findings)
+    assert any("runs as root" in f for f in df_findings)
+
+    # Multi-stage Dockerfile dropping root -> clean
+    df_safe = (
+        "FROM --platform=linux/amd64 python:3.12-slim AS builder\n"
+        "USER root\n"
+        "FROM --platform=linux/amd64 python:3.12-slim\n"
+        "USER 65534:65534\n"
+    )
+    assert security_audit.check_docker_images(df, df_safe) == []
+
+    # Compose checks: 0.0.0.0:, network_mode: host, privileged: true
+    compose = tmp_path / "docker-compose.custom.yml"
+    compose_text = (
+        "services:\n"
+        "  app:\n"
+        "    privileged: true\n"
+        "    network_mode: host\n"
+        "    ports:\n"
+        '      - "0.0.0.0:8080:8080"\n'
+    )
+    comp_findings = security_audit.check_compose_exposure(compose_text, compose)
+    assert any("privileged" in f for f in comp_findings)
+    assert any("network_mode: host" in f for f in comp_findings)
+    assert any("0.0.0.0" in f for f in comp_findings)
+
+
+def test_validate_deployment_env_parsing_seed_detection_and_internal_binds(tmp_path):
+    from scripts.validate_deployment_env import DEV_PHRASE, load_env
+
+    # Inline unquoted comments stripped cleanly
+    clean = tmp_path / "clean.env"
+    clean.write_text(
+        'A=hello # trailing comment\nB="keep # inside"\nC=\'single # kept\' # ok\n',
+        encoding="utf-8",
+    )
+    assert load_env(clean) == {"A": "hello", "B": "keep # inside", "C": "single # kept"}
+
+    # Duplicate-key shadowing rejected
+    dup = tmp_path / "dup.env"
+    dup.write_text("CHAIN_ALLOW_DEV_KEYS=0\nCHAIN_ALLOW_DEV_KEYS=1\n", encoding="utf-8")
+    with pytest.raises(SystemExit, match="duplicate key"):
+        load_env(dup)
+
+    # Mixed / unterminated quotes rejected
+    mixed = tmp_path / "mixed.env"
+    mixed.write_text('FOO="bar\'\n', encoding="utf-8")
+    with pytest.raises(SystemExit, match="quotes"):
+        load_env(mixed)
+
+    # Production checks: DEV_PHRASE, BIP39, degenerate hex, case-insensitivity,
+    # and internal-only binds still rejected under FLCHAIN_ALLOW_PUBLIC_BIND=1
+    env = {
+        "FLCHAIN_DEPLOYMENT_MODE": "production",
+        "COMPOSE_PROFILES": "",
+        "DEBIAN_MIRROR": "HTTP://deb.debian.org/debian",
+        "FLCHAIN_RPC_METHODS": "unsafe",
+        "FLCHAIN_RPC_CORS": "https://ok.example,*",
+        "CHAIN_SIGNER_URI": f"{DEV_PHRASE}//prod",
+        "VERIFIER_SIGNER_URI": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+        "OPERATOR_SIGNER_URI": "0x" + "11" * 32,
+        "FLCHAIN_ALLOW_PUBLIC_BIND": "1",
+        "FLCHAIN_P2P_BIND_HOST": "0.0.0.0",
+        "FLCHAIN_RPC_BIND_HOST": "0.0.0.0",
+        "FLCHAIN_GRAFANA_BIND_HOST": "::",
+    }
+    res = _run_deployment_gate(tmp_path, env)
+    assert res.returncode == 1
+    assert "DEBIAN_MIRROR must use HTTPS" in res.stderr
+    assert "FLCHAIN_RPC_METHODS=Unsafe" in res.stderr
+    assert "FLCHAIN_RPC_CORS=all" in res.stderr
+    assert "dev_phrase" in res.stderr
+    assert "bip39_test_vector" in res.stderr
+    assert "degenerate_hex_seed" in res.stderr
+    assert "public bind FLCHAIN_RPC_BIND_HOST=0.0.0.0" in res.stderr
+    assert "public bind FLCHAIN_GRAFANA_BIND_HOST=::" in res.stderr
+    assert "FLCHAIN_P2P_BIND_HOST" not in res.stderr
+
+
+def test_s3_and_gcs_iac_hardening():
+    import copy
+    from scripts.check_audit_reveal_gcs import audit_reveal_bucket_findings as gcs_findings
+    from scripts.check_audit_reveal_s3 import bucket_policy_findings
+
+    # S3 template: extra Allow, duplicate Sid, bad DenyInsecureTransport Resource,
+    # and missing ReaderPolicy KMS condition all fail closed.
+    base = json.loads(
+        (ROOT / "scripts" / "audit-reveal-s3-cloudformation.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert cloudformation_template_findings(base) == []
+
+    extra_allow = copy.deepcopy(base)
+    extra_allow["Resources"]["AuditRevealBucketPolicy"]["Properties"]["PolicyDocument"][
+        "Statement"
+    ].append(
+        {
+            "Sid": "SneakyAllow",
+            "Effect": "Allow",
+            "Principal": "*",
+            "Action": "s3:GetObject",
+            "Resource": "*",
+        }
+    )
+    assert any(
+        "Allow" in item or "unexpected" in item
+        for item in cloudformation_template_findings(extra_allow)
+    )
+
+    dup_sid = copy.deepcopy(base)
+    stmts = dup_sid["Resources"]["AuditRevealBucketPolicy"]["Properties"][
+        "PolicyDocument"
+    ]["Statement"]
+    stmts.append(copy.deepcopy(stmts[0]))
+    assert any(
+        "duplicate Sid" in item for item in cloudformation_template_findings(dup_sid)
+    )
+
+    bad_tls_res = copy.deepcopy(base)
+    bad_tls_res["Resources"]["AuditRevealBucketPolicy"]["Properties"]["PolicyDocument"][
+        "Statement"
+    ][0]["Resource"] = "arn:aws:s3:::other-bucket/*"
+    assert any(
+        "DenyInsecureTransport" in item
+        for item in cloudformation_template_findings(bad_tls_res)
+    )
+
+    bad_kms_cond = copy.deepcopy(base)
+    bad_kms_cond["Resources"]["ReaderPolicy"]["Properties"]["PolicyDocument"][
+        "Statement"
+    ][1]["Condition"] = {}
+    assert any(
+        "ReaderPolicy KMS decrypt condition" in item
+        for item in cloudformation_template_findings(bad_kms_cond)
+    )
+
+    # Live bucket policy: rejects extra Allow and wrong DenyInsecureTransport Resource
+    kms_arn = "arn:aws:kms:us-east-1:123456789012:key/1234-abcd"
+    healthy_doc = json.loads(
+        _HealthyAuditRevealS3(
+            bucket="flchain-bucket",
+            kms_key_id=kms_arn,
+            region="us-east-1",
+            prefix="audit-reveals",
+        ).get_bucket_policy()["Policy"]
+    )
+    assert (
+        bucket_policy_findings(
+            healthy_doc,
+            bucket="flchain-bucket",
+            prefix="audit-reveals",
+            kms_key_id=kms_arn,
+        )
+        == []
+    )
+    bad_live = copy.deepcopy(healthy_doc)
+    bad_live["Statement"][0]["Resource"] = ["arn:aws:s3:::flchain-bucket/*"]
+    bad_live["Statement"].append(
+        {
+            "Sid": "ExtraAllow",
+            "Effect": "Allow",
+            "Principal": "*",
+            "Action": "s3:GetObject",
+            "Resource": "*",
+        }
+    )
+    live_findings = bucket_policy_findings(
+        bad_live,
+        bucket="flchain-bucket",
+        prefix="audit-reveals",
+        kms_key_id=kms_arn,
+    )
+    assert any("Allow" in item for item in live_findings)
+    assert any("insecure transport" in item for item in live_findings)
+
+    # GCS base template role_id stays <= 64 chars even for northamerica-northeast1
+    gcs_base = json.loads(
+        (ROOT / "scripts" / "audit-reveal-gcs-base.tf.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    loc_hash = hashlib.sha256(b"northamerica-northeast1").hexdigest()[:12]
+    for role, res in gcs_base["resource"]["google_project_iam_custom_role"].items():
+        rendered = (
+            res["role_id"]
+            .replace("${substr(var.genesis_hash, 0, 12)}", "a" * 12)
+            .replace("${substr(sha256(var.location), 0, 12)}", loc_hash)
+        )
+        assert len(rendered) <= 64, (role, rendered)
+
+    # GCS live policy check pins owning project for custom roles
+    class _ForeignRoleSession:
+        def get(self, url, **_kwargs):
+            class _Resp:
+                def __init__(self, payload):
+                    self._payload = payload
+
+                def raise_for_status(self):
+                    pass
+
+                def json(self):
+                    return self._payload
+
+            kms = "projects/owning-proj/locations/us-central1/keyRings/audit/cryptoKeys/reveals"
+            if url.endswith("/iam"):
+                return _Resp(
+                    {
+                        "version": 3,
+                        "bindings": [
+                            {
+                                "role": "projects/foreign-proj/roles/flchainAuditReader",
+                                "members": [
+                                    "serviceAccount:reader-sa@owning-proj.iam.gserviceaccount.com"
+                                ],
+                            }
+                        ],
+                    }
+                )
+            if url.endswith("/b/flchain-audit-reveals"):
+                return _Resp(
+                    {
+                        "projectNumber": "123456789012",
+                        "location": "us-central1",
+                        "iamConfiguration": {
+                            "uniformBucketLevelAccess": {"enabled": True},
+                            "publicAccessPrevention": "enforced",
+                        },
+                        "versioning": {"enabled": True},
+                        "encryption": {"defaultKmsKeyName": kms},
+                        "retentionPolicy": {
+                            "retentionPeriod": str(30 * 86400),
+                            "isLocked": True,
+                        },
+                    }
+                )
+            if url.endswith(":getIamPolicy"):
+                return _Resp(
+                    {
+                        "bindings": [
+                            {
+                                "role": "roles/cloudkms.cryptoKeyEncrypterDecrypter",
+                                "members": [
+                                    "serviceAccount:service-123456789012@gs-project-accounts.iam.gserviceaccount.com"
+                                ],
+                            }
+                        ]
+                    }
+                )
+            return _Resp(
+                {
+                    "name": kms,
+                    "purpose": "ENCRYPT_DECRYPT",
+                    "primary": {"state": "ENABLED"},
+                    "rotationPeriod": "7776000s",
+                }
+            )
+
+    foreign_findings = gcs_findings(
+        _ForeignRoleSession(),
+        bucket="flchain-audit-reveals",
+        project_number="123456789012",
+        kms_key_name="projects/owning-proj/locations/us-central1/keyRings/audit/cryptoKeys/reveals",
+        location="us-central1",
+        prefix="audit-reveals",
+        genesis_hash="ab" * 32,
+        min_retention_days=30,
+    )
+    assert any("pinned owning project" in item for item in foreign_findings)
+
+
+def test_compute_gang_preflight_ssh_digest_and_env_hardening(tmp_path, monkeypatch):
+    from scripts import compute_gang_preflight as preflight
+
+    known = tmp_path / "known_hosts"
+    known.write_text("host ssh-ed25519 AAAA\n", encoding="utf-8")
+
+    # Leading '-' in user or host is rejected
+    for bad_host in ("-oProxyCommand=evil@host", "user@-host"):
+        with pytest.raises(ValueError, match="user@host"):
+            preflight.ssh_command({"host": bad_host, "known_hosts": str(known)}, ["id"])
+
+    # Valid host gets '--' and DOCKER_TLS_VERIFY / DOCKER_CERT_PATH cleared
+    cmd = preflight.ssh_command(
+        {"host": "worker@host1", "known_hosts": str(known)}, ["docker", "info"]
+    )
+    assert "--" in cmd
+    assert cmd[cmd.index("--") + 1] == "worker@host1"
+    assert "SetEnv=DOCKER_TLS_VERIFY=" in cmd
+    assert "SetEnv=DOCKER_CERT_PATH=" in cmd
+
+    monkeypatch.setenv("DOCKER_TLS_VERIFY", "1")
+    monkeypatch.setenv("DOCKER_CERT_PATH", "/tmp/certs")
+    clean = preflight._sanitized_subprocess_env()
+    assert "DOCKER_TLS_VERIFY" not in clean
+    assert "DOCKER_CERT_PATH" not in clean
+
+    # Digest validation accepts repo@sha256 and bare sha256, rejects malformed refs
+    digest = "sha256:" + "a" * 64
+    assert preflight.validate_image_digest(digest) == digest
+    assert (
+        preflight.validate_image_digest(f"ghcr.io/org/app@{digest}")
+        == f"ghcr.io/org/app@{digest}"
+    )
+    for bad_img in (
+        f"ghcr.io/org/app:latest@{digest}",
+        f"-bad/app@{digest}",
+        f"ghcr.io//app@{digest}",
+        "ghcr.io/org/app:v1",
+    ):
+        with pytest.raises(ValueError, match="immutable image digest"):
+            preflight.validate_image_digest(bad_img)
+
+
+def test_fetch_mnist_enforces_https_checksum_and_size_cap(tmp_path):
+    from scripts import fetch_mnist
+
+    assert fetch_mnist.main(["--mirror", "http://example.invalid/mnist", "--out", str(tmp_path)]) == 2
+    with pytest.raises(ValueError, match="https://"):
+        fetch_mnist.validate_mirror_url("file:///etc/passwd")
+
+    # Tampered existing file fails SHA-256 verification and is unlinked
+    target = tmp_path / "t10k-labels-idx1-ubyte.gz"
+    target.write_bytes(b"corrupt")
+    result = fetch_mnist._download_and_verify(
+        "http://example.invalid/t10k-labels-idx1-ubyte.gz",
+        target,
+        timeout=1.0,
+        expected_sha256=fetch_mnist.EXPECTED_SHA256["t10k-labels-idx1-ubyte.gz"],
+    )
+    assert result is False
+    assert not target.exists()
+
+
+def test_operator_loops_hardening(monkeypatch):
+    from scripts import auditor_settle_loop, deploy_task, leader_loop, verifier_loop
+
+    # 1. run_worker.sh must not default CHAIN_SUDO_URI to CHAIN_SIGNER_URI
+    run_worker = (ROOT / "scripts" / "run_worker.sh").read_text(encoding="utf-8")
+    assert "CHAIN_SUDO_URI" not in run_worker
+
+    # 2. deploy_task.py rejects production CHAIN_ALLOW_DEV_KEYS=1 and bare // derivations
+    monkeypatch.setenv("FLCHAIN_DEPLOYMENT_MODE", "production")
+    monkeypatch.setenv("CHAIN_ALLOW_DEV_KEYS", "1")
+    with pytest.raises(SystemExit, match="CHAIN_ALLOW_DEV_KEYS=1 is forbidden"):
+        deploy_task.resolve_signer_uri("private-signer", "CHAIN_SIGNER_URI")
+    monkeypatch.setenv("CHAIN_ALLOW_DEV_KEYS", "0")
+    with pytest.raises(SystemExit, match="public dev key"):
+        deploy_task.resolve_signer_uri("//Alice//stash", "CHAIN_SIGNER_URI")
+
+    # 3. auditor_settle_loop blocks GCS with legacy RESOLVE_AUDITS and rejects production dev keys
+    monkeypatch.setenv("CHAIN_ALLOW_DEV_KEYS", "0")
+    with pytest.raises(RuntimeError, match="GCS"):
+        auditor_settle_loop.validate_audit_transport_config(
+            deployment_mode="devnet",
+            reveal_directory=None,
+            reveal_backend="gcs",
+            allow_unverified_audits=False,
+            resolve_audits=True,
+        )
+    monkeypatch.setenv("CHAIN_ALLOW_DEV_KEYS", "1")
+    with pytest.raises(RuntimeError, match="CHAIN_ALLOW_DEV_KEYS=1 is forbidden"):
+        auditor_settle_loop.validate_audit_transport_config(
+            deployment_mode="production",
+            reveal_directory=None,
+            reveal_backend="s3",
+            allow_unverified_audits=False,
+            resolve_audits=False,
+            cleanup_state_path="/tmp/cleanup.json",
+        )
+
+    # 4. verifier_loop normalizes deployment mode, rejects production dev keys,
+    #    and classifies WS/connection errors for reconnect
+    monkeypatch.setenv("FLCHAIN_DEPLOYMENT_MODE", "prodution")
+    with pytest.raises(ValueError, match="FLCHAIN_DEPLOYMENT_MODE"):
+        verifier_loop._current_deployment_mode()
+    monkeypatch.setenv("FLCHAIN_DEPLOYMENT_MODE", "production")
+    monkeypatch.setenv("CHAIN_ALLOW_DEV_KEYS", "1")
+    with pytest.raises(RuntimeError, match="CHAIN_ALLOW_DEV_KEYS=1 is forbidden"):
+        verifier_loop.build_chain()
+    assert verifier_loop._is_transport_error(ConnectionResetError("ws closed")) is True
+    assert leader_loop._is_transport_error(OSError("broken pipe")) is True
+    monkeypatch.setattr(leader_loop, "DEPLOYMENT_MODE", "production")
+    with pytest.raises(RuntimeError, match="CHAIN_ALLOW_DEV_KEYS=1 is forbidden"):
+        leader_loop.build_leaders()

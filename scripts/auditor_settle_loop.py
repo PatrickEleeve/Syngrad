@@ -152,6 +152,10 @@ def build_chain() -> SubstrateRPCClient:
     # but invalid, signer and prevents the operator from starting.
     sudo_uri = os.getenv("CHAIN_SUDO_URI") or None
     if DEPLOYMENT_MODE == "production":
+        if _env_flag("CHAIN_ALLOW_DEV_KEYS", False):
+            raise RuntimeError(
+                "CHAIN_ALLOW_DEV_KEYS=1 is forbidden in FLCHAIN_DEPLOYMENT_MODE=production"
+            )
         # Never fall back to the well-known dev keys in production: a bare
         # `//Alice` signer would cast committee votes with a public key.
         if not signer_uri:
@@ -260,8 +264,19 @@ def validate_audit_transport_config(
     cleanup_state_path: str | None = None,
 ) -> None:
     """Reject unsafe audit-loop settings before any vote is cast."""
+    backend = str(reveal_backend or "").strip().lower()
     if deployment_mode.strip().lower() != "production":
+        if resolve_audits and backend in {"s3", "gcs"}:
+            raise RuntimeError(
+                "the legacy one-reader audit resolver cannot consume a remote "
+                f"{backend.upper()} repository; set OPERATOR_RESOLVE_AUDITS=0 "
+                "and run verifier committee sidecars"
+            )
         return
+    if _env_flag("CHAIN_ALLOW_DEV_KEYS", False):
+        raise RuntimeError(
+            "CHAIN_ALLOW_DEV_KEYS=1 is forbidden in FLCHAIN_DEPLOYMENT_MODE=production"
+        )
     if allow_unverified_audits:
         raise RuntimeError(
             "OPERATOR_ALLOW_UNVERIFIED_AUDITS is forbidden in production"
@@ -271,7 +286,6 @@ def validate_audit_transport_config(
             "OPERATOR_RESOLVE_AUDITS is forbidden in production: the legacy "
             "resolver consumes the shared reveal needed by verifier committees"
         )
-    backend = str(reveal_backend or "").strip().lower()
     if backend not in {"s3", "gcs"} and not (backend == "local" and single_host_rehearsal):
         raise RuntimeError(
             "production audit cleanup requires FLCHAIN_AUDIT_REVEAL_STORE=s3 or gcs; "
@@ -1021,11 +1035,11 @@ def main() -> None:
     empty_epoch_crank = EmptyEpochCrank(
         chain, task_id=TASK_ID, retry_blocks=EMPTY_EPOCH_RETRY_BLOCKS
     )
-    if RESOLVE_AUDITS and REVEAL_BACKEND == "s3":
+    if RESOLVE_AUDITS and REVEAL_BACKEND in {"s3", "gcs"}:
         raise RuntimeError(
-            "the legacy one-reader audit resolver cannot consume the remote "
-            "S3 repository; set OPERATOR_RESOLVE_AUDITS=0 and run verifier "
-            "committee sidecars"
+            "the legacy one-reader audit resolver cannot consume a remote "
+            f"{REVEAL_BACKEND.upper()} repository; set OPERATOR_RESOLVE_AUDITS=0 "
+            "and run verifier committee sidecars"
         )
     resolver_store = (
         _build_operator_audit_reveal_store(
