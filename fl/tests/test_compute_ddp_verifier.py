@@ -303,7 +303,15 @@ def test_service_verifies_funded_v2_checkpoint_and_exact_policy(actual, tmp_path
     execution = tmp_path / "execution.json"
     execution.write_text(
         json.dumps(
-            {"status": "COMPLETED", "returncode": 0, "verification": "not_performed"}
+            {
+                "version": 1,
+                "status": "COMPLETED",
+                "returncode": 0,
+                "verification": "not_performed",
+                "architecture": "",
+                "gpu_devices": [],
+                "environment_digest": "",
+            }
         )
     )
     files = delivery_members(c["workload"], output)

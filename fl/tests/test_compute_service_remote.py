@@ -30,8 +30,11 @@ from flchain_fl.compute_service_remote import (
     RemoteCoordinatorPort,
     ConfiguredRemoteBase,
     FundedManifestDispatcher,
+    MAX_EXECUTION_METADATA_BYTES,
     PostgreSQLFenceReader,
     configured_remote_port,
+    load_execution_metadata,
+    materialize_remote_output,
 )
 from flchain_fl.compute_workloads import WorkloadManifest, builtin_registry
 from test_compute_remote_worker import CPUBackend
@@ -662,8 +665,6 @@ def test_remote_worker_large_checkpoint_resumes_shards_and_verifier_streams(
         CHECKPOINT_FORMAT,
         checkpoint_from_bytes,
     )
-    from flchain_fl.compute_service_remote import materialize_remote_output
-
     c = composed
     original_read = Path.read_bytes
 
@@ -799,6 +800,120 @@ def test_remote_worker_large_checkpoint_resumes_shards_and_verifier_streams(
     finally:
         if restarted[0]:
             c.worker.close()
+
+
+def test_checkpoint_execution_limit_precedes_shard_fetch(tmp_path, monkeypatch):
+    from flchain_fl.compute_checkpoint_store import (
+        CheckpointMetadata,
+        publish_checkpoint,
+    )
+
+    store = LocalArtifactStore(tmp_path / "execution-limit-store")
+    source = tmp_path / "execution.json"
+    source.write_bytes(b"x" * (MAX_EXECUTION_METADATA_BYTES + 1))
+    _, root = publish_checkpoint(
+        store,
+        {"execution.json": source},
+        metadata=CheckpointMetadata(
+            "output", "a" * 64, "b" * 64, 0, "flchain-output-v2"
+        ),
+        tenant="tenant",
+        readers=("verifier",),
+        obligations=("payment",),
+        retain_until=1000,
+        safety_period=7,
+    )
+    fetched = []
+
+    def unexpected_fetch(*args, **kwargs):
+        fetched.append((args, kwargs))
+        raise AssertionError("oversized execution metadata fetched a shard")
+
+    monkeypatch.setattr(
+        "flchain_fl.compute_service_remote.stream_artifact", unexpected_fetch
+    )
+    with pytest.raises(ValueError, match="execution metadata exceeds"):
+        materialize_remote_output(
+            store,
+            root.manifest_hash,
+            tmp_path / "oversized-output",
+            tenant="tenant",
+            principal="verifier",
+            resume_dir=tmp_path / "oversized-cache",
+        )
+    assert fetched == [] and not (tmp_path / "oversized-output").exists()
+    store.db.close()
+
+
+def test_dense_execution_metadata_does_not_poison_next_parse(tmp_path):
+    valid = {
+        "version": 1,
+        "status": "COMPLETED",
+        "returncode": 0,
+        "verification": "not_performed",
+        "architecture": "amd64",
+        "gpu_devices": [],
+        "environment_digest": "sha256:" + "a" * 64,
+    }
+    metadata = tmp_path / "execution.json"
+    dense = dict(valid, gpu_devices=["x" * 128 for _ in range(65)])
+    metadata.write_text(json.dumps(dense))
+    assert metadata.stat().st_size <= MAX_EXECUTION_METADATA_BYTES
+    with pytest.raises(ValueError, match="execution GPU devices"):
+        load_execution_metadata(metadata)
+
+    metadata.write_text(json.dumps(dict(valid, unexpected={"nested": [0] * 100})))
+    with pytest.raises(ValueError, match="execution metadata fields"):
+        load_execution_metadata(metadata)
+
+    metadata.write_text(json.dumps(valid))
+    assert load_execution_metadata(metadata) == valid
+
+
+def test_legacy_execution_limit_precedes_base64_decode(tmp_path, monkeypatch):
+    import flchain_fl.compute_service_remote as remote
+
+    store = LocalArtifactStore(tmp_path / "legacy-execution-limit-store")
+    encoded = "A" * (((MAX_EXECUTION_METADATA_BYTES + 2) // 3) * 4 + 1)
+    raw = json.dumps(
+        {
+            "version": 1,
+            "files": {
+                "execution.json": {
+                    "sha256": "a" * 64,
+                    "data_base64": encoded,
+                }
+            },
+        }
+    ).encode()
+    root = store.publish(
+        raw,
+        tenant="tenant",
+        readers=("verifier",),
+        obligations=("payment",),
+        retain_until=1000,
+        safety_period=7,
+        format="application/vnd.flchain.output-bundle+json",
+        environment_digest="sha256:" + "b" * 64,
+    )
+    decoded = []
+
+    def unexpected_decode(*args, **kwargs):
+        decoded.append((args, kwargs))
+        raise AssertionError("oversized execution metadata reached base64 decoding")
+
+    monkeypatch.setattr(remote.base64, "b64decode", unexpected_decode)
+    with pytest.raises(ValueError, match="execution metadata exceeds"):
+        materialize_remote_output(
+            store,
+            root.manifest_hash,
+            tmp_path / "legacy-output",
+            tenant="tenant",
+            principal="verifier",
+            resume_dir=tmp_path / "legacy-cache",
+        )
+    assert decoded == [] and not (tmp_path / "legacy-output").exists()
+    store.db.close()
 
 
 @pytest.mark.parametrize(
