@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import ipaddress
+import os
 import re
 from typing import Any
 
@@ -31,6 +32,16 @@ from .audit_transport import (
     load_bounded_audit_reveal_payload,
     normalize_audit_reveal_key,
 )
+
+_GCS_TIMEOUT: tuple[float, float] = (10.0, 30.0)
+
+
+def _default_gcs_retry() -> Any:
+    try:
+        from google.api_core.retry import Retry  # type: ignore[import-untyped]
+    except ImportError:  # pragma: no cover - optional dependency
+        return None
+    return Retry(initial=0.5, maximum=5.0, multiplier=2.0, deadline=30.0)
 
 
 class AuditRevealGCSUnavailableError(AuditRevealRemoteUnavailableError):
@@ -89,6 +100,8 @@ class GCSAuditRevealStore(S3AuditRevealStore):
         client: Any | None = None,
         max_reveal_bytes: int = MAX_AUDIT_REVEAL_BYTES,
         require_auth: bool = True,
+        timeout: float | tuple[float, float] = _GCS_TIMEOUT,
+        retry: Any = None,
     ) -> None:
         self.bucket = _validate_gcs_bucket(bucket)
         if not re.fullmatch(r"[0-9]+", expected_project_number):
@@ -101,10 +114,16 @@ class GCSAuditRevealStore(S3AuditRevealStore):
         self.prefix = _normalize_prefix(prefix)
         self._signer, self._verifier = signer, verifier
         self._require_auth = bool(require_auth)
+        self._timeout = timeout
+        self._retry = _default_gcs_retry() if retry is None else retry
         self.max_reveal_bytes = int(max_reveal_bytes)
         if not 0 < self.max_reveal_bytes <= MAX_AUDIT_REVEAL_BYTES:
             raise ValueError("GCS audit reveal byte limit is out of range")
         if client is None:
+            if os.environ.get("STORAGE_EMULATOR_HOST", "").strip():
+                raise ValueError(
+                    "GCS audit reveal store refuses STORAGE_EMULATOR_HOST override"
+                )
             try:
                 from google.cloud import storage
             except ImportError as exc:
@@ -129,7 +148,7 @@ class GCSAuditRevealStore(S3AuditRevealStore):
         if self._bucket_checked and not force:
             return
         try:
-            self._bucket.reload()
+            self._bucket.reload(timeout=self._timeout, retry=self._retry)
         except Exception as exc:
             raise AuditRevealGCSUnavailableError(
                 "GCS bucket metadata unavailable"
@@ -174,11 +193,17 @@ class GCSAuditRevealStore(S3AuditRevealStore):
             )
         return int(generation)
 
-    def _load_blob(self, object_key: str) -> Any:
+    def _load_blob(
+        self, object_key: str, *, generation: int | None = None
+    ) -> Any:
         self._check_bucket()
-        blob = self._bucket.blob(object_key)
+        blob = (
+            self._bucket.blob(object_key, generation=generation)
+            if generation is not None
+            else self._bucket.blob(object_key)
+        )
         try:
-            blob.reload()
+            blob.reload(timeout=self._timeout, retry=self._retry)
         except Exception as exc:
             if _status(exc) == 404:
                 self._check_bucket(force=True)
@@ -191,24 +216,37 @@ class GCSAuditRevealStore(S3AuditRevealStore):
         self._validate_blob(blob)
         return blob
 
-    def _get_encoded(self, object_key: str) -> tuple[bytes, AuditRevealObjectRef]:
-        blob = self._load_blob(object_key)
+    def _get_encoded(
+        self, object_key: str, *, expected_generation: int | None = None
+    ) -> tuple[bytes, AuditRevealObjectRef]:
+        blob = self._load_blob(object_key, generation=expected_generation)
         generation = self._validate_blob(blob)
-        try:
-            raw = blob.download_as_bytes(
-                start=0,
-                end=self.max_reveal_bytes,
-                raw_download=True,
-                if_generation_match=generation,
-                checksum=None,
+        if expected_generation is not None and generation != expected_generation:
+            raise AuditRevealIntegrityError(
+                "GCS object generation differs from upload confirmation"
             )
-        except Exception as exc:
-            if _status(exc) == 404:
-                self._check_bucket(force=True)
-                raise AuditRevealNotFoundError(
-                    "GCS audit reveal generation is absent"
-                ) from exc
-            raise AuditRevealGCSUnavailableError("GCS body unavailable") from exc
+        if blob.size == 0:
+            # Avoid issuing a ranged GET (bytes=0-N) against a 0-byte object,
+            # which GCS rejects with HTTP 416 Range Not Satisfiable.
+            raw: bytes = b""
+        else:
+            try:
+                raw = blob.download_as_bytes(
+                    start=0,
+                    end=self.max_reveal_bytes,
+                    raw_download=True,
+                    if_generation_match=generation,
+                    checksum=None,
+                    timeout=self._timeout,
+                    retry=self._retry,
+                )
+            except Exception as exc:
+                if _status(exc) == 404:
+                    self._check_bucket(force=True)
+                    raise AuditRevealNotFoundError(
+                        "GCS audit reveal generation is absent"
+                    ) from exc
+                raise AuditRevealGCSUnavailableError("GCS body unavailable") from exc
         if (
             not isinstance(raw, bytes)
             or len(raw) != blob.size
@@ -236,9 +274,12 @@ class GCSAuditRevealStore(S3AuditRevealStore):
     ) -> AuditRevealObjectRef:
         self._require_role(AuditRevealStoreRole.WRITER)
         key = normalize_audit_reveal_key(worker, task_id, epoch, shard_index)
-        raw = bytes(encoded)
-        if len(raw) > self.max_reveal_bytes:
+        if not isinstance(encoded, (bytes, bytearray, memoryview)):
+            raise AuditRevealStoreError("audit reveal entry must be bytes")
+        size = encoded.nbytes if isinstance(encoded, memoryview) else len(encoded)
+        if size > self.max_reveal_bytes:
             raise AuditRevealStoreError("audit reveal entry exceeds size limit")
+        raw = bytes(encoded)
         load_bounded_audit_reveal_payload(raw)
         self._check_bucket()
         object_key = self.object_key(*key)
@@ -253,6 +294,8 @@ class GCSAuditRevealStore(S3AuditRevealStore):
                 content_type="application/json",
                 if_generation_match=0,
                 checksum="md5",
+                timeout=self._timeout,
+                retry=self._retry,
             )
         except Exception as exc:
             status = _status(exc)
@@ -264,8 +307,10 @@ class GCSAuditRevealStore(S3AuditRevealStore):
                 except AuditRevealNotFoundError:
                     pass
             raise AuditRevealGCSUnavailableError("GCS upload unavailable") from exc
-        self._validate_blob(blob)
-        observed, reference = self._get_encoded(object_key)
+        uploaded_generation = self._validate_blob(blob)
+        observed, reference = self._get_encoded(
+            object_key, expected_generation=uploaded_generation
+        )
         if observed != raw:
             raise AuditRevealIntegrityError("GCS post-publish bytes differ")
         return reference
@@ -280,7 +325,11 @@ class GCSAuditRevealStore(S3AuditRevealStore):
         generation = self._validate_blob(blob)
         try:
             self._bucket.delete_blob(
-                object_key, generation=generation, if_generation_match=generation
+                object_key,
+                generation=generation,
+                if_generation_match=generation,
+                timeout=self._timeout,
+                retry=self._retry,
             )
         except Exception as exc:
             if _status(exc) == 404:

@@ -142,6 +142,15 @@ def canonical_json_bytes(payload: Mapping[str, Any]) -> bytes:
     return encoded
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    decoded: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in decoded:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        decoded[key] = value
+    return decoded
+
+
 def load_bounded_audit_reveal_payload(
     encoded: bytes | bytearray | memoryview,
 ) -> dict[str, Any]:
@@ -156,7 +165,10 @@ def load_bounded_audit_reveal_payload(
         _validate_json_resource_shape(raw)
         # The pre-scan above accounts UTF-8 bytes. Decode explicitly so
         # json.loads cannot auto-detect UTF-16/32 and bypass that budget.
-        payload = json.loads(raw.decode("utf-8"))
+        payload = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_reject_duplicate_json_keys,
+        )
         _validate_transport_tree(payload)
     except (
         UnicodeDecodeError,
@@ -170,6 +182,25 @@ def load_bounded_audit_reveal_payload(
     if not isinstance(payload, dict):
         raise AuditRevealStoreError("audit reveal payload must be a JSON object")
     return payload
+
+
+def _encode_reveal_material(
+    reveal: AuditReveal | Mapping[str, Any],
+) -> dict[str, Any]:
+    """Normalize reveal material into its bounded JSON-serializable dict."""
+    material = _normalize_reveal(reveal)
+    encoded_material: dict[str, Any] = {
+        "dp_noise_seed": material.dp_noise_seed.hex(),
+        "dp_sigma": material.dp_sigma,
+        "local_entropy": material.local_entropy.hex(),
+        "chain_beacon": material.chain_beacon.hex(),
+        "beacon_block": material.beacon_block,
+        "dp_vrf_pre_output": material.dp_vrf_pre_output.hex(),
+        "dp_vrf_proof": material.dp_vrf_proof.hex(),
+    }
+    if material.transcript is not None:
+        encoded_material["transcript"] = _encode_transport_value(material.transcript)
+    return encoded_material
 
 
 def encode_audit_reveal_envelope(
@@ -189,7 +220,6 @@ def encode_audit_reveal_envelope(
     storage adapters must not grow their own subtly different encoding.
     """
     key = normalize_audit_reveal_key(worker, task_id, epoch, shard_index)
-    material = _normalize_reveal(reveal)
     payload = {
         "schema": _SCHEMA,
         "key": {
@@ -198,20 +228,8 @@ def encode_audit_reveal_envelope(
             "epoch": key[2],
             "shard_index": key[3],
         },
-        "reveal": {
-            "dp_noise_seed": material.dp_noise_seed.hex(),
-            "dp_sigma": material.dp_sigma,
-            "local_entropy": material.local_entropy.hex(),
-            "chain_beacon": material.chain_beacon.hex(),
-            "beacon_block": material.beacon_block,
-            "dp_vrf_pre_output": material.dp_vrf_pre_output.hex(),
-            "dp_vrf_proof": material.dp_vrf_proof.hex(),
-        },
+        "reveal": _encode_reveal_material(reveal),
     }
-    if material.transcript is not None:
-        payload["reveal"]["transcript"] = _encode_transport_value(
-            material.transcript
-        )
     try:
         _validate_transport_tree(payload)
     except (MemoryError, RecursionError, TypeError, ValueError) as exc:
@@ -331,6 +349,11 @@ class AuditRevealStore:
         different bytes at the occupied audit key are an explicit conflict.
         """
         key = normalize_audit_reveal_key(worker, task_id, epoch, shard_index)
+        if not isinstance(encoded, (bytes, bytearray, memoryview)):
+            raise AuditRevealStoreError("audit reveal entry must be bytes")
+        size = encoded.nbytes if isinstance(encoded, memoryview) else len(encoded)
+        if size > _MAX_REVEAL_BYTES:
+            raise AuditRevealStoreError("audit reveal entry exceeds size limit")
         raw = bytes(encoded)
         load_bounded_audit_reveal_payload(raw)
         destination = self._entry_path(*key)
@@ -482,19 +505,29 @@ class AuditRevealStore:
     ) -> bytes | None:
         key = normalize_audit_reveal_key(worker, task_id, epoch, shard_index)
         path = self._entry_path(*key)
-        flags = os.O_RDONLY
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
+        if hasattr(os, "O_CLOEXEC"):
+            flags |= os.O_CLOEXEC
         try:
             descriptor = os.open(path, flags)
         except FileNotFoundError:
             return None
 
+        read_ok = False
         try:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode):
+                raise AuditRevealStoreError("audit reveal entry must be a regular file")
             with os.fdopen(descriptor, "rb") as handle:
+                descriptor = -1
                 encoded = handle.read(_MAX_REVEAL_BYTES + 1)
+            read_ok = True
         finally:
-            if delete:
+            if descriptor >= 0:
+                os.close(descriptor)
+            if delete and read_ok:
                 try:
                     path.unlink()
                     self._fsync_directory()

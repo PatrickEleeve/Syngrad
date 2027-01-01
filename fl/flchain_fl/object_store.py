@@ -29,6 +29,7 @@ import re
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 __all__ = [
     "RetentionError",
@@ -42,6 +43,10 @@ _SAFE_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/\-]*$")
 #: (``retention_seconds=None`` resolves it), not at import time, so a process
 #: that changes the environment before building a store sees the new value.
 DEFAULT_RETENTION_SECONDS = 7 * 24 * 3600
+DEFAULT_MAX_OBJECT_BYTES = int(
+    os.getenv("FLCHAIN_DA_MAX_OBJECT_BYTES", str(512 * 1024 * 1024))
+)
+_STREAM_CHUNK_BYTES = 1024 * 1024
 
 
 class RetentionError(RuntimeError):
@@ -52,6 +57,30 @@ def _validate_key(key: str) -> str:
     if not isinstance(key, str) or not _SAFE_KEY_RE.fullmatch(key) or ".." in key:
         raise ValueError(f"invalid object key: {key!r}")
     return key
+
+
+def _validate_retention_seconds(value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("retention_seconds must be a non-negative integer")
+    if value < 0:
+        raise ValueError("retention_seconds must be non-negative")
+    return value
+
+
+def _validate_s3_endpoint(endpoint_url: str | None) -> str | None:
+    if endpoint_url is None:
+        return None
+    cleaned = str(endpoint_url).strip()
+    if not cleaned:
+        return None
+    parsed = urlsplit(cleaned)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(
+            "FLCHAIN_S3_ENDPOINT must be a valid http:// or https:// URL"
+        )
+    if parsed.username or parsed.password:
+        raise ValueError("FLCHAIN_S3_ENDPOINT must not embed credentials")
+    return cleaned
 
 
 class LocalDirObjectStore:
@@ -70,7 +99,7 @@ class LocalDirObjectStore:
             retention_seconds = int(
                 os.getenv("FLCHAIN_DA_RETENTION_SECONDS", str(DEFAULT_RETENTION_SECONDS))
             )
-        self.retention_seconds = max(0, int(retention_seconds))
+        self.retention_seconds = _validate_retention_seconds(retention_seconds)
         self.label = label
 
     @property
@@ -173,6 +202,7 @@ class S3ObjectStore:
         region_name: str | None = None,
         retention_seconds: int | None = None,
         label: str | None = None,
+        max_object_bytes: int = DEFAULT_MAX_OBJECT_BYTES,
     ) -> None:
         try:
             import boto3  # type: ignore[import-untyped]
@@ -189,12 +219,22 @@ class S3ObjectStore:
             retention_seconds = int(
                 os.getenv("FLCHAIN_DA_RETENTION_SECONDS", str(DEFAULT_RETENTION_SECONDS))
             )
-        self.retention_seconds = max(0, int(retention_seconds))
+        self.retention_seconds = _validate_retention_seconds(retention_seconds)
+        if (
+            isinstance(max_object_bytes, bool)
+            or not isinstance(max_object_bytes, int)
+            or max_object_bytes <= 0
+        ):
+            raise ValueError("max_object_bytes must be a positive integer")
+        self.max_object_bytes = max_object_bytes
+        validated_endpoint = _validate_s3_endpoint(
+            endpoint_url if endpoint_url is not None else os.getenv("FLCHAIN_S3_ENDPOINT")
+        )
         # Replica LABEL for manifests — never a credentialed URL.
         self.label = label or f"s3://{bucket}"
         self._client = boto3.client(
             "s3",
-            endpoint_url=endpoint_url or os.getenv("FLCHAIN_S3_ENDPOINT") or None,
+            endpoint_url=validated_endpoint,
             region_name=region_name or os.getenv("FLCHAIN_S3_REGION") or None,
         )
 
@@ -216,12 +256,38 @@ class S3ObjectStore:
     def put(self, key: str, data: bytes) -> None:
         self._client.put_object(Bucket=self.bucket, Key=self._full_key(key), Body=bytes(data))
 
-    def get(self, key: str) -> bytes:
+    def get(self, key: str, *, max_bytes: int | None = None) -> bytes:
+        limit = self.max_object_bytes if max_bytes is None else max_bytes
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            raise ValueError("max_bytes must be a positive integer")
         try:
             response = self._client.get_object(Bucket=self.bucket, Key=self._full_key(key))
         except self._client.exceptions.NoSuchKey as exc:
             raise FileNotFoundError(key) from exc
-        return response["Body"].read()
+        body = response["Body"]
+        close = getattr(body, "close", None)
+        try:
+            content_length = response.get("ContentLength")
+            if type(content_length) is int and content_length > limit:
+                raise ValueError(
+                    f"object {key} exceeds maximum size of {limit} bytes"
+                )
+            chunks = bytearray()
+            remaining = limit + 1
+            while remaining > 0:
+                chunk = body.read(min(_STREAM_CHUNK_BYTES, remaining))
+                if not chunk:
+                    break
+                chunks.extend(chunk)
+                remaining -= len(chunk)
+                if len(chunks) > limit:
+                    raise ValueError(
+                        f"object {key} exceeds maximum size of {limit} bytes"
+                    )
+            return bytes(chunks)
+        finally:
+            if callable(close):
+                close()
 
     def exists(self, key: str) -> bool:
         try:
@@ -289,9 +355,11 @@ def build_object_store(env: dict[str, str] | None = None) -> Any | None:
     ``FLCHAIN_DA_DIR``."""
     environ = env if env is not None else dict(os.environ)
     backend = environ.get("FLCHAIN_OBJECT_STORE", "").strip().lower()
-    retention = int(environ.get("FLCHAIN_DA_RETENTION_SECONDS", str(DEFAULT_RETENTION_SECONDS)))
     if backend in ("", "none", "disabled", "0"):
         return None
+    retention = _validate_retention_seconds(
+        int(environ.get("FLCHAIN_DA_RETENTION_SECONDS", str(DEFAULT_RETENTION_SECONDS)))
+    )
     if backend == "local":
         base_dir = environ.get("FLCHAIN_DA_DIR", "")
         if not base_dir:

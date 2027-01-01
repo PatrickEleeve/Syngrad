@@ -414,3 +414,50 @@ def test_full_retry_freezes_target_and_context_while_worker_continues():
     )
     assert restored["w"].tobytes() == expected
     assert info["reason"] == "receiver_base_missing"
+
+
+def test_large_model_over_64kib_zstd_roundtrip():
+    rng = np.random.default_rng(42)
+    base = {"w": rng.normal(size=65536).astype("float32")}
+    target = {"w": base["w"].copy()}
+    target["w"][::16] += 0.001
+
+    full_pkt, full_info = encode_weights(target, context={"kind": "large-full"})
+    decoded_full = decode_weights(
+        full_pkt,
+        expected_sha256=full_info["packet_sha256"],
+        context={"kind": "large-full"},
+    )
+    assert decoded_full["w"].tobytes() == target["w"].tobytes()
+
+    xor_pkt, xor_info = encode_weights(
+        target,
+        context={"kind": "large-xor"},
+        base=base,
+        receiver_roots=[model_root(base)],
+    )
+    assert xor_info["mode"] == "xor"
+    decoded_xor = decode_weights(
+        xor_pkt,
+        expected_sha256=xor_info["packet_sha256"],
+        context={"kind": "large-xor"},
+        base=base,
+    )
+    assert decoded_xor["w"].tobytes() == target["w"].tobytes()
+
+
+def test_bare_string_receiver_roots_rejected():
+    b, t = models()
+    with pytest.raises(TypeError, match="not a bare string"):
+        encode_weights(t, context={}, base=b, receiver_roots=model_root(b))
+
+
+def test_read_packet_rejects_symlink(tmp_path):
+    from flchain_fl.weight_transport import read_packet
+
+    target = tmp_path / "real.pkt"
+    target.write_bytes(b"hello")
+    link = tmp_path / "link.pkt"
+    link.symlink_to(target)
+    with pytest.raises(OSError):
+        read_packet(link)

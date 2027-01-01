@@ -31,13 +31,15 @@ class FakeError(Exception):
 
 
 class FakeBlob:
-    def __init__(self, bucket, name, kms_key_name=None):
+    def __init__(self, bucket, name, kms_key_name=None, generation=None):
         self.bucket, self.name = bucket, name
         self.kms_key_name = kms_key_name
+        self.requested_generation = generation
         self.metadata = None
         self._properties = {}
 
-    def reload(self):
+    def reload(self, **kwargs):
+        assert "timeout" in kwargs and "retry" in kwargs
         if self.bucket.read_error:
             raise self.bucket.read_error
         if self.name not in self.bucket.objects:
@@ -45,10 +47,16 @@ class FakeBlob:
         self.__dict__.update(self.bucket.objects[self.name])
 
     def upload_from_string(self, raw, **kwargs):
-        assert kwargs == {
-            "content_type": "application/json",
-            "if_generation_match": 0,
-            "checksum": "md5",
+        assert kwargs["content_type"] == "application/json"
+        assert kwargs["if_generation_match"] == 0
+        assert kwargs["checksum"] == "md5"
+        assert "timeout" in kwargs and "retry" in kwargs
+        assert set(kwargs) == {
+            "content_type",
+            "if_generation_match",
+            "checksum",
+            "timeout",
+            "retry",
         }
         assert self.kms_key_name == KMS
         self.bucket.uploads += 1
@@ -69,13 +77,22 @@ class FakeBlob:
             raise TimeoutError("lost response")
 
     def download_as_bytes(self, **kwargs):
-        assert kwargs == {
-            "start": 0,
-            "end": self.bucket.limit,
-            "raw_download": True,
-            "if_generation_match": 123,
-            "checksum": None,
+        assert kwargs["start"] == 0
+        assert kwargs["end"] == self.bucket.limit
+        assert kwargs["raw_download"] is True
+        assert kwargs["if_generation_match"] == 123
+        assert kwargs["checksum"] is None
+        assert "timeout" in kwargs and "retry" in kwargs
+        assert set(kwargs) == {
+            "start",
+            "end",
+            "raw_download",
+            "if_generation_match",
+            "checksum",
+            "timeout",
+            "retry",
         }
+        self.bucket.downloads += 1
         if self.bucket.download_error:
             raise self.bucket.download_error
         return self.raw[: self.bucket.limit + 1]
@@ -89,7 +106,9 @@ class FakeGCSClient:
         )
         self.objects = {}
         self.uploads = 0
+        self.downloads = 0
         self.reloads = 0
+        self.blob_calls = []
         self.lost_response = False
         self.upload_kms_override = None
         self.read_error = self.upload_error = self.download_error = None
@@ -101,17 +120,27 @@ class FakeGCSClient:
         assert name == "audit-bucket"
         return self
 
-    def reload(self):
+    def reload(self, **kwargs):
+        assert "timeout" in kwargs and "retry" in kwargs
         self.reloads += 1
         if self.bucket_error:
             raise self.bucket_error
 
     def blob(self, name, **kwargs):
+        self.blob_calls.append((name, dict(kwargs)))
         return FakeBlob(self, name, **kwargs)
 
     def delete_blob(self, name, **kwargs):
-        self.deletes.append(kwargs)
-        assert kwargs == {"generation": 123, "if_generation_match": 123}
+        assert kwargs["generation"] == 123
+        assert kwargs["if_generation_match"] == 123
+        assert "timeout" in kwargs and "retry" in kwargs
+        assert set(kwargs) == {"generation", "if_generation_match", "timeout", "retry"}
+        self.deletes.append(
+            {
+                "generation": kwargs["generation"],
+                "if_generation_match": kwargs["if_generation_match"],
+            }
+        )
         if self.delete_error:
             raise self.delete_error
         del self.objects[name]
@@ -372,3 +401,43 @@ def test_constructor_pins(project, kms):
             role="reader",
             client=FakeGCSClient(),
         )
+
+
+def test_gcs_refuses_storage_emulator_host(monkeypatch):
+    monkeypatch.setenv("STORAGE_EMULATOR_HOST", "http://127.0.0.1:4443")
+    with pytest.raises(ValueError, match="STORAGE_EMULATOR_HOST"):
+        GCSAuditRevealStore(
+            "audit-bucket",
+            genesis_hash="11" * 32,
+            expected_project_number="123456",
+            kms_key_name=KMS,
+            role="reader",
+            client=None,
+        )
+
+
+def test_gcs_publish_pins_generation_on_readback():
+    client, _, ref = published()
+    assert any(
+        name == ref.object_key and kwargs.get("generation") == 123
+        for name, kwargs in client.blob_calls
+    )
+
+
+def test_gcs_zero_byte_blob_skips_ranged_download():
+    client, _, ref = published()
+    client.downloads = 0
+    client.objects[ref.object_key]["size"] = 0
+    client.objects[ref.object_key]["raw"] = b""
+    client.objects[ref.object_key]["md5_hash"] = base64.b64encode(
+        hashlib.md5(b"").digest()
+    ).decode()
+    client.objects[ref.object_key]["metadata"] = {
+        "flchain-format": "canonical-json",
+        "flchain-sha256": hashlib.sha256(b"").hexdigest(),
+    }
+    reader = store(client, "reader")
+    # 0-byte blob skips ranged GET (avoiding HTTP 416) and fails JSON parsing cleanly.
+    with pytest.raises(AuditRevealStoreError, match="not valid JSON"):
+        reader.peek_encoded(*KEY)
+    assert client.downloads == 0

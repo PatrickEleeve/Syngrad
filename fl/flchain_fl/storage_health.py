@@ -66,6 +66,7 @@ def probe_configured_stores(env: dict[str, str] | None = None) -> dict[str, bool
             client = IPFSClient(
                 api_url=environ.get("IPFS_API_URL", "/ip4/127.0.0.1/tcp/5001"),
                 fallback_path=checkpoint_path,
+                allow_fallback=(checkpoint_backend != "ipfs"),
             )
             if checkpoint_backend == "ipfs" and not client.is_ipfs:
                 availability["storage-health:checkpoint:ipfs"] = False

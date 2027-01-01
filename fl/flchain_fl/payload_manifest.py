@@ -205,42 +205,47 @@ def _node_hash(left: bytes, right: bytes) -> bytes:
     return hashlib.sha256(b"\x01" + left + right).digest()
 
 
-def _root_from_leaves(leaves: Sequence[bytes]) -> bytes:
+def _levels_from_leaves(leaves: Sequence[bytes]) -> tuple[tuple[bytes, ...], ...]:
     if not leaves:
         raise ValueError("payload Merkle tree must contain at least one leaf")
-    level = [_require_hash("leaf", leaf) for leaf in leaves]
+    level = tuple(_require_hash("leaf", leaf) for leaf in leaves)
+    levels: list[tuple[bytes, ...]] = [level]
     while len(level) > 1:
         next_level: list[bytes] = []
         for index in range(0, len(level), 2):
             left = level[index]
             right = level[index + 1] if index + 1 < len(level) else left
             next_level.append(_node_hash(left, right))
-        level = next_level
-    return level[0]
+        level = tuple(next_level)
+        levels.append(level)
+    return tuple(levels)
 
 
-def _proof_from_leaves(leaves: Sequence[bytes], chunk_index: int) -> list[bytes]:
-    if not leaves:
+def _root_from_leaves(leaves: Sequence[bytes]) -> bytes:
+    return _levels_from_leaves(leaves)[-1][0]
+
+
+def _proof_from_levels(
+    levels: Sequence[Sequence[bytes]], chunk_index: int
+) -> list[bytes]:
+    if not levels or not levels[0]:
         raise ValueError("payload Merkle tree must contain at least one leaf")
     index = _require_uint("chunk_index", chunk_index, _U32_MAX)
-    if index >= len(leaves):
+    if index >= len(levels[0]):
         raise ValueError("chunk_index must be less than total_chunks")
 
-    level = [_require_hash("leaf", leaf) for leaf in leaves]
     proof: list[bytes] = []
-    while len(level) > 1:
+    for level in levels[:-1]:
         sibling_index = index ^ 1
         proof.append(
             level[sibling_index] if sibling_index < len(level) else level[index]
         )
-        next_level: list[bytes] = []
-        for pair_index in range(0, len(level), 2):
-            left = level[pair_index]
-            right = level[pair_index + 1] if pair_index + 1 < len(level) else left
-            next_level.append(_node_hash(left, right))
         index //= 2
-        level = next_level
     return proof
+
+
+def _proof_from_leaves(leaves: Sequence[bytes], chunk_index: int) -> list[bytes]:
+    return _proof_from_levels(_levels_from_leaves(leaves), chunk_index)
 
 
 def _leaf_hashes(
@@ -293,6 +298,7 @@ class PayloadManifest:
     vector_len: int
     chunk_hashes: tuple[bytes, ...]
     root: bytes = field(init=False)
+    _levels: tuple[tuple[bytes, ...], ...] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         # Normalise a caller-provided list/other sequence into an immutable
@@ -313,8 +319,10 @@ class PayloadManifest:
             shard_index=self.shard_index,
             vector_len=self.vector_len,
         )
+        levels = _levels_from_leaves(leaves)
         object.__setattr__(self, "chunk_hashes", chunk_hashes)
-        object.__setattr__(self, "root", _root_from_leaves(leaves))
+        object.__setattr__(self, "_levels", levels)
+        object.__setattr__(self, "root", levels[-1][0])
 
     @property
     def total_chunks(self) -> int:
@@ -345,15 +353,7 @@ class PayloadManifest:
         )
 
     def proof(self, chunk_index: int) -> list[bytes]:
-        leaves = _leaf_hashes(
-            self.chunk_hashes,
-            protocol_version=self.protocol_version,
-            task_id=self.task_id,
-            epoch=self.epoch,
-            shard_index=self.shard_index,
-            vector_len=self.vector_len,
-        )
-        return _proof_from_leaves(leaves, chunk_index)
+        return _proof_from_levels(self._levels, chunk_index)
 
     def verify_chunk(
         self,

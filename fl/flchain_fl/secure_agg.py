@@ -27,6 +27,8 @@ DH_MASK_BYTES = MASK_MODULUS_BITS // 8  # full-width pairwise masks (8 bytes)
 def reduce_centered(value: int, *, bits: int = MASK_MODULUS_BITS) -> int:
     """Reduce ``value`` modulo ``2^bits`` and lift it to a centered signed
     integer in ``[-2^(bits-1), 2^(bits-1))``."""
+    if isinstance(bits, bool) or not isinstance(bits, int) or bits < 1:
+        raise ValueError("bits must be a positive integer")
     modulus = 1 << bits
     reduced = value % modulus
     if reduced >= (1 << (bits - 1)):
@@ -97,10 +99,12 @@ class SimpleMaskingProtocol:
 
     @staticmethod
     def _pairwise_mask(worker_id: str, peer_id: str, round_id: int) -> int:
+        if worker_id == peer_id:
+            return 0
         left, right = sorted((worker_id, peer_id))
         digest = hashlib.sha256(f"{left}:{right}:{round_id}".encode()).digest()
         magnitude = int.from_bytes(digest[:4], "big") % 10_000
-        return magnitude if worker_id <= peer_id else -magnitude
+        return magnitude if worker_id < peer_id else -magnitude
 
     @classmethod
     def mask_contribution(
@@ -396,6 +400,11 @@ class DHMaskingProtocol:
         # attacker could force a mask to a known value and break the pairwise
         # cancellation guarantee. RFC 7748 requires dropping an all-zero
         # shared secret.
+        if isinstance(mask_bytes, bool) or not isinstance(mask_bytes, int) or not 1 <= mask_bytes <= 8:
+            raise ValueError("mask_bytes must be an integer in [1, 8]")
+        if isinstance(round_id, bool) or not isinstance(round_id, int) or not 0 <= round_id < (1 << 64):
+            raise ValueError("round_id must be an unsigned 64-bit integer")
+
         context_args = (own_worker_id, own_public_key, peer_worker_id)
         context_requested = any(value is not None for value in context_args)
         if context_requested and not all(value is not None for value in context_args):
@@ -416,6 +425,10 @@ class DHMaskingProtocol:
             raise ValueError("X25519 public keys must be exactly 32 bytes")
         if not any(peer_public_key_bytes):
             raise ValueError("all-zero X25519 public key rejected")
+        if (peer_public_key_bytes[31] & 0x80) != 0 or int.from_bytes(
+            peer_public_key_bytes, "little"
+        ) >= (1 << 255) - 19:
+            raise ValueError("non-canonical X25519 public key rejected")
 
         if isinstance(private_key, (bytes, bytearray, memoryview)):
             if _rust_privacy is None or not hasattr(

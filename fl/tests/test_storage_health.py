@@ -90,3 +90,15 @@ def test_health_loop_rejects_non_positive_interval(tmp_path):
             OpsReportWriter(tmp_path / "ops.json", "storage-health"),
             interval=0,
         )
+
+
+def test_probe_explicit_ipfs_fails_closed_when_unavailable(tmp_path):
+    availability = probe_configured_stores(
+        {
+            "FLCHAIN_OBJECT_STORE": "none",
+            "CHECKPOINT_BACKEND": "ipfs",
+            "IPFS_API_URL": "/ip4/127.0.0.1/tcp/1",
+            "CHECKPOINT_PATH": str(tmp_path / "checkpoints"),
+        }
+    )
+    assert availability == {"storage-health:checkpoint:ipfs": False}

@@ -51,6 +51,12 @@ __all__ = [
 
 MANIFEST_VERSION = 1
 ENTRY_KINDS = ("transcript", "checkpoint", "chunks")
+_SINGLETON_ENTRY_KINDS = frozenset({"transcript", "checkpoint"})
+#: Hard cap on checkpoint chunk objects per round (cids are zero-padded to
+#: four digits so lexicographic cid order IS reassembly order).
+MAX_CHECKPOINT_CHUNKS = 10_000
+MAX_MANIFEST_BYTES = 16 * 1024 * 1024
+MAX_MANIFEST_ENTRIES = MAX_CHECKPOINT_CHUNKS + 16
 
 
 def _round_prefix(task_id: int, round_id: int, attempt: int, shard_index: int) -> str:
@@ -109,10 +115,13 @@ class DAEntry:
                 "DA entry cid must be a safe object key (no '..', no path "
                 f"separators): {self.cid!r}"
             )
-        if int(self.size) < 0:
+        if isinstance(self.size, bool) or not isinstance(self.size, int) or self.size < 0:
             raise ValueError("DA entry size must be non-negative")
-        digest = str(self.sha256).lower()
-        if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        if (
+            not isinstance(self.sha256, str)
+            or len(self.sha256) != 64
+            or any(c not in "0123456789abcdef" for c in self.sha256)
+        ):
             raise ValueError("DA entry sha256 must be 64 lowercase hex chars")
         for replica in self.replicas:
             lowered = str(replica).lower()
@@ -126,7 +135,7 @@ class DAEntry:
             "kind": self.kind,
             "cid": self.cid,
             "size": int(self.size),
-            "sha256": str(self.sha256).lower(),
+            "sha256": self.sha256,
             "replicas": sorted(str(r) for r in self.replicas),
         }
 
@@ -144,7 +153,28 @@ class DataAvailabilityManifest:
     #: pre-phase-5 canonical bytes (and manifest hashes).
     shard_index: int = 0
 
+    def validate(self) -> None:
+        if len(self.entries) > MAX_MANIFEST_ENTRIES:
+            raise ValueError(
+                f"DA manifest exceeds maximum entry count ({MAX_MANIFEST_ENTRIES})"
+            )
+        seen_singleton_kinds: set[str] = set()
+        seen_pairs: set[tuple[str, str]] = set()
+        for entry in self.entries:
+            entry.validate()
+            if entry.kind in _SINGLETON_ENTRY_KINDS:
+                if entry.kind in seen_singleton_kinds:
+                    raise ValueError(f"duplicate DA manifest entry kind: {entry.kind}")
+                seen_singleton_kinds.add(entry.kind)
+            pair = (entry.kind, entry.cid)
+            if pair in seen_pairs:
+                raise ValueError(
+                    f"duplicate DA manifest entry: ({entry.kind}, {entry.cid})"
+                )
+            seen_pairs.add(pair)
+
     def to_obj(self) -> dict[str, Any]:
+        self.validate()
         obj: dict[str, Any] = {
             "version": int(self.version),
             "task_id": int(self.task_id),
@@ -162,7 +192,11 @@ class DataAvailabilityManifest:
 
     def to_canonical_json(self) -> bytes:
         return json.dumps(
-            self.to_obj(), sort_keys=True, separators=(",", ":"), ensure_ascii=False
+            self.to_obj(),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
         ).encode("utf-8")
 
     def manifest_hash(self) -> bytes:
@@ -178,7 +212,21 @@ class DataAvailabilityManifest:
 
     @classmethod
     def from_json(cls, data: bytes | str) -> "DataAvailabilityManifest":
-        obj = json.loads(data.decode("utf-8") if isinstance(data, (bytes, bytearray)) else data)
+        if isinstance(data, (bytes, bytearray)):
+            if len(data) > MAX_MANIFEST_BYTES:
+                raise ValueError(
+                    f"DA manifest exceeds {MAX_MANIFEST_BYTES} byte limit"
+                )
+            text = data.decode("utf-8")
+        elif isinstance(data, str):
+            if len(data.encode("utf-8")) > MAX_MANIFEST_BYTES:
+                raise ValueError(
+                    f"DA manifest exceeds {MAX_MANIFEST_BYTES} byte limit"
+                )
+            text = data
+        else:
+            raise ValueError("DA manifest must be JSON bytes or str")
+        obj = json.loads(text)
         if not isinstance(obj, dict):
             raise ValueError("DA manifest must be a JSON object")
         if int(obj.get("version", -1)) != MANIFEST_VERSION:
@@ -186,6 +234,10 @@ class DataAvailabilityManifest:
         raw_entries = obj.get("entries")
         if not isinstance(raw_entries, list):
             raise ValueError("DA manifest 'entries' must be a JSON array")
+        if len(raw_entries) > MAX_MANIFEST_ENTRIES:
+            raise ValueError(
+                f"DA manifest exceeds maximum entry count ({MAX_MANIFEST_ENTRIES})"
+            )
         entries: list[DAEntry] = []
         for raw in raw_entries:
             if not isinstance(raw, dict):
@@ -193,12 +245,18 @@ class DataAvailabilityManifest:
             replicas = raw.get("replicas")
             if replicas is not None and not isinstance(replicas, list):
                 raise ValueError("DA entry 'replicas' must be a JSON array")
+            raw_size = raw["size"]
+            if isinstance(raw_size, bool) or not isinstance(raw_size, int):
+                raise ValueError("DA entry size must be a non-negative integer")
+            raw_sha256 = raw["sha256"]
+            if not isinstance(raw_sha256, str):
+                raise ValueError("DA entry sha256 must be 64 lowercase hex chars")
             entries.append(
                 DAEntry(
                     kind=str(raw["kind"]),
                     cid=str(raw["cid"]),
-                    size=int(raw["size"]),
-                    sha256=str(raw["sha256"]),
+                    size=raw_size,
+                    sha256=raw_sha256,
                     replicas=[str(r) for r in replicas] if replicas else [],
                 )
             )
@@ -210,18 +268,12 @@ class DataAvailabilityManifest:
             entries=entries,
             shard_index=int(obj.get("shard_index", 0)),
         )
-        for entry in manifest.entries:
-            entry.validate()
+        manifest.validate()
         return manifest
 
 
 def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
-
-
-#: Hard cap on checkpoint chunk objects per round (cids are zero-padded to
-#: four digits so lexicographic cid order IS reassembly order).
-MAX_CHECKPOINT_CHUNKS = 10_000
 
 
 def build_round_manifest(

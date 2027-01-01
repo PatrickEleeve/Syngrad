@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import base64
 import hashlib
+import hmac
 import json
 import os
-import base64
-from pathlib import Path
 import re
+import stat
+import tempfile
+from pathlib import Path
 from typing import Any
 
 
@@ -14,6 +17,7 @@ _BYTES_DATA = "data"
 _BYTES_VALUE = "bytes"
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 MAX_CHECKPOINT_BYTES = int(os.getenv("FLCHAIN_MAX_CHECKPOINT_BYTES", str(100 * 1024 * 1024)))
+_STREAM_CHUNK_BYTES = 1024 * 1024
 
 
 class LocalFileStorage:
@@ -29,7 +33,10 @@ class LocalFileStorage:
 
     def __init__(self, base_path: str = "/tmp/flchain_checkpoints") -> None:
         self.base_path = Path(base_path).expanduser().resolve()
-        self.base_path.mkdir(parents=True, exist_ok=True)
+        existed = self.base_path.exists()
+        self.base_path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not existed and os.name == "posix":
+            os.chmod(self.base_path, 0o700)
 
     @property
     def backend_name(self) -> str:
@@ -44,7 +51,7 @@ class LocalFileStorage:
     # ------------------------------------------------------------------
 
     def upload_checkpoint(self, checkpoint: dict[str, Any]) -> str:
-        """Serialize *checkpoint*, write to disk, return a CID-like hash.
+        """Serialize *checkpoint*, write atomically to disk, return a CID-like hash.
 
         The "CID" is ``sha256:<hex_digest>`` of the JSON bytes.
         """
@@ -54,7 +61,36 @@ class LocalFileStorage:
         cid = f"sha256:{digest}"
 
         file_path = self._path_for_digest(digest)
-        file_path.write_bytes(data)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=self.base_path,
+            prefix=".checkpoint-",
+            suffix=".tmp",
+        )
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                fd = -1
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, file_path)
+            tmp_name = ""
+            if os.name == "posix":
+                dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                dir_fd = os.open(self.base_path, dir_flags)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+            if tmp_name:
+                try:
+                    os.unlink(tmp_name)
+                except FileNotFoundError:
+                    pass
         return cid
 
     def download_checkpoint(self, cid: str) -> dict[str, Any]:
@@ -64,10 +100,31 @@ class LocalFileStorage:
         """
         digest = _local_digest_from_cid(cid)
         file_path = self._path_for_digest(digest)
-        if not file_path.exists():
-            raise FileNotFoundError(f"No checkpoint found for CID {cid}")
-        data = file_path.read_bytes()
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        try:
+            fd = os.open(file_path, flags)
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(f"No checkpoint found for CID {cid}") from exc
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"checkpoint path for CID {cid} is not a regular file")
+            if info.st_size > MAX_CHECKPOINT_BYTES:
+                raise ValueError(
+                    f"checkpoint payload exceeds {MAX_CHECKPOINT_BYTES} byte limit"
+                )
+            with os.fdopen(fd, "rb") as handle:
+                fd = -1
+                data = handle.read(MAX_CHECKPOINT_BYTES + 1)
+        finally:
+            if fd >= 0:
+                os.close(fd)
         _ensure_checkpoint_size(data)
+        actual_digest = hashlib.sha256(data).hexdigest()
+        if not hmac.compare_digest(actual_digest, digest):
+            raise ValueError("checkpoint payload sha256 does not match CID")
         return _decode_checkpoint(data)
 
     # ------------------------------------------------------------------
@@ -99,10 +156,10 @@ class LocalFileStorage:
 class IPFSClient:
     """IPFS-backed checkpoint store using ``ipfshttpclient``.
 
-    If the ``ipfshttpclient`` package is not installed, instantiation
-    falls back to :class:`LocalFileStorage` transparently and a warning
-    is emitted.  Callers can check :attr:`is_ipfs` to determine which
-    backend is active.
+    When ``CHECKPOINT_BACKEND=ipfs`` is explicitly requested (or
+    ``allow_fallback=False``), initialization fails closed instead of
+    silently falling back to :class:`LocalFileStorage`. In ``auto`` mode
+    (the default), unavailable IPFS falls back with a warning.
 
     Parameters
     ----------
@@ -110,23 +167,37 @@ class IPFSClient:
         IPFS HTTP API multi-address (default: ``/ip4/127.0.0.1/tcp/5001``).
     fallback_path:
         Path used by the :class:`LocalFileStorage` fallback.
+    allow_fallback:
+        Explicit override for fallback behavior. When ``None``, falls back
+        unless ``CHECKPOINT_BACKEND=ipfs``.
     """
 
     def __init__(
         self,
         api_url: str = "/ip4/127.0.0.1/tcp/5001",
         fallback_path: str = "/tmp/flchain_checkpoints",
+        *,
+        allow_fallback: bool | None = None,
     ) -> None:
         self._client: Any = None
         self._fallback: LocalFileStorage | None = None
         self.is_ipfs: bool = False
+
+        if allow_fallback is None:
+            backend = os.getenv("CHECKPOINT_BACKEND", "auto").strip().lower()
+            allow_fallback = backend != "ipfs"
 
         try:
             import ipfshttpclient  # type: ignore[import-untyped]
 
             self._client = ipfshttpclient.connect(api_url)
             self.is_ipfs = True
-        except ImportError:
+        except ImportError as exc:
+            if not allow_fallback:
+                raise RuntimeError(
+                    "CHECKPOINT_BACKEND=ipfs was explicitly requested but "
+                    "ipfshttpclient is not installed"
+                ) from exc
             import warnings
 
             warnings.warn(
@@ -135,7 +206,12 @@ class IPFSClient:
                 stacklevel=2,
             )
             self._fallback = LocalFileStorage(fallback_path)
-        except Exception:
+        except Exception as exc:
+            if not allow_fallback:
+                raise RuntimeError(
+                    f"CHECKPOINT_BACKEND=ipfs was explicitly requested but could not "
+                    f"connect to IPFS at {api_url}: {exc}"
+                ) from exc
             import warnings
 
             warnings.warn(
@@ -186,8 +262,56 @@ class IPFSClient:
         if self._fallback is not None:
             return self._fallback.download_checkpoint(cid)
 
-        data: bytes = self._client.cat(cid)
+        try:
+            result = self._client.cat(cid, length=MAX_CHECKPOINT_BYTES + 1)
+        except TypeError:
+            result = self._client.cat(cid)
+
+        if isinstance(result, (bytes, bytearray, memoryview)):
+            size = result.nbytes if isinstance(result, memoryview) else len(result)
+            if size > MAX_CHECKPOINT_BYTES:
+                raise ValueError(
+                    f"checkpoint payload exceeds {MAX_CHECKPOINT_BYTES} byte limit"
+                )
+            data = bytes(result)
+        elif hasattr(result, "read"):
+            chunks = bytearray()
+            remaining = MAX_CHECKPOINT_BYTES + 1
+            try:
+                while remaining > 0:
+                    chunk = result.read(min(_STREAM_CHUNK_BYTES, remaining))
+                    if not chunk:
+                        break
+                    chunks.extend(chunk)
+                    remaining -= len(chunk)
+                    if len(chunks) > MAX_CHECKPOINT_BYTES:
+                        raise ValueError(
+                            f"checkpoint payload exceeds {MAX_CHECKPOINT_BYTES} byte limit"
+                        )
+            finally:
+                close = getattr(result, "close", None)
+                if callable(close):
+                    close()
+            data = bytes(chunks)
+        else:
+            chunks = bytearray()
+            for chunk in result:
+                chunks.extend(chunk)
+                if len(chunks) > MAX_CHECKPOINT_BYTES:
+                    raise ValueError(
+                        f"checkpoint payload exceeds {MAX_CHECKPOINT_BYTES} byte limit"
+                    )
+            data = bytes(chunks)
+
         _ensure_checkpoint_size(data)
+        if cid.startswith("sha256:"):
+            digest = _local_digest_from_cid(cid)
+            if not _SHA256_HEX_RE.fullmatch(digest):
+                raise ValueError(
+                    "local checkpoint CID must be sha256:<64 lowercase hex chars>"
+                )
+            if not hmac.compare_digest(hashlib.sha256(data).hexdigest(), digest):
+                raise ValueError("checkpoint payload sha256 does not match CID")
         return _decode_checkpoint(data)
 
     # ------------------------------------------------------------------

@@ -742,3 +742,51 @@ def test_envelope_parser_rejects_noncanonical_json():
     pretty = json.dumps(envelope.to_dict(), indent=2).encode()
     with pytest.raises(ValueError, match="canonical"):
         EncryptedShareEnvelope.from_bytes(pretty)
+
+
+def test_state_store_prune_rounds_through_epoch_respects_task_id_scope(tmp_path):
+    secret, envelope, _, _, _, _ = _envelope()
+    store = ThresholdUnmaskStateStore(tmp_path / "threshold-state")
+    store.initialize(keys={"identity-private-key": b"i" * 32})
+    # Unscoped epoch keys shared across tasks must survive task-scoped pruning.
+    store.put_key("mask-private-1", b"u" * 32)
+    store.put_key("round-epoch-999", (1).to_bytes(4, "big"))
+
+    for context_id, task_id, epoch, shard_id in ((101, 7, 1, 0), (202, 8, 1, 0)):
+        suffix = f"{task_id}-{epoch}-{shard_id}"
+        store.put_key(f"mask-private-context-{suffix}", bytes([task_id]) * 32)
+        store.put_key(f"self-mask-seed-setup-{epoch}-{task_id}-{shard_id}", b"s" * 32)
+        store.put_key(f"round-epoch-{context_id}", epoch.to_bytes(4, "big"))
+        store.put_key(
+            f"round-contribution-{context_id}",
+            task_id.to_bytes(8, "big")
+            + epoch.to_bytes(4, "big")
+            + shard_id.to_bytes(4, "big"),
+        )
+        store.put_envelope(f"in-{context_id}-dealer-1", envelope)
+        store.put_received_share(f"in-{context_id}-dealer-1", secret)
+
+    assert store.prune_rounds_through_epoch(1, task_id=7) == 1
+    state = store.load()
+    assert "round-epoch-101" not in state.keys
+    assert "round-contribution-101" not in state.keys
+    assert "mask-private-context-7-1-0" not in state.keys
+    assert "self-mask-seed-setup-1-7-0" not in state.keys
+    assert "in-101-dealer-1" not in state.envelopes
+
+    # Task 8 and unscoped epoch keys remain intact.
+    assert "round-epoch-202" in state.keys
+    assert "round-contribution-202" in state.keys
+    assert "mask-private-context-8-1-0" in state.keys
+    assert "self-mask-seed-setup-1-8-0" in state.keys
+    assert "in-202-dealer-1" in state.envelopes
+    assert "mask-private-1" in state.keys
+    assert "round-epoch-999" in state.keys
+
+
+def test_state_store_prune_rounds_rejects_noncanonical_round_epoch_id(tmp_path):
+    store = ThresholdUnmaskStateStore(tmp_path / "threshold-state")
+    store.initialize()
+    store.put_key("round-epoch-01", (1).to_bytes(4, "big"))
+    with pytest.raises(ThresholdUnmaskStateError, match="round metadata id"):
+        store.prune_rounds_through_epoch(1)

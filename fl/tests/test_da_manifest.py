@@ -181,3 +181,33 @@ def test_build_round_manifest_shard_layout():
         "da/task-1/shard-2/round-2/attempt-1/transcript.json",
         "da/task-1/shard-2/round-2/attempt-1/checkpoint.json",
     }
+
+
+def test_manifest_rejects_duplicate_kind_uppercase_sha256_and_caps(monkeypatch):
+    from flchain_fl import da_manifest
+
+    with pytest.raises(ValueError, match="lowercase hex"):
+        DAEntry(kind="transcript", cid="t", size=1, sha256="AA" * 32).validate()
+
+    dup = DataAvailabilityManifest(
+        task_id=1,
+        round_id=1,
+        attempt=1,
+        epoch=1,
+        entries=[
+            DAEntry(kind="transcript", cid="t1", size=1, sha256="aa" * 32),
+            DAEntry(kind="transcript", cid="t2", size=1, sha256="bb" * 32),
+        ],
+    )
+    with pytest.raises(ValueError, match="duplicate"):
+        dup.to_canonical_json()
+
+    valid_bytes = _manifest().to_canonical_json()
+    monkeypatch.setattr(da_manifest, "MAX_MANIFEST_BYTES", 16)
+    with pytest.raises(ValueError, match="exceeds"):
+        DataAvailabilityManifest.from_json(valid_bytes)
+
+    monkeypatch.setattr(da_manifest, "MAX_MANIFEST_BYTES", 1024 * 1024)
+    monkeypatch.setattr(da_manifest, "MAX_MANIFEST_ENTRIES", 1)
+    with pytest.raises(ValueError, match="entry count"):
+        DataAvailabilityManifest.from_json(valid_bytes)

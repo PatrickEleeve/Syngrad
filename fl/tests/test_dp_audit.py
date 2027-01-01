@@ -137,3 +137,65 @@ def test_privatized_norm_tampering_fails():
     )
     assert not result.passed
     assert "privatized norm mismatch" in result.reason
+
+
+def test_huge_int_norm_fields_fail_cleanly_without_overflow():
+    seed, _, commitment = _attest(0.8, 0.9, 1.0)
+    result = audit_dp_attestation(
+        dp_noise_seed=seed,
+        dp_sigma=0.8,
+        dp_noise_commitment=commitment,
+        dp_sigma_quantized=quantize_dp_sigma(0.8),
+        reexecuted_clipped_norm=10**400,
+        claimed_privatized_norm=1.0,
+        max_gradient_norm=1.0,
+    )
+    assert not result.passed
+    assert "finite" in result.reason
+
+
+def test_above_maximum_sigma_fails():
+    seed, _, commitment = _attest(6.0, 0.9, 1.0)
+    result = audit_dp_attestation(
+        dp_noise_seed=seed,
+        dp_sigma=6.0,
+        dp_noise_commitment=commitment,
+        dp_sigma_quantized=quantize_dp_sigma(6.0),
+        max_dp_sigma_quantized=quantize_dp_sigma(5.0),
+    )
+    assert not result.passed
+    assert "maximum" in result.reason
+
+
+def test_policy_clip_norm_mismatch_fails():
+    from flchain_fl.dp import DpPolicy, derive_dp_noise_seed
+
+    policy = DpPolicy.from_floats(sample_rate=0.25, clip_norm=1.0)
+    local_entropy = b"\x02" * 32
+    chain_beacon = b"\x03" * 32
+    seed = derive_dp_noise_seed(
+        local_entropy, chain_beacon, task_id=1, epoch=2, shard_index=0
+    )
+    sigma = 0.8
+    commitment = _dp_noise_commitment(seed, sigma, dp_policy=policy)
+    # Supply max_gradient_norm=2.0 which disagrees with policy clip_norm=1.0.
+    privatized = reproduce_privatized_norm(
+        seed, dp_sigma=sigma, max_gradient_norm=2.0, clipped_norm=0.5
+    )
+    result = audit_dp_attestation(
+        dp_noise_seed=seed,
+        dp_sigma=sigma,
+        dp_noise_commitment=commitment,
+        dp_sigma_quantized=quantize_dp_sigma(sigma),
+        dp_policy=policy,
+        local_entropy=local_entropy,
+        chain_beacon=chain_beacon,
+        task_id=1,
+        epoch=2,
+        shard_index=0,
+        reexecuted_clipped_norm=0.5,
+        claimed_privatized_norm=privatized,
+        max_gradient_norm=2.0,
+    )
+    assert not result.passed
+    assert "clip_norm_quantized" in result.reason

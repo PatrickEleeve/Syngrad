@@ -1099,3 +1099,48 @@ def test_production_threshold_setup_without_receipt_context_is_unavailable(
 
     assert unavailable.value.code == grpc.StatusCode.UNAVAILABLE
     assert "current finalized chain round attempt" in unavailable.value.details
+
+
+def test_relay_state_rejects_all_zero_public_keys(tmp_path):
+    import copy
+    from flchain_fl.threshold_unmask_relay_state import (
+        ThresholdUnmaskRelayStateError,
+        ThresholdUnmaskRelayStateStore,
+    )
+
+    store_dir = tmp_path / "relay"
+    store_dir.mkdir(mode=0o700)
+    store = ThresholdUnmaskRelayStateStore(store_dir / "state.json")
+    store.load_or_initialize()
+
+    base_state = _sample_context()
+    for field in ("dh_public_key", "identity_public_key"):
+        mutated = copy.deepcopy(base_state)
+        mutated["participants"][0][field] = b"\x00" * 32
+        mutated["participants_by_id"][mutated["participants"][0]["worker_id"]][
+            field
+        ] = b"\x00" * 32
+        with pytest.raises(ThresholdUnmaskRelayStateError, match="all-zero"):
+            store.save({mutated["context_id"]: mutated})
+
+
+def test_relay_state_save_decodes_document_once(tmp_path, monkeypatch):
+    from flchain_fl.threshold_unmask_relay_state import ThresholdUnmaskRelayStateStore
+
+    store_dir = tmp_path / "relay-once"
+    store_dir.mkdir(mode=0o700)
+    store = ThresholdUnmaskRelayStateStore(store_dir / "state.json")
+    store.load_or_initialize()
+
+    calls = 0
+    original = store._decode_document
+
+    def counting_decode(doc):
+        nonlocal calls
+        calls += 1
+        return original(doc)
+
+    monkeypatch.setattr(store, "_decode_document", counting_decode)
+    state = _sample_context()
+    assert store.save({state["context_id"]: state}) is True
+    assert calls == 1

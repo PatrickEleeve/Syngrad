@@ -42,7 +42,9 @@ TRANSCRIPT_BINDING = "flchain-transcript-root-v1"
 
 def canonical_json_bytes(obj: Any) -> bytes:
     """The DA layer's canonical JSON encoding (sorted keys, no spaces)."""
-    return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()
+    return json.dumps(
+        obj, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode()
 
 
 def transcript_root_of(transcript: dict[str, Any]) -> bytes:
@@ -96,7 +98,7 @@ def build_round_checkpoint(
             value if window_offset <= index < end else 0.0
             for index, value in enumerate(round_delta)
         ]
-    return RoundCheckpoint(
+    checkpoint = RoundCheckpoint(
         task_id=int(task_id),
         epoch=int(epoch),
         checkpoint_cid=str(checkpoint_cid),
@@ -109,6 +111,8 @@ def build_round_checkpoint(
         window_offset=window_offset,
         window_length=window_length,
     )
+    checkpoint.validate()
+    return checkpoint
 
 
 def publish_round_da(

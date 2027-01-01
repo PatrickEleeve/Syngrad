@@ -1418,29 +1418,38 @@ class ThresholdUnmaskStateStore:
             self._write_state(state)
             return len(removed_contributions)
 
-    def prune_rounds_through_epoch(self, cutoff_epoch: int) -> int:
+    def prune_rounds_through_epoch(
+        self, cutoff_epoch: int, task_id: int | None = None
+    ) -> int:
         """Atomically erase completed round material at or below ``cutoff``.
 
         Long-lived identity keys are retained. Contribution masking/relay
         keys and setup seeds encode their task, epoch and shard in canonical
         entry ids, allowing abandoned setup material to be retired even when
         no round metadata was written. Round metadata is written as
-        ``round-epoch-<context_id>`` by the worker, which lets a restarted
-        process discover old contexts without trusting its in-memory cache.
-        Unscoped round material whose metadata is missing is deliberately not
-        guessed or deleted.
+        ``round-epoch-<context_id>`` (and ``round-contribution-<context_id>``)
+        by the worker, which lets a restarted process discover old contexts
+        without trusting its in-memory cache. When ``task_id`` is provided,
+        only round records and scoped keys belonging to that task are removed
+        and unscoped epoch keys are left untouched so other tasks are never
+        affected. Unscoped round material whose metadata is missing is
+        deliberately not guessed or deleted.
         """
 
         cutoff = _validate_uint(cutoff_epoch, "cutoff_epoch", 32)
+        scoped_task_id = (
+            None if task_id is None else _validate_uint(task_id, "task_id", 64)
+        )
         metadata_prefix = "round-epoch-"
         with self._exclusive():
             state = self._read_state()
+            contribution_metadata = _decode_contribution_metadata(state)
             selected: dict[str, int] = {}
             for entry_id, encoded in state["keys"].items():
                 if not entry_id.startswith(metadata_prefix):
                     continue
                 context_text = entry_id[len(metadata_prefix) :]
-                if not context_text.isdigit():
+                if not _canonical_numeric_components([context_text], 1):
                     raise ThresholdUnmaskStateError(
                         "threshold-unmask round metadata id is malformed"
                     )
@@ -1450,8 +1459,24 @@ class ThresholdUnmaskStateStore:
                         "threshold-unmask round metadata epoch is malformed"
                     )
                 epoch = int.from_bytes(raw_epoch, "big")
-                if epoch <= cutoff:
-                    selected[context_text] = epoch
+                if epoch > cutoff:
+                    continue
+                if scoped_task_id is not None:
+                    meta = contribution_metadata.get(context_text)
+                    if meta is None or meta[0] != scoped_task_id:
+                        continue
+                selected[context_text] = epoch
+
+            for context_text, (meta_task_id, meta_epoch, _meta_shard) in (
+                contribution_metadata.items()
+            ):
+                if context_text in selected:
+                    continue
+                if meta_epoch > cutoff:
+                    continue
+                if scoped_task_id is not None and meta_task_id != scoped_task_id:
+                    continue
+                selected[context_text] = meta_epoch
 
             # Validate every contribution-scoped key id before mutating the
             # decoded journal. All removals land in the one atomic state-file
@@ -1482,16 +1507,18 @@ class ThresholdUnmaskStateStore:
                         raise ThresholdUnmaskStateError(
                             "threshold-unmask contribution key id is malformed"
                         )
-                    task_id, epoch, shard_id = map(int, components)
+                    entry_task_id, epoch, shard_id = map(int, components)
                     try:
-                        _validate_uint(task_id, "contribution key task_id", 64)
+                        _validate_uint(entry_task_id, "contribution key task_id", 64)
                         _validate_uint(epoch, "contribution key epoch", 32)
                         _validate_uint(shard_id, "contribution key shard_id", 32)
                     except ValueError as exc:
                         raise ThresholdUnmaskStateError(
                             "threshold-unmask contribution key id is malformed"
                         ) from exc
-                    if epoch <= cutoff:
+                    if epoch <= cutoff and (
+                        scoped_task_id is None or entry_task_id == scoped_task_id
+                    ):
                         contribution_keys_to_remove.add(key_name)
 
                 if key_name.startswith(setup_prefix):
@@ -1500,20 +1527,23 @@ class ThresholdUnmaskStateStore:
                         raise ThresholdUnmaskStateError(
                             "threshold-unmask setup seed id is malformed"
                         )
-                    epoch, task_id, shard_id = map(int, components)
+                    epoch, entry_task_id, shard_id = map(int, components)
                     try:
                         _validate_uint(epoch, "setup seed epoch", 32)
-                        _validate_uint(task_id, "setup seed task_id", 64)
+                        _validate_uint(entry_task_id, "setup seed task_id", 64)
                         _validate_uint(shard_id, "setup seed shard_id", 32)
                     except ValueError as exc:
                         raise ThresholdUnmaskStateError(
                             "threshold-unmask setup seed id is malformed"
                         ) from exc
-                    if epoch <= cutoff:
+                    if epoch <= cutoff and (
+                        scoped_task_id is None or entry_task_id == scoped_task_id
+                    ):
                         setup_keys_to_remove.add(key_name)
 
             for context_text, epoch in selected.items():
                 for key_name in (
+                    f"round-contribution-{context_text}",
                     f"round-epoch-{context_text}",
                     f"self-mask-seed-{context_text}",
                 ):
@@ -1530,24 +1560,37 @@ class ThresholdUnmaskStateStore:
                         elif entry_id == f"reveal-{context_text}":
                             state[section].pop(entry_id, None)
 
-                # Mask and relay keys are epoch-scoped. Only erase them once
-                # no retained context metadata refers to the same epoch.
-                epoch_still_referenced = False
-                for metadata_id, encoded in state["keys"].items():
-                    if not metadata_id.startswith(metadata_prefix):
-                        continue
-                    raw_epoch = _b64decode(encoded)
-                    if len(raw_epoch) == 4 and int.from_bytes(raw_epoch, "big") == epoch:
-                        epoch_still_referenced = True
-                        break
-                if not epoch_still_referenced:
-                    for key_name in (
-                        f"mask-private-{epoch}",
-                        f"mask-public-{epoch}",
-                        f"relay-private-{epoch}",
-                        f"relay-public-{epoch}",
-                    ):
-                        state["keys"].pop(key_name, None)
+                # Unscoped mask and relay keys are shared across tasks by epoch.
+                # Never delete them during a task-scoped prune; when pruning
+                # globally, erase them only once no retained metadata refers to
+                # the same epoch.
+                if scoped_task_id is None:
+                    epoch_still_referenced = False
+                    for metadata_id, encoded in state["keys"].items():
+                        if metadata_id.startswith(metadata_prefix):
+                            raw_epoch = _b64decode(encoded)
+                            if (
+                                len(raw_epoch) == 4
+                                and int.from_bytes(raw_epoch, "big") == epoch
+                            ):
+                                epoch_still_referenced = True
+                                break
+                        elif metadata_id.startswith("round-contribution-"):
+                            raw_meta = _b64decode(encoded)
+                            if (
+                                len(raw_meta) == 16
+                                and int.from_bytes(raw_meta[8:12], "big") == epoch
+                            ):
+                                epoch_still_referenced = True
+                                break
+                    if not epoch_still_referenced:
+                        for key_name in (
+                            f"mask-private-{epoch}",
+                            f"mask-public-{epoch}",
+                            f"relay-private-{epoch}",
+                            f"relay-public-{epoch}",
+                        ):
+                            state["keys"].pop(key_name, None)
 
             for key_name in contribution_keys_to_remove | setup_keys_to_remove:
                 state["keys"].pop(key_name, None)

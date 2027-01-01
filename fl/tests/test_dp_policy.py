@@ -201,3 +201,11 @@ def test_privatize_norm_accepts_derived_seed_and_stays_reproducible():
     assert norm_a == norm_b
     with pytest.raises(ValueError):
         dp.privatize_norm(1.5, seed=b"too-short")
+
+
+def test_attach_dp_to_model_requires_rdp_accountant():
+    from flchain_fl.dp import DPConfig, attach_dp_to_model
+
+    cfg = DPConfig(accountant_type="prv")
+    with pytest.raises(ValueError, match="accountant_type='rdp'"):
+        attach_dp_to_model(None, None, None, cfg)

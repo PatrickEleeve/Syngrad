@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+from numbers import Integral
 from typing import Iterable, Sequence
 
 try:
@@ -11,6 +12,12 @@ except ImportError:  # pragma: no cover - exercised where numpy is absent
 
 
 DEFAULT_VECTOR_INT_BYTES = 16
+
+
+def _require_int(value: object, name: str = "value") -> int:
+    if isinstance(value, bool) or not isinstance(value, Integral):
+        raise ValueError(f"{name} must be an integer (bool is not allowed)")
+    return int(value)
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,7 +82,10 @@ def derive_signed_coordinates(seed: bytes, vector_len: int, count: int) -> list[
 
 def sketch_vector(values: Sequence[int], seed: bytes, count: int) -> list[int]:
     coords = derive_signed_coordinates(seed, len(values), count)
-    return [coord.sign * int(values[coord.index]) for coord in coords]
+    return [
+        wrap_i128(coord.sign * _require_int(values[coord.index], "quantized value"))
+        for coord in coords
+    ]
 
 
 #: V2.1 fixed integer domain: sketch arithmetic is defined over Z_2^128 in
@@ -126,7 +136,9 @@ def aggregate_sketch_hash(values: Sequence[int]) -> bytes:
     hasher = hashlib.sha256()
     hasher.update(AGGREGATE_SKETCH_DOMAIN)
     for value in values:
-        hasher.update(wrap_i128(int(value)).to_bytes(16, "big", signed=True))
+        hasher.update(
+            wrap_i128(_require_int(value, "sketch value")).to_bytes(16, "big", signed=True)
+        )
     return hasher.digest()
 
 
@@ -136,12 +148,12 @@ def aggregate_sketches_wrapped(sketches: Iterable[Sequence[int]]) -> list[int]:
     total: list[int] | None = None
     for sketch in sketches:
         if total is None:
-            total = [wrap_i128(int(value)) for value in sketch]
+            total = [wrap_i128(_require_int(value, "sketch value")) for value in sketch]
             continue
         if len(sketch) != len(total):
             raise ValueError("all sketches must have the same length")
         for index, value in enumerate(sketch):
-            total[index] = wrap_i128(total[index] + int(value))
+            total[index] = wrap_i128(total[index] + _require_int(value, "sketch value"))
     return total or []
 
 
@@ -149,22 +161,28 @@ def aggregate_sketches(sketches: Iterable[Sequence[int]]) -> list[int]:
     total: list[int] | None = None
     for sketch in sketches:
         if total is None:
-            total = [int(value) for value in sketch]
+            total = [_require_int(value, "sketch value") for value in sketch]
             continue
         if len(sketch) != len(total):
             raise ValueError("all sketches must have the same length")
         for index, value in enumerate(sketch):
-            total[index] += int(value)
+            total[index] += _require_int(value, "sketch value")
     return total or []
 
 
 def encode_int_vector(values: Sequence[int], *, int_bytes: int = DEFAULT_VECTOR_INT_BYTES) -> bytes:
+    if _np is not None and isinstance(values, _np.ndarray):
+        if values.dtype == _np.bool_ or not _np.issubdtype(values.dtype, _np.integer):
+            raise ValueError("quantized vector values must be integers (bool is not allowed)")
+    else:
+        for value in values:
+            _require_int(value, "quantized vector value")
     encoded = _encode_int_vector_np(values, int_bytes)
     if encoded is not None:
         return encoded
     out = bytearray()
     for value in values:
-        out.extend(int(value).to_bytes(int_bytes, "big", signed=True))
+        out.extend(_require_int(value, "quantized vector value").to_bytes(int_bytes, "big", signed=True))
     return bytes(out)
 
 
@@ -295,11 +313,19 @@ def verify_merkle_proof(
     sibling equals itself. Without it, proofs of any depth are accepted, so a
     prover-built tree can open one index to several values.
     """
-    if chunk_index < 0:
+    if isinstance(chunk_index, bool) or not isinstance(chunk_index, int) or chunk_index < 0:
         return False
+    if not isinstance(root, (bytes, bytearray, memoryview)) or len(root) != 32:
+        return False
+    root_bytes = bytes(root)
     width = None
     if leaf_count is not None:
-        if leaf_count < 1 or chunk_index >= leaf_count:
+        if (
+            isinstance(leaf_count, bool)
+            or not isinstance(leaf_count, int)
+            or leaf_count < 1
+            or chunk_index >= leaf_count
+        ):
             return False
         if len(proof) != merkle_proof_depth(leaf_count):
             return False
@@ -307,16 +333,19 @@ def verify_merkle_proof(
     current = _hash_leaf(chunk)
     index = chunk_index
     for sibling in proof:
+        if not isinstance(sibling, (bytes, bytearray, memoryview)) or len(sibling) != 32:
+            return False
+        sibling_bytes = bytes(sibling)
         if index % 2 == 0:
-            if width is not None and index + 1 == width and sibling != current:
+            if width is not None and index + 1 == width and sibling_bytes != current:
                 return False
-            current = _hash_node(current, sibling)
+            current = _hash_node(current, sibling_bytes)
         else:
-            current = _hash_node(sibling, current)
+            current = _hash_node(sibling_bytes, current)
         index //= 2
         if width is not None:
             width = (width + 1) // 2
-    return current == root
+    return current == root_bytes
 
 
 def vector_merkle_root(
@@ -335,13 +364,15 @@ def coordinate_leaf_payload(
     *,
     int_bytes: int = DEFAULT_VECTOR_INT_BYTES,
 ) -> bytes:
-    if coordinate_index < 0:
+    coord_index = _require_int(coordinate_index, "coordinate_index")
+    q_value = _require_int(quantized_value, "quantized_value")
+    if coord_index < 0:
         raise ValueError("coordinate_index must be non-negative")
     if not salt:
         raise ValueError("salt is required")
     return (
-        int(coordinate_index).to_bytes(8, "big")
-        + int(quantized_value).to_bytes(int_bytes, "big", signed=True)
+        coord_index.to_bytes(8, "big")
+        + q_value.to_bytes(int_bytes, "big", signed=True)
         + len(salt).to_bytes(4, "big")
         + bytes(salt)
     )

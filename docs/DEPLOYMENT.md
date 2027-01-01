@@ -910,6 +910,12 @@ Runtime spec 35 / FL protocol 4 is a second coordinated reset boundary. Before
 posting a V2 commitment, each worker now asks the aggregator to freeze the
 complete chain-assigned shard cohort, constructs the exact masked chunks and
 payload Merkle root, and fsyncs them under `FLCHAIN_PREPARED_PAYLOAD_DIR`.
+Each binary file is limited to 512 MiB and each JSON file to 64 MiB.
+The quantized vector and its salts each use 16 bytes per coordinate, so
+one prepared vector can contain at most 33,554,432 coordinates even with
+small transport chunks. Size shards accordingly. The worker checks file
+sizes during preparation and seals the replay journal before charging the
+privacy budget or submitting the commitment.
 Production aggregators require `CHAIN_RPC_URL`: every chunk is matched to the
 exact finalized FlPow commitment before it is stored or signed. The production
 and public-testnet specs set `FlPow.RequirePayloadRoot=true`; disabling it is

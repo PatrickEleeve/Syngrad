@@ -553,3 +553,82 @@ def test_fake_client_contract_does_not_hide_mapping_shape():
     """Guard the fake against accidentally accepting non-dict SDK responses."""
     client = FakeS3Client()
     assert isinstance(client.objects, Mapping)
+
+
+def test_s3_publish_pins_version_id_on_readback():
+    client = FakeS3Client()
+    writer = _store(client, AuditRevealStoreRole.WRITER)
+    ref = writer.publish_encoded(WORKER, TASK_ID, EPOCH, SHARD, _signed_v2())
+    assert ref.version_id == "version-1"
+    assert client.get_calls[-1]["VersionId"] == "version-1"
+
+
+def test_build_audit_reveal_store_rejects_typo_deployment_mode(tmp_path):
+    with pytest.raises(ValueError, match="FLCHAIN_DEPLOYMENT_MODE"):
+        build_audit_reveal_store(
+            {
+                "FLCHAIN_AUDIT_REVEAL_STORE": "local",
+                "FLCHAIN_DP_AUDIT_REVEAL_DIR": str(tmp_path / "local"),
+                "FLCHAIN_DEPLOYMENT_MODE": "prod",
+            }
+        )
+
+
+def test_audit_reveal_v5_rejects_int_for_byte_fields_and_oversized_input(monkeypatch):
+    from flchain_fl import audit_transport
+    from flchain_fl.audit_reveal_v5 import (
+        audit_reveal_v5_digest,
+        decode_audit_reveal_envelope_v5,
+    )
+
+    with pytest.raises(AuditRevealStoreError, match="must be bytes"):
+        decode_audit_reveal_envelope_v5(
+            b"{}",
+            WORKER,
+            TASK_ID,
+            EPOCH,
+            SHARD,
+            context={},
+            expected_digest=32,  # type: ignore[arg-type]
+            verifier=_verify,
+        )
+    monkeypatch.setattr(audit_transport, "_MAX_REVEAL_BYTES", 8)
+    with pytest.raises(AuditRevealStoreError, match="size limit"):
+        audit_reveal_v5_digest(b"x" * 16)
+
+
+def test_audit_transport_rejects_duplicate_keys_and_preserves_on_read_oserror(
+    tmp_path, monkeypatch
+):
+    with pytest.raises(AuditRevealStoreError, match="not valid JSON"):
+        load_bounded_audit_reveal_payload(b'{"a":1,"a":2}')
+
+    local = AuditRevealStore(tmp_path / "mailbox")
+    path = local.publish_encoded(WORKER, TASK_ID, EPOCH, SHARD, _signed_v2())
+    assert path.exists()
+
+    import os
+
+    real_fdopen = os.fdopen
+
+    class _FailingHandle:
+        def __init__(self, real_handle):
+            self._real = real_handle
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self._real.close()
+            return False
+
+        def read(self, _n=-1):
+            raise OSError("transient read error")
+
+    monkeypatch.setattr(
+        os, "fdopen", lambda fd, mode: _FailingHandle(real_fdopen(fd, mode))
+    )
+    with pytest.raises(OSError, match="transient read error"):
+        local.consume(WORKER, TASK_ID, EPOCH, SHARD)
+    # File must NOT have been unlinked on read OSError.
+    assert path.exists()

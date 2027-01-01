@@ -238,3 +238,130 @@ def test_wrong_public_key_aborts_reconstruction():
     }
     with pytest.raises(ValueError):
         _rust.reconstruct_dropped_key(42, dealer, 2, [shares[1], shares[2]])
+
+
+def test_secure_agg_rfc7748_and_parameter_guards():
+    from flchain_fl.secure_agg import (
+        DHMaskingProtocol,
+        SimpleMaskingProtocol,
+        reduce_centered,
+    )
+
+    priv, _ = DHMaskingProtocol.generate_keypair()
+    # Non-canonical X25519: bit 255 set and u == 2^255 - 19.
+    bit255_set = bytearray(b"\x01" + b"\x00" * 30 + b"\x80")
+    p_le = (2**255 - 19).to_bytes(32, "little")
+    for bad_key in (bytes(bit255_set), p_le, b"\xff" * 32):
+        with pytest.raises(ValueError, match="non-canonical"):
+            DHMaskingProtocol.derive_shared_mask(priv, bad_key, 1)
+
+    _, valid_pub = DHMaskingProtocol.generate_keypair()
+    for bad_width in (0, 9, -1, True):
+        with pytest.raises(ValueError, match="mask_bytes"):
+            DHMaskingProtocol.derive_shared_mask(
+                priv, valid_pub, 1, mask_bytes=bad_width
+            )
+    for bad_round in (-1, 1 << 64, True):
+        with pytest.raises(ValueError, match="round_id"):
+            DHMaskingProtocol.derive_shared_mask(priv, valid_pub, bad_round)
+
+    for bad_bits in (0, -4, True):
+        with pytest.raises(ValueError, match="bits"):
+            reduce_centered(10, bits=bad_bits)
+
+    assert SimpleMaskingProtocol._pairwise_mask("alice", "alice", 1) == 0
+
+
+def test_sketch_i128_min_bool_and_merkle_sibling_validation():
+    from flchain_fl.sketch import (
+        encode_int_vector,
+        merkle_proof,
+        merkle_root,
+        sketch_vector,
+        verify_merkle_proof,
+    )
+
+    i128_min = -(1 << 127)
+    # Negating i128::MIN wraps back to i128::MIN instead of producing +2^127.
+    sketched = sketch_vector([i128_min] * 8, b"\x01" * 32, 8)
+    assert all(val == i128_min for val in sketched)
+
+    with pytest.raises(ValueError, match="bool"):
+        sketch_vector([True, False], b"\x01" * 32, 2)
+    with pytest.raises(ValueError, match="bool"):
+        encode_int_vector([True, 1])
+
+    chunks = [b"a", b"b", b"c", b"d"]
+    root = merkle_root(chunks)
+    proof = merkle_proof(chunks, 0)
+    assert verify_merkle_proof(root, chunks[0], 0, proof, leaf_count=4)
+    assert not verify_merkle_proof(
+        root, chunks[0], 0, [b"short", *proof[1:]], leaf_count=4
+    )
+
+
+def test_quantizer_and_compression_overflow_safe_norm_scale_and_nan():
+    import math
+    from flchain_fl.compression import (
+        COMPRESSION_TOPK_EF_V1,
+        CompressionConfig,
+        ErrorFeedbackCompressor,
+        top_k_indices,
+    )
+    from flchain_fl.gradient_quantizer import (
+        clip_vector,
+        dequantize_vector,
+        quantize_vector,
+    )
+
+    huge = [1e200, 1e200]
+    clipped = clip_vector(huge, 1.0)
+    assert all(math.isfinite(v) for v in clipped)
+    assert math.hypot(*clipped) == pytest.approx(1.0)
+
+    with pytest.raises(ValueError, match="overflowed"):
+        dequantize_vector([1], scale=1 << 200)
+    with pytest.raises(ValueError, match="overflowed"):
+        quantize_vector([0.0], scale=1 << 200)
+
+    with pytest.raises(ValueError, match="NaN|finite"):
+        top_k_indices([1.0, float("nan"), 2.0], 1)
+
+    comp = ErrorFeedbackCompressor(
+        CompressionConfig(version=COMPRESSION_TOPK_EF_V1, top_k=2)
+    )
+    cand = comp.prepare(huge, max_output_norm=1.0, quantization_scale=16)
+    assert all(math.isfinite(v) for v in cand.values)
+    with pytest.raises(ValueError, match="overflowed"):
+        comp.prepare([0.0, 0.0], quantization_scale=1 << 200)
+
+
+def test_payload_manifest_caches_levels_and_prf_loader_bounds_step_indices():
+    from flchain_fl.data_loader import PrfIndexLoader
+    from flchain_fl.payload_manifest import PAYLOAD_PROTOCOL_VERSION, build_payload_manifest
+
+    chunks = [f"chunk-{i}".encode() for i in range(17)]
+    manifest = build_payload_manifest(
+        chunks,
+        protocol_version=PAYLOAD_PROTOCOL_VERSION,
+        task_id=1,
+        epoch=2,
+        shard_index=0,
+        vector_len=17,
+    )
+    assert manifest._levels[-1][0] == manifest.root
+    for i, chunk in enumerate(chunks):
+        assert manifest.verify_chunk(i, chunk)
+
+    loader = PrfIndexLoader(
+        list(range(16)),
+        seed=b"\x07" * 32,
+        batch_size=4,
+        max_steps=5,
+        max_recorded_steps=3,
+    )
+    list(loader)
+    assert len(loader.step_indices) == 3
+    first_pass = list(loader.step_indices)
+    list(loader)
+    assert loader.step_indices == first_pass
