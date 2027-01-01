@@ -2306,10 +2306,10 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         _validate_uint_range(request.epoch, "epoch", 0, MAX_EPOCH, context)
         _validate_uint_range(request.current_step, "current_step", 0, MAX_TRAIN_STEPS, context)
         with self._lock:
-            self._prepare_epoch_locked(request.epoch, context)
             workers = self._workers_by_epoch.get(request.epoch, {})
             if request.worker_id not in workers:
                 context.abort(grpc.StatusCode.FAILED_PRECONDITION, "worker is not registered for epoch")
+            self._prepare_epoch_locked(request.epoch, context)
         return worker_pb2.HeartbeatAck(
             continue_training=True,
             updated_min_steps=self.min_steps,
@@ -7775,62 +7775,18 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             context.abort(grpc.StatusCode.UNAUTHENTICATED, "missing or invalid aggregator auth token")
 
     def _prepare_epoch_locked(self, epoch: int, context) -> None:
-        self._max_seen_epoch = max(self._max_seen_epoch, int(epoch))
         if self._threshold_unmask_enabled:
             # Training epochs are task-local on chain. A process-global epoch
-            # high-water mark must never erase or reject another task's live
-            # committed contribution. Protocol-v6 state is retired from the
-            # finalized task/epoch settlement frontier instead.
-            self._cleanup_unreferenced_threshold_epochs_locked()
+            # high-water mark must never erase or reject another task's
+            # registration cache. Protocol-v6 state, including registrations
+            # and DH keys, is retired by prune_settled_threshold_contexts from
+            # the authoritative finalized task/epoch settlement frontier.
             return
+        self._max_seen_epoch = max(self._max_seen_epoch, int(epoch))
         self._cleanup_epoch_state_locked()
         cutoff = self._max_seen_epoch - self._session_retention_epochs
         if cutoff >= 0 and int(epoch) <= cutoff:
             context.abort(grpc.StatusCode.FAILED_PRECONDITION, "epoch is outside retained session window")
-
-    def _cleanup_unreferenced_threshold_epochs_locked(self) -> None:
-        """Bound task-agnostic caches without touching live contributions.
-
-        A global epoch high-water mark is unsafe for task-scoped protocol
-        state, but registration/DH-key rows that are not referenced by any
-        complete context, partial setup, prepared cohort, or active round are
-        only caches. They may be re-created by registration after restart and
-        can be removed once outside the configured window.
-        """
-
-        cutoff = self._max_seen_epoch - self._session_retention_epochs
-        if cutoff < 0:
-            return
-        protected = {
-            int(state["round_key"][1])
-            for state in self._threshold_contexts.values()
-        }
-        protected.update(int(key[1]) for key in self._threshold_setup_by_round)
-        protected.update(int(key[1]) for key in self._prepared_vector_cohorts)
-        for table in (
-            self._submissions_by_round,
-            self._chunks_by_round,
-            self._sketch_openings_by_round,
-            self._completion_bindings_by_round,
-            self._round_seed_by_round,
-            self._v2_round_results,
-            self._pending_finalize,
-        ):
-            protected.update(int(key[1]) for key in table)
-        protected.update(int(key[1]) for key in self._in_flight_finalize)
-        for old_epoch in [
-            value
-            for value in self._workers_by_epoch
-            if int(value) <= cutoff and int(value) not in protected
-        ]:
-            self._workers_by_epoch.pop(old_epoch, None)
-            self._public_keys_by_epoch.pop(old_epoch, None)
-            for legacy_key in [
-                key
-                for key in self._frozen_mask_cohort
-                if int(key[0]) == int(old_epoch)
-            ]:
-                self._frozen_mask_cohort.pop(legacy_key, None)
 
     def _cleanup_epoch_state_locked(self) -> None:
         if self._threshold_unmask_enabled:
