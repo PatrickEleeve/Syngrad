@@ -47,13 +47,16 @@ def test_restart_corruption_and_paths(tmp_path):
 
 
 def test_no_obligations_requires_explicit_closure(tmp_path):
-    store = LocalArtifactStore(tmp_path)
-    manifest = store.publish(
-        b"", tenant="t", readers=("v",), obligations=(), retain_until=0, safety_period=7
-    )
-    assert not store.cleanup(manifest.manifest_hash, now=100)
-    store.close_obligation(manifest.manifest_hash, "closed", now=100)
-    assert not store.cleanup(manifest.manifest_hash, now=107)
+    with LocalArtifactStore(tmp_path) as store:
+        assert store.db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+        assert store.db.execute("PRAGMA busy_timeout").fetchone()[0] >= 10000
+        manifest = store.publish(
+            b"", tenant="t", readers=("v",), obligations=(), retain_until=0, safety_period=7
+        )
+        assert not store.cleanup(manifest.manifest_hash, now=100)
+        store.close_obligation(manifest.manifest_hash, "closed", now=100)
+        assert not store.cleanup(manifest.manifest_hash, now=106)
+        assert store.cleanup(manifest.manifest_hash, now=107)
 
 
 def test_interrupted_upload_and_reopened_obligation(tmp_path, monkeypatch):

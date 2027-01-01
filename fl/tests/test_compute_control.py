@@ -235,3 +235,83 @@ def test_repeated_frozen_finalized_head_does_not_renew_freshness(plane):
     plane[2][0] = replace(plane[2][0], observed_at=140)
     with pytest.raises(PermissionError, match="stopped advancing"):
         db.start_attempt("a", e, "job", "unit", 5)
+
+
+def test_authorize_unit_enforces_strict_generation_monotonicity(plane):
+    db, e = ready(plane)
+    auth = plane[2]
+    auth[0] = replace(
+        auth[0],
+        accepts_receipts=False,
+        terminal=True,
+        payment_rights_extinguished=True,
+    )
+    db.drain_unit("a", e, "job", "unit")
+    # Same or lower generation with a new reservation_id must be rejected.
+    for bad_gen in (2, 3):
+        auth[0] = replace(
+            auth[0],
+            reservation_id=f"r-bad-{bad_gen}",
+            generation=bad_gen,
+            accepts_receipts=True,
+            terminal=False,
+            payment_rights_extinguished=False,
+        )
+        with pytest.raises(Conflict, match="strictly exceed"):
+            db.authorize_unit("a", e, "job", "unit", f"r-bad-{bad_gen}")
+
+
+def test_receive_admission_verifies_derivation_and_rejects_bogus_generation(plane):
+    from flchain_fl.compute_api import Quote, admission_event, namespaced_id
+
+    db, now, auth, path = plane
+    internal_job = namespaced_id("tenant", "job", "job")
+    db.submit_job(spec(job_id=internal_job), "req-adm")
+    q2 = Quote(
+        "tenant",
+        "job",
+        "unit",
+        {
+            "generation": 2,
+            "quote_hash": "0x" + "12" * 32,
+            "input_manifest_hash": "0x" + "34" * 32,
+        },
+    )
+    ev2 = admission_event(q2)
+    # Tampered reservation_id must be rejected.
+    bad_rid = {**ev2, "reservation_id": "0x" + "99" * 32}
+    with pytest.raises(ValueError, match="reservation_id"):
+        db.receive_admission(bad_rid["event_id"], bad_rid)
+    # Valid gen 2 admission accepted.
+    db.receive_admission(ev2["event_id"], ev2)
+    # Retrograde gen 1 admission must be rejected.
+    q1 = Quote(
+        "tenant",
+        "job",
+        "unit",
+        {
+            "generation": 1,
+            "quote_hash": "0x" + "56" * 32,
+            "input_manifest_hash": "0x" + "34" * 32,
+        },
+    )
+    ev1 = admission_event(q1)
+    with pytest.raises(Conflict, match="precedes"):
+        db.receive_admission(ev1["event_id"], ev1)
+
+
+def test_cancel_job_guards_active_leases_and_mutators_support_fencing(plane):
+    db, now, auth, path = plane
+    epoch = db.acquire_coordinator("leader", 20)
+    with pytest.raises(PermissionError, match="stale"):
+        db.submit_job(spec(), "req-fenced", owner="other", epoch=epoch)
+    db.submit_job(spec(), "req-fenced", owner="leader", epoch=epoch)
+    # Simulate an active unit execution lease without auth.
+    db.db.execute(
+        "UPDATE units SET lease_until=? WHERE job_id='job' AND unit_id='unit'",
+        (now[0] + 50,),
+    )
+    with pytest.raises(PermissionError, match="stale"):
+        db.cancel_job("job", owner="other", epoch=epoch)
+    job = db.cancel_job("job", owner="leader", epoch=epoch)
+    assert job["state"] == "draining"

@@ -20,7 +20,7 @@ def receipt():
     vector = json.loads(
         (Path(__file__).parents[2] / "protocol/compute-v1-vectors.json").read_text()
     )
-    return ComputeReceipt.from_dict(vector["receipt"])
+    return replace(ComputeReceipt.from_dict(vector["receipt"]), usage_counter=0)
 
 
 class Signer:
@@ -208,3 +208,30 @@ def test_acceptance_is_rechecked_after_durable_intent_before_signing(tmp_path):
         with pytest.raises(ReceiptConflictError):
             journal.sign(replace(r, nonce=r.nonce + 1))
         assert len(journal.sign(r)) == 64
+
+
+def test_nonzero_usage_counter_rejected_and_authorize_runs_outside_tx(tmp_path):
+    import stat
+
+    r = receipt()
+    signer = Signer(r.provider_key)
+    path = tmp_path / "journal.sqlite"
+    in_tx_states = []
+
+    def check_outside_tx(_receipt):
+        in_tx_states.append(journal._db.in_transaction)
+        return True
+
+    with ReceiptSignerJournal(path, signer, acceptance=check_outside_tx) as journal:
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+        with pytest.raises(ValueError, match="usage_counter=0"):
+            journal.sign(replace(r, usage_counter=1))
+        assert signer.calls == 0
+        sig = journal.sign(r)
+        assert len(sig) == 64
+        assert in_tx_states == [False, False]
+
+    link = tmp_path / "symlink.sqlite"
+    link.symlink_to(path)
+    with pytest.raises((ValueError, OSError)):
+        ReceiptSignerJournal(link, signer, acceptance=lambda _: True)

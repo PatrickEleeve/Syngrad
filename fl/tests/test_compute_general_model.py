@@ -321,7 +321,7 @@ def test_gpu_deployment_pins_separate_reference_endpoints(profile, tmp_path, mon
                              "gpu_memory_mib": 24000, "control_address": f"10.88.0.{i+1}"}
                       for i, node in enumerate(policy.node_ids)}}
     config = {"registry_image": IMAGE, "genesis_hash": "0x" + "1" * 64,
-              "expected_spec_version": 51, "rpc_url": "ws://127.0.0.1:29947",
+              "expected_spec_version": 54, "rpc_url": "ws://127.0.0.1:29947",
               "workers": {"worker-a": {"tls_sha256": "2" * 64}}}
     updated = configure_gpu_service(config, plan, tmp_path, gpu, {"job": {}, "bindings": [{}]}, "provider")
     assert updated["device"] == "cuda" and len(updated["workers"]) == 2
@@ -438,3 +438,117 @@ def test_gpu_agent_stages_verified_bytes_before_executor(profile, tmp_path, tamp
         assert calls == ([] if tamper else [True])
     finally:
         api.db.close()
+
+
+def test_general_gang_terminates_handles_even_if_failure_json_fails(
+    profile, tmp_path, monkeypatch
+):
+    from pathlib import Path
+    from types import SimpleNamespace
+    from flchain_fl.compute_distributed import GangFailure, IslandTrainingPolicy
+    from flchain_fl.compute_general_gpu import (
+        installed_descriptor as gpu_descriptor,
+        parameters as gpu_parameters,
+    )
+    from flchain_fl.compute_general_gang import run_general_gang
+
+    gpu = copy.deepcopy(profile)
+    gpu["spec"].update(device="cuda", parallelism="ddp", world_size=2)
+    descriptor = gpu_descriptor(IMAGE, gpu, "amd64")
+    devices = (
+        ("GPU-11111111-1111-1111-1111-111111111111",),
+        ("GPU-22222222-2222-2222-2222-222222222222",),
+    )
+    policy = IslandTrainingPolicy(
+        island_id="island",
+        node_ids=("a", "b"),
+        node_islands=("island", "island"),
+        gang_id="gang",
+        gang_expires_at=2000,
+        measured_at=1000,
+        measurement_ttl=1000,
+        rtt_ms=1,
+        bandwidth_mbps=1000,
+        evidence_sha256="a" * 64,
+        node_gpu_devices=devices,
+        docker_network_id="a" * 24,
+    )
+    terminated = []
+
+    class Handle:
+        def __init__(self, node):
+            self.node = node
+            self.killed = False
+
+        def poll(self):
+            if self.killed:
+                return -15
+            return 1 if self.node == "a" else None
+
+        def terminate(self):
+            terminated.append(self.node)
+            self.killed = True
+
+        def kill(self):
+            terminated.append(self.node)
+            self.killed = True
+
+        def wait(self, timeout=None):
+            return -15
+
+        def recovery_identity(self):
+            return {"node": self.node}
+
+    transport = SimpleNamespace(
+        descriptor=descriptor,
+        manifest=SimpleNamespace(params=gpu_parameters(gpu)),
+        policy=policy,
+        lease_until=1500,
+        bind_session=lambda *a: None,
+        check_fence=lambda: None,
+        prepare_launch=lambda node, *a: {"node": node},
+        start=lambda node, *a: Handle(node),
+    )
+    out = tmp_path / "attempt-1"
+    orig_write = Path.write_text
+    disk_full_hit = []
+
+    def fail_disk_full(self, *args, **kwargs):
+        if self.name == "failure.json":
+            disk_full_hit.append(True)
+            raise OSError("No space left on device")
+        return orig_write(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", fail_disk_full)
+    with pytest.raises(GangFailure):
+        run_general_gang(
+            transport, out, clock=lambda: 1005, journal_path=tmp_path / "shared.sqlite"
+        )
+    assert disk_full_hit == [True]
+    assert set(terminated) == {"a", "b"}
+    assert (tmp_path / "shared.sqlite").is_file()
+
+
+def test_gpu_main_bounds_master_port_on_resume_restart(profile, tmp_path, monkeypatch):
+    import json
+    from flchain_fl import compute_general_gpu as mod
+
+    gpu = copy.deepcopy(profile)
+    gpu["spec"].update(device="cuda", parallelism="ddp", world_size=2)
+    monkeypatch.setenv(mod.PROFILE_ENV, json.dumps(gpu))
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "1")
+    monkeypatch.setenv("FLCHAIN_GENERAL_RUN_MODE", "resume")
+    monkeypatch.setenv("TORCHELASTIC_RESTART_COUNT", "1")
+    monkeypatch.setenv("MASTER_PORT", "65535")
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    (inputs / "config.json").write_text(json.dumps(mod.parameters(gpu)))
+    monkeypatch.setattr(mod, "validate_inputs", lambda *a: None)
+    orig_path = mod.Path
+    monkeypatch.setattr(
+        mod,
+        "Path",
+        lambda p: inputs if str(p) == "/inputs" else orig_path(p),
+    )
+    with pytest.raises(ValueError, match="65535"):
+        mod.main()

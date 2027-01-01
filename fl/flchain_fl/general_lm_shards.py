@@ -8,6 +8,9 @@ code, runtime, topology and initial model are bound by the outer manifest.
 """
 
 
+import copy
+
+
 def _module(model, spec):
     return model.module if spec["parallelism"] == "ddp" else model
 
@@ -16,6 +19,20 @@ def _layout(values):
     return {
         name: (list(value.shape), str(value.dtype)) for name, value in values.items()
     }
+
+
+def _clone_cpu_value(value):
+    import torch
+
+    if isinstance(value, torch.Tensor):
+        return value.detach().cpu().clone()
+    if isinstance(value, dict):
+        return {k: _clone_cpu_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clone_cpu_value(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_clone_cpu_value(v) for v in value)
+    return copy.deepcopy(value)
 
 
 def local_state(model, optimizer, spec, step, rank):
@@ -29,7 +46,7 @@ def local_state(model, optimizer, spec, step, rank):
         "layout": {"parameters": _layout(parameters), "buffers": _layout(buffers)},
         "parameters": {k: v.detach().cpu().clone() for k, v in parameters.items()},
         "buffers": {k: v.detach().cpu().clone() for k, v in buffers.items()},
-        "optimizer": optimizer.state_dict(),
+        "optimizer": _clone_cpu_value(optimizer.state_dict()),
     }
 
 
@@ -41,7 +58,8 @@ def restore_local(state, model, optimizer, spec, rank):
     buffers = dict(module.named_buffers())
     layout = {"parameters": _layout(parameters), "buffers": _layout(buffers)}
     if (
-        set(state)
+        not isinstance(state, dict)
+        or set(state)
         != {"spec", "step", "rank", "layout", "parameters", "buffers", "optimizer"}
         or state["spec"] != spec
         or type(state["rank"]) is not int
@@ -49,8 +67,8 @@ def restore_local(state, model, optimizer, spec, rank):
         or state["layout"] != layout
     ):
         raise ValueError("rank-local checkpoint topology/layout mismatch")
-    # Validate all tensors before mutating the live model. Loading must never
-    # silently reshape or cast a shard from another layout/rank.
+    # Validate all tensors before mutating the live model or optimizer. Loading
+    # must never silently reshape or cast a shard from another layout/rank.
     for kind, target in (("parameters", parameters), ("buffers", buffers)):
         saved = state[kind]
         if not isinstance(saved, dict) or saved.keys() != target.keys():
@@ -59,6 +77,7 @@ def restore_local(state, model, optimizer, spec, rank):
             original = target[name]
             if (
                 not isinstance(value, torch.Tensor)
+                or value.layout != torch.strided
                 or value.shape != original.shape
                 or value.dtype != original.dtype
                 or (value.is_floating_point() and not torch.isfinite(value).all())
@@ -67,7 +86,9 @@ def restore_local(state, model, optimizer, spec, rank):
     saved_optimizer = state["optimizer"]
     current_optimizer = optimizer.state_dict()
     if (
-        set(saved_optimizer) != {"state", "param_groups"}
+        not isinstance(saved_optimizer, dict)
+        or set(saved_optimizer) != {"state", "param_groups"}
+        or not isinstance(saved_optimizer["state"], dict)
         or saved_optimizer["param_groups"] != current_optimizer["param_groups"]
     ):
         raise ValueError("rank-local optimizer contract mismatch")
@@ -82,12 +103,14 @@ def restore_local(state, model, optimizer, spec, rank):
         raise ValueError("rank-local optimizer parameter set mismatch")
     for identifier, parameter in expected_ids.items():
         moments = saved_optimizer["state"][identifier]
-        if set(moments) != {"step", "exp_avg", "exp_avg_sq"}:
+        if not isinstance(moments, dict) or set(moments) != {"step", "exp_avg", "exp_avg_sq"}:
             raise ValueError("rank-local Adam state mismatch")
         counter = moments["step"]
         if (
             not isinstance(counter, torch.Tensor)
+            or counter.layout != torch.strided
             or counter.numel() != 1
+            or (counter.is_floating_point() and not torch.isfinite(counter).all())
             or counter.item() != state["step"]
         ):
             raise ValueError("rank-local optimizer step mismatch")
@@ -95,13 +118,15 @@ def restore_local(state, model, optimizer, spec, rank):
             value = moments[key]
             if (
                 not isinstance(value, torch.Tensor)
+                or value.layout != torch.strided
                 or value.shape != parameter.shape
                 or value.dtype != parameter.dtype
                 or not torch.isfinite(value).all()
             ):
                 raise ValueError("rank-local optimizer moment mismatch")
-    optimizer.load_state_dict(saved_optimizer)
+    cloned_optimizer = _clone_cpu_value(saved_optimizer)
     with torch.no_grad():
         for kind, target in (("parameters", parameters), ("buffers", buffers)):
             for name, value in target.items():
                 value.copy_(state[kind][name])
+    optimizer.load_state_dict(cloned_optimizer)

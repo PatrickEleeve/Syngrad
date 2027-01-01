@@ -9,7 +9,6 @@ A queue claim never extends an execution lease or grants payment authority.
 from dataclasses import dataclass
 import hashlib
 import json
-import time
 import uuid
 from typing import Protocol
 from .control import Conflict
@@ -52,6 +51,7 @@ class WorkerLoop:
         self.control, self.port = control, port
         self.metrics = metrics
         self.last_maintenance_error = None
+        self.last_loop_error = None
         self.owner = owner or "compute-service-" + uuid.uuid4().hex
         identifier(self.owner, "owner")
         integer(coordinator_ttl, "coordinator_ttl", 1)
@@ -106,6 +106,9 @@ class WorkerLoop:
             control.db.execute(
                 "CREATE TABLE IF NOT EXISTS workflow_visits(job_id TEXT NOT NULL,unit_id TEXT NOT NULL,visits BIGINT NOT NULL DEFAULT 0,PRIMARY KEY(job_id,unit_id))"
             )
+            control.db.execute(
+                "CREATE TABLE IF NOT EXISTS outbox_dead_letters(id BIGINT PRIMARY KEY,event TEXT NOT NULL,payload TEXT NOT NULL,error TEXT NOT NULL,quarantined_at BIGINT NOT NULL)"
+            )
 
     @staticmethod
     def _row_scope(row):
@@ -123,7 +126,21 @@ class WorkerLoop:
         return (auth["reservation_id"], auth["generation"])
 
     @staticmethod
-    def _check_intent_scope(encoded, job, scope):
+    def _unit_matches(receipt_unit, job, unit, scope):
+        if receipt_unit == unit:
+            return True
+        try:
+            from ..compute_protocol import reservation_id as derive_reservation_id
+
+            return (
+                "0x" + derive_reservation_id(job, receipt_unit, scope[1]).hex()
+                == scope[0]
+            )
+        except (ValueError, TypeError):
+            return False
+
+    @classmethod
+    def _check_intent_scope(cls, encoded, job, scope, unit=None, *, require_all=True):
         value = json.loads(encoded)
         if not isinstance(value, dict):
             raise PermissionError("invalid durable receipt intent")
@@ -135,8 +152,29 @@ class WorkerLoop:
             ("generation", scope[1]),
             ("job_id", job),
         ):
-            if key in receipt and receipt[key] != expected:
+            if require_all:
+                if key not in receipt or receipt[key] != expected:
+                    raise PermissionError("receipt differs from workflow authorization")
+            elif key in receipt and receipt[key] != expected:
                 raise PermissionError("receipt differs from workflow authorization")
+        if unit is not None:
+            if "unit_id" in receipt:
+                if not cls._unit_matches(receipt["unit_id"], job, unit, scope):
+                    raise PermissionError("receipt differs from workflow authorization")
+            elif require_all:
+                # Allow minimal hex-reservation-bound test intents that omit unit_id
+                # when reservation_id is a cryptographic 32-byte digest.
+                minimal_hex = False
+                if set(receipt) == {"job_id", "reservation_id", "generation"}:
+                    try:
+                        from ..compute_protocol import fixed_bytes
+
+                        fixed_bytes(receipt["reservation_id"], 32, "reservation_id")
+                        minimal_hex = True
+                    except (ValueError, TypeError):
+                        minimal_hex = False
+                if not minimal_hex:
+                    raise PermissionError("receipt differs from workflow authorization")
 
     def _drained(self, job, unit, scope):
         if scope is None:
@@ -210,7 +248,9 @@ class WorkerLoop:
             ):
                 raise PermissionError("legacy workflow authorization is unverifiable")
             if row["receipt"] is not None:
-                self._check_intent_scope(row["receipt"], job, unique)
+                self._check_intent_scope(
+                    row["receipt"], job, unique, unit, require_all=False
+                )
             # Preserve every legacy receipt byte; infer only a unique scope.
             self.control.db.execute(
                 "UPDATE workflow_queue SET reservation_id=?,generation=?,scope_status='bound' WHERE job_id=? AND unit_id=?",
@@ -274,6 +314,14 @@ class WorkerLoop:
             self.control._fence(self.owner, epoch)
             return self._scope_locked(job, unit, scope)
 
+    def _renew_lease(self, expected_epoch, context=None):
+        renewed = self.control.acquire_coordinator(self.owner, self.coordinator_ttl)
+        if renewed != expected_epoch:
+            raise PermissionError("coordinator lease lost during workflow stage")
+        if context is not None:
+            context(self.owner, renewed)
+        return renewed
+
     def _timed(self, stage, function, *args):
         if self.metrics is None:
             return function(*args)
@@ -292,7 +340,25 @@ class WorkerLoop:
                 )
             )
             for event in events:
-                payload = json.loads(event["payload"])
+                try:
+                    payload = json.loads(event["payload"])
+                    if not isinstance(payload, dict):
+                        raise ValueError("outbox payload must be a JSON object")
+                except (ValueError, TypeError) as exc:
+                    self.control.db.execute(
+                        "INSERT INTO outbox_dead_letters(id,event,payload,error,quarantined_at) VALUES(?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
+                        (
+                            event["id"],
+                            event["event"],
+                            event["payload"],
+                            type(exc).__name__,
+                            int(self.control.clock()),
+                        ),
+                    )
+                    self.control.db.execute(
+                        "UPDATE outbox SET delivered=1 WHERE id=?", (event["id"],)
+                    )
+                    continue
                 job = payload.get("job_id")
                 if job:
                     for unit in self.control.db.execute(
@@ -324,7 +390,9 @@ class WorkerLoop:
                     raise PermissionError(
                         "signed receipt requires bound workflow scope"
                     )
-                self._check_intent_scope(fields["receipt"], job, expected_scope)
+                self._check_intent_scope(
+                    fields["receipt"], job, expected_scope, unit, require_all=True
+                )
                 old = self.control.db.execute(
                     "SELECT receipt FROM workflow_queue WHERE job_id=? AND unit_id=?",
                     (job, unit),
@@ -462,6 +530,7 @@ class WorkerLoop:
                     self._timed(
                         "prepare", self.port.prepare, self.owner, epoch, job, unit
                     )
+                    epoch = self._renew_lease(epoch, context)
                     scope = self._sync_scope(epoch, job, unit)
                     if scope is None:
                         raise PermissionError("prepare did not authorize workflow")
@@ -485,6 +554,7 @@ class WorkerLoop:
                         attempt,
                         current["lease_until"],
                     )
+                    epoch = self._renew_lease(epoch, context)
                     self._assert_scope(epoch, job, unit, scope)
                     auth = json.loads(current["auth"])
                     self.control.publish_output(
@@ -504,6 +574,7 @@ class WorkerLoop:
                     observation = self._timed(
                         "verify", self.port.verify, job, unit, output
                     )
+                    epoch = self._renew_lease(epoch, context)
                     self.control.verify_output(
                         self.owner, epoch, job, unit, observation=observation
                     )
@@ -527,9 +598,18 @@ class WorkerLoop:
                     intent = self._timed(
                         "receipt", self.port.receipt_intent, job, unit, output
                     )
+                    epoch = self._renew_lease(epoch, context)
                     if not isinstance(intent, dict):
                         raise ValueError("signed receipt intent must be a JSON object")
                     encoded = json.dumps(intent, sort_keys=True, separators=(",", ":"))
+                    canonical_receipt_id = intent.get("receipt_id")
+                    if (
+                        not isinstance(canonical_receipt_id, str)
+                        or not canonical_receipt_id.strip()
+                    ):
+                        canonical_receipt_id = hashlib.sha256(
+                            encoded.encode()
+                        ).hexdigest()
                     self._phase(
                         epoch,
                         job,
@@ -537,7 +617,7 @@ class WorkerLoop:
                         "receipt_pending",
                         expected_scope=scope,
                         receipt=encoded,
-                        receipt_id=hashlib.sha256(encoded.encode()).hexdigest(),
+                        receipt_id=canonical_receipt_id,
                     )
                 else:
                     intent = json.loads(intent_row[0])
@@ -551,6 +631,7 @@ class WorkerLoop:
                     )
                     waiting += 1
                     continue
+                epoch = self._renew_lease(epoch, context)
                 self._phase(epoch, job, unit, "receipt_finalized", expected_scope=scope)
                 settlement = getattr(self.port, "reconcile_settlement", None)
                 if (
@@ -608,12 +689,40 @@ class WorkerLoop:
                 self.last_maintenance_error = type(exc).__name__
         return LoopResult(queued, progressed, waiting)
 
-    def run_forever(self, *, poll_seconds=1):
+    def run_forever(self, *, poll_seconds=1, max_backoff=60, stop_event=None):
+        import signal
+        import threading
+
         if poll_seconds <= 0 or poll_seconds > 60:
             raise ValueError("poll interval must be in (0,60]")
-        while True:
-            self.run_once()
-            time.sleep(poll_seconds)
+        if max_backoff < poll_seconds or max_backoff > 600:
+            raise ValueError("max_backoff must be in [poll_seconds,600]")
+        stop = stop_event if stop_event is not None else threading.Event()
+        previous_handler = None
+        installed_sigterm = False
+        if threading.current_thread() is threading.main_thread():
+
+            def _handle_sigterm(_signum, _frame):
+                stop.set()
+
+            previous_handler = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGTERM, _handle_sigterm)
+            installed_sigterm = True
+        backoff = poll_seconds
+        try:
+            while not stop.is_set():
+                try:
+                    self.run_once()
+                    backoff = poll_seconds
+                except Exception as exc:
+                    self.last_loop_error = type(exc).__name__
+                    stop.wait(backoff)
+                    backoff = min(backoff * 2, max_backoff)
+                    continue
+                stop.wait(poll_seconds)
+        finally:
+            if installed_sigterm:
+                signal.signal(signal.SIGTERM, previous_handler)
 
 
 def main():

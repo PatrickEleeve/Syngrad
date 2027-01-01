@@ -9,7 +9,9 @@ from .compute_distributed import GangSessionStore, GangFailure, _terminate_group
 from .compute_general_gpu import GeneralGPUDescriptor
 
 
-def run_general_gang(transport, output, *, clock=time.time):
+def run_general_gang(
+    transport, output, *, clock=time.time, session_store=None, journal_path=None
+):
     if not isinstance(transport.descriptor, GeneralGPUDescriptor):
         raise PermissionError("installed two-host general GPU adapter required")
     config = transport.descriptor.validate_params(transport.manifest.params)
@@ -20,7 +22,10 @@ def run_general_gang(transport, output, *, clock=time.time):
     output.mkdir(parents=True, exist_ok=False)
     stage = output / "candidate"
     stage.mkdir()
-    journal = GangSessionStore(output / "gang.sqlite")
+    owns_journal = session_store is None
+    journal = session_store or GangSessionStore(
+        Path(journal_path) if journal_path is not None else output.parent / "gang.sqlite"
+    )
     session = uuid.uuid4().hex
     generation = journal.acquire(policy, session)
     handles = []
@@ -55,7 +60,12 @@ def run_general_gang(transport, output, *, clock=time.time):
         journal.commit(policy, session, generation, stage, output / "complete", int(clock()))
         return output / "complete"
     except BaseException as exc:
-        (output / "failure.json").write_text(json.dumps({"error": type(exc).__name__, "session": session}))
+        try:
+            (output / "failure.json").write_text(
+                json.dumps({"error": type(exc).__name__, "session": session})
+            )
+        except OSError:
+            pass
         # Recover start intents too: an HTTP timeout is not proof of non-start.
         known = {node for node in policy.node_ids[:len(handles)]}
         unknown = False
@@ -76,4 +86,5 @@ def run_general_gang(transport, output, *, clock=time.time):
         journal.terminal(policy, session, generation, "failed")
         raise
     finally:
-        journal.db.close()
+        if owns_journal:
+            journal.db.close()

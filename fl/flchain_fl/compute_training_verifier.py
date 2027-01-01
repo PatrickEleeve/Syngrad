@@ -78,15 +78,27 @@ def verify_training_output(
         ):
             config_path = Path(temporary) / "config.json"
             config_path.write_text(json.dumps(config, allow_nan=False))
+            package_root = str(Path(__file__).resolve().parents[1])
+            minimal_env = {
+                "PATH": "/usr/local/bin:/usr/bin:/bin",
+                "HOME": str(temporary),
+                "TMPDIR": str(temporary),
+                "PYTHONPATH": package_root,
+                "OMP_NUM_THREADS": "1",
+                "MKL_NUM_THREADS": "1",
+                "OPENBLAS_NUM_THREADS": "1",
+                "PYTHONDONTWRITEBYTECODE": "1",
+            }
             command = [
                 sys.executable,
+                "-s",
                 "-m",
                 "flchain_fl.compute_training_verifier",
                 str(config_path),
                 str(Path(input_dir).resolve(strict=True)),
                 str(Path(output_dir).resolve(strict=True)),
             ]
-            process_options = {}
+            process_options = {"cwd": temporary, "env": minimal_env}
             if policy_id == CUDA_POLICY_ID:
                 from .compute_cuda_reference import CUDAReference
 
@@ -129,10 +141,33 @@ def verify_training_output(
 
 
 def _read_file(root, name, limit):
-    path = Path(root) / name
-    if path.is_symlink() or not path.is_file() or path.stat().st_size > limit:
-        raise ValueError("bounded ordinary evidence file required")
-    return path.read_bytes()
+    if not isinstance(name, str) or "/" in name or "\\" in name or name in ("", ".", ".."):
+        raise ValueError("bounded single evidence filename required")
+    root_path = Path(root)
+    is_proc_fd = str(root_path).startswith("/proc/self/fd/")
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | (0 if is_proc_fd else getattr(os, "O_NOFOLLOW", 0))
+    dfd = os.open(root_path, dir_flags)
+    fd = -1
+    try:
+        file_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+        fd = os.open(name, file_flags, dir_fd=dfd)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
+            raise ValueError("bounded ordinary evidence file required")
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            data = stream.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError("bounded ordinary evidence file required")
+        return data
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        os.close(dfd)
 
 
 class _MissingEvidence(Exception):
@@ -389,6 +424,8 @@ def main():
         import resource
 
         # Set limits before importing torch or decoding untrusted tensor storage.
+        if sys.platform != "linux":
+            raise RuntimeError("address-space limit enforcement requires Linux")
         resource.setrlimit(resource.RLIMIT_AS, (8 * 1024**3, 8 * 1024**3))
         resource.setrlimit(resource.RLIMIT_CPU, (TIMEOUT_SECONDS, TIMEOUT_SECONDS))
         resource.setrlimit(

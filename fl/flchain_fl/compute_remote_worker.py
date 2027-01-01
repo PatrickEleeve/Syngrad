@@ -11,13 +11,14 @@ import argparse
 import base64
 import fcntl
 from dataclasses import asdict, dataclass
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 import hashlib
 import http.client
 import json
 import os
 from pathlib import Path
 import re
+import socket
 import sqlite3
 import ssl
 import threading
@@ -39,7 +40,12 @@ from .compute_checkpoint_store import (
     publish_checkpoint,
 )
 from .compute_executor import ExecutionLease
-from .compute_remote import canonical, execution_identity, validate_task
+from .compute_remote import (
+    RemoteTransportError,
+    canonical,
+    execution_identity,
+    validate_task,
+)
 from .compute_workloads import WorkloadManifest, delivery_members
 
 
@@ -170,6 +176,7 @@ class RemoteWorker:
         worker_id=None,
         clock=time.time,
         heartbeat_seconds=1,
+        heartbeat_retry_grace=3,
         max_checkpoint_bytes=8 * 1024**3,
         metrics=None,
     ):
@@ -195,6 +202,9 @@ class RemoteWorker:
         )
         self.worker_id = worker_id or principal
         self.clock, self.heartbeat_seconds = clock, heartbeat_seconds
+        if type(heartbeat_retry_grace) is not int or not 1 <= heartbeat_retry_grace <= 10:
+            raise ValueError("bounded heartbeat retry grace required")
+        self.heartbeat_retry_grace = heartbeat_retry_grace
         if (
             type(max_checkpoint_bytes) is not int
             or not 1 <= max_checkpoint_bytes <= 1024**4
@@ -735,22 +745,47 @@ class RemoteWorker:
         cancellation_database = self.db.execute("PRAGMA database_list").fetchone()[2]
 
         def heartbeat():
+            transient_failures = 0
             while not stop.wait(self.heartbeat_seconds):
                 try:
                     state = self.transport.heartbeat(
                         row["lease_id"], execution_identity(task)
                     )
+                    transient_failures = 0
                     valid = state.get("state") == "leased" and self.clock() < min(
                         row["expires"], task["lease_until"]
                     )
+                except (
+                    ConnectionError,
+                    TimeoutError,
+                    http.client.IncompleteRead,
+                    http.client.RemoteDisconnected,
+                    http.client.BadStatusLine,
+                    ssl.SSLEOFError,
+                    socket.gaierror,
+                    RemoteTransportError,
+                ) as exc:
+                    if isinstance(exc, RemoteTransportError) and exc.status < 500:
+                        valid = False
+                    else:
+                        transient_failures += 1
+                        if (
+                            transient_failures < self.heartbeat_retry_grace
+                            and self.clock() < min(row["expires"], task["lease_until"])
+                        ):
+                            continue
+                        valid = False
                 except Exception:
                     valid = False
                 if not valid or cancelled.is_set():
                     cancelled.set()
                     try:
-                        with sqlite3.connect(cancellation_database) as cancellation_db:
+                        with (
+                            closing(sqlite3.connect(cancellation_database)) as cancellation_db,
+                            cancellation_db,
+                        ):
                             cancellation_db.execute(
-                                "UPDATE assignments SET state='cancelling' WHERE execution_id=?",
+                                "UPDATE assignments SET state='cancelling' WHERE execution_id=? AND state NOT IN ('output','uploaded','acknowledged','completed')",
                                 (execution_id,),
                             )
                     except sqlite3.Error:
@@ -776,7 +811,7 @@ class RemoteWorker:
             row["expires"], task["lease_until"]
         ):
             self.db.execute(
-                "UPDATE assignments SET state='cancelling' WHERE execution_id=?",
+                "UPDATE assignments SET state='cancelling' WHERE execution_id=? AND state NOT IN ('output','uploaded','acknowledged','completed')",
                 (execution_id,),
             )
             self.backend.cancel(lease)
@@ -1128,7 +1163,18 @@ class RemoteWorker:
         while not stop.is_set():
             try:
                 self.run_once()
-            except (ConnectionError, TimeoutError, http.client.IncompleteRead) as exc:
+            except (
+                ConnectionError,
+                TimeoutError,
+                http.client.IncompleteRead,
+                http.client.RemoteDisconnected,
+                http.client.BadStatusLine,
+                ssl.SSLEOFError,
+                socket.gaierror,
+                RemoteTransportError,
+            ) as exc:
+                if isinstance(exc, RemoteTransportError) and exc.status < 500:
+                    raise
                 self.last_poll_error = type(exc).__name__
                 pause = delay
                 delay = min(30, delay * 2)
@@ -1169,6 +1215,7 @@ def configured_worker(config):
     from .compute_chain import AuthorizationBinding
     from .compute_executor import DockerCapabilities, DockerOCIBackend
     from .compute_remote import RemoteClient
+    from .compute_rpc import enable_read_reconnect
     from .compute_workloads import builtin_registry
 
     if config.get("version") != 1:
@@ -1182,7 +1229,7 @@ def configured_worker(config):
     if certificate is None:
         raise ValueError("worker certificate required")
     fingerprint = digest(ssl.PEM_cert_to_DER_cert(certificate.group()))
-    rpc = SubstrateInterface(url=config["rpc_url"])
+    rpc = enable_read_reconnect(SubstrateInterface(url=config["rpc_url"]))
     require_supported_chain(
         rpc,
         genesis_hash=config["genesis_hash"],

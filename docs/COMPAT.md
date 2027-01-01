@@ -183,6 +183,16 @@ no settlement acceptance rights. Its local specification/output is experimental.
 FL protocol, receipts, transport, fixed CUDA baseline and tolerances are unchanged.
 No migration. See [ADR0076](adr/0076-experimental-general-causal-models.md).
 
+## Compute PostgreSQL writer coordination
+
+PostgreSQL writers derive their transaction advisory lock from the current
+database and schema using `FLCHAIN_COMPUTE_PG_LOCK_V1`. The previous global
+lock and the scoped lock do not serialize each other. Stop all old writers,
+let their transactions finish, then restart all writers against the same
+database and schema with the new code. Use the same drain step for rollback.
+The lock is local to PostgreSQL and does not change receipt bytes or on-chain
+storage.
+
 ## Compute transport recovery (ADR0075)
 
 The workflow queue adds nonterminal `draining` for cancelled units awaiting

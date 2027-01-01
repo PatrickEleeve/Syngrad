@@ -189,3 +189,47 @@ def test_capacity_horizon_is_separate_and_capped_by_both_services(configured):
     now[0] = 131
     with pytest.raises(PermissionError, match="refresh"):
         cache(rid)
+
+
+def test_stalled_head_cannot_double_max_age_and_contract_fields_validated(configured):
+    db, e, cache, chain, bindings, now = configured
+    services(db, e, cache)
+    rid = next(iter(bindings))
+    first_obs = cache.refresh(rid)
+    assert first_obs.observed_at == 100 and first_obs.expires_at == 130
+    # Advance wall clock to 125 while finalized block hash stays frozen at Z.
+    now[0] = 125
+    second_obs = cache.refresh(rid)
+    assert second_obs.observed_at == 100
+    assert second_obs.expires_at == 130  # Not extended to 155!
+
+    # Now validate service, image_digest, input_manifest_hash when present on chain.
+    orig_query = chain.query
+
+    def with_override(overrides):
+        def _query(module, storage, params, block_hash):
+            val = orig_query(module, storage, params, block_hash)
+            if storage == "Units":
+                val = {**val, "terms": {**val["terms"], **overrides}}
+            return val
+
+        return _query
+
+    now[0] = 100
+    chain.query = with_override({"service": "Audit"})
+    with pytest.raises(PermissionError, match="Compute"):
+        cache.refresh(rid)
+    chain.query = with_override({"image_digest": "0x" + "99" * 32})
+    with pytest.raises(PermissionError, match="image_digest"):
+        cache.refresh(rid)
+    chain.query = with_override({"input_manifest_hash": "0x" + "88" * 32})
+    with pytest.raises(PermissionError, match="input_manifest_hash"):
+        cache.refresh(rid)
+    chain.query = with_override(
+        {
+            "service": "Compute",
+            "image_digest": "0x" + chain.job.image_digest.removeprefix("sha256:"),
+            "input_manifest_hash": Z,
+        }
+    )
+    assert cache.refresh(rid).funded is True

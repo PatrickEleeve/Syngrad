@@ -196,8 +196,9 @@ def test_bound_cas_real_sr25519_journal_and_lost_settlement_response(fixture, tm
         return sr25519.sign(pair, payload)
 
     signer = SimpleNamespace(crypto_type=1, public_key=pair[0], sign=sign)
+    # The encoding vector exercises a nonzero counter. Fixed-price v1 requires zero.
     receipt = replace(
-        ComputeReceipt.from_dict(vector()["receipt"]), provider_key=pair[0]
+        ComputeReceipt.from_dict(vector()["receipt"]), provider_key=pair[0], usage_counter=0
     )
     _, published = publish_output(
         store,
@@ -479,3 +480,25 @@ def test_actual_fsdp_local_views_resume_without_full_state_gather(tmp_path):
             )
             assert compare(expected, actual)
     assert not (tmp_path / "resumed/step-00000006/checkpoint.pt").exists()
+
+
+def test_local_state_clones_optimizer_tensors_and_validates_before_mutating():
+    torch = pytest.importorskip("torch")
+    from flchain_fl.general_lm_shards import local_state, restore_local
+
+    model = torch.nn.Linear(4, 4)
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3, foreach=False)
+    x = torch.ones(2, 4)
+    model(x).sum().backward()
+    opt.step()
+    spec = {"parallelism": "single"}
+    snap = local_state(model, opt, spec, 1, 0)
+    # Mutating live optimizer state must not mutate the saved snapshot.
+    live_exp_avg = opt.state[next(iter(model.parameters()))]["exp_avg"]
+    saved_exp_avg = snap["optimizer"]["state"][0]["exp_avg"]
+    assert saved_exp_avg.data_ptr() != live_exp_avg.data_ptr()
+    before_param = model.weight.detach().clone()
+    snap["optimizer"]["state"][0]["exp_avg"] = torch.full_like(saved_exp_avg, float("nan"))
+    with pytest.raises(ValueError, match="moment mismatch"):
+        restore_local(snap, model, opt, spec, 0)
+    assert torch.equal(model.weight, before_param)

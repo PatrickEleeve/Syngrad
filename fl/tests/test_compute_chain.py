@@ -123,3 +123,49 @@ def test_scoped_role_consent_uses_only_clients_own_signed_extrinsic():
         with pytest.raises(ValueError):c.approve_role_contract(H,H,role,H,17)
     with pytest.raises(ValueError):c.withdraw_role_contract(H,H,2,H,2**128)
     assert len(captured)==2
+
+
+def test_finalized_reader_bounds_seen_lru_and_normalizes_accounts():
+    from flchain_fl.compute_chain import AuthorizationBinding, FinalizedAuthorizationReader
+    from test_compute_control import spec
+
+    ss58 = pytest.importorskip("flchain_fl._substrate.utils.ss58")
+    payee_hex = "0x" + "55" * 32
+    payee_ss58 = ss58.ss58_encode(payee_hex[2:], ss58_format=42)
+    s = spec(job_id=H)
+    binding = AuthorizationBinding(s, "unit", H, 1, H, H, "island", H, 200)
+    head = ["0x" + "00" * 32]
+    rpc = RPC()
+    rpc.get_chain_finalised_head = lambda: head[0]
+    rpc.get_block_number = lambda _: 10
+    records = {
+        "Jobs": {"spec_hash": "0x" + s.spec_hash[7:]},
+        "Units": {
+            "terms": {
+                "generation": 1,
+                "quote_hash": H.upper().replace("0X", "0x"),
+                "image_digest": "0x" + s.image_digest[7:],
+                "input_manifest_hash": H,
+                "provider": "p",
+                "signing_key": H,
+                "beneficiary": payee_ss58,
+                "price": 10,
+                "submit_by": 1000,
+            },
+            "state": "Reserved",
+        },
+        "Providers": [H, payee_hex, H, H],
+        "Now": 100000,
+    }
+    rpc.query = lambda module, storage, **kw: SimpleNamespace(value=records[storage])
+    reader = FinalizedAuthorizationReader(
+        rpc, binding_reader=lambda _: binding, clock=lambda: 100, max_seen=2
+    )
+    # Uppercase reservation_id & SS58 vs hex beneficiary must normalize cleanly.
+    upper_rid = "0x" + binding.reservation_id[2:].upper()
+    assert reader(upper_rid).reservation_id == binding.reservation_id
+    for i in range(5):
+        head[0] = "0x" + f"{i:064x}"
+        reader(binding.reservation_id)
+    assert len(reader._seen) == 2
+    assert list(reader._seen.keys()) == ["0x" + f"{3:064x}", "0x" + f"{4:064x}"]

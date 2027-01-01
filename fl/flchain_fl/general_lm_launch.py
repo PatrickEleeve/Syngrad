@@ -3,7 +3,9 @@
 import argparse
 import json
 import math
+import os
 from pathlib import Path
+import stat
 import subprocess
 import signal
 import sys
@@ -11,6 +13,29 @@ import sys
 from .general_lm import validate_spec
 from .general_lm_checkpoint import atomic_json
 from .general_lm_verifier import supervised, execution_environment
+
+_MAX_RESULT_JSON_BYTES = 65536
+
+
+def _read_bounded_result(output: Path) -> dict:
+    if output.is_symlink() or not output.is_dir():
+        raise ValueError("ordinary output directory required")
+    path = output / "result.json"
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_RESULT_JSON_BYTES:
+            raise ValueError("bounded ordinary result.json required")
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            raw = stream.read(_MAX_RESULT_JSON_BYTES + 1)
+        if len(raw) > _MAX_RESULT_JSON_BYTES:
+            raise ValueError("result.json exceeds size limit")
+        return json.loads(raw)
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def launch(
@@ -53,9 +78,9 @@ def launch(
         "--spec",
         str(spec_path),
         "--model",
-        str(Path(model).resolve()),
+        str(Path(model).absolute()),
         "--tokens",
-        str(Path(tokens).resolve()),
+        str(Path(tokens).absolute()),
         "--output",
         str(output),
         "--checkpoint-every",
@@ -83,7 +108,7 @@ def launch(
         code = supervised(command, logs / "training.log", timeout=timeout, env=env)
         status["returncode"] = code
         if code == 0:
-            result = json.loads((output / "result.json").read_text())
+            result = _read_bounded_result(output)
             status["execution"] = result["execution"]
     except subprocess.TimeoutExpired:
         status["execution"] = "TIMED_OUT"

@@ -293,29 +293,60 @@ def _check_data(stream: BinaryIO, manifest: ArtifactManifest) -> None:
     stream.seek(0)
 
 
+def _ensure_transport_grants_schema(db) -> None:
+    columns = {row[1] for row in db.execute("PRAGMA table_info(transport_grants)")}
+    if not columns:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS transport_grants (nonce TEXT PRIMARY KEY, binding TEXT NOT NULL, expires_at INTEGER NOT NULL DEFAULT 0)"
+        )
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS transport_grants_expires ON transport_grants (expires_at)"
+        )
+    elif "expires_at" not in columns:
+        db.execute(
+            "ALTER TABLE transport_grants ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0"
+        )
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS transport_grants_expires ON transport_grants (expires_at)"
+        )
+
+
 class ArtifactHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(
-        self, bind, root: Path, authority: GrantAuthority, context: ssl.SSLContext
+        self,
+        bind,
+        root: Path,
+        authority: GrantAuthority,
+        context: ssl.SSLContext,
+        *,
+        request_timeout: float = 30.0,
     ):
         if context.verify_mode != ssl.CERT_REQUIRED:
             raise ValueError("artifact server requires verified client certificates")
+        if (
+            isinstance(request_timeout, bool)
+            or not isinstance(request_timeout, (int, float))
+            or request_timeout <= 0
+        ):
+            raise ValueError("positive request_timeout required")
         self.root, self.authority = Path(root), authority
         self.tls_context = context
+        self.request_timeout = float(request_timeout)
         self._slots = threading.BoundedSemaphore(16)
         # Establish schema before concurrent requests. Each handler opens its own connection.
         store = LocalArtifactStore(self.root)
-        store.db.execute(
-            "CREATE TABLE IF NOT EXISTS transport_grants (nonce TEXT PRIMARY KEY, binding TEXT NOT NULL)"
-        )
-        store.db.commit()
-        store.db.close()
+        try:
+            _ensure_transport_grants_schema(store.db)
+            store.db.commit()
+        finally:
+            store.close()
         super().__init__(bind, ArtifactHandler)
 
     def get_request(self):
         raw, address = super().get_request()
-        raw.settimeout(10)
+        raw.settimeout(min(10.0, self.request_timeout))
         return self.tls_context.wrap_socket(
             raw, server_side=True, do_handshake_on_connect=False
         ), address
@@ -347,8 +378,15 @@ class ArtifactHandler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass  # Request paths and capabilities must not reach generic access logs.
 
+    def _remaining_timeout(self) -> float:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("artifact request deadline exceeded")
+        return remaining
+
     def setup(self):
-        self.request.settimeout(10)
+        self._deadline = time.monotonic() + self.server.request_timeout
+        self.request.settimeout(min(10.0, self._remaining_timeout()))
         self.request.do_handshake()
         super().setup()
 
@@ -366,6 +404,7 @@ class ArtifactHandler(BaseHTTPRequestHandler):
         store = None
         started = False
         try:
+            self.connection.settimeout(self._remaining_timeout())
             prefix = "/v1/artifacts/"
             if not self.path.startswith(prefix) or len(self.path[len(prefix) :]) != 64:
                 raise ValueError("invalid artifact path")
@@ -409,9 +448,15 @@ class ArtifactHandler(BaseHTTPRequestHandler):
                 raise ValueError("invalid content length")
             store = LocalArtifactStore(self.server.root)
             binding = hashlib.sha256(_canonical(grant.payload())).hexdigest()
+            now = int(self.server.authority._clock())
             # Commit the nonce binding before any publication side effect. Failed
             # uploads can retry that exact binding, but cannot reuse the nonce.
             store.db.execute("BEGIN IMMEDIATE")
+            _ensure_transport_grants_schema(store.db)
+            store.db.execute(
+                "DELETE FROM transport_grants WHERE expires_at > 0 AND expires_at <= ?",
+                (now,),
+            )
             row = store.db.execute(
                 "SELECT binding FROM transport_grants WHERE nonce=?", (grant.nonce,)
             ).fetchone()
@@ -421,7 +466,7 @@ class ArtifactHandler(BaseHTTPRequestHandler):
                 # client finish sending and observe the definite HTTP rejection,
                 # without allowing an unbounded slow-body denial of service.
                 if action == "upload":
-                    deadline = time.monotonic() + 2
+                    deadline = min(self._deadline, time.monotonic() + 2)
                     remaining = length
                     while remaining and time.monotonic() < deadline:
                         self.connection.settimeout(
@@ -436,14 +481,15 @@ class ArtifactHandler(BaseHTTPRequestHandler):
                         remaining -= len(part)
                 raise PermissionError("nonce reused for different grant")
             store.db.execute(
-                "INSERT OR IGNORE INTO transport_grants VALUES (?,?)",
-                (grant.nonce, binding),
+                "INSERT OR IGNORE INTO transport_grants(nonce, binding, expires_at) VALUES (?,?,?)",
+                (grant.nonce, binding, grant.expires_at),
             )
             store.db.commit()
             if action == "upload":
                 with tempfile.TemporaryFile() as staged:
                     remaining = length
                     while remaining:
+                        self.connection.settimeout(self._remaining_timeout())
                         part = self.rfile.read(min(CHUNK, remaining))
                         if not part:
                             raise ValueError("incomplete artifact")
@@ -540,12 +586,14 @@ class ArtifactHandler(BaseHTTPRequestHandler):
                 "SELECT binding FROM transport_grants WHERE nonce=?", (grant.nonce,)
             ).fetchone()
             if row is not None and row[0] != binding:
+                store.db.rollback()
                 raise PermissionError("nonce reused for different grant")
             store.db.execute(
-                "INSERT OR IGNORE INTO transport_grants VALUES (?,?)",
-                (grant.nonce, binding),
+                "INSERT OR IGNORE INTO transport_grants(nonce, binding, expires_at) VALUES (?,?,?)",
+                (grant.nonce, binding, grant.expires_at),
             )
             store.db.commit()
+            self.connection.settimeout(self._remaining_timeout())
             self.send_response(200)
             self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(len(body)))
@@ -553,6 +601,7 @@ class ArtifactHandler(BaseHTTPRequestHandler):
             self.end_headers()
             started = True
             for offset in range(0, len(body), CHUNK):
+                self.connection.settimeout(self._remaining_timeout())
                 self.server.authority.verify(
                     token,
                     tls_sha256=grant.scope.tls_sha256,
@@ -575,7 +624,7 @@ class ArtifactHandler(BaseHTTPRequestHandler):
             self.close_connection = True
         finally:
             if store is not None:
-                store.db.close()
+                store.close()
 
     def do_PUT(self):
         self._request("upload")
@@ -589,8 +638,12 @@ def make_artifact_server(
     root: Path,
     authority: GrantAuthority,
     ssl_context: ssl.SSLContext,
+    *,
+    request_timeout: float = 30.0,
 ) -> ArtifactHTTPServer:
-    return ArtifactHTTPServer(bind, root, authority, ssl_context)
+    return ArtifactHTTPServer(
+        bind, root, authority, ssl_context, request_timeout=request_timeout
+    )
 
 
 class HTTPSArtifactClient:
@@ -663,6 +716,10 @@ class HTTPSArtifactClient:
                         rejected.read(MAX_TOKEN_BYTES + 1)
                     except (OSError, http.client.HTTPException):
                         raise send_error
+                    if rejected.status == 429 or 500 <= rejected.status < 600:
+                        raise ConnectionError(
+                            f"transient artifact upload error: HTTP {rejected.status}"
+                        ) from send_error
                     if rejected.status in (400, 401, 403, 404, 413):
                         raise PermissionError(
                             "artifact upload rejected"
@@ -671,6 +728,10 @@ class HTTPSArtifactClient:
                 remaining -= len(part)
             response = connection.getresponse()
             body = response.read(MAX_TOKEN_BYTES + 1)
+            if response.status == 429 or 500 <= response.status < 600:
+                raise ConnectionError(
+                    f"transient artifact upload error: HTTP {response.status}"
+                )
             if response.status != 200 or len(body) > MAX_TOKEN_BYTES:
                 raise PermissionError("artifact upload rejected")
             manifest = manifest_from_dict(json.loads(body))
@@ -694,6 +755,10 @@ class HTTPSArtifactClient:
                 headers={"Authorization": "Bearer " + token, "Connection": "close"},
             )
             response = connection.getresponse()
+            if response.status == 429 or 500 <= response.status < 600:
+                raise ConnectionError(
+                    f"transient artifact download error: HTTP {response.status}"
+                )
             if (
                 response.status != 200
                 or response.getheader("Content-Length") != str(grant.manifest.size)
@@ -706,7 +771,7 @@ class HTTPSArtifactClient:
                 while remaining:
                     part = response.read(min(CHUNK, remaining))
                     if not part:
-                        raise ValueError("incomplete download")
+                        raise http.client.IncompleteRead(b"", remaining)
                     staged.write(part)
                     remaining -= len(part)
                 staged.seek(0)

@@ -214,41 +214,96 @@ def _fenced_row(control, identity, now):
     )
 
 
+class TransientFenceError(RuntimeError):
+    """Raised when the PostgreSQL fence cannot be queried due to a transient DB error."""
+
+
 class PostgreSQLFenceReader:
-    """Separate read connection per API request; never shares a writer transaction."""
+    """Pooled read connection for fence checks; never shares a writer transaction."""
 
-    def __init__(self, dsn, *, clock):
+    def __init__(self, dsn, *, clock, connect_timeout=5):
         self.dsn, self.clock = dsn, clock
+        self.connect_timeout = connect_timeout
+        self._lock = threading.Lock()
+        self._connection = None
 
-    def __call__(self, identity):
+    def _connect(self):
         import psycopg
         from psycopg.rows import dict_row
 
-        try:
-            with psycopg.connect(self.dsn, row_factory=dict_row) as connection:
-                row = connection.execute(
-                    "SELECT u.*,c.epoch AS coordinator_epoch,c.expires AS coordinator_expires,j.state AS job_state FROM units u CROSS JOIN coordinator c JOIN jobs j ON j.job_id=u.job_id WHERE c.id=1 AND u.job_id=%s AND u.unit_id=%s",
-                    (identity["job_id"], identity["unit_id"]),
-                ).fetchone()
-            if not row:
-                return False
-            auth = json.loads(row["auth"]) if row["auth"] else {}
-            now = self.clock()
-            return (
-                row["job_state"] == "active"
-                and row["coordinator_epoch"]
-                == identity["coordinator_epoch"]
-                == row["epoch"]
-                and row["coordinator_expires"] > now
-                and row["lease_until"] > now
-                and row["attempt"] == identity["attempt"]
-                and auth.get("generation") == identity["generation"]
-                and auth.get("reservation_id") == identity["reservation_id"]
-                and auth.get("submit_until", 0) > now
-                and not row["output"]
-            )
-        except Exception:
+        conn = self._connection
+        if conn is not None and not conn.closed:
+            return conn
+        conn = psycopg.connect(
+            self.dsn,
+            row_factory=dict_row,
+            autocommit=True,
+            connect_timeout=self.connect_timeout,
+        )
+        self._connection = conn
+        return conn
+
+    def close(self):
+        with self._lock:
+            if self._connection is not None:
+                try:
+                    self._connection.close()
+                except Exception:
+                    pass
+                self._connection = None
+
+    def __call__(self, identity):
+        import psycopg
+
+        query = "SELECT u.*,c.epoch AS coordinator_epoch,c.expires AS coordinator_expires,j.state AS job_state FROM units u CROSS JOIN coordinator c JOIN jobs j ON j.job_id=u.job_id WHERE c.id=1 AND u.job_id=%s AND u.unit_id=%s"
+        params = (identity["job_id"], identity["unit_id"])
+        transient_types = (
+            psycopg.OperationalError,
+            psycopg.InterfaceError,
+            ConnectionError,
+            TimeoutError,
+            OSError,
+        )
+        with self._lock:
+            row = None
+            last_error = None
+            for _ in range(2):
+                try:
+                    connection = self._connect()
+                    row = connection.execute(query, params).fetchone()
+                    last_error = None
+                    break
+                except transient_types as exc:
+                    last_error = exc
+                    if self._connection is not None:
+                        try:
+                            self._connection.close()
+                        except Exception:
+                            pass
+                        self._connection = None
+                except Exception:
+                    return False
+            if last_error is not None:
+                raise TransientFenceError(
+                    "PostgreSQL fence temporarily unavailable"
+                ) from last_error
+        if not row:
             return False
+        auth = json.loads(row["auth"]) if row["auth"] else {}
+        now = self.clock()
+        return (
+            row["job_state"] == "active"
+            and row["coordinator_epoch"]
+            == identity["coordinator_epoch"]
+            == row["epoch"]
+            and row["coordinator_expires"] > now
+            and row["lease_until"] > now
+            and row["attempt"] == identity["attempt"]
+            and auth.get("generation") == identity["generation"]
+            and auth.get("reservation_id") == identity["reservation_id"]
+            and auth.get("submit_until", 0) > now
+            and not row["output"]
+        )
 
 
 class RemoteCoordinatorPort:
@@ -378,7 +433,12 @@ class RemoteCoordinatorPort:
         execution_id = self.queue.publish(task, worker)
         while self.clock() < lease_until:
             self._renew_coordinator()
-            if not self.fence_reader(execution_identity(task)):
+            try:
+                active = self.fence_reader(execution_identity(task))
+            except TransientFenceError:
+                self.sleep(self.poll_seconds)
+                continue
+            if not active:
                 self.queue.cancel(execution_id)
                 raise PermissionError("remote attempt superseded or cancelled")
             result = self.queue.result(execution_id)
@@ -1322,11 +1382,15 @@ class ConfiguredRemoteBase(ConfiguredOCIPort):
                 raise
             for plan in plans:
                 binding = self.bindings.get(plan[1])
-                if binding and self._chain_unit(binding)["state"] in (
-                    "Paid",
-                    "Refunded",
-                ):
-                    self._close_artifacts(binding)
+                if binding:
+                    try:
+                        if self._chain_unit(binding)["state"] in (
+                            "Paid",
+                            "Refunded",
+                        ):
+                            self._close_artifacts(binding)
+                    except Exception:
+                        pass
         return super().maintenance()
 
     def configure_remote(self, registry, workers, unit_workers):

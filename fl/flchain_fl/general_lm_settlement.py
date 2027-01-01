@@ -146,6 +146,7 @@ class GeneralModelReceiptAdapter:
         self.bound = binding(receipt, attempt)
         self.output_hash = output_hash
         self.authorize, self.port, self.timeout = authorize, settlement_port, timeout
+        self._verified_receipt = None
         self.journal = ReceiptSignerJournal(
             journal_path, signer, acceptance=self._accept
         )
@@ -153,13 +154,6 @@ class GeneralModelReceiptAdapter:
     def verification(self):
         manifest = _load_checkpoint(
             self.store, self.output_hash, self.tenant, "verifier"
-        )
-        pin_checkpoint_obligations(
-            self.store,
-            self.output_hash,
-            ("settlement",),
-            tenant=self.tenant,
-            principal="verifier",
         )
         if (
             manifest.metadata != _metadata(self.spec)
@@ -193,6 +187,13 @@ class GeneralModelReceiptAdapter:
             )
             if (candidate / "binding.json").read_bytes() != canonical(self.bound):
                 raise ValueError("checkpoint contract/attempt mismatch")
+            pin_checkpoint_obligations(
+                self.store,
+                self.output_hash,
+                ("settlement",),
+                tenant=self.tenant,
+                principal="verifier",
+            )
             result = verify(
                 self.spec,
                 self.model,
@@ -225,21 +226,28 @@ class GeneralModelReceiptAdapter:
             retain_until=manifest.retain_until,
             safety_period=manifest.safety_period,
         )
-        return replace(
+        verified = replace(
             self.template,
             output_manifest_hash=bytes.fromhex(self.output_hash),
             evidence_hash=bytes.fromhex(evidence.manifest_hash),
         )
+        self._verified_receipt = verified
+        return verified
 
     def _accept(self, receipt):
-        # Recheck around replay: authorization can expire while it runs.
+        # Recheck around signing; reuse the cached verified receipt computed
+        # before journal.sign() so BEGIN IMMEDIATE never runs nested replays.
         if self.authorize(receipt, self.attempt) is not True:
             return False
-        expected = self.verification()
+        expected = self._verified_receipt
+        if expected is None:
+            expected = self.verification()
         return receipt == expected and self.authorize(receipt, self.attempt) is True
 
     def receipt_intent(self):
-        receipt = self.verification()
+        receipt = self._verified_receipt
+        if receipt is None:
+            receipt = self.verification()
         if self.authorize(receipt, self.attempt) is not True:
             raise ReceiptAuthorizationError("finalized authorization unavailable")
         signature = self.journal.sign(receipt)

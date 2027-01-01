@@ -493,15 +493,26 @@ def pin_checkpoint_manifest(
     objects = _checkpoint_objects(manifest, root_id)
     store.db.execute("BEGIN IMMEDIATE")
     try:
-        if (
-            require_root
-            and store.db.execute(
-                "SELECT 1 FROM artifacts WHERE id=?", (root_id,)
-            ).fetchone()
-            is None
-        ):
-            raise FileNotFoundError(root_id)
         if require_root:
+            root = store.manifest(root_id)
+            if (
+                root.content_sha256,
+                root.tenant,
+                root.readers,
+                root.retain_until,
+                root.safety_period,
+                root.environment_digest,
+                root.format,
+            ) != (
+                manifest.content_sha256,
+                manifest.tenant,
+                manifest.readers,
+                manifest.retain_until,
+                manifest.safety_period,
+                manifest.metadata.environment_digest,
+                CHECKPOINT_FORMAT,
+            ):
+                raise ValueError("root policy differs from checkpoint")
             for shard in manifest.shard_manifests():
                 if store.manifest(shard.manifest_hash) != shard:
                     raise ValueError("checkpoint child manifest differs")

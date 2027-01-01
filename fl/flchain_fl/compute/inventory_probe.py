@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import shutil
 import subprocess
 import time
 from .inventory import NodeProfile
@@ -68,9 +69,16 @@ def probe_local_node(
     )
     devices = []
     if include_gpu:
+        nvidia_smi = (
+            "/usr/bin/nvidia-smi"
+            if Path("/usr/bin/nvidia-smi").is_file()
+            else shutil.which("nvidia-smi")
+        )
+        if not nvidia_smi:
+            raise RuntimeError("nvidia-smi executable not found")
         result = subprocess.run(
             [
-                "nvidia-smi",
+                nvidia_smi,
                 "--query-gpu=name,memory.total",
                 "--format=csv,noheader,nounits",
             ],

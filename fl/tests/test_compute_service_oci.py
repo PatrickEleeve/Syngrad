@@ -313,3 +313,74 @@ def test_missing_finality_cannot_close_artifact_obligations():
     with pytest.raises(ConnectionError, match="retain evidence"):
         port._close_artifacts(SimpleNamespace())
     assert not calls
+
+
+def test_verify_uses_measured_artifact_image_digest_not_spec_digest(tmp_path):
+    from flchain_fl.compute_artifacts import LocalArtifactStore
+
+    store = LocalArtifactStore(tmp_path / "artifacts")
+    inp = store.publish(
+        b"10 20 30",
+        tenant="t",
+        readers=("verifier",),
+        obligations=(),
+        retain_until=2000,
+        safety_period=7,
+    )
+    wrong_image = "sha256:" + "9" * 64
+    out = store.publish(
+        b"60",
+        tenant="t",
+        readers=("verifier",),
+        obligations=(),
+        retain_until=2000,
+        safety_period=7,
+        environment_digest=wrong_image,
+    )
+    expected_image = "sha256:" + APPROVED_IMAGE.split("sha256:")[1]
+    spec = SimpleNamespace(
+        job_id="job",
+        tenant_id="t",
+        image_digest=expected_image,
+        verification_policy_id="sum-v0-v1",
+        resource_profile=SimpleNamespace(gpu_count=0),
+    )
+    binding = SimpleNamespace(
+        spec=spec,
+        unit_id="unit",
+        reservation_id="r",
+        input_manifest_hash="0x" + inp.manifest_hash,
+        submit_until=2000,
+    )
+    port = object.__new__(ConfiguredOCIPort)
+    port.artifacts = store
+    port._binding = lambda job, unit: binding
+    port._require_compute = lambda b: None
+    port._obligations = lambda b: ("settlement",)
+    port._track_artifact = lambda b, h: None
+    obs = port.verify("job", "unit", "sha256:" + out.manifest_hash)
+    assert obs.decision == "inconclusive"
+    good_out = store.publish(
+        b"60",
+        tenant="t",
+        readers=("verifier",),
+        obligations=(),
+        retain_until=2000,
+        safety_period=7,
+        environment_digest=expected_image,
+    )
+    assert port.verify("job", "unit", "sha256:" + good_out.manifest_hash).decision == "accepted"
+
+
+def test_read_bounded_output_rejects_symlink_and_oversized(tmp_path):
+    secret = tmp_path / "secret"
+    secret.write_bytes(b"42")
+    outputs = tmp_path / "outputs"
+    outputs.mkdir()
+    (outputs / "result").symlink_to(secret)
+    with pytest.raises((OSError, ValueError)):
+        ConfiguredOCIPort._read_bounded_output(outputs, "result")
+    (outputs / "result").unlink()
+    (outputs / "result").write_bytes(b"x" * 100)
+    with pytest.raises(ValueError):
+        ConfiguredOCIPort._read_bounded_output(outputs, "result", limit=50)

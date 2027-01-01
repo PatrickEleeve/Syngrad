@@ -10,8 +10,11 @@ bound to the authorized caller's signer, not a shared privileged wallet.
 from dataclasses import dataclass, replace
 import hashlib
 import json
+import os
 import sqlite3
+import stat
 import threading
+import time
 from .compute.job import JobSpec
 from .compute.control import Conflict
 from .compute_protocol import ComputeReceipt, fixed_bytes, uint, reservation_id
@@ -106,8 +109,38 @@ class IdempotencyJournal:
     """
 
     def __init__(self, path):
-        self.db = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+        if str(path) != ":memory:":
+            os.makedirs(os.path.dirname(os.path.abspath(os.fspath(path))), exist_ok=True)
+            fd = os.open(
+                os.fspath(path),
+                os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW,
+                0o600,
+            )
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise ValueError("journal must be an ordinary regular file")
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
+        self.db = sqlite3.connect(
+            path, isolation_level=None, check_same_thread=False, timeout=10
+        )
         self.lock = threading.Lock()
+        self.db.execute("PRAGMA busy_timeout=10000")
+        if str(path) != ":memory:":
+            deadline = time.monotonic() + 10.0
+            delay = 0.005
+            while True:
+                try:
+                    self.db.execute("PRAGMA journal_mode=WAL")
+                    break
+                except sqlite3.OperationalError:
+                    if time.monotonic() >= deadline:
+                        self.db.close()
+                        raise
+                    time.sleep(delay)
+                    delay = min(delay * 2, 0.1)
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS api_requests(tenant TEXT,route TEXT,key TEXT,fingerprint TEXT,response TEXT,PRIMARY KEY(tenant,route,key))"
         )
@@ -157,7 +190,8 @@ class IdempotencyJournal:
                     raise ValueError("unsupported API unit registry schema")
                 self.db.execute("COMMIT")
             except BaseException:
-                self.db.execute("ROLLBACK")
+                if self.db.in_transaction:
+                    self.db.execute("ROLLBACK")
                 raise
 
     def legacy_quotes(self):
@@ -725,10 +759,25 @@ class IdempotencyJournal:
                 )
             ]
 
+    def retained_quote(self, tenant, quote_id):
+        with self.lock:
+            row = self.db.execute(
+                "SELECT payload FROM api_quotes WHERE tenant=? AND key=?",
+                (tenant, quote_id),
+            ).fetchone()
+        return json.loads(row[0]) if row is not None else None
+
+    @staticmethod
+    def _tenant_scope(tenant, subject=None):
+        if subject is None:
+            return tenant
+        return json.dumps([tenant, subject], separators=(",", ":"), ensure_ascii=True)
+
     def close(self):
         self.db.close()
 
-    def cached_response(self, tenant, route, key, body):
+    def cached_response(self, tenant, route, key, body, *, subject=None):
+        scope = self._tenant_scope(tenant, subject)
         payload = json.dumps(
             body, sort_keys=True, separators=(",", ":"), allow_nan=False
         )
@@ -736,7 +785,7 @@ class IdempotencyJournal:
         with self.lock:
             row = self.db.execute(
                 "SELECT fingerprint,response FROM api_requests WHERE tenant=? AND route=? AND key=?",
-                (tenant, route, key),
+                (scope, route, key),
             ).fetchone()
         if row is None:
             return None
@@ -744,19 +793,49 @@ class IdempotencyJournal:
             raise Conflict("idempotency key has different payload")
         return json.loads(row[1]) if row[1] is not None else None
 
-    def request_for_reconciliation(self, tenant, route, key):
+    def request_for_reconciliation(self, tenant, route, key, *, subject=None):
         with self.lock:
-            row = self.db.execute(
-                "SELECT request_payload FROM api_requests WHERE tenant=? AND route=? AND key=?",
-                (tenant, route, key),
-            ).fetchone()
+            row = None
+            if subject is not None:
+                row = self.db.execute(
+                    "SELECT request_payload FROM api_requests WHERE tenant=? AND route=? AND key=?",
+                    (self._tenant_scope(tenant, subject), route, key),
+                ).fetchone()
+            if row is None:
+                row = self.db.execute(
+                    "SELECT request_payload FROM api_requests WHERE tenant=? AND route=? AND key=?",
+                    (tenant, route, key),
+                ).fetchone()
+            if row is None and subject is None:
+                matches = []
+                for stored_tenant, request_payload in self.db.execute(
+                    "SELECT tenant,request_payload FROM api_requests WHERE route=? AND key=?",
+                    (route, key),
+                ):
+                    if request_payload is None:
+                        continue
+                    try:
+                        parsed = json.loads(stored_tenant)
+                    except ValueError:
+                        continue
+                    if (
+                        isinstance(parsed, list)
+                        and len(parsed) == 2
+                        and parsed[0] == tenant
+                    ):
+                        matches.append(request_payload)
+                if len(matches) == 1:
+                    row = (matches[0],)
         if not row or row[0] is None:
             raise KeyError("no durable original request; manual investigation required")
         return json.loads(row[0])
 
-    def execute(self, tenant, route, key, body, action, reconcile=None):
+    def execute(
+        self, tenant, route, key, body, action, reconcile=None, *, subject=None
+    ):
         if not isinstance(key, str) or not key.strip():
             raise ValueError("client_request_id required")
+        scope = self._tenant_scope(tenant, subject)
         payload = json.dumps(
             body, sort_keys=True, separators=(",", ":"), allow_nan=False
         )
@@ -767,7 +846,7 @@ class IdempotencyJournal:
             try:
                 old = self.db.execute(
                     "SELECT fingerprint,response FROM api_requests WHERE tenant=? AND route=? AND key=?",
-                    (tenant, route, key),
+                    (scope, route, key),
                 ).fetchone()
                 if old:
                     if old[0] != fingerprint:
@@ -777,12 +856,13 @@ class IdempotencyJournal:
                 else:
                     self.db.execute(
                         "INSERT INTO api_requests(tenant,route,key,fingerprint,response,request_payload) VALUES(?,?,?,?,NULL,?)",
-                        (tenant, route, key, fingerprint, payload),
+                        (scope, route, key, fingerprint, payload),
                     )
                     result = None
                 self.db.execute("COMMIT")
             except BaseException:
-                self.db.execute("ROLLBACK")
+                if self.db.in_transaction:
+                    self.db.execute("ROLLBACK")
                 raise
         if result is not None:
             return result
@@ -798,18 +878,42 @@ class IdempotencyJournal:
         with self.lock:
             self.db.execute(
                 "UPDATE api_requests SET response=? WHERE tenant=? AND route=? AND key=? AND response IS NULL",
-                (encoded, tenant, route, key),
+                (encoded, scope, route, key),
             )
         return result
 
 
 class ComputeAPI:
-    def __init__(self, *, control, authenticate, settlement_for, quote_reader, journal):
+    def __init__(
+        self,
+        *,
+        control,
+        authenticate,
+        settlement_for,
+        quote_reader,
+        journal,
+        genesis_hash=None,
+        signature_verifier=None,
+        trusted_proxy_headers=False,
+        strict_receipt_validation=None,
+    ):
         self.control = control
         self.authenticate = authenticate
         self.settlement_for = settlement_for
         self.quote_reader = quote_reader
         self.journal = journal
+        self.genesis_hash = (
+            None
+            if genesis_hash is None
+            else fixed_bytes(genesis_hash, 32, "genesis_hash")
+        )
+        self.signature_verifier = signature_verifier
+        self.trusted_proxy_headers = bool(trusted_proxy_headers)
+        self.strict_receipt_validation = (
+            bool(self.genesis_hash is not None or self.signature_verifier is not None)
+            if strict_receipt_validation is None
+            else bool(strict_receipt_validation)
+        )
 
     def flush_admissions(self):
         self.journal.recover_admissions()
@@ -914,6 +1018,7 @@ class ComputeAPI:
                     body,
                     create,
                     reconcile_create,
+                    subject=principal.subject,
                 )
             if len(parts) >= 3 and parts[:2] == ["v1", "jobs"]:
                 job_id, job = self._job(principal, parts[2])
@@ -1000,6 +1105,7 @@ class ComputeAPI:
                         body,
                         cancel,
                         reconcile_cancel,
+                        subject=principal.subject,
                     )
             if method == "POST" and path == "/v1/quotes/accept":
                 job_id, job = self._job(principal, body["job_id"])
@@ -1155,6 +1261,10 @@ class ComputeAPI:
                 receipt = ComputeReceipt.from_dict(body["receipt"])
                 if receipt.job_id != fixed_bytes(job_id, 32, "job_id"):
                     raise PermissionError("receipt job binding mismatch")
+                if receipt.usage_counter != 0:
+                    raise ValueError("fixed-price v1 requires usage_counter=0")
+                if self.genesis_hash is not None and receipt.genesis_hash != self.genesis_hash:
+                    raise ValueError("receipt genesis_hash mismatch")
                 contracts = self.journal.contracts(principal.tenant_id, body["job_id"])
                 match = [
                     r
@@ -1174,6 +1284,29 @@ class ComputeAPI:
                         "receipt does not belong to a registered immutable generation"
                     )
                 signature = fixed_bytes(body["provider_signature"], 64, "signature")
+                # Validate contract terms and sr25519 signature BEFORE touching
+                # IdempotencyJournal so forged/invalid inputs never poison receipt_id.
+                retained = self.journal.retained_quote(
+                    principal.tenant_id, match[0]["quote_id"]
+                )
+                if self.strict_receipt_validation and retained is not None:
+                    terms = retained.get("terms") or {}
+                    if "price" in terms and receipt.charge_raw != terms["price"]:
+                        raise ValueError("receipt charge_raw does not match contract price")
+                    if "signing_key" in terms:
+                        raw_key = terms["signing_key"]
+                        expected_key = fixed_bytes(
+                            bytes(raw_key) if isinstance(raw_key, list) else raw_key,
+                            32,
+                            "signing_key",
+                        )
+                        if receipt.provider_key != expected_key:
+                            raise PermissionError(
+                                "receipt provider_key differs from contract signing_key"
+                            )
+                if self.signature_verifier is not None:
+                    if not receipt.verify_signature(signature, self.signature_verifier):
+                        raise PermissionError("invalid provider receipt signature")
 
                 def submit():
                     return {
@@ -1205,6 +1338,7 @@ class ComputeAPI:
                     body,
                     submit,
                     reconcile_receipt,
+                    subject=principal.subject,
                 )
             return 404, {"error": "route not found"}
         except PermissionError:
@@ -1229,6 +1363,10 @@ class ComputeAPI:
                 key[5:].replace("_", "-").lower(): value
                 for key, value in environ.items()
                 if key.startswith("HTTP_")
+                and (
+                    self.trusted_proxy_headers
+                    or key.upper() != "HTTP_TLS_PEER_SHA256"
+                )
             }
             status, response = self.handle(
                 environ["REQUEST_METHOD"], environ["PATH_INFO"], headers, body
@@ -1256,19 +1394,48 @@ class ComputeAPI:
         return [payload]
 
 
-def serve_mtls(api, *, host, port, cert_file, key_file, ca_file):
+def serve_mtls(
+    api,
+    *,
+    host,
+    port,
+    cert_file,
+    key_file,
+    ca_file,
+    max_concurrency=16,
+    request_timeout=15.0,
+):
     """Bounded private pilot HTTPS server. Auth uses only verified TLS peers.
 
-    Single request at a time, backlog8, 15s I/O, 1MiB bodies, 2MiB responses.
-    Caller headers never enter the authentication callback. No access-body logs.
+    Bounded concurrent threads, backlog 8, total request deadline, 1MiB bodies,
+    2MiB responses. Caller headers never enter the authentication callback.
+    No access-body logs.
     """
     import ssl
-    from http.server import HTTPServer, BaseHTTPRequestHandler
+    from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+
+    if type(max_concurrency) is not int or not 1 <= max_concurrency <= 256:
+        raise ValueError("max_concurrency must be an integer in [1, 256]")
+    if (
+        isinstance(request_timeout, bool)
+        or not isinstance(request_timeout, (int, float))
+        or request_timeout <= 0
+    ):
+        raise ValueError("positive request_timeout required")
+    read_chunk = 65536
 
     class Handler(BaseHTTPRequestHandler):
+        def _remaining_timeout(self):
+            remaining = self._deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("request deadline exceeded")
+            return remaining
+
         def setup(self):
+            self._deadline = time.monotonic() + float(request_timeout)
+            self.request.settimeout(self._remaining_timeout())
+            self.request.do_handshake()
             super().setup()
-            self.connection.settimeout(15)
 
         def log_message(self, *args):
             pass
@@ -1281,12 +1448,16 @@ def serve_mtls(api, *, host, port, cert_file, key_file, ca_file):
 
         def _dispatch(self):
             try:
+                self.connection.settimeout(self._remaining_timeout())
                 if (
                     self.headers.get("Transfer-Encoding")
                     or sum(len(k) + len(v) for k, v in self.headers.items()) > 16384
                 ):
                     raise ValueError("excessive headers")
-                size = int(self.headers.get("Content-Length", "0"))
+                lengths = self.headers.get_all("Content-Length") or []
+                if len(lengths) > 1:
+                    raise ValueError("duplicate Content-Length")
+                size = int(lengths[0]) if lengths else 0
                 limit = (
                     api.request_limit(self.path)
                     if hasattr(api, "request_limit")
@@ -1294,7 +1465,16 @@ def serve_mtls(api, *, host, port, cert_file, key_file, ca_file):
                 )
                 if not 0 <= size <= limit:
                     raise ValueError("body too large")
-                raw = self.rfile.read(size)
+                chunks = []
+                remaining = size
+                while remaining:
+                    self.connection.settimeout(self._remaining_timeout())
+                    part = self.rfile.read(min(read_chunk, remaining))
+                    if not part:
+                        raise ValueError("incomplete body")
+                    chunks.append(part)
+                    remaining -= len(part)
+                raw = b"".join(chunks)
                 if len(raw) != size:
                     raise ValueError("incomplete body")
                 body = json.loads(raw) if raw else None
@@ -1317,6 +1497,9 @@ def serve_mtls(api, *, host, port, cert_file, key_file, ca_file):
                         503,
                         b'{"error":"response exceeds pilot service limit"}',
                     )
+            except TimeoutError:
+                self.close_connection = True
+                return
             except (ValueError, UnicodeError):
                 status, payload = 400, b'{"error":"invalid request"}'
             except Exception:
@@ -1324,31 +1507,65 @@ def serve_mtls(api, *, host, port, cert_file, key_file, ca_file):
                     503,
                     b'{"error":"dependency unavailable; reconcile before retry"}',
                 )
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(payload)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(payload)
+            try:
+                self.connection.settimeout(self._remaining_timeout())
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(payload)
+            except (OSError, TimeoutError):
+                pass
             self.close_connection = True
 
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.verify_flags |= ssl.VERIFY_X509_STRICT
     context.load_cert_chain(cert_file, key_file)
     context.load_verify_locations(cafile=ca_file)
     context.verify_mode = ssl.CERT_REQUIRED
 
-    class Server(HTTPServer):
+    class Server(ThreadingHTTPServer):
+        daemon_threads = True
         request_queue_size = 8
+
+        def __init__(self, server_address, handler_cls):
+            self._slots = threading.BoundedSemaphore(max_concurrency)
+            super().__init__(server_address, handler_cls)
 
         def get_request(self):
             sock, address = super().get_request()
-            sock.settimeout(15)
+            sock.settimeout(float(request_timeout))
             try:
-                return context.wrap_socket(sock, server_side=True), address
+                return (
+                    context.wrap_socket(
+                        sock, server_side=True, do_handshake_on_connect=False
+                    ),
+                    address,
+                )
             except BaseException:
                 sock.close()
                 raise
+
+        def process_request(self, request, client_address):
+            if not self._slots.acquire(blocking=False):
+                self.shutdown_request(request)
+                return
+            try:
+                super().process_request(request, client_address)
+            except BaseException:
+                self._slots.release()
+                raise
+
+        def process_request_thread(self, request, client_address):
+            try:
+                super().process_request_thread(request, client_address)
+            finally:
+                self._slots.release()
+
+        def handle_error(self, request, client_address):
+            pass
 
     return Server((host, port), Handler)
 
@@ -1369,7 +1586,8 @@ def configured_api(config):
         AuthorizationBinding,
         FinalizedAuthorizationReader,
     )
-    from .compute_protocol import canonical_quote_hash
+    from .compute_protocol import canonical_quote_hash, verify_sr25519
+    from .compute_rpc import enable_read_reconnect
 
     def secret(path):
         import os, stat
@@ -1387,7 +1605,7 @@ def configured_api(config):
                 )
             return source.read().strip()
 
-    substrate = SubstrateInterface(url=config["rpc_url"])
+    substrate = enable_read_reconnect(SubstrateInterface(url=config["rpc_url"]))
     genesis = substrate.get_block_hash(0)
     if fixed_bytes(genesis, 32, "genesis") != fixed_bytes(
         config["genesis_hash"], 32, "configured genesis"
@@ -1589,6 +1807,8 @@ def configured_api(config):
         settlement_for=lambda principal: wallets[principal.subject],
         quote_reader=quote_reader,
         journal=journal,
+        genesis_hash=genesis,
+        signature_verifier=verify_sr25519,
     )
     api.rpc = substrate
     api.flush_admissions()
@@ -1638,7 +1858,10 @@ def main():
                 or "/v1/jobs/" + args.reconcile_cancel_job + "/cancel"
             )
             body = api.journal.request_for_reconciliation(
-                principal.tenant_id, route, args.request_key
+                principal.tenant_id,
+                route,
+                args.request_key,
+                subject=principal.subject,
             )
             status, result = api.handle(
                 "POST", route, {"tls-peer-sha256": args.certificate_sha256}, body

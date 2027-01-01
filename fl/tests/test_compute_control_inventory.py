@@ -181,3 +181,21 @@ def test_resource_horizon_does_not_extend_admission_freshness(plane):
         ).fetchone()[0]
         == 180
     )
+
+
+def test_leased_node_allows_measured_at_refresh_but_rejects_capacity_change(plane):
+    db, e, inventory, admission = setup(plane)
+    inventory.register_node("a", e, profile(measurement_ttl=10))
+    inventory.reserve_gang("a", e, request(), 60)
+    # Capacity change under an active lease is still forbidden.
+    with pytest.raises(Conflict, match="active resource leases"):
+        inventory.register_node("a", e, profile(cpus=1, measurement_ttl=10))
+    # Regressing measured_at is forbidden.
+    with pytest.raises(Conflict, match="active resource leases"):
+        inventory.register_node("a", e, profile(measured_at=99, measurement_ttl=10))
+    # Monotonic measurement refresh on the leased node succeeds.
+    plane[1][0] = 108
+    inventory.register_node("a", e, profile(measured_at=108, measurement_ttl=30))
+    admission[0] = replace(admission[0], observed_at=108, expires_at=200)
+    plane[2][0] = replace(plane[2][0], observed_at=108)
+    db.authorize_unit("a", e, "job", "unit", "r")

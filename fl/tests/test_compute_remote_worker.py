@@ -1106,3 +1106,68 @@ def test_daemon_transport_backoff_is_bounded_and_request_scope_is_stable(setup):
         assert worker.db.execute("SELECT count(*) FROM assignments").fetchone()[0] == 0
     finally:
         worker.close()
+
+
+def test_heartbeat_transient_errors_use_retry_grace_before_cancel(setup):
+    import time
+
+    p = setup
+    attempts = [0]
+    original_hb = p["transport"].heartbeat
+
+    def flaky_heartbeat(lease_id, identity):
+        attempts[0] += 1
+        if attempts[0] <= 2:
+            raise ConnectionError("transient network blip")
+        return original_hb(lease_id, identity)
+
+    class BriefBackend(CPUBackend):
+        def run(self, specification, lease):
+            self.calls += 1
+            time.sleep(0.06)
+            return super().run(specification, lease)
+
+    p["transport"].heartbeat = flaky_heartbeat
+    backend = BriefBackend()
+    worker = RemoteWorker(
+        **{
+            **p["options"],
+            "backend": backend,
+            "heartbeat_seconds": 0.01,
+            "heartbeat_retry_grace": 3,
+        }
+    )
+    try:
+        worker.run_once()
+        assert attempts[0] >= 3
+        assert backend.cancelled == 0
+        row = worker.db.execute("SELECT state FROM assignments").fetchone()
+        assert row["state"] == "acknowledged"
+    finally:
+        worker.close()
+
+
+def test_run_forever_retries_ssleoferror_and_503_but_raises_401(setup):
+    from flchain_fl.compute_remote import RemoteTransportError
+
+    worker = RemoteWorker(**setup["options"])
+    try:
+        errors = [
+            ssl.SSLEOFError("eof"),
+            RemoteTransportError(503, {"error": "unavailable"}),
+            RemoteTransportError(401, {"error": "unauthorized"}),
+        ]
+        seen = []
+
+        def flaky_lease(request_id):
+            err = errors.pop(0)
+            seen.append(type(err).__name__)
+            raise err
+
+        setup["transport"].lease = flaky_lease
+        with pytest.raises(RemoteTransportError) as exc:
+            worker.run_forever(poll_seconds=0.001)
+        assert exc.value.status == 401
+        assert seen == ["SSLEOFError", "RemoteTransportError", "RemoteTransportError"]
+    finally:
+        worker.close()

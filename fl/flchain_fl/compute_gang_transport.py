@@ -20,6 +20,7 @@ from pathlib import Path
 import re
 import sqlite3
 import ssl
+import stat
 import threading
 import time
 from urllib.parse import urlsplit
@@ -29,7 +30,6 @@ from .compute_distributed import (
     LocalGangTransport,
     RecoveredLocalProcess,
     _canonical,
-    _hash,
     rendezvous_endpoint,
     bound_checkpoint,
     native_rank_environment,
@@ -736,7 +736,8 @@ class GangNodeAPI:
                 self.db.rollback()
                 raise
         thread = threading.Thread(target=self._run, args=(task, approval), daemon=True)
-        self.threads[task.task_id] = thread
+        with self.lock:
+            self.threads[task.task_id] = thread
         thread.start()
         with self.lock:
             return self._status(self._row(task.task_id, principal))
@@ -818,18 +819,16 @@ class GangNodeAPI:
                 raise PermissionError("attempt superseded while staging inputs")
             approval.validate(task, int(self.clock()))
             with self.lock, self.db:
-                state = self.db.execute(
-                    "SELECT state FROM ranks WHERE id=?", (task.task_id,)
-                ).fetchone()["state"]
-                if state in ("stopping", "cancelled"):
+                updated = self.db.execute(
+                    "UPDATE ranks SET state=? WHERE id=? AND state='intent'",
+                    ("running", task.task_id),
+                )
+                if updated.rowcount != 1:
                     self.db.execute(
-                        "UPDATE ranks SET state=?,exit_code=? WHERE id=?",
+                        "UPDATE ranks SET state=?,exit_code=? WHERE id=? AND state='stopping'",
                         ("cancelled", -15, task.task_id),
                     )
                     return
-                self.db.execute(
-                    "UPDATE ranks SET state=? WHERE id=?", ("running", task.task_id)
-                )
             attempted = True
 
             def watch():
@@ -860,7 +859,7 @@ class GangNodeAPI:
                             if current["state"] in ("completed", "failed", "cancelled"):
                                 return
                             self.db.execute(
-                                "UPDATE ranks SET state=? WHERE id=?",
+                                "UPDATE ranks SET state=? WHERE id=? AND state IN ('intent','running')",
                                 ("stopping", task.task_id),
                             )
                         try:
@@ -908,37 +907,58 @@ class GangNodeAPI:
                 if result.status == "COMPLETED" and result.returncode == 0
                 else (result.returncode or 125)
             )
-            confirmed = code == 0 and not cancelling
-            if not confirmed:
-                confirmed = self.runtime.stop(
-                    task,
-                    approval.lease,
-                    json.loads(row["identity"]) if row["identity"] else None,
-                )
-            with self.lock, self.db:
-                state = (
-                    (
-                        "cancelled"
-                        if cancelling
-                        else "completed"
-                        if code == 0
-                        else "failed"
+            if code == 0 and not cancelling:
+                with self.lock, self.db:
+                    updated = self.db.execute(
+                        "UPDATE ranks SET state=?,exit_code=? WHERE id=? AND state='running'",
+                        ("completed", 0, task.task_id),
                     )
-                    if confirmed
-                    else "stopping"
-                )
-                self.db.execute(
-                    "UPDATE ranks SET state=?,exit_code=? WHERE id=?",
-                    (
-                        state,
-                        -15
-                        if cancelling and confirmed
-                        else code
-                        if confirmed
-                        else None,
-                        task.task_id,
-                    ),
-                )
+                    if updated.rowcount == 1:
+                        return
+                    row = self.db.execute(
+                        "SELECT * FROM ranks WHERE id=?", (task.task_id,)
+                    ).fetchone()
+                cancelling = row["state"] in ("cancelled", "stopping")
+                if row["state"] in ("completed", "failed", "cancelled"):
+                    return
+            confirmed = self.runtime.stop(
+                task,
+                approval.lease,
+                json.loads(row["identity"]) if row["identity"] else None,
+            )
+            with self.lock, self.db:
+                current = self.db.execute(
+                    "SELECT state FROM ranks WHERE id=?", (task.task_id,)
+                ).fetchone()
+                if current["state"] in ("completed", "failed", "cancelled"):
+                    return
+                cancelling = cancelling or current["state"] == "stopping"
+                if cancelling:
+                    if confirmed:
+                        self.db.execute(
+                            "UPDATE ranks SET state=?,exit_code=? WHERE id=? AND state='stopping'",
+                            ("cancelled", -15, task.task_id),
+                        )
+                    else:
+                        self.db.execute(
+                            "UPDATE ranks SET state=?,exit_code=? WHERE id=? AND state IN ('intent','running','stopping')",
+                            ("stopping", None, task.task_id),
+                        )
+                elif confirmed:
+                    updated = self.db.execute(
+                        "UPDATE ranks SET state=?,exit_code=? WHERE id=? AND state IN ('intent','running')",
+                        ("failed", code, task.task_id),
+                    )
+                    if updated.rowcount == 0:
+                        self.db.execute(
+                            "UPDATE ranks SET state=?,exit_code=? WHERE id=? AND state='stopping'",
+                            ("cancelled", -15, task.task_id),
+                        )
+                else:
+                    self.db.execute(
+                        "UPDATE ranks SET state=?,exit_code=? WHERE id=? AND state IN ('intent','running','stopping')",
+                        ("stopping", None, task.task_id),
+                    )
         except Exception:
             with self.lock:
                 row = self.db.execute(
@@ -953,19 +973,32 @@ class GangNodeAPI:
             except Exception:
                 confirmed = False
             with self.lock, self.db:
-                cancelling = row["state"] in ("stopping", "cancelled")
-                self.db.execute(
-                    "UPDATE ranks SET state=?,exit_code=? WHERE id=?",
-                    (
-                        "cancelled"
-                        if cancelling and confirmed
-                        else "failed"
-                        if confirmed
-                        else "stopping",
-                        -15 if cancelling and confirmed else 125 if confirmed else None,
-                        task.task_id,
-                    ),
-                )
+                current = self.db.execute(
+                    "SELECT state FROM ranks WHERE id=?", (task.task_id,)
+                ).fetchone()
+                if current["state"] in ("completed", "failed", "cancelled"):
+                    return
+                cancelling = current["state"] == "stopping"
+                if cancelling and confirmed:
+                    self.db.execute(
+                        "UPDATE ranks SET state=?,exit_code=? WHERE id=? AND state='stopping'",
+                        ("cancelled", -15, task.task_id),
+                    )
+                elif confirmed:
+                    updated = self.db.execute(
+                        "UPDATE ranks SET state=?,exit_code=? WHERE id=? AND state IN ('intent','running')",
+                        ("failed", 125, task.task_id),
+                    )
+                    if updated.rowcount == 0:
+                        self.db.execute(
+                            "UPDATE ranks SET state=?,exit_code=? WHERE id=? AND state='stopping'",
+                            ("cancelled", -15, task.task_id),
+                        )
+                else:
+                    self.db.execute(
+                        "UPDATE ranks SET state=?,exit_code=? WHERE id=? AND state IN ('intent','running','stopping')",
+                        ("stopping", None, task.task_id),
+                    )
         finally:
             stop_watch.set()
 
@@ -1042,29 +1075,39 @@ class GangNodeAPI:
         task = GangRankTask.parse(json.loads(row["task"]))
         lease = json.loads(row["lease"])
         lease["gpu_devices"] = tuple(lease["gpu_devices"])
-        if row["state"] in ("completed", "failed", "cancelled"):
-            return self._status(row)
         with self.lock, self.db:
+            current = self.db.execute(
+                "SELECT * FROM ranks WHERE id=?", (task.task_id,)
+            ).fetchone()
+            if current["state"] in ("completed", "failed", "cancelled"):
+                return self._status(current)
             self.db.execute(
-                "UPDATE ranks SET state=? WHERE id=?", ("stopping", task.task_id)
+                "UPDATE ranks SET state=? WHERE id=? AND state IN ('intent','running')",
+                ("stopping", task.task_id),
             )
+            identity = json.loads(current["identity"]) if current["identity"] else None
+            thread = self.threads.get(task.task_id)
         confirmed = self.runtime.stop(
             task,
             ExecutionLease(**lease),
-            json.loads(row["identity"]) if row["identity"] else None,
+            identity,
         )
-        thread = self.threads.get(task.task_id)
         if thread is not None and thread.is_alive():
             thread.join(timeout=5)
         if thread is not None and thread.is_alive():
             confirmed = False
-        if not confirmed:
-            raise PermissionError(
-                "rank/container stop unconfirmed; retain gang reservation"
-            )
         with self.lock, self.db:
+            current = self.db.execute(
+                "SELECT * FROM ranks WHERE id=?", (task.task_id,)
+            ).fetchone()
+            if current["state"] in ("completed", "failed", "cancelled"):
+                return self._status(current)
+            if not confirmed:
+                raise PermissionError(
+                    "rank/container stop unconfirmed; retain gang reservation"
+                )
             self.db.execute(
-                "UPDATE ranks SET state=?,exit_code=? WHERE id=?",
+                "UPDATE ranks SET state=?,exit_code=? WHERE id=? AND state='stopping'",
                 ("cancelled", -15, task.task_id),
             )
             return self._status(
@@ -1091,27 +1134,42 @@ class GangNodeAPI:
         descriptor = getattr(self.authorizer, "descriptor", None)
         if isinstance(descriptor, GeneralGPUDescriptor):
             expected = output_names(descriptor)
-        access = self.db.execute(
-            "SELECT expires FROM rank_access WHERE task_id=?", (task.task_id,)
-        ).fetchone()
-        if access is None or self.clock() >= access["expires"]:
-            raise PermissionError("scoped evidence access window expired")
-        cached = self.db.execute(
-            "SELECT manifest FROM rank_manifests WHERE task_id=?", (task.task_id,)
-        ).fetchone()
+        with self.lock:
+            access = self.db.execute(
+                "SELECT expires FROM rank_access WHERE task_id=?", (task.task_id,)
+            ).fetchone()
+            if access is None or self.clock() >= access["expires"]:
+                raise PermissionError("scoped evidence access window expired")
+            cached = self.db.execute(
+                "SELECT manifest FROM rank_manifests WHERE task_id=?", (task.task_id,)
+            ).fetchone()
         if cached is not None:
             return root, json.loads(cached["manifest"])
         entries = []
         total = 0
         for name in sorted(expected):
             path = root / name
-            if path.is_symlink() or path.resolve() != path or not path.is_file() or path.stat().st_nlink != 1:
+            if path.is_symlink() or path.resolve() != path:
                 raise ValueError("ordinary rank checkpoint file required")
-            size = path.stat().st_size
-            total += size
-            if total > row["maximum"]:
-                raise ValueError("checkpoint exceeds funded aggregate delivery bound")
-            entries.append({"name": name, "size": size, "sha256": _hash(path)})
+            flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+            fd = os.open(path, flags)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                    raise ValueError("ordinary rank checkpoint file required")
+                size = st.st_size
+                total += size
+                if total > row["maximum"]:
+                    raise ValueError("checkpoint exceeds funded aggregate delivery bound")
+                hasher = hashlib.sha256()
+                with os.fdopen(fd, "rb") as stream:
+                    fd = -1
+                    while block := stream.read(1024 * 1024):
+                        hasher.update(block)
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+            entries.append({"name": name, "size": size, "sha256": hasher.hexdigest()})
         with self.lock, self.db:
             self.db.execute(
                 "INSERT INTO rank_manifests VALUES(?,?) ON CONFLICT(task_id) DO NOTHING",
@@ -1182,12 +1240,23 @@ class GangNodeAPI:
                 or not 1 <= body["length"] <= CHUNK_BYTES
             ):
                 raise ValueError("bounded committed checkpoint member required")
-            descriptor = os.open(root / member["name"], os.O_RDONLY | os.O_NOFOLLOW)
-            with os.fdopen(descriptor, "rb") as stream:
-                stream.seek(body["offset"])
-                chunk = stream.read(
-                    min(body["length"], member["size"] - body["offset"])
-                )
+            descriptor = os.open(
+                root / member["name"],
+                os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0),
+            )
+            try:
+                st = os.fstat(descriptor)
+                if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                    raise ValueError("ordinary regular checkpoint file required")
+                with os.fdopen(descriptor, "rb") as stream:
+                    descriptor = -1
+                    stream.seek(body["offset"])
+                    chunk = stream.read(
+                        min(body["length"], member["size"] - body["offset"])
+                    )
+            finally:
+                if descriptor >= 0:
+                    os.close(descriptor)
             return 200, {
                 "version": 2,
                 "task_id": row["id"],
@@ -1267,12 +1336,13 @@ class GangHTTPSClient:
         self.context.minimum_version = ssl.TLSVersion.TLSv1_2
         self.context.load_cert_chain(cert_file, key_file)
 
-    def post(self, route, body):
+    def post(self, route, body, *, timeout=None):
         payload = _canonical(body)
         if len(payload) > MAX_REQUEST:
             raise ValueError("rank request bound")
+        effective_timeout = self.timeout if timeout is None else timeout
         connection = http.client.HTTPSConnection(
-            self.host, self.port, context=self.context, timeout=self.timeout
+            self.host, self.port, context=self.context, timeout=effective_timeout
         )
         try:
             connection.connect()
@@ -1575,13 +1645,33 @@ class HTTPSIslandGangTransport:
         rechecks the coordinator fence and original lease; a response arriving
         after expiry is discarded even when its bytes are valid.
         """
+        initial_remaining = self.lease_until - time.time()
+        if initial_remaining <= 0:
+            raise TimeoutError("checkpoint collection lease expired")
+        monotonic_deadline = time.monotonic() + initial_remaining
         while True:
             self.check_fence()
-            if time.time() >= self.lease_until:
+            remaining = min(
+                monotonic_deadline - time.monotonic(),
+                self.lease_until - time.time(),
+            )
+            if remaining <= 0:
                 raise TimeoutError("checkpoint collection lease expired")
             try:
-                result = client.post(route, body)
-            except (ConnectionError, TimeoutError, http.client.IncompleteRead) as exc:
+                if isinstance(client, GangHTTPSClient):
+                    result = client.post(
+                        route,
+                        body,
+                        timeout=max(0.01, min(client.timeout, remaining)),
+                    )
+                else:
+                    result = client.post(route, body)
+            except (
+                ConnectionError,
+                TimeoutError,
+                http.client.IncompleteRead,
+                ssl.SSLEOFError,
+            ) as exc:
                 if retries[0] >= 3:
                     raise
                 retries[0] += 1
@@ -1590,12 +1680,19 @@ class HTTPSIslandGangTransport:
                 # multiply the outage budget by their number of chunks.
                 delay = 0.25 * 2 ** (retries[0] - 1)
                 self.check_fence()
-                if time.time() + delay >= self.lease_until:
+                remaining = min(
+                    monotonic_deadline - time.monotonic(),
+                    self.lease_until - time.time(),
+                )
+                if delay >= remaining:
                     raise TimeoutError("checkpoint collection lease expired") from exc
                 time.sleep(delay)
                 continue
             self.check_fence()
-            if time.time() >= self.lease_until:
+            if (
+                time.monotonic() >= monotonic_deadline
+                or time.time() >= self.lease_until
+            ):
                 raise TimeoutError("checkpoint collection lease expired")
             return result
 
@@ -2094,17 +2191,20 @@ def main():
 
     def reap():
         while True:
-            with api.lock:
-                rows = api.db.execute(
-                    "SELECT * FROM ranks WHERE state IN ('intent','running','stopping')"
-                ).fetchall()
-            for row in rows:
-                task = GangRankTask.parse(json.loads(row["task"]))
-                if task.lease_until <= api.clock():
+            try:
+                with api.lock:
+                    rows = api.db.execute(
+                        "SELECT * FROM ranks WHERE state IN ('intent','running','stopping')"
+                    ).fetchall()
+                for row in rows:
                     try:
-                        api._stop(row)
+                        task = GangRankTask.parse(json.loads(row["task"]))
+                        if task.lease_until <= api.clock():
+                            api._stop(row)
                     except Exception:
                         pass
+            except Exception:
+                pass
             time.sleep(1)
 
     threading.Thread(target=reap, daemon=True).start()

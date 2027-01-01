@@ -162,3 +162,38 @@ def test_cuda_contract_is_preserved_not_silently_rebound(baseline):
     assert verifier.supports(cuda)
     # CPU output cannot masquerade as the funded CUDA result.
     assert verifier._verify(cuda, inputs, outputs)["status"] == "FAIL"
+
+
+def test_verifier_subprocess_strips_ambient_secrets_and_sets_cwd(
+    baseline, monkeypatch
+):
+    config, inputs, outputs = baseline
+    captured = {}
+
+    def inspect_run(command, **kwargs):
+        captured["command"] = command
+        captured["env"] = kwargs.get("env")
+        captured["cwd"] = kwargs.get("cwd")
+        return subprocess.CompletedProcess(
+            command,
+            0,
+            stdout=json.dumps({"status": "INCONCLUSIVE", "reason": "probe"}).encode(),
+            stderr=b"",
+        )
+
+    monkeypatch.setenv("AMBIENT_SECRET_TOKEN", "top-secret")
+    monkeypatch.setattr(verifier.subprocess, "run", inspect_run)
+    result = verifier.verify_training_output(config, inputs, outputs)
+    assert result["status"] == "INCONCLUSIVE"
+    assert "-s" in captured["command"]
+    assert captured["cwd"] is not None
+    assert "AMBIENT_SECRET_TOKEN" not in captured["env"]
+    assert "PYTHONPATH" in captured["env"]
+
+
+def test_read_file_rejects_symlinks(tmp_path):
+    secret = tmp_path / "secret.txt"
+    secret.write_bytes(b"secret")
+    (tmp_path / "link.txt").symlink_to(secret)
+    with pytest.raises((OSError, ValueError)):
+        verifier._read_file(tmp_path, "link.txt", 1024)

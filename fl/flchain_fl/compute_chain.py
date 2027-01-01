@@ -4,7 +4,9 @@ The supplied substrate RPC transport and signer are trusted ports. Submission
 returns a transaction hash, never proof of inclusion or finality. Reads pin all
 storage queries to one GRANDPA-finalized block. No coordinator is required.
 """
+from collections import OrderedDict
 from dataclasses import dataclass
+import threading
 from .compute_protocol import ComputeReceipt, fixed_bytes, uint
 
 
@@ -12,6 +14,24 @@ def hex32(value):
     if isinstance(value,list) and all(type(x) is int and 0<=x<=255 for x in value):
         value=bytes(value)
     return "0x" + fixed_bytes(value, 32, "hash").hex()
+
+
+def _account_bytes_or_none(value):
+    from .compute_protocol import account_id_bytes
+    if isinstance(value, list) and len(value) == 32 and all(type(x) is int and 0 <= x <= 255 for x in value):
+        value = bytes(value)
+    try:
+        return account_id_bytes(value)
+    except Exception:
+        return None
+
+
+def _same_account(first, second):
+    a = _account_bytes_or_none(first)
+    b = _account_bytes_or_none(second)
+    if a is not None or b is not None:
+        return a is not None and b is not None and a == b
+    return first == second
 
 
 @dataclass(frozen=True)
@@ -37,9 +57,9 @@ class ComputeSettlementClient:
         return Submission(str(result.extrinsic_hash))
 
     def is_customer(self, ledger):
-        from .compute_protocol import account_id_bytes
         try:
-            return account_id_bytes(ledger['customer'])==bytes(self.signer.public_key)
+            customer = ledger['customer']
+            return _same_account(customer, bytes(self.signer.public_key))
         except (ValueError,TypeError,KeyError):
             return False
 
@@ -132,7 +152,12 @@ class ComputeSettlementClient:
         unit=hex32(receipt.unit_id)
         observed=self.snapshot(receipt.job_id,[unit])
         stored=observed['units'].get(unit)
-        if not stored or stored.get('receipt_hash')!=receipt.receipt_id:
+        if not stored or stored.get('receipt_hash') is None:
+            return None
+        try:
+            if hex32(stored['receipt_hash']) != hex32(receipt.receipt_id):
+                return None
+        except ValueError:
             return None
         return observed
 
@@ -181,12 +206,15 @@ class FinalizedAuthorizationReader:
     finalized head on the supplied trusted RPC. Control persists first-seen
     finality timestamps so a process restart cannot refresh a stalled head.
     """
-    def __init__(self, substrate, *, binding_reader, clock):
+    def __init__(self, substrate, *, binding_reader, clock, max_seen=4096):
+        if type(max_seen) is not int or max_seen < 1:
+            raise ValueError("max_seen must be a positive integer")
         self.substrate = substrate
         self.binding_reader = binding_reader
         self.clock = clock
-        self._seen = {}
-        self._lock = __import__('threading').Lock()
+        self._max_seen = max_seen
+        self._seen = OrderedDict()
+        self._lock = threading.Lock()
 
     def __call__(self, requested_reservation_id):
         from .compute.job import JobSpec
@@ -194,8 +222,11 @@ class FinalizedAuthorizationReader:
         binding = self.binding_reader(requested_reservation_id)
         if not isinstance(binding,AuthorizationBinding) or not isinstance(binding.spec,JobSpec):
             raise PermissionError("unknown immutable reservation binding")
-        if binding.reservation_id != requested_reservation_id:
-            raise PermissionError("reservation binding mismatch")
+        try:
+            if hex32(binding.reservation_id) != hex32(requested_reservation_id):
+                raise PermissionError("reservation binding mismatch")
+        except ValueError as exc:
+            raise PermissionError("reservation binding mismatch") from exc
         if binding.unit_id not in {task.task_id for task in binding.spec.tasks}:
             raise PermissionError("unit not in immutable job DAG")
         uint(binding.submit_until,64,"submit_until")
@@ -223,7 +254,7 @@ class FinalizedAuthorizationReader:
         if not isinstance(profile,(tuple,list)) or len(profile)!=4:
             raise PermissionError("finalized registered provider required")
         key,beneficiary,operator,island = profile
-        if (hex32(bytes(key) if isinstance(key,list) else key) != hex32(bytes(terms['signing_key']) if isinstance(terms['signing_key'],list) else terms['signing_key']) or beneficiary != terms['beneficiary'] or hex32(island) != hex32(binding.island_hash)):
+        if (hex32(key) != hex32(terms['signing_key']) or not _same_account(beneficiary, terms['beneficiary']) or hex32(island) != hex32(binding.island_hash)):
             raise PermissionError("provider identity or island binding mismatch")
         state=unit['state']
         if state not in {'Offered','Reserved','Pending','Verified','Disputed','Claimable','Paid','Refunded'}:
@@ -238,8 +269,16 @@ class FinalizedAuthorizationReader:
         if chain_time==0 or chain_time>now+5:
             raise PermissionError('unverifiable finalized block time')
         observation_time=min(now,chain_time)
+        block_key = str(block)
         with self._lock:
-            observed = self._seen.setdefault(str(block),observation_time)
+            if block_key in self._seen:
+                observed = self._seen[block_key]
+                self._seen.move_to_end(block_key)
+            else:
+                observed = observation_time
+                self._seen[block_key] = observed
+                while len(self._seen) > self._max_seen:
+                    self._seen.popitem(last=False)
         return FinalizedAuthorization(
             reservation_id=binding.reservation_id,generation=binding.generation,
             provider_id=terms['provider'],island_id=binding.island_id,

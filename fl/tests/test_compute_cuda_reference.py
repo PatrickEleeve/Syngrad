@@ -178,3 +178,22 @@ def test_docker_reaper_cannot_release_expired_native_gpu_ownership(reference):
     assert backend._cancel_name(owner).status == "INCONCLUSIVE"
     assert len(calls) == 1
     backend.journal.close()
+
+
+def test_float_timeout_converted_to_positive_integer_arg(
+    reference, corpus, tmp_path, monkeypatch
+):
+    original = subprocess.Popen
+    captured = {}
+
+    def launch(command, **options):
+        captured["timeout_arg"] = command[-1]
+        captured["env"] = options["env"]
+        code = "from pathlib import Path;p=Path('output');p.mkdir();(p/'checkpoint.pt').write_bytes(b'fixture');(p/'result.json').write_text('{}')"
+        return original([sys.executable, "-c", code], **options)
+
+    monkeypatch.setattr(native.subprocess, "Popen", launch)
+    reference.replay(corpus, tmp_path, timeout=0.25)
+    assert captured["timeout_arg"] == "1"
+    assert int(captured["timeout_arg"]) == 1
+    assert captured["env"]["CUBLAS_WORKSPACE_CONFIG"] == ":4096:8"

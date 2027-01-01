@@ -448,3 +448,204 @@ def test_upload_disconnect_without_http_rejection_stays_infrastructure(
     with pytest.raises(ssl.SSLEOFError) as exc:
         client.upload(issue(auth, scope, m), io.BytesIO(data), len(data), scope=scope)
     assert exc.value is failure
+
+
+@pytest.mark.parametrize("status_code", [429, 500, 503])
+def test_client_maps_transient_http_statuses_to_connection_error(
+    transport, monkeypatch, status_code
+):
+    auth, client, scope, data, m, _, _, _ = transport
+    from flchain_fl.compute_artifact_transport import _grant, _decode
+
+    upload_token = issue(auth, scope, m, "upload")
+    download_token = issue(auth, scope, m, "download")
+
+    class FakeResp:
+        def __init__(self, status):
+            self.status = status
+
+        def read(self, *_):
+            return b'{"error":"busy"}'
+
+        def getheader(self, name):
+            return None
+
+    class FakeConn:
+        def __init__(self, status):
+            self.status = status
+
+        def putrequest(self, *args):
+            pass
+
+        def putheader(self, *args):
+            pass
+
+        def endheaders(self):
+            pass
+
+        def send(self, part):
+            pass
+
+        def request(self, *args, **kwargs):
+            pass
+
+        def getresponse(self):
+            return FakeResp(self.status)
+
+        def close(self):
+            pass
+
+    upload_grant = _grant(_decode(upload_token)[0])
+    monkeypatch.setattr(
+        client, "_prepare", lambda *args: (upload_grant, FakeConn(status_code), "/")
+    )
+    with pytest.raises(ConnectionError, match=str(status_code)):
+        client.upload(upload_token, io.BytesIO(data), len(data), scope=scope)
+
+    download_grant = _grant(_decode(download_token)[0])
+    monkeypatch.setattr(
+        client, "_prepare", lambda *args: (download_grant, FakeConn(status_code), "/")
+    )
+    with pytest.raises(ConnectionError, match=str(status_code)):
+        client.download(download_token, io.BytesIO(), scope=scope)
+
+
+def test_truncated_download_raises_incomplete_read_for_adr0083_retry(
+    transport, monkeypatch
+):
+    auth, client, scope, data, m, _, _, _ = transport
+    from flchain_fl.compute_artifact_transport import _grant, _decode
+
+    token = issue(auth, scope, m, "download")
+    grant = _grant(_decode(token)[0])
+
+    class TruncatedResp:
+        status = 200
+
+        def __init__(self):
+            self.sent = False
+
+        def getheader(self, name):
+            if name == "Content-Length":
+                return str(m.size)
+            if name == "X-Artifact-Manifest":
+                return m.manifest_hash
+            return None
+
+        def read(self, n):
+            if not self.sent:
+                self.sent = True
+                return data[:100]
+            return b""
+
+    class FakeConn:
+        def request(self, *args, **kwargs):
+            pass
+
+        def getresponse(self):
+            return TruncatedResp()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(client, "_prepare", lambda *args: (grant, FakeConn(), "/"))
+    out = io.BytesIO()
+    with pytest.raises(http.client.IncompleteRead) as exc:
+        client.download(token, out, scope=scope)
+    assert exc.value.expected == m.size - 100
+    assert out.getvalue() == b""
+
+
+def test_expired_transport_grants_are_pruned_and_checkpoint_pin_enforces_root_policy(
+    transport, tmp_path
+):
+    from flchain_fl.compute_checkpoint_store import (
+        CheckpointMetadata,
+        pin_checkpoint_manifest,
+        publish_checkpoint,
+    )
+
+    auth, client, scope, data, m, now, server, _ = transport
+    first_nonce = "1" * 64
+    t1 = issue(auth, scope, m, "upload", expires_at=1050, nonce=first_nonce)
+    client.upload(t1, io.BytesIO(data), len(data), scope=scope)
+    # Advance clock past first grant expiry and issue a new request.
+    now[0] = 1060
+    t2 = issue(auth, scope, m, "download", expires_at=1200, nonce="2" * 64)
+    client.download(t2, io.BytesIO(), scope=scope)
+    with LocalArtifactStore(server.root) as store:
+        nonces = {
+            row[0]
+            for row in store.db.execute("SELECT nonce FROM transport_grants").fetchall()
+        }
+        assert first_nonce not in nonces
+        assert "2" * 64 in nonces
+
+    # Verify pin_checkpoint_manifest(..., require_root=True) enforces root policy.
+    src = tmp_path / "weights.bin"
+    src.write_bytes(b"checkpoint-weights")
+    with LocalArtifactStore(tmp_path / "cp") as cp_store:
+        manifest, root = publish_checkpoint(
+            cp_store,
+            {"weights.bin": src},
+            metadata=CheckpointMetadata(
+                "model", "a" * 64, "b" * 64, 1, "application/octet-stream"
+            ),
+            tenant="tenant",
+            readers=("worker",),
+            obligations=("job1",),
+            retain_until=2000,
+            safety_period=10,
+        )
+        # Valid root policy succeeds.
+        pin_checkpoint_manifest(
+            cp_store, manifest, root.manifest_hash, ("job2",), require_root=True
+        )
+        # Mismatched root policy (different manifest vs stored root_id) must fail.
+        other_src = tmp_path / "other.bin"
+        other_src.write_bytes(b"other-weights")
+        other_manifest, _ = publish_checkpoint(
+            cp_store,
+            {"other.bin": other_src},
+            metadata=CheckpointMetadata(
+                "model", "a" * 64, "b" * 64, 2, "application/octet-stream"
+            ),
+            tenant="tenant",
+            readers=("worker",),
+            obligations=("job1",),
+            retain_until=2000,
+            safety_period=10,
+        )
+        with pytest.raises(ValueError, match="root policy"):
+            pin_checkpoint_manifest(
+                cp_store,
+                other_manifest,
+                root.manifest_hash,
+                ("job3",),
+                require_root=True,
+            )
+
+
+def test_swapped_legacy_transport_grants_schema_migrates_in_request(
+    transport, tmp_path
+):
+    auth, client, scope, data, m, _, server, _ = transport
+    legacy_root = tmp_path / "legacy-root"
+    with LocalArtifactStore(legacy_root) as store:
+        store.db.execute(
+            "CREATE TABLE transport_grants(nonce TEXT PRIMARY KEY, binding TEXT NOT NULL)"
+        )
+        store.db.commit()
+    original_root = server.root
+    server.root = legacy_root
+    try:
+        token = issue(auth, scope, m, "upload")
+        assert client.upload(token, io.BytesIO(data), len(data), scope=scope) == m
+        with LocalArtifactStore(legacy_root) as store:
+            columns = {
+                row[1]
+                for row in store.db.execute("PRAGMA table_info(transport_grants)")
+            }
+            assert "expires_at" in columns
+    finally:
+        server.root = original_root

@@ -6,14 +6,60 @@ Both gangs complete before output CAS; the signer rechecks the immutable replay.
 """
 
 from dataclasses import asdict
+import hashlib
 import json
+import os
 from pathlib import Path
+import stat
+import uuid
 
 from .compute_service_gang import GangCoordinatorPort
 from .compute_general_gpu import GeneralGPUDescriptor, POLICY_ID, output_names
 from .compute_general_gang import run_general_gang
 from .compute_workloads import WorkloadManifest
 from .general_lm import sha256
+
+_MAX_REFERENCE_RECORD_BYTES = 1024 * 1024
+
+
+def _read_bounded_regular(path: Path, limit: int) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > limit:
+            raise ValueError("bounded ordinary file required")
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            data = stream.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError("file exceeds bound")
+        return data
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _hash_bounded_regular(path: Path, limit: int) -> str:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > limit:
+            raise ValueError("bounded ordinary reference file required")
+        digest = hashlib.sha256()
+        total = 0
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                total += len(chunk)
+                if total > limit:
+                    raise ValueError("reference file exceeds bound")
+                digest.update(chunk)
+        return digest.hexdigest()
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 class GPUReferenceStore:
@@ -29,30 +75,61 @@ class GPUReferenceStore:
         value = {"reservation": binding.reservation_id, "attempt": attempt,
                  "manifest": binding.input_manifest_hash, "descriptor": descriptor.digest,
                  "reference": str(reference.relative_to(self.root)), "files": files}
-        with (self.root / (binding.reservation_id.removeprefix("0x") + ".json")).open("x") as stream:
-            json.dump(value, stream, sort_keys=True)
-            stream.flush()
-            import os
-            os.fsync(stream.fileno())
+        target = self.root / (binding.reservation_id.removeprefix("0x") + ".json")
+        if target.exists() or target.is_symlink():
+            raise FileExistsError("GPU reference already recorded")
+        payload = json.dumps(value, sort_keys=True, allow_nan=False).encode("utf-8")
+        temporary = target.with_name(target.name + ".tmp-" + uuid.uuid4().hex)
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                fd = -1
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, target)
+            dir_fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+            if temporary.exists():
+                temporary.unlink(missing_ok=True)
 
     def verify(self, binding, descriptor, outputs):
         from .general_lm_verifier import compare_completed
 
         unknown = {"status": "INCONCLUSIVE", "reason": "independent GPU replay unavailable"}
         try:
-            record = json.loads((self.root / (binding.reservation_id.removeprefix("0x") + ".json")).read_text())
+            record_path = self.root / (binding.reservation_id.removeprefix("0x") + ".json")
+            if record_path.is_symlink():
+                return unknown
+            record = json.loads(
+                _read_bounded_regular(record_path, _MAX_REFERENCE_RECORD_BYTES)
+            )
             reference = self.root / record["reference"]
+            max_bytes = descriptor.profile["max_bytes"]
             if (record["reservation"] != binding.reservation_id
                 or record["manifest"] != binding.input_manifest_hash
                 or record["descriptor"] != descriptor.digest
+                or reference.is_symlink()
                 or reference.resolve() != reference
                 or self.root not in reference.parents
-                or set(record["files"]) != output_names(descriptor)
-                or any((reference / n).resolve() != reference / n
-                       or sha256(reference / n) != h for n, h in record["files"].items())):
+                or set(record["files"]) != output_names(descriptor)):
                 return unknown
+            for n, h in record["files"].items():
+                member = reference / n
+                if (
+                    member.is_symlink()
+                    or member.resolve() != member
+                    or _hash_bounded_regular(member, max_bytes) != h
+                ):
+                    return unknown
             return compare_completed(descriptor.profile["spec"], outputs / "training",
-                                     reference / "training", max_bytes=descriptor.profile["max_bytes"])
+                                     reference / "training", max_bytes=max_bytes)
         except (ValueError, KeyError, TypeError, OSError):
             return unknown
 
@@ -105,6 +182,7 @@ class GeneralGPUCoordinatorPort(GangCoordinatorPort):
         # Replay is generated first from the immutable initial model/data.
         # Its credentials cannot invoke the worker API or access candidate files.
         outputs = {}
+        persistent_journal = self.base.general_gpu_reference.root / "gang.sqlite"
         for purpose, nodes in (("reference", self.gang_config["reference_nodes"]),
                                ("training", self.gang_config["nodes"])):
             transport, _, _ = configured_gang_transport(dict(config, nodes=nodes))
@@ -112,7 +190,9 @@ class GeneralGPUCoordinatorPort(GangCoordinatorPort):
                             generation=b.generation, coordinator_epoch=self.epoch, attempt=attempt)
             if transport.identity != expected or transport.lease_until > lease_until:
                 raise PermissionError("GPU gang differs from authoritative attempt fence")
-            outputs[purpose] = run_general_gang(transport, root / purpose)
+            outputs[purpose] = run_general_gang(
+                transport, root / purpose, journal_path=persistent_journal
+            )
         self.base.general_gpu_reference.record(b, descriptor, outputs["reference"], attempt)
         completed = outputs["training"]
         (completed / "execution.json").write_text(json.dumps({"status": "COMPLETED", "returncode": 0,
