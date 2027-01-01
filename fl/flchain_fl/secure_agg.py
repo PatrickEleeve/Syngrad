@@ -4,6 +4,7 @@ import hashlib
 import os
 import struct
 import warnings
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 try:
@@ -22,6 +23,23 @@ UNMASK_SHARE_PAYLOAD_BYTES = 1 + 8 + UNMASK_SHARE_NONCE_BYTES
 # covers the quantized value range plus log2(n) summation headroom.
 MASK_MODULUS_BITS = 64
 DH_MASK_BYTES = MASK_MODULUS_BITS // 8  # full-width pairwise masks (8 bytes)
+
+# Bound temporary Python lists and PyO3 allocations well below the Rust
+# MAX_MASK_STREAM_COUNT per-call cap. This is independent of wire chunking.
+_MASK_BATCH_SIZE = 65_536
+
+
+def _mask_batches(start_index: int, count: int) -> Iterator[tuple[int, int]]:
+    """Validate the full global coordinate range before doing any work."""
+    if not 0 <= start_index < 1 << 64 or not 0 <= count < 1 << 64:
+        raise OverflowError("mask start_index and count must fit u64")
+    if start_index + count > 1 << 64:
+        raise OverflowError("mask coordinate index would overflow u64")
+    if not count:
+        # Preserve key and modulus validation by the backend for empty input.
+        yield 0, 0
+    for offset in range(0, count, _MASK_BATCH_SIZE):
+        yield offset, min(_MASK_BATCH_SIZE, count - offset)
 
 
 def reduce_centered(value: int, *, bits: int = MASK_MODULUS_BITS) -> int:
@@ -303,19 +321,22 @@ class DHMaskingProtocol:
                 "README.md or install a matching published privacy wheel "
                 "with scripts/setup.sh (scripts/setup.ps1 on Windows)"
             )
-        return [
-            int(x)
-            for x in _rust_privacy.mask_vector(
-                [int(v) for v in values],
+        start_index = int(start_index)
+        peers = {pid: bytes(pk) for pid, pk in peer_public_keys.items()}
+        masked = []
+        for offset, size in _mask_batches(start_index, len(values)):
+            batch = _rust_privacy.mask_vector(
+                [int(v) for v in values[offset : offset + size]],
                 worker_id,
                 bytes(private_key),
                 bytes(own_public_key),
-                {pid: bytes(pk) for pid, pk in peer_public_keys.items()},
+                peers,
                 int(round_id),
-                int(start_index),
+                start_index + offset,
                 int(mask_modulus_bits),
             )
-        ]
+            masked.extend(batch)
+        return masked
 
     @staticmethod
     def derive_mask_stream(
@@ -335,20 +356,22 @@ class DHMaskingProtocol:
             raise ImportError(
                 "dropout mask-stream recovery requires the flchain_privacy Rust backend"
             )
-        return [
-            int(x)
-            for x in _rust_privacy.derive_x25519_mask_stream(
+        start_index = int(start_index)
+        masks = []
+        for offset, size in _mask_batches(start_index, int(count)):
+            batch = _rust_privacy.derive_x25519_mask_stream(
                 bytes(private_key),
                 own_worker_id,
                 bytes(own_public_key),
                 peer_worker_id,
                 bytes(peer_public_key),
                 int(round_id),
-                int(start_index),
-                int(count),
+                start_index + offset,
+                size,
                 int(mask_modulus_bits),
             )
-        ]
+            masks.extend(batch)
+        return masks
 
     # ------------------------------------------------------------------
     # Shared mask derivation

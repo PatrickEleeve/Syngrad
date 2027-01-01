@@ -25,6 +25,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use zeroize::Zeroizing;
+
 use crate::secure_agg::identity::{DealerInfo, SignedKeyShare, verify_key_share};
 use crate::secure_agg::masking::{
     DEFAULT_MASK_MODULUS_BITS, SecureAggError, center_lift, derive_pairwise_mask_with_context,
@@ -71,13 +73,13 @@ pub fn reconstruct_dropped_key(
     }
 
     // 3. Reconstruct and verify against the registered public key.
-    let secret = reconstruct_secret(threshold, &valid)?;
+    let secret = Zeroizing::new(reconstruct_secret(threshold, &valid)?);
     if public_key_from_private(&secret) != dealer.x25519_public_key {
         return Err(SecureAggError::ReconstructionMismatch(
             dealer.worker_id.clone(),
         ));
     }
-    Ok(secret)
+    Ok(*secret)
 }
 
 /// Compute the residual mask that a dropped worker contributed against the
@@ -233,12 +235,12 @@ pub fn recover_aggregate_mod(
         .fold(0u64, |acc, v| acc.wrapping_add(*v as u64));
 
     for worker in dropped {
-        let key = reconstruct_dropped_key(
+        let key = Zeroizing::new(reconstruct_dropped_key(
             round,
             &worker.dealer,
             worker.threshold,
             &worker.submitted_shares,
-        )?;
+        )?);
         let residual = dropped_worker_residual_mod(
             round,
             &worker.dealer,

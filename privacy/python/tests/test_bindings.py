@@ -255,3 +255,145 @@ def test_reconstruct_threshold_secret_v2_verifies_before_recovery():
     ][1:]
     with pytest.raises(ValueError, match="invalid ed25519 signature"):
         fp.reconstruct_threshold_secret_v2(context, tampered)
+
+    # All 3 valid shares pass polynomial consistency and reconstruct.
+    assert bytes(fp.reconstruct_threshold_secret_v2(context, signed)) == secret
+
+    # A 3rd share signed by a malicious dealer that does not lie on the
+    # degree-(threshold - 1) polynomial is rejected as inconsistent.
+    inconsistent = copy.deepcopy(signed)
+    inconsistent[2]["share"] = bytes([inconsistent[2]["share"][0] ^ 0x55]) + (
+        inconsistent[2]["share"][1:]
+    )
+    inconsistent[2]["signature"] = bytes(
+        fp.sign_key_share_v2(signing_key, context, inconsistent[2])
+    )
+    with pytest.raises(ValueError, match="inconsistent share"):
+        fp.reconstruct_threshold_secret_v2(context, inconsistent)
+
+
+def test_rdp_accountant_delta_boundaries_and_tiny_sampling_rates():
+    import math
+
+    acc = fp.RdpAccountant()
+    acc.record_step(1.0, 0.1)
+    for bad_delta in (0.0, -0.0, -1e-5, 1.0, 1.5, float("nan"), float("inf")):
+        eps = acc.epsilon_spent(bad_delta)
+        assert math.isinf(eps) and eps > 0.0, (
+            f"delta={bad_delta!r} must fail closed to +inf, got {eps!r}"
+        )
+
+    for q in (1e-8, 1e-12):
+        tiny = fp.RdpAccountant()
+        tiny.record_step(1.1, q)
+        raw = tiny.raw_rdp_epsilon()
+        assert math.isfinite(raw) and raw > 0.0, f"q={q}: got {raw!r}"
+        eps = tiny.epsilon_spent(1e-5)
+        assert math.isfinite(eps) and eps >= 0.0
+
+    underflow = fp.RdpAccountant()
+    underflow.record_step(1e-200, 0.1)
+    assert math.isinf(underflow.epsilon_spent(1e-5))
+    assert not math.isnan(underflow.epsilon_spent(1e-5))
+
+
+def test_mask_stream_and_mask_vector_boundary_and_negative_cases():
+    alice_priv, alice_pub = fp.generate_x25519_keypair()
+    bob_priv, bob_pub = fp.generate_x25519_keypair()
+
+    # Coordinate index overflow is rejected instead of wrapping.
+    with pytest.raises(ValueError, match="overflowed"):
+        fp.derive_x25519_mask_stream(
+            alice_priv, "alice", alice_pub, "bob", bob_pub, 1, (1 << 64) - 1, 2, 64
+        )
+    with pytest.raises(ValueError, match="overflowed"):
+        fp.mask_vector(
+            [1, 2],
+            "alice",
+            alice_priv,
+            alice_pub,
+            {"bob": bob_pub},
+            1,
+            (1 << 64) - 1,
+            64,
+        )
+
+    # Oversized stream counts fail fast before allocating.
+    with pytest.raises(ValueError, match="exceeds maximum"):
+        fp.derive_x25519_mask_stream(
+            alice_priv, "alice", alice_pub, "bob", bob_pub, 1, 0, 64_000_001, 64
+        )
+
+    # Invalid modulus widths and mask_bytes are rejected.
+    for bad_bits in (0, 65):
+        with pytest.raises(ValueError):
+            fp.derive_x25519_mask_stream(
+                alice_priv, "alice", alice_pub, "bob", bob_pub, 1, 0, 4, bad_bits
+            )
+    for bad_bytes in (0, 9):
+        with pytest.raises(ValueError):
+            fp.derive_x25519_mask(alice_priv, bob_pub, 1, bad_bytes)
+    with pytest.raises(ValueError):
+        fp.derive_x25519_mask(alice_priv, b"\x00" * 32, 1, 6)
+
+    # Non-byte-aligned modulus clears high bits and cancels with mask_vector.
+    bits = 12
+    stream = fp.derive_x25519_mask_stream(
+        alice_priv, "alice", alice_pub, "bob", bob_pub, 7, 10, 4, bits
+    )
+    assert all(0 <= m < (1 << bits) for m in stream)
+    masked_a = fp.mask_vector(
+        [100, -200, 300, -400],
+        "alice",
+        alice_priv,
+        alice_pub,
+        {"bob": bob_pub},
+        7,
+        10,
+        bits,
+    )
+    masked_b = fp.mask_vector(
+        [50, 75, -125, 250],
+        "bob",
+        bob_priv,
+        bob_pub,
+        {"alice": alice_pub},
+        7,
+        10,
+        bits,
+    )
+    modulus = 1 << bits
+    half = 1 << (bits - 1)
+    for a, b, expected in zip(masked_a, masked_b, [150, -125, 175, -150]):
+        reduced = (a + b) % modulus
+        centered = reduced - modulus if reduced >= half else reduced
+        assert centered == expected
+
+
+def test_vrf_keypair_generation_and_invalid_lengths():
+    pub, seed = fp.generate_sr25519_vrf_keypair()
+    assert len(pub) == 32
+    assert len(seed) == 32
+    pub2, seed2 = fp.generate_sr25519_vrf_keypair(seed)
+    assert bytes(pub2) == bytes(pub)
+    assert bytes(seed2) == bytes(seed)
+
+    beacon = b"\xaa" * 32
+    with pytest.raises(ValueError, match="public_key"):
+        fp.verify_sr25519_vrf(b"\x00" * 31, 1, 1, 0, beacon, b"\x00" * 32, b"\x00" * 64)
+    with pytest.raises(ValueError, match="pre_output"):
+        fp.verify_sr25519_vrf(pub, 1, 1, 0, beacon, b"\x00" * 31, b"\x00" * 64)
+    with pytest.raises(ValueError, match="proof"):
+        fp.verify_sr25519_vrf(pub, 1, 1, 0, beacon, b"\x00" * 32, b"\x00" * 63)
+
+
+def test_shamir_split_key_rejects_invalid_inputs():
+    secret = b"\x11" * 32
+    with pytest.raises(ValueError, match="threshold"):
+        fp.shamir_split_key(secret, 0, [1, 2])
+    with pytest.raises(ValueError, match="non-zero"):
+        fp.shamir_split_key(secret, 2, [0, 1])
+    with pytest.raises(ValueError, match="duplicate"):
+        fp.shamir_split_key(secret, 2, [3, 3])
+    with pytest.raises(ValueError, match="32 bytes"):
+        fp.shamir_split_key(b"\x11" * 31, 2, [1, 2])

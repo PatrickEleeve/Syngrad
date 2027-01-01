@@ -7,8 +7,10 @@
 //! dealers, holders, and between pairwise-DH and self-mask secrets.
 
 use std::collections::HashSet;
+use std::fmt;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::secure_agg::SecureAggError;
 use crate::secure_agg::shamir::{KeyShare, SECRET_LEN, reconstruct_secret};
@@ -58,11 +60,23 @@ pub struct HolderInfoV2 {
 }
 
 /// A V2 share, its intended holder, and the dealer's Ed25519 signature.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct SignedKeyShareV2 {
+    #[zeroize(skip)]
     pub holder: HolderInfoV2,
     pub share: [u8; SECRET_LEN],
+    #[zeroize(skip)]
     pub signature: [u8; 64],
+}
+
+impl fmt::Debug for SignedKeyShareV2 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SignedKeyShareV2")
+            .field("holder", &self.holder)
+            .field("share", &"[REDACTED]")
+            .field("signature", &self.signature)
+            .finish()
+    }
 }
 
 /// Build the canonical V2 transcript signed by a dealer for one share.
@@ -118,7 +132,13 @@ pub fn sign_key_share_v2(
             dealer.worker_id.clone(),
         ));
     }
-    let transcript = key_share_transcript_v2(context, secret_kind, dealer, holder, share);
+    let transcript = Zeroizing::new(key_share_transcript_v2(
+        context,
+        secret_kind,
+        dealer,
+        holder,
+        share,
+    ));
     Ok(key.sign(&transcript).to_bytes())
 }
 
@@ -134,7 +154,13 @@ pub fn verify_key_share_v2(
     validate_context_and_holder(context, holder)?;
     let verifying_key = VerifyingKey::from_bytes(&dealer.identity_public_key)
         .map_err(|_| SecureAggError::InvalidVerifyingKey(dealer.worker_id.clone()))?;
-    let transcript = key_share_transcript_v2(context, secret_kind, dealer, holder, share);
+    let transcript = Zeroizing::new(key_share_transcript_v2(
+        context,
+        secret_kind,
+        dealer,
+        holder,
+        share,
+    ));
     verifying_key
         .verify_strict(&transcript, &Signature::from_bytes(signature))
         .map_err(|_| SecureAggError::InvalidShareSignature(holder.holder_id))
@@ -142,10 +168,12 @@ pub fn verify_key_share_v2(
 
 /// Verify and reconstruct one dealer's generic 32-byte V2 threshold secret.
 ///
-/// This intentionally does not interpret the reconstructed bytes. Callers
-/// must additionally check that a `PairwiseDhSk` secret corresponds to the
-/// dealer's registered masking public key. A `SelfMaskSeed` has no X25519
-/// public-key relationship to validate.
+/// Every provided share is signature-verified, deduplicated by `holder_id`,
+/// and checked for polynomial consistency (including shares beyond
+/// `context.threshold`). This intentionally does not interpret the
+/// reconstructed bytes. Callers must additionally check that a `PairwiseDhSk`
+/// secret corresponds to the dealer's registered masking public key. A
+/// `SelfMaskSeed` has no X25519 public-key relationship to validate.
 pub fn reconstruct_threshold_secret_v2(
     context: &KeyShareContextV2,
     secret_kind: SecretKindV2,
@@ -580,5 +608,60 @@ mod tests {
             ),
             Err(SecureAggError::InvalidShareSignature(9))
         ));
+
+        // All 3 valid shares pass polynomial consistency and reconstruct.
+        assert_eq!(
+            reconstruct_threshold_secret_v2(
+                &context,
+                SecretKindV2::SelfMaskSeed,
+                &dealer,
+                &signed,
+            )
+            .unwrap(),
+            secret
+        );
+
+        // If a malicious dealer signs a 3rd share that does not lie on the
+        // degree-(threshold - 1) polynomial determined by the first 2 shares,
+        // reconstruction rejects it as inconsistent.
+        let mut inconsistent = signed.clone();
+        inconsistent[2].share[0] ^= 0x55;
+        inconsistent[2].signature = sign_key_share_v2(
+            &signing_key,
+            &context,
+            SecretKindV2::SelfMaskSeed,
+            &dealer,
+            &inconsistent[2].holder,
+            &inconsistent[2].share,
+        )
+        .unwrap();
+        assert_eq!(
+            reconstruct_threshold_secret_v2(
+                &context,
+                SecretKindV2::SelfMaskSeed,
+                &dealer,
+                &inconsistent,
+            ),
+            Err(SecureAggError::InconsistentShare(11))
+        );
+    }
+
+    #[test]
+    fn signed_key_share_v2_redacts_debug_and_zeroizes() {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<SignedKeyShareV2>();
+
+        let (_, _, _, holder, _) = fixture();
+        let mut share = SignedKeyShareV2 {
+            holder,
+            share: [0xAB; SECRET_LEN],
+            signature: [0xCD; 64],
+        };
+        let dbg = format!("{share:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("171")); // 0xAB == 171
+        share.zeroize();
+        assert_eq!(share.share, [0u8; SECRET_LEN]);
+        assert_eq!(share.signature, [0xCD; 64]);
     }
 }

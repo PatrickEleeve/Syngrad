@@ -1,5 +1,7 @@
 """Tests for DHMaskingProtocol in flchain_fl.secure_agg."""
 
+from types import SimpleNamespace
+
 import pytest
 
 # DHMaskingProtocol requires the cryptography package.
@@ -7,12 +9,83 @@ pytest.importorskip("cryptography")
 
 import pytest as _pytest
 
+from flchain_fl import secure_agg
 from flchain_fl.secure_agg import (
     MASK_MODULUS_BITS,
     DHMaskingProtocol,
     assert_weighted_norm_fits,
     recover_masked_sum,
 )
+
+
+@pytest.mark.parametrize("count", [0, 1, 3, 6, 7])
+def test_vector_and_recovery_share_bounded_global_offsets(monkeypatch, count):
+    starts = []
+    recovery = []
+
+    def mask(values, worker, private, public, peers, round_id, start, bits):
+        starts.append((start, len(values)))
+        return values
+
+    def stream(private, worker, public, peer, peer_key, round_id, start, size, bits):
+        recovery.append((start, size))
+        return list(range(start, start + size))
+
+    monkeypatch.setattr(secure_agg, "_MASK_BATCH_SIZE", 3)
+    monkeypatch.setattr(
+        secure_agg,
+        "_rust_privacy",
+        SimpleNamespace(mask_vector=mask, derive_x25519_mask_stream=stream),
+    )
+    values = list(range(count))
+    assert DHMaskingProtocol.mask_vector(
+        values, "a", b"k", b"a", {"b": b"b"}, 17, start_index=41
+    ) == values
+    assert DHMaskingProtocol.derive_mask_stream(
+        b"k", "a", b"a", "b", b"b", 17, 41, count
+    ) == list(range(41, 41 + count))
+    expected = [(41 + i, min(3, count - i)) for i in range(0, count, 3)]
+    assert starts == recovery == (expected or [(41, 0)])
+
+
+def test_batch_range_overflow_rejected_before_first_call(monkeypatch):
+    def unexpected_call(*args):
+        pytest.fail("out-of-range input reached the Rust backend")
+
+    monkeypatch.setattr(secure_agg, "_MASK_BATCH_SIZE", 1)
+    monkeypatch.setattr(
+        secure_agg,
+        "_rust_privacy",
+        SimpleNamespace(mask_vector=unexpected_call, derive_x25519_mask_stream=unexpected_call),
+    )
+    last = (1 << 64) - 1
+    assert list(secure_agg._mask_batches(last, 1)) == [(0, 1)]
+    with pytest.raises(OverflowError):
+        DHMaskingProtocol.mask_vector(
+            [1, 2], "a", b"k", b"a", {"b": b"b"}, 17, start_index=last
+        )
+    for count in (-1, 2):
+        with pytest.raises(OverflowError):
+            DHMaskingProtocol.derive_mask_stream(
+                b"k", "a", b"a", "b", b"b", 17, last, count
+            )
+
+
+@pytest.mark.parametrize("bits", [12, 64])
+def test_batched_masks_match_one_shot_rust(monkeypatch, bits):
+    rust = pytest.importorskip("flchain_privacy")
+    monkeypatch.setattr(secure_agg, "_MASK_BATCH_SIZE", 2)
+    private, public = rust.generate_x25519_keypair()
+    _, peer = rust.generate_x25519_keypair()
+    values = [1, -3, 5, -7, 9]
+    args = (values, "alice", private, public, {"bob": peer}, 17)
+    assert DHMaskingProtocol.mask_vector(
+        *args, start_index=41, mask_modulus_bits=bits
+    ) == rust.mask_vector(*args, 41, bits)
+    recovery = (private, "alice", public, "bob", peer, 17, 41, len(values))
+    assert DHMaskingProtocol.derive_mask_stream(
+        *recovery, mask_modulus_bits=bits
+    ) == rust.derive_x25519_mask_stream(*recovery, bits)
 
 
 class TestWeightedNormTransportGuard:

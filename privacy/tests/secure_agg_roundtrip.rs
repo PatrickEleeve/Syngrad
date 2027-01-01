@@ -435,3 +435,63 @@ fn masked_values_cancel_with_one_dropout_modular() {
     .unwrap();
     assert_eq!(recovered, expected);
 }
+
+#[test]
+fn non_byte_aligned_modulus_vector_masks_match_stream_and_cancel() {
+    let alice = generate_dh_keypair().expect("os rng");
+    let bob = generate_dh_keypair().expect("os rng");
+    let bits = 12u32;
+    let round = 55u64;
+    let start_index = 10u64;
+
+    let mut peers_a = HashMap::new();
+    peers_a.insert("bob".to_string(), bob.public_key);
+    let mut peers_b = HashMap::new();
+    peers_b.insert("alice".to_string(), alice.public_key);
+
+    let vals_a = vec![100i64, -200, 300, -400];
+    let vals_b = vec![50i64, 75, -125, 250];
+    let masked_a = mask_vector_mod(
+        &vals_a,
+        "alice",
+        &alice.private_key,
+        &alice.public_key,
+        &peers_a,
+        round,
+        start_index,
+        bits,
+    )
+    .unwrap();
+    let masked_b = mask_vector_mod(
+        &vals_b,
+        "bob",
+        &bob.private_key,
+        &bob.public_key,
+        &peers_b,
+        round,
+        start_index,
+        bits,
+    )
+    .unwrap();
+
+    let stream = flchain_privacy::derive_pairwise_mask_stream(
+        &alice.private_key,
+        "alice",
+        &alice.public_key,
+        "bob",
+        &bob.public_key,
+        round,
+        start_index,
+        vals_a.len(),
+        bits,
+    )
+    .unwrap();
+    for (i, &m) in stream.iter().enumerate() {
+        assert!(m < (1u64 << bits), "stream mask exceeded 2^{bits}");
+        // Alice ("alice" < "bob") added `m`; subtracting `m` mod 2^12 recovers vals_a[i].
+        let unmasked_a = center_lift((masked_a[i] as u64).wrapping_sub(m), bits);
+        assert_eq!(unmasked_a, vals_a[i]);
+        let sum = center_lift((masked_a[i] as u64).wrapping_add(masked_b[i] as u64), bits);
+        assert_eq!(sum, vals_a[i] + vals_b[i]);
+    }
+}

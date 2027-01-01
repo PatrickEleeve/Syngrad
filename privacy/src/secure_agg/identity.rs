@@ -20,8 +20,11 @@
 //! `fl/tests/test_threshold_unmask.py`; [`generate_identity_keypair`] and
 //! [`identity_public_key`] are still shared infrastructure used by V2.
 
+use std::fmt;
+
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand::TryRngCore;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::secure_agg::SecureAggError;
 use crate::secure_agg::shamir::{KeyShare, SECRET_LEN};
@@ -33,10 +36,20 @@ use crate::secure_agg::shamir::{KeyShare, SECRET_LEN};
 const SHARE_DOMAIN: &[u8] = b"flchain-secure-agg-keyshare-v1";
 
 /// An Ed25519 identity keypair (raw bytes for FFI friendliness).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct IdentityKeypair {
     pub signing_key: [u8; 32],
+    #[zeroize(skip)]
     pub verifying_key: [u8; 32],
+}
+
+impl fmt::Debug for IdentityKeypair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IdentityKeypair")
+            .field("signing_key", &"[REDACTED]")
+            .field("verifying_key", &self.verifying_key)
+            .finish()
+    }
 }
 
 /// A Shamir key share together with the dealer's signature over its package.
@@ -44,11 +57,23 @@ pub struct IdentityKeypair {
 /// V1 legacy format: the signature binds only `(round, dealer, holder)` — no
 /// task/shard/genesis/cohort/threshold context. Do not use in production; see
 /// [`SignedKeyShareV2`](super::SignedKeyShareV2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct SignedKeyShare {
+    #[zeroize(skip)]
     pub holder_id: u8,
     pub share: [u8; SECRET_LEN],
+    #[zeroize(skip)]
     pub signature: [u8; 64],
+}
+
+impl fmt::Debug for SignedKeyShare {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SignedKeyShare")
+            .field("holder_id", &self.holder_id)
+            .field("share", &"[REDACTED]")
+            .field("signature", &self.signature)
+            .finish()
+    }
 }
 
 /// Public description of a dealer (a worker that secret-shared its key).
@@ -65,14 +90,14 @@ pub struct DealerInfo {
 
 /// Generate a fresh Ed25519 identity keypair from the OS RNG.
 pub fn generate_identity_keypair() -> Result<IdentityKeypair, SecureAggError> {
-    let mut seed = [0u8; 32];
+    let mut seed = Zeroizing::new([0u8; 32]);
     rand::rngs::OsRng
-        .try_fill_bytes(&mut seed)
+        .try_fill_bytes(seed.as_mut())
         .map_err(|_| SecureAggError::RngUnavailable)?;
     let signing_key = SigningKey::from_bytes(&seed);
     let verifying_key = signing_key.verifying_key().to_bytes();
     Ok(IdentityKeypair {
-        signing_key: seed,
+        signing_key: *seed,
         verifying_key,
     })
 }
@@ -132,7 +157,12 @@ pub fn sign_key_shares(
     Ok(shares
         .iter()
         .map(|share| {
-            let msg = share_transcript(round, dealer, share.holder_id, &share.bytes);
+            let msg = Zeroizing::new(share_transcript(
+                round,
+                dealer,
+                share.holder_id,
+                &share.bytes,
+            ));
             let signature = key.sign(&msg);
             SignedKeyShare {
                 holder_id: share.holder_id,
@@ -155,7 +185,12 @@ pub fn verify_key_share(
     let verifying_key = VerifyingKey::from_bytes(&dealer.identity_public_key)
         .map_err(|_| SecureAggError::InvalidVerifyingKey(dealer.worker_id.clone()))?;
     let signature = Signature::from_bytes(&signed.signature);
-    let msg = share_transcript(round, dealer, signed.holder_id, &signed.share);
+    let msg = Zeroizing::new(share_transcript(
+        round,
+        dealer,
+        signed.holder_id,
+        &signed.share,
+    ));
     verifying_key
         .verify_strict(&msg, &signature)
         .map_err(|_| SecureAggError::InvalidShareSignature(signed.holder_id))?;
@@ -175,12 +210,43 @@ mod tests {
     use super::*;
     use crate::secure_agg::shamir::split_secret;
 
+    fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+
     fn dealer_with(idk: &IdentityKeypair) -> DealerInfo {
         DealerInfo {
             worker_id: "worker-a".to_string(),
             x25519_public_key: [9u8; 32],
             identity_public_key: idk.verifying_key,
         }
+    }
+
+    #[test]
+    fn identity_structs_redact_debug_and_zeroize() {
+        assert_zeroize_on_drop::<IdentityKeypair>();
+        assert_zeroize_on_drop::<SignedKeyShare>();
+
+        let mut idk = IdentityKeypair {
+            signing_key: [0xAB; 32],
+            verifying_key: [0xCD; 32],
+        };
+        let idk_dbg = format!("{idk:?}");
+        assert!(idk_dbg.contains("[REDACTED]"));
+        assert!(!idk_dbg.contains("171")); // 0xAB == 171
+        idk.zeroize();
+        assert_eq!(idk.signing_key, [0u8; 32]);
+        assert_eq!(idk.verifying_key, [0xCD; 32]);
+
+        let mut share = SignedKeyShare {
+            holder_id: 3,
+            share: [0xAB; SECRET_LEN],
+            signature: [0xEF; 64],
+        };
+        let share_dbg = format!("{share:?}");
+        assert!(share_dbg.contains("[REDACTED]"));
+        assert!(!share_dbg.contains("171"));
+        share.zeroize();
+        assert_eq!(share.share, [0u8; SECRET_LEN]);
+        assert_eq!(share.signature, [0xEF; 64]);
     }
 
     #[test]

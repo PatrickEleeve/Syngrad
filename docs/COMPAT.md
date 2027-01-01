@@ -13,6 +13,16 @@ runtime fingerprint. Rebuild matching workers and verifiers and
 repeat calibration and validation before assigning a new policy. Do not
 reuse old profile attestations. No chain migration or reset is needed.
 
+## Rust privacy mask stream API
+
+`flchain_privacy::stream_mask_at` now returns `Result<u64, SecureAggError>`.
+Rust callers should propagate errors with `stream_mask_at(seed, index, width)?`
+or handle `SecureAggError::InvalidMaskBytes` for widths outside `1..=8`.
+The Rust and PyO3 vector and stream operations accept at most 64,000,000
+coordinates per call. The Python `DHMaskingProtocol` wrapper batches larger
+inputs and advances the global start index by the size of each batch.
+Transport chunk boundaries, valid mask bytes and chain storage are unchanged.
+
 ## Dependency security update
 
 Runtime 54 and FL protocol 13 keep their existing wire encodings and storage.
