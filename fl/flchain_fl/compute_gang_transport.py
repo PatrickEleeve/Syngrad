@@ -637,6 +637,9 @@ class GangNodeAPI:
         self.db.commit()
         self.threads = {}
 
+    def authorize_peer(self, fingerprint):
+        return fingerprint in self.coordinators
+
     @staticmethod
     def request_limit(path):
         return MAX_REQUEST

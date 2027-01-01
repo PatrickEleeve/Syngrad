@@ -12,9 +12,18 @@ import hashlib
 import json
 import sqlite3
 import threading
+import time
 from .compute.job import JobSpec
 from .compute.control import Conflict
 from .compute_protocol import ComputeReceipt, fixed_bytes, uint, reservation_id
+
+
+_MTLS_MAX_WORKERS = 16
+_MTLS_HANDSHAKE_DEADLINE = 5
+_MTLS_REQUEST_LINE_DEADLINE = 5
+_MTLS_HEADER_DEADLINE = 5
+_MTLS_BODY_DEADLINE = 30
+_MTLS_RESPONSE_TIMEOUT = 15
 
 
 def namespaced_id(tenant, kind, identifier):
@@ -810,6 +819,12 @@ class ComputeAPI:
         self.settlement_for = settlement_for
         self.quote_reader = quote_reader
         self.journal = journal
+        self._request_lock = threading.Lock()
+
+    def authorize_peer(self, fingerprint):
+        return isinstance(
+            self.authenticate({"tls-peer-sha256": fingerprint}), Principal
+        )
 
     def flush_admissions(self):
         self.journal.recover_admissions()
@@ -855,6 +870,10 @@ class ComputeAPI:
         }
 
     def handle(self, method, path, headers, body=None):
+        with self._request_lock:
+            return self._handle(method, path, headers, body)
+
+    def _handle(self, method, path, headers, body=None):
         """Return (HTTP status, JSON object); all ports are explicitly injected."""
         try:
             principal = self.authenticate(headers)
@@ -1259,16 +1278,83 @@ class ComputeAPI:
 def serve_mtls(api, *, host, port, cert_file, key_file, ca_file):
     """Bounded private pilot HTTPS server. Auth uses only verified TLS peers.
 
-    Single request at a time, backlog8, 15s I/O, 1MiB bodies, 2MiB responses.
-    Caller headers never enter the authentication callback. No access-body logs.
+    Sixteen request workers, absolute input deadlines, bounded bodies/responses.
+    Caller headers never enter peer authorization. No access-body logs.
     """
     import ssl
     from http.server import HTTPServer, BaseHTTPRequestHandler
+    from socketserver import ThreadingMixIn
+
+    authorize_peer = getattr(api, "authorize_peer", None)
+    if not callable(authorize_peer):
+        raise TypeError("mTLS API must provide certificate peer authorization")
+
+    class DeadlineReader:
+        """Socket reader whose timeout shrinks against one monotonic deadline."""
+
+        def __init__(self, connection):
+            self.connection = connection
+            self.buffer = bytearray()
+            self.deadline = None
+            self.closed = False
+
+        def set_deadline(self, seconds):
+            self.deadline = time.monotonic() + seconds
+
+        def _receive(self, maximum):
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("absolute request deadline exceeded")
+            self.connection.settimeout(remaining)
+            return self.connection.recv(maximum)
+
+        def _take(self, size):
+            result = bytes(self.buffer[:size])
+            del self.buffer[:size]
+            return result
+
+        def readline(self, limit=-1):
+            if limit == 0:
+                return b""
+            while True:
+                newline = self.buffer.find(b"\n")
+                if newline >= 0 and (limit < 0 or newline < limit):
+                    return self._take(newline + 1)
+                if limit >= 0 and len(self.buffer) >= limit:
+                    return self._take(limit)
+                # Do not consume body bytes while parsing headers; application
+                # fingerprint authorization must happen before the body read.
+                part = self._receive(1)
+                if not part:
+                    return self._take(len(self.buffer))
+                self.buffer.extend(part)
+
+        def read(self, size=-1):
+            if size < 0:
+                raise ValueError("bounded read size required")
+            while len(self.buffer) < size:
+                part = self._receive(min(65536, size - len(self.buffer)))
+                if not part:
+                    break
+                self.buffer.extend(part)
+            return self._take(size)
+
+        def close(self):
+            self.closed = True
+            self.buffer.clear()
 
     class Handler(BaseHTTPRequestHandler):
         def setup(self):
+            self.request.settimeout(_MTLS_HANDSHAKE_DEADLINE)
+            self.request.do_handshake()
             super().setup()
-            self.connection.settimeout(15)
+            self.rfile.close()
+            self.rfile = DeadlineReader(self.connection)
+            self.rfile.set_deadline(_MTLS_REQUEST_LINE_DEADLINE)
+
+        def parse_request(self):
+            self.rfile.set_deadline(_MTLS_HEADER_DEADLINE)
+            return super().parse_request()
 
         def log_message(self, *args):
             pass
@@ -1294,21 +1380,23 @@ def serve_mtls(api, *, host, port, cert_file, key_file, ca_file):
                 )
                 if not 0 <= size <= limit:
                     raise ValueError("body too large")
-                raw = self.rfile.read(size)
-                if len(raw) != size:
-                    raise ValueError("incomplete body")
-                body = json.loads(raw) if raw else None
                 cert = self.connection.getpeercert(binary_form=True)
-                if not cert:
+                fingerprint = hashlib.sha256(cert).hexdigest() if cert else None
+                if not fingerprint or not authorize_peer(fingerprint):
                     status, result = (
                         401,
-                        {"error": "verified client certificate required"},
+                        {"error": "pinned client certificate required"},
                     )
                 else:
+                    self.rfile.set_deadline(_MTLS_BODY_DEADLINE)
+                    raw = self.rfile.read(size)
+                    if len(raw) != size:
+                        raise ValueError("incomplete body")
+                    body = json.loads(raw) if raw else None
                     status, result = api.handle(
                         self.command,
                         self.path,
-                        {"tls-peer-sha256": hashlib.sha256(cert).hexdigest()},
+                        {"tls-peer-sha256": fingerprint},
                         body,
                     )
                 payload = json.dumps(result, allow_nan=False).encode()
@@ -1317,6 +1405,8 @@ def serve_mtls(api, *, host, port, cert_file, key_file, ca_file):
                         503,
                         b'{"error":"response exceeds pilot service limit"}',
                     )
+            except TimeoutError:
+                status, payload = 408, b'{"error":"request deadline exceeded"}'
             except (ValueError, UnicodeError):
                 status, payload = 400, b'{"error":"invalid request"}'
             except Exception:
@@ -1324,6 +1414,7 @@ def serve_mtls(api, *, host, port, cert_file, key_file, ca_file):
                     503,
                     b'{"error":"dependency unavailable; reconcile before retry"}',
                 )
+            self.connection.settimeout(_MTLS_RESPONSE_TIMEOUT)
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
@@ -1338,17 +1429,45 @@ def serve_mtls(api, *, host, port, cert_file, key_file, ca_file):
     context.load_verify_locations(cafile=ca_file)
     context.verify_mode = ssl.CERT_REQUIRED
 
-    class Server(HTTPServer):
-        request_queue_size = 8
+    class Server(ThreadingMixIn, HTTPServer):
+        request_queue_size = _MTLS_MAX_WORKERS * 2
+
+        def __init__(self, *args, **kwargs):
+            self._slots = threading.BoundedSemaphore(_MTLS_MAX_WORKERS)
+            super().__init__(*args, **kwargs)
 
         def get_request(self):
             sock, address = super().get_request()
-            sock.settimeout(15)
+            sock.settimeout(_MTLS_HANDSHAKE_DEADLINE)
             try:
-                return context.wrap_socket(sock, server_side=True), address
+                return (
+                    context.wrap_socket(
+                        sock, server_side=True, do_handshake_on_connect=False
+                    ),
+                    address,
+                )
             except BaseException:
                 sock.close()
                 raise
+
+        def process_request(self, request, client_address):
+            if not self._slots.acquire(blocking=False):
+                self.shutdown_request(request)
+                return
+            try:
+                super().process_request(request, client_address)
+            except BaseException:
+                self._slots.release()
+                raise
+
+        def process_request_thread(self, request, client_address):
+            try:
+                super().process_request_thread(request, client_address)
+            finally:
+                self._slots.release()
+
+        def handle_error(self, request, client_address):
+            pass
 
     return Server((host, port), Handler)
 

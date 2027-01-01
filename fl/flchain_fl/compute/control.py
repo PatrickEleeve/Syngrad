@@ -35,7 +35,11 @@ class SQLiteControlPlane:
         self.verification_reader = verification_reader
         integer(max_finality_age, "max_finality_age", 1)
         self.max_finality_age = max_finality_age
-        self.db = sqlite3.connect(path, isolation_level=None, timeout=10)
+        # ComputeAPI preserves this backend's serialized request semantics while
+        # its HTTPS listener hands complete requests to bounded worker threads.
+        self.db = sqlite3.connect(
+            path, isolation_level=None, timeout=10, check_same_thread=False
+        )
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript("""

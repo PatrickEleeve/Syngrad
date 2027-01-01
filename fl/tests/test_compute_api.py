@@ -131,8 +131,11 @@ def test_real_https_requires_client_certificate_and_discards_forged_headers(tmp_
         cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM)); key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM,serialization.PrivateFormat.PKCS8,serialization.NoEncryption()))
         return cert_path,key_path,cert
     sc,sk,_=cert('server',2,ExtendedKeyUsageOID.SERVER_AUTH); cc,ck,client=cert('client',3,ExtendedKeyUsageOID.CLIENT_AUTH)
+    expected=hashlib.sha256(client.public_bytes(serialization.Encoding.DER)).hexdigest()
     seen=[]
     class API:
+        def authorize_peer(self,fingerprint):
+            return fingerprint==expected
         def handle(self,method,path,headers,body):
             seen.append(headers); return 200,{'ok':True}
     try:
@@ -145,7 +148,6 @@ def test_real_https_requires_client_certificate_and_discards_forged_headers(tmp_
         connection=http.client.HTTPSConnection('localhost',server.server_port,context=context,timeout=3)
         connection.request('GET','/v1/jobs/job',headers={'tls-peer-sha256':'forged','X-Tenant':'victim'})
         response=connection.getresponse(); assert response.status==200;response.read();connection.close()
-        expected=hashlib.sha256(client.public_bytes(serialization.Encoding.DER)).hexdigest()
         assert seen==[{'tls-peer-sha256':expected}]
         unauth=http.client.HTTPSConnection('localhost',server.server_port,context=ssl.create_default_context(cafile=str(ca_path)),timeout=3)
         with pytest.raises((ssl.SSLError,ConnectionError)):
