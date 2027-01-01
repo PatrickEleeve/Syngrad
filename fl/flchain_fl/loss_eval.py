@@ -60,6 +60,9 @@ _EVAL_BATCH_SIZE = 64
 #: the committee median to ±MaxLossDeltaMilli = 1000).
 _MAX_REPORT_MILLI = 1_000_000_000
 
+#: Upper bound on held-out validation samples to prevent DoS allocations.
+_MAX_EVAL_SAMPLES = 100_000
+
 
 @dataclass(frozen=True, slots=True)
 class ValidationSetSpec:
@@ -281,7 +284,11 @@ def _build_lora_eval_task(spec: ValidationSetSpec) -> _EvalTask:
     import torch.nn as nn
 
     from .model_vector import flatten_trainable_state
-    from .model_zoo import _require_lora_deps
+    from .model_zoo import (
+        _require_lora_deps,
+        _zero_config_dropout,
+        assert_no_active_dropout,
+    )
 
     transformers, peft = _require_lora_deps()
     params = dict(spec.params)
@@ -294,9 +301,16 @@ def _build_lora_eval_task(spec: ValidationSetSpec) -> _EvalTask:
     revision = params.get("revision") or None
 
     def _seeded() -> Any:
+        config = transformers.AutoConfig.from_pretrained(
+            base,
+            revision=revision,
+            trust_remote_code=False,
+        )
+        _zero_config_dropout(config)
         model = transformers.AutoModelForCausalLM.from_pretrained(
             base,
             revision=revision,
+            config=config,
             trust_remote_code=False,
             use_safetensors=True,
         )
@@ -306,7 +320,9 @@ def _build_lora_eval_task(spec: ValidationSetSpec) -> _EvalTask:
             lora_alpha=lora_alpha,
             lora_dropout=0.0,
         )
-        return peft.get_peft_model(model, lora_config)
+        wrapped = peft.get_peft_model(model, lora_config)
+        assert_no_active_dropout(wrapped)
+        return wrapped
 
     model = _seeded_model_build(_seeded)
     base_vector, manifest = flatten_trainable_state(model)
@@ -373,8 +389,17 @@ class CheckpointLossEvaluator:
                 f"unsupported eval model family: {spec.model!r} "
                 f"(choices: {', '.join(SUPPORTED_EVAL_MODELS)})"
             )
-        if int(spec.num_samples) <= 0:
-            raise ValueError("validation num_samples must be positive")
+        if (
+            isinstance(spec.num_samples, bool)
+            or not isinstance(spec.num_samples, int)
+            or spec.num_samples <= 0
+            or spec.num_samples > _MAX_EVAL_SAMPLES
+        ):
+            raise ValueError(
+                f"validation num_samples must be an integer in 1..{_MAX_EVAL_SAMPLES}"
+            )
+        if isinstance(spec.seed, bool) or not isinstance(spec.seed, int):
+            raise ValueError("validation seed must be an integer")
         params = {str(k): str(v) for k, v in (spec.params or ())}
         if family == "lora":
             # Pin the EFFECTIVE adapter configuration into the hashed spec,
@@ -455,23 +480,34 @@ class CheckpointLossEvaluator:
     def evaluate(self, checkpoint: RoundCheckpoint) -> tuple[int, bytes] | None:
         if checkpoint.accumulated_delta is None or checkpoint.round_delta is None:
             return None  # v1 metadata-only checkpoint: nothing to evaluate
-        if checkpoint.model and str(checkpoint.model).strip().lower() != self.spec.model:
-            return None  # never report a loss measured on the wrong family
+        checkpoint_model = str(checkpoint.model or "").strip().lower()
+        if not checkpoint_model or checkpoint_model != self.spec.model:
+            return None  # never report a loss measured on an unlabeled or wrong family
         task = self._eval_task()
         total = task.manifest.total
         # Shard-range rounds zero-pad the shared vector beyond the model
         # size; the model's coordinates are the leading ``total`` entries
         # (same convention as the worker's global pull).
-        if len(checkpoint.accumulated_delta) < total:
+        if (
+            len(checkpoint.accumulated_delta) < total
+            or len(checkpoint.round_delta) < total
+        ):
             return None
         base = task.base_vector
         proposed = [base[i] + float(checkpoint.accumulated_delta[i]) for i in range(total)]
         previous = [proposed[i] - float(checkpoint.round_delta[i]) for i in range(total)]
+        if any(not math.isfinite(v) for v in proposed) or any(
+            not math.isfinite(v) for v in previous
+        ):
+            return None
 
         loss_previous = self._mean_loss(task, previous)
         loss_proposed = self._mean_loss(task, proposed)
         if not (math.isfinite(loss_previous) and math.isfinite(loss_proposed)):
             return None
-        delta_milli = int(round((loss_previous - loss_proposed) * 1000.0))
+        scaled_delta = (loss_previous - loss_proposed) * 1000.0
+        if not math.isfinite(scaled_delta):
+            return None
+        delta_milli = int(round(scaled_delta))
         delta_milli = max(-_MAX_REPORT_MILLI, min(_MAX_REPORT_MILLI, delta_milli))
         return delta_milli, self.spec.hash()

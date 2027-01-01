@@ -163,3 +163,68 @@ def test_the_start_state_is_what_torch_loads():
     delta = [0.2, 0.0000001, 3.3, -0.000123]
     loaded = torch.tensor([a + b for a, b in zip(init, delta)]).tolist()
     assert global_start_state(init, delta) == loaded
+
+
+def test_empty_epoch_skip_walks_back_to_most_recent_finalized_epoch(tmp_path):
+    digest = _publish(tmp_path, round_id=7, epoch=1, accumulated=[0.5, -0.25, 1.0, 0.0])
+    chain = _chain([(0, 7, digest)], epoch=1)
+    # Epoch 2 was empty-skipped (ADR-0057): FinalizedEpochRounds[(TASK, 2)] is absent.
+    # Epoch 3 must recover epoch 1's delta rather than resetting weights to zeros!
+    delta = canonical_global_delta(
+        chain, DAFetcher(base_dir=str(tmp_path)), task_id=TASK, epoch=3, length=4
+    )
+    assert delta == [0.5, -0.25, 1.0, 0.0]
+
+
+def test_empty_epoch_skip_still_fails_when_prior_finalized_epoch_was_pruned(tmp_path):
+    chain = InMemoryChainClient()
+    chain.finalized_epoch_rounds[(TASK, 1)] = []
+    # Epoch 2 skipped, epoch 1 pruned -> must raise GlobalModelUnavailable.
+    _unavailable(chain, tmp_path, epoch=3)
+
+
+def test_overlapping_shard_windows_are_rejected(tmp_path):
+    first = _publish(
+        tmp_path, round_id=3, shard_index=0, accumulated=[1.0, 2.0, 3.0, 0.0], window=(0, 3)
+    )
+    second = _publish(
+        tmp_path, round_id=4, shard_index=1, accumulated=[0.0, 9.0, 9.0, 4.0], window=(1, 3)
+    )
+    _unavailable(_chain([(0, 3, first), (1, 4, second)]), tmp_path)
+
+
+def test_duplicate_shard_and_negative_or_missing_shard0_windows_are_rejected(
+    tmp_path, monkeypatch
+):
+    import flchain_fl.global_model as gm
+
+    first = _publish(
+        tmp_path, round_id=3, shard_index=0, accumulated=[1.0, 2.0, 0.0, 0.0], window=(0, 2)
+    )
+    second = _publish(
+        tmp_path, round_id=4, shard_index=0, accumulated=[0.0, 0.0, 3.0, 4.0], window=(2, 2)
+    )
+    # Duplicate shard index 0
+    _unavailable(_chain([(0, 3, first), (0, 4, second)]), tmp_path)
+
+    # Single unwindowed checkpoint claiming shard 1 (missing shard 0)
+    shard1_only = _publish(
+        tmp_path, round_id=9, shard_index=1, accumulated=[1.0, 2.0, 3.0, 4.0], window=None
+    )
+    _unavailable(_chain([(1, 9, shard1_only)]), tmp_path)
+
+    # Negative window offset returned by a mocked checkpoint
+    neg_ckpt = RoundCheckpoint(
+        task_id=TASK,
+        epoch=1,
+        checkpoint_cid="cid-10",
+        rounds_aggregated=1,
+        vector_length=4,
+        accumulated_delta=[1.0, 2.0, 3.0, 4.0],
+        round_delta=[1.0, 2.0, 3.0, 4.0],
+        shard_index=0,
+        window_offset=-1,
+        window_length=5,
+    )
+    monkeypatch.setattr(gm, "fetch_verified_checkpoint", lambda *_a, **_k: neg_ckpt)
+    _unavailable(_chain([(0, 10, b"\xaa" * 32)]), tmp_path)

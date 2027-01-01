@@ -30,6 +30,7 @@ Stdlib only.
 from __future__ import annotations
 
 from array import array
+import math
 from typing import Any, Sequence
 
 from .verifier import fetch_verified_checkpoint
@@ -77,32 +78,57 @@ def canonical_global_delta(
     length: int,
 ) -> list[float]:
     """``accumulated_delta`` a round of `epoch` must start from, length `length`."""
-    if length <= 0:
+    if isinstance(length, bool) or not isinstance(length, int) or length <= 0:
         raise GlobalModelUnavailable("model length must be positive")
+    if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0:
+        raise GlobalModelUnavailable("epoch must be a non-negative integer")
     reader = getattr(chain, "get_finalized_epoch_rounds", None)
     if not callable(reader):
         raise GlobalModelUnavailable("chain client cannot read FinalizedEpochRounds")
-    try:
-        rounds = reader(int(task_id), int(epoch) - 1) if int(epoch) > 0 else None
-    except Exception as exc:  # noqa: BLE001 - RPC failure is unavailability
-        raise GlobalModelUnavailable(f"FinalizedEpochRounds: {exc}") from exc
-    if rounds is None:
-        # Never written: `epoch` is the task's first epoch.
+    # ADR 0057: an empty epoch advances without writing FinalizedEpochRounds,
+    # so walk back to the most recent finalized epoch before `epoch` rather
+    # than resetting trained weights to zeros.
+    source_epoch: int | None = None
+    rounds = None
+    for candidate_epoch in range(int(epoch) - 1, -1, -1):
+        try:
+            candidate_rounds = reader(int(task_id), candidate_epoch)
+        except Exception as exc:  # noqa: BLE001 - RPC failure is unavailability
+            raise GlobalModelUnavailable(f"FinalizedEpochRounds: {exc}") from exc
+        if candidate_rounds is not None:
+            source_epoch = candidate_epoch
+            rounds = candidate_rounds
+            break
+    if rounds is None or source_epoch is None:
+        # No prior epoch ever finalized: start from deterministic init.
         return [0.0] * int(length)
     if not rounds:
         raise GlobalModelUnavailable(
-            f"epoch {int(epoch) - 1} rounds were pruned; its checkpoint is gone"
+            f"epoch {source_epoch} rounds were pruned; its checkpoint is gone"
         )
     if fetcher is None:
         raise GlobalModelUnavailable("no DA store configured for checkpoint reads")
 
     num_shards = len(rounds)
     delta = [0.0] * int(length)
-    covered = 0
-    for shard_index, round_id in rounds:
+    seen_shards: set[int] = set()
+    intervals: list[tuple[int, int]] = []
+    for raw_shard_index, round_id in rounds:
+        if (
+            isinstance(raw_shard_index, bool)
+            or not isinstance(raw_shard_index, int)
+            or raw_shard_index < 0
+        ):
+            raise GlobalModelUnavailable("shard index must be a non-negative integer")
+        shard_index = int(raw_shard_index)
+        if shard_index in seen_shards:
+            raise GlobalModelUnavailable(
+                f"duplicate shard {shard_index} in FinalizedEpochRounds"
+            )
+        seen_shards.add(shard_index)
         try:
             outcome = chain.get_finalized_round_outcome(
-                int(task_id), int(round_id), shard_index=int(shard_index)
+                int(task_id), int(round_id), shard_index=shard_index
             )
         except Exception as exc:  # noqa: BLE001
             raise GlobalModelUnavailable(f"round outcome: {exc}") from exc
@@ -111,7 +137,7 @@ def canonical_global_delta(
         if str(_field(outcome, "phase")) not in {"Finalized", "Settled"}:
             raise GlobalModelUnavailable(f"round {round_id} did not finalize")
         task_epoch = _field(outcome, "task_epoch")
-        if task_epoch is not None and int(task_epoch) != int(epoch) - 1:
+        if task_epoch is not None and int(task_epoch) != source_epoch:
             raise GlobalModelUnavailable(f"round {round_id} belongs to another epoch")
         proposal = _field(outcome, "proposal")
         if not proposal:
@@ -122,7 +148,7 @@ def canonical_global_delta(
             task_id=int(task_id),
             round_id=int(round_id),
             attempt=int(_field(outcome, "attempt")),
-            shard_index=int(shard_index),
+            shard_index=shard_index,
             manifest_hash=manifest_hash,
             num_shards=num_shards if num_shards > 1 else 0,
         )
@@ -135,22 +161,70 @@ def canonical_global_delta(
             raise GlobalModelUnavailable(
                 f"round {round_id} checkpoint carries no accumulated_delta"
             )
-        if int(checkpoint.epoch) != int(epoch) - 1:
+        if int(checkpoint.epoch) != source_epoch:
             raise GlobalModelUnavailable(f"round {round_id} checkpoint epoch differs")
         if num_shards == 1 and checkpoint.window_length is None:
+            if shard_index != 0:
+                raise GlobalModelUnavailable(
+                    "single unwindowed checkpoint must belong to shard 0"
+                )
             if len(accumulated) < length:
                 raise GlobalModelUnavailable("checkpoint is shorter than the model")
-            return [float(v) for v in accumulated[: int(length)]]
+            out: list[float] = []
+            for v in accumulated[: int(length)]:
+                fv = float(v)
+                if not math.isfinite(fv):
+                    raise GlobalModelUnavailable("checkpoint contains non-finite delta")
+                out.append(fv)
+            return out
         if checkpoint.window_length is None:
             raise GlobalModelUnavailable(
                 "a multi-shard epoch needs every checkpoint to declare its window"
             )
-        start = int(checkpoint.window_offset)
-        end = min(start + int(checkpoint.window_length), int(length))
+        raw_offset = checkpoint.window_offset
+        raw_win_len = checkpoint.window_length
+        if (
+            isinstance(raw_offset, bool)
+            or not isinstance(raw_offset, int)
+            or raw_offset < 0
+        ):
+            raise GlobalModelUnavailable(
+                "shard window offset must be a non-negative integer"
+            )
+        if (
+            isinstance(raw_win_len, bool)
+            or not isinstance(raw_win_len, int)
+            or raw_win_len <= 0
+        ):
+            raise GlobalModelUnavailable(
+                "shard window length must be a positive integer"
+            )
+        start = int(raw_offset)
+        if start >= int(length):
+            raise GlobalModelUnavailable("shard window starts beyond model length")
+        end = min(start + int(raw_win_len), int(length))
+        if end > len(accumulated):
+            raise GlobalModelUnavailable(
+                "checkpoint is shorter than its declared window"
+            )
+        for prev_start, prev_end in intervals:
+            if start < prev_end and prev_start < end:
+                raise GlobalModelUnavailable("shard windows overlap")
+        intervals.append((start, end))
         for index in range(start, end):
-            delta[index] = float(accumulated[index])
-        covered += max(0, end - start)
-    if covered < int(length):
+            fv = float(accumulated[index])
+            if not math.isfinite(fv):
+                raise GlobalModelUnavailable("checkpoint contains non-finite delta")
+            delta[index] = fv
+    if 0 not in seen_shards:
+        raise GlobalModelUnavailable("finalized epoch is missing shard 0")
+    intervals.sort()
+    cursor = 0
+    for start, end in intervals:
+        if start != cursor:
+            raise GlobalModelUnavailable("shard windows do not cover the whole model")
+        cursor = end
+    if cursor != int(length):
         raise GlobalModelUnavailable("shard windows do not cover the whole model")
     return delta
 

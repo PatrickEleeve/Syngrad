@@ -184,3 +184,88 @@ def test_parse_host_arg_roles_and_defaults():
         parse_host_arg("no-equals-sign")
     with pytest.raises(ValueError):
         parse_host_arg("Bad_Name=10.0.0.1")
+
+
+def test_parse_host_arg_preserves_ipv6_addresses():
+    # 2001:db8::a ends in ":a" which must NOT be misinterpreted as aggregator role.
+    spec = parse_host_arg("machine-a=2001:db8::a")
+    assert spec.address == "2001:db8::a"
+    assert (spec.validator, spec.aggregator, spec.worker, spec.verifier) == (
+        True,
+        False,
+        False,
+        False,
+    )
+
+    spec_bracketed = parse_host_arg("machine-b=[2001:db8::a]:vawr")
+    assert spec_bracketed.address == "2001:db8::a"
+    assert (
+        spec_bracketed.validator,
+        spec_bracketed.aggregator,
+        spec_bracketed.worker,
+        spec_bracketed.verifier,
+    ) == (True, True, True, True)
+
+    spec_bracketed_default = parse_host_arg("machine-c=[2001:db8::a]")
+    assert spec_bracketed_default.address == "2001:db8::a"
+    assert spec_bracketed_default.validator is True and not spec_bracketed_default.aggregator
+
+    bundles = build_deployment(
+        [
+            HostSpec(name="machine-a", address="2001:db8::a", validator=True, aggregator=True),
+            HostSpec(name="machine-b", address="2001:db8::b", validator=True),
+        ]
+    )
+    assert bundles[0].env["AGGREGATOR_URL"] == "[2001:db8::a]:8080"
+
+
+def test_build_deployment_rejects_unsupported_chain_spec():
+    hosts = _three_hosts() + [
+        HostSpec(name="machine-d", address="10.0.0.4", validator=True)
+    ]
+    with pytest.raises(ValueError, match="unsupported chain_spec"):
+        build_deployment(hosts, chain_spec="production")
+    with pytest.raises(ValueError, match="unsupported chain_spec"):
+        build_deployment(_three_hosts(), chain_spec="staging")
+
+
+def test_deployment_rejects_env_newline_injection():
+    from flchain_fl.deployment import _render_env
+
+    with pytest.raises(ValueError, match="whitespace or control"):
+        HostSpec(name="machine-a", address="10.0.0.1\nINJECTED=1")
+
+    with pytest.raises(ValueError, match="newlines"):
+        build_deployment(_three_hosts(), aggregator_auth_token="tok\nEVIL=1")
+
+    with pytest.raises(ValueError, match="newlines"):
+        _render_env({"SAFE_KEY": "value\r\nINJECTED=1"})
+
+    with pytest.raises(ValueError, match="invalid .env key"):
+        _render_env({"BAD KEY": "value"})
+
+
+def test_write_deployment_opens_secret_files_with_0600_atomically(
+    tmp_path, monkeypatch
+):
+    recorded_modes: list[tuple[str, int]] = []
+    real_open = os.open
+
+    def spy_open(path, flags, mode=0o777, *args, **kwargs):
+        recorded_modes.append((os.path.basename(str(path)), mode))
+        return real_open(path, flags, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", spy_open)
+    bundles = build_deployment(_three_hosts())
+    out = write_deployment(bundles, tmp_path / "deploy")
+
+    assert recorded_modes
+    for filename, mode in recorded_modes:
+        if filename in {"node.key", ".env"}:
+            assert mode == 0o600
+    if os.name != "nt":
+        # Overwriting an overly permissive existing file tightens it back to 0600.
+        env_path = out / "machine-a" / ".env"
+        env_path.chmod(0o644)
+        write_deployment(bundles, out)
+        assert env_path.stat().st_mode & 0o777 == 0o600

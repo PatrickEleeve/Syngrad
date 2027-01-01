@@ -402,8 +402,21 @@ class TranscriptAuditor:
             transcript_root = bytes.fromhex(payload["transcript_root"])
             salt = bytes.fromhex(payload["dataset_salt"])
             hyper_params = dict(payload["hyper_params"])
-            revealed = {int(entry["index"]): entry for entry in payload["steps"]}
-            disclosed = sum(len(entry.get("batch") or []) for entry in payload["steps"])
+            raw_steps = payload["steps"]
+            if not isinstance(raw_steps, list):
+                raise TypeError("steps must be a list")
+            revealed: dict[int, dict[str, Any]] = {}
+            disclosed = 0
+            for entry in raw_steps:
+                if not isinstance(entry, dict):
+                    raise TypeError("step entry must be an object")
+                raw_index = entry["index"]
+                if isinstance(raw_index, bool) or not isinstance(raw_index, int):
+                    raise TypeError("step index must be an integer")
+                if raw_index in revealed:
+                    raise ValueError(f"duplicate step index {raw_index}")
+                revealed[raw_index] = entry
+                disclosed += len(entry.get("batch") or [])
         except (KeyError, TypeError, ValueError) as exc:
             return TranscriptAuditResult(
                 False, 0, [AuditFinding(FINDING_MALFORMED, detail=str(exc)[:120])]
@@ -751,7 +764,9 @@ class TranscriptAuditor:
                 # transcript that starts from anything else was fabricated.
                 findings.append(AuditFinding(FINDING_MODEL_ROOT_MISMATCH, step=step))
                 continue
-            if not verify_merkle_path(leaf, step, path, transcript_root):
+            if not verify_merkle_path(
+                leaf, step, path, transcript_root, num_leaves=chain_num_leaves
+            ):
                 # The states do not belong to the committed trajectory at all.
                 findings.append(AuditFinding(FINDING_LEAF_PATH_INVALID, step=step))
                 continue
@@ -768,7 +783,11 @@ class TranscriptAuditor:
                     record_ok = False
                     break
                 if not verify_merkle_path(
-                    record_leaf, record_index, record_path, data_root
+                    record_leaf,
+                    record_index,
+                    record_path,
+                    data_root,
+                    num_leaves=committed_records,
                 ):
                     record_ok = False
                     break
@@ -1102,11 +1121,20 @@ class TranscriptAuditor:
         global_findings: list[AuditFinding] = []
         if self._global_model is not None and layouts_have_no_buffers(layouts):
             try:
-                global_state = list(
+                raw_global = list(
                     self._global_model(
                         task_id=task_id, epoch=epoch, shard_index=shard_index
                     )
                 )
+                checked_global: list[float] = []
+                for value in raw_global:
+                    if isinstance(value, bool) or not isinstance(value, (int, float)):
+                        raise ValueError("global model contains non-numeric value")
+                    fval = float(value)
+                    if not math.isfinite(fval):
+                        raise ValueError("global model contains non-finite value")
+                    checked_global.append(fval)
+                global_state = checked_global
             except Exception as exc:  # noqa: BLE001 - unavailability, not guilt
                 global_findings = [
                     AuditFinding(
@@ -1190,22 +1218,32 @@ class TranscriptAuditor:
                     ]
                     global_state = None
                 else:
-                    expected_start = int(
-                        round(global_state[target.global_index] * 2 ** int(scale_log2))
+                    scaled_global = global_state[target.global_index] * (
+                        2.0 ** int(scale_log2)
                     )
-                    # One unit of slack for fleet float32 rounding; a round
-                    # started from another model differs by far more.
-                    if abs(start - expected_start) > 1:
-                        return [
+                    if not math.isfinite(scaled_global):
+                        global_findings = [
                             AuditFinding(
-                                FINDING_START_STATE_MISMATCH,
-                                step=index,
-                                detail=(
-                                    f"coordinate {index}: start {start} != "
-                                    f"canonical global {expected_start}"
-                                ),
+                                FINDING_GLOBAL_MODEL_UNAVAILABLE,
+                                detail="global model coordinate overflows fixed-point scale",
                             )
                         ]
+                        global_state = None
+                    else:
+                        expected_start = int(round(scaled_global))
+                        # One unit of slack for fleet float32 rounding; a round
+                        # started from another model differs by far more.
+                        if abs(start - expected_start) > 1:
+                            return [
+                                AuditFinding(
+                                    FINDING_START_STATE_MISMATCH,
+                                    step=index,
+                                    detail=(
+                                        f"coordinate {index}: start {start} != "
+                                        f"canonical global {expected_start}"
+                                    ),
+                                )
+                            ]
             expected_value = clip_scale * (final - start) * theta_unit
             if abs(value * update_unit - expected_value) > tolerance:
                 return mismatch(
@@ -1265,8 +1303,12 @@ class TranscriptAuditor:
             else:
                 try:
                     epsilon = policy["epsilon"]
-                    policy_id = int(policy["policy_id"])
-                    min_steps = int(policy["min_reexecuted_steps"])
+                    raw_policy_id = policy["policy_id"]
+                    raw_min_steps = policy["min_reexecuted_steps"]
+                    if isinstance(raw_policy_id, bool) or isinstance(raw_min_steps, bool):
+                        raise TypeError("policy_id and min_reexecuted_steps must be ints")
+                    policy_id = int(raw_policy_id)
+                    min_steps = int(raw_min_steps)
                     raw_expected = policy.get("expected_hyper_params")
                     if raw_expected is not None and not isinstance(
                         raw_expected, dict
@@ -1281,6 +1323,10 @@ class TranscriptAuditor:
                     raise AuditPolicyUnavailable(
                         "malformed chain audit-policy snapshot"
                     ) from exc
+                if epsilon is None:
+                    raise AuditPolicyUnavailable(
+                        "chain audit-policy snapshot missing epsilon"
+                    )
                 if policy_id < 0 or min_steps <= 0:
                     raise AuditPolicyUnavailable(
                         "invalid policy id or min_reexecuted_steps"
@@ -1290,6 +1336,8 @@ class TranscriptAuditor:
             min_steps = 1
         if epsilon is None:
             return fallback, policy_id, min_steps, expected_hyper_params, chain_bound
+        if isinstance(epsilon, bool):
+            raise AuditPolicyUnavailable("audit epsilon is not numeric")
         try:
             resolved = float(epsilon)
         except (TypeError, ValueError):
@@ -1787,6 +1835,7 @@ def _execution_profile_mismatch(
     allowed = {
         "batch_size",
         "clip_norm",
+        "dp_sigma",
         "dtype",
         "frozen_root",
         "learning_rate",
@@ -1797,7 +1846,7 @@ def _execution_profile_mismatch(
     }
     if not expected or not set(expected).issubset(allowed):
         return "malformed expected execution profile"
-    numeric_fields = {"clip_norm", "learning_rate"}
+    numeric_fields = {"clip_norm", "dp_sigma", "learning_rate"}
     integer_fields = {"batch_size", "num_steps", "pott_version", "scale_log2"}
     for name, expected_value in expected.items():
         if name == "pott_version" and name not in actual:
@@ -1807,15 +1856,21 @@ def _execution_profile_mismatch(
             return f"missing {name}"
         try:
             if name in numeric_fields:
-                actual_value = float(actual[name])
-                wanted = float(expected_value)
-                matches = (
-                    math.isfinite(actual_value)
-                    and math.isfinite(wanted)
-                    and actual_value == wanted
-                )
+                if isinstance(actual[name], bool) or isinstance(expected_value, bool):
+                    matches = False
+                else:
+                    actual_value = float(actual[name])
+                    wanted = float(expected_value)
+                    matches = (
+                        math.isfinite(actual_value)
+                        and math.isfinite(wanted)
+                        and actual_value == wanted
+                    )
             elif name in integer_fields:
-                matches = int(actual[name]) == int(expected_value)
+                if isinstance(actual[name], bool) or isinstance(expected_value, bool):
+                    matches = False
+                else:
+                    matches = int(actual[name]) == int(expected_value)
             else:
                 matches = str(actual[name]) == str(expected_value)
         except (TypeError, ValueError, OverflowError):

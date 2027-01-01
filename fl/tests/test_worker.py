@@ -1243,3 +1243,347 @@ def test_next_aggregator_url_rotates_static_list():
         is None
     )
     assert _next_aggregator_url("a:1", [], chain, 0, endpoint_from_chain=False) is None
+
+
+def test_insecure_grpc_and_simple_agg_forbidden_in_production_and_ipv6_parsing(
+    monkeypatch,
+):
+    from flchain_fl.worker import (
+        AggregatorClient,
+        _allow_insecure_grpc_target,
+        _select_secure_agg_protocol,
+    )
+
+    monkeypatch.delenv("FLCHAIN_DEPLOYMENT_MODE", raising=False)
+    monkeypatch.delenv("FLCHAIN_ALLOW_INSECURE_GRPC", raising=False)
+    monkeypatch.delenv("FLCHAIN_ALLOW_SIMPLE_AGG", raising=False)
+
+    # IPv6 targets (with and without brackets/port/scheme) parsed via urlsplit.
+    assert _allow_insecure_grpc_target("[::1]")
+    assert _allow_insecure_grpc_target("[::1]:8080")
+    assert _allow_insecure_grpc_target("::1")
+    assert _allow_insecure_grpc_target("http://[::1]:8080")
+    assert not _allow_insecure_grpc_target("[2001:db8::1]:8080")
+    assert not _allow_insecure_grpc_target("[2001:db8::1]")
+
+    # Production mode forbids FLCHAIN_ALLOW_INSECURE_GRPC=1 and FLCHAIN_ALLOW_SIMPLE_AGG=1.
+    monkeypatch.setenv("FLCHAIN_DEPLOYMENT_MODE", "production")
+    monkeypatch.setenv("FLCHAIN_ALLOW_INSECURE_GRPC", "1")
+    assert not _allow_insecure_grpc_target("aggregator:8080")
+    assert not _allow_insecure_grpc_target("127.0.0.1:8080")
+    assert not _allow_insecure_grpc_target("[::1]:8080")
+    with pytest.raises(RuntimeError, match="FLCHAIN_ALLOW_INSECURE_GRPC=1"):
+        AggregatorClient("127.0.0.1:8080")
+
+    monkeypatch.delenv("FLCHAIN_ALLOW_INSECURE_GRPC", raising=False)
+    monkeypatch.setenv("FLCHAIN_ALLOW_SIMPLE_AGG", "1")
+    with pytest.raises(ValueError, match="FLCHAIN_ALLOW_SIMPLE_AGG=1"):
+        _select_secure_agg_protocol("simple")
+    with pytest.raises(ValueError, match="FLCHAIN_ALLOW_SIMPLE_AGG=1"):
+        _select_secure_agg_protocol("dh")
+    monkeypatch.delenv("FLCHAIN_ALLOW_SIMPLE_AGG", raising=False)
+    with pytest.raises(ValueError, match="forbidden in production"):
+        _select_secure_agg_protocol("simple")
+
+
+def test_process_v2_vector_round_checks_audit_capacity_before_payload_preparer():
+    chain = InMemoryChainClient()
+    worker = FLWorker(FLConfig(), chain)
+    worker._max_audit_reveals = 1
+    # Epoch 1 is current (not prunable), so capacity is genuinely full for epoch 2.
+    worker.audit_reveals[("worker-1", 1, 1, 0)] = {"dp_noise_seed": b"\x00" * 32}
+
+    preparer_called = {"flag": False}
+
+    def preparer(**_kwargs):
+        preparer_called["flag"] = True
+        raise AssertionError("payload_preparer must not run when audit queue is full")
+
+    with pytest.raises(RuntimeError, match="pending audit reveal state is full"):
+        worker.process_v2_vector_round(
+            gradient_norm=1.0,
+            quantized_values=[1, 2, 3, 4],
+            shard_index=0,
+            num_samples=8,
+            epoch=2,
+            payload_preparer=preparer,
+        )
+    assert preparer_called["flag"] is False
+
+
+def test_fetch_global_model_bounds_vector_length():
+    from types import SimpleNamespace
+    from flchain_fl.worker import AggregatorClient
+
+    client = object.__new__(AggregatorClient)
+    client.get_global_model = lambda **_kwargs: SimpleNamespace(
+        rounds_aggregated=1,
+        vector_length=10_000,
+        accumulated_delta=[],
+    )
+    with pytest.raises(RuntimeError, match="exceeds bound"):
+        client.fetch_global_model(
+            worker_id="w1", task_id=1, max_vector_length=1024
+        )
+
+    client.get_global_model = lambda **_kwargs: SimpleNamespace(
+        rounds_aggregated=1,
+        vector_length=2,
+        accumulated_delta=[1.0, 2.0, 3.0],
+    )
+    with pytest.raises(RuntimeError, match="exceeded declared vector_length"):
+        client.fetch_global_model(worker_id="w1", task_id=1, max_vector_length=1024)
+
+
+def test_stream_v2_chunks_rechecks_payload_root_on_retry():
+    from types import SimpleNamespace
+    from flchain_fl.worker import AggregatorClient
+
+    grpc = pytest.importorskip("grpc")
+    root = b"\x11" * 32
+    wrong_root = b"\x22" * 32
+    query_calls = {"count": 0}
+
+    def fake_query(_req, **_kwargs):
+        query_calls["count"] += 1
+        if query_calls["count"] == 1:
+            return SimpleNamespace(
+                known=False,
+                last_sequence=-1,
+                payload_root=b"",
+                protocol_version=0,
+            )
+        return SimpleNamespace(
+            known=True,
+            last_sequence=0,
+            payload_root=wrong_root,
+            protocol_version=6,
+        )
+
+    client = object.__new__(AggregatorClient)
+    client._dataplane_stub = SimpleNamespace(
+        QueryUpload=fake_query,
+        StreamGradientChunks=lambda *_a, **_k: (_ for _ in ()).throw(
+            AssertionError("StreamGradientChunks must not run on forged resume root")
+        ),
+    )
+    client._call_with_retry = lambda _op, fn: fn()
+    client._rpc_call_kwargs = dict
+
+    with pytest.raises(RuntimeError, match="bound to another payload root"):
+        client._stream_v2_chunks(
+            worker_id="w1",
+            task_id=1,
+            epoch=1,
+            shard_index=0,
+            chunks=[b"abc"],
+            commitment_ref=b"\x33" * 32,
+            vector_length=4,
+            stream_hashes={},
+            payload_root=root,
+            payload_hashes=[b"\x44" * 32],
+            payload_proofs=[()],
+            protocol_version=6,
+        )
+    assert query_calls["count"] == 2
+    assert grpc is not None
+
+
+def test_audit_is_pott_bound_fails_closed_on_rpc_errors():
+    from types import SimpleNamespace
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("rpc unavailable")
+
+    worker = FLWorker(FLConfig(), InMemoryChainClient())
+    key = ("worker-1", 1, 2, 0)
+
+    # meta_reader fails and no lister -> fail closed (True).
+    worker.chain_client = SimpleNamespace(get_commitment_transcript_meta=boom)
+    assert worker._audit_is_pott_bound(key) is True
+
+    # meta_reader fails and lister also fails -> fail closed (True).
+    worker.chain_client = SimpleNamespace(
+        get_commitment_transcript_meta=boom,
+        list_commitments=boom,
+    )
+    assert worker._audit_is_pott_bound(key) is True
+
+    # lister alone fails -> fail closed (True).
+    worker.chain_client = SimpleNamespace(list_commitments=boom)
+    assert worker._audit_is_pott_bound(key) is True
+
+
+def test_prune_finished_audit_reveals_persists_manifest_before_deleting_envelope():
+    from flchain_fl.audit_reveal_state import PREPARED_ENVELOPE_DIGEST_FIELD
+
+    worker = FLWorker(FLConfig(), InMemoryChainClient())
+    key = ("worker-1", 1, 1, 0)
+    worker.audit_reveals[key] = {
+        "dp_noise_seed": b"\x01" * 32,
+        PREPARED_ENVELOPE_DIGEST_FIELD: b"\xaa" * 32,
+    }
+    events: list[str] = []
+
+    class _Spool:
+        def delete(self, k, digest):
+            events.append(f"delete:{k}:{digest.hex()[:4]}")
+
+    worker._prepared_audit_reveal_store = _Spool()
+    snapshot = (5, [], frozenset())
+
+    # 1. If persist fails, spool envelope MUST NOT be deleted and in-memory state is restored.
+    def fail_persist():
+        events.append("persist_fail")
+        raise OSError("disk full")
+
+    worker._persist_audit_reveals = fail_persist
+    with pytest.raises(OSError, match="disk full"):
+        worker._prune_finished_audit_reveals(snapshot)
+    assert events == ["persist_fail"]
+    assert key in worker.audit_reveals
+
+    # 2. When persist succeeds, manifest persist occurs BEFORE spool deletion.
+    events.clear()
+    worker._persist_audit_reveals = lambda: events.append("persist_ok")
+    removed = worker._prune_finished_audit_reveals(snapshot)
+    assert removed == 1
+    assert events == ["persist_ok", f"delete:{key}:aaaa"]
+    assert key not in worker.audit_reveals
+
+
+def test_daemon_retry_disarms_watchdog_and_defers_registered_epoch(monkeypatch):
+    from types import SimpleNamespace
+    import flchain_fl.worker as worker_mod
+
+    monkeypatch.setenv("CHAIN_BACKEND", "memory")
+    monkeypatch.setenv("FLCHAIN_DEPLOYMENT_MODE", "local")
+    monkeypatch.setenv("AGGREGATOR_URL", "127.0.0.1:8080")
+    monkeypatch.setenv("MAX_ROUNDS", "1")
+    monkeypatch.setenv("ROUND_INTERVAL_SECONDS", "0")
+    monkeypatch.setenv("LOCAL_STEPS", "2")
+    monkeypatch.setenv("BATCH_SIZE", "2")
+    monkeypatch.setenv("EPOCH", "1")
+
+    watchdog_events: list[tuple[str, int | None]] = []
+
+    class _SpyWatchdog:
+        def __init__(self, _timeout):
+            self.armed = False
+
+        def arm(self, *, epoch):
+            self.armed = True
+            watchdog_events.append(("arm", epoch))
+
+        def disarm(self):
+            self.armed = False
+            watchdog_events.append(("disarm", None))
+
+    sleep_watchdog_armed: list[bool] = []
+    spy_watchdog_holder: list[_SpyWatchdog] = []
+
+    def make_watchdog(timeout):
+        wd = _SpyWatchdog(timeout)
+        spy_watchdog_holder.append(wd)
+        return wd
+
+    def fake_sleep(_seconds):
+        sleep_watchdog_armed.append(spy_watchdog_holder[-1].armed)
+        if len(sleep_watchdog_armed) > 10:
+            raise AssertionError("daemon loop exceeded expected retry count")
+
+    load_attempts = {"count": 0}
+    train_calls = {"count": 0}
+    register_calls = {"count": 0}
+
+    def fake_load_verified(*_args, **_kwargs):
+        load_attempts["count"] += 1
+        # Fail first attempt, succeed second attempt.
+        return load_attempts["count"] >= 2
+
+    class _FakeAgg:
+        secure_agg_protocol = "dh"
+        threshold_unmask_enabled = False
+        prepare_v2_payload = None
+
+        def wait_until_ready(self, timeout=30.0):
+            return None
+
+        def prune_settled_completion_receipts(self, **_kwargs):
+            return 0
+
+        def register_worker(self, *_args, **_kwargs):
+            register_calls["count"] += 1
+            if register_calls["count"] == 1:
+                raise RuntimeError("re-key refused for epoch")
+            return SimpleNamespace(peer_worker_ids=[])
+
+        def share_key(self, *_args, **_kwargs):
+            if register_calls["count"] == 2:
+                raise RuntimeError("re-key refused on share_key")
+            return {}
+
+        def heartbeat(self, *_args, **_kwargs):
+            return None
+
+        def submit_masked_gradient(self, *_args, **_kwargs):
+            return None
+
+        def close(self):
+            return None
+
+    class _FakeTrainer:
+        model = SimpleNamespace(
+            state_dict=lambda: {"w": SimpleNamespace(numel=lambda: 256)}
+        )
+        data_loader = None
+
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+    def spy_process_v2(self, *args, **kwargs):
+        # Training MUST NOT start until _load_verified_global_model has succeeded.
+        assert load_attempts["count"] == 2
+        train_calls["count"] += 1
+        return SimpleNamespace(
+            submission_index=0,
+            bundle=SimpleNamespace(shard_index=0),
+            quantized_norm=1,
+            epoch=1,
+            num_samples=2,
+            num_steps=2,
+            loss=0.1,
+            v2_update=None,
+        )
+
+    class _FakeChain(InMemoryChainClient):
+        def get_task_verification_profile(self, _task_id):
+            return "V2Sketch"
+
+    import flchain_fl.model_vector as mv_mod
+
+    monkeypatch.setenv("FLCHAIN_CHAIN_OPENINGS", "0")
+    monkeypatch.setenv("FLCHAIN_POTT", "0")
+    monkeypatch.setattr(worker_mod, "_build_chain_client", lambda *_a, **_k: _FakeChain())
+    monkeypatch.setattr(worker_mod, "RoundWatchdog", make_watchdog)
+    monkeypatch.setattr(worker_mod.time, "sleep", fake_sleep)
+    monkeypatch.setattr(worker_mod, "_is_dh_rekey_rejection", lambda exc: "re-key" in str(exc))
+    monkeypatch.setattr(worker_mod, "_finalized_round_wait_reason", lambda *_a, **_k: None)
+    monkeypatch.setattr(worker_mod, "_load_verified_global_model", fake_load_verified)
+    monkeypatch.setattr(worker_mod, "AggregatorClient", lambda *_a, **_k: _FakeAgg())
+    monkeypatch.setattr(worker_mod, "LocalTrainer", _FakeTrainer)
+    monkeypatch.setattr(
+        mv_mod, "flatten_trainable_state", lambda _m: ([0.0], SimpleNamespace(total=1))
+    )
+    monkeypatch.setattr(worker_mod, "_global_model_fetcher", lambda: object())
+    monkeypatch.setattr(worker_mod.FLWorker, "process_v2_training_round", spy_process_v2)
+
+    rc = worker_mod.main()
+    assert rc == 0
+    # 1: register rekey retry, 2: share_key rekey retry, 3: verified model fail retry, 4: success
+    assert register_calls["count"] == 4
+    assert load_attempts["count"] == 2
+    assert train_calls["count"] == 1
+    # Every single retry sleep had the watchdog DISARMED.
+    assert len(sleep_watchdog_armed) == 3
+    assert all(armed is False for armed in sleep_watchdog_armed)

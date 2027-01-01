@@ -183,3 +183,36 @@ def test_household_asymmetry_uses_upload_budget_and_full_fallback():
     )
     with pytest.raises(PermissionError, match="budget needs"):
         assess(b, upload_mbps=0.5, download_mbps=1000)
+
+
+@pytest.mark.parametrize(
+    "section,field,bad_value",
+    [
+        ("distributed", "world_size", 1),
+        ("distributed", "world_size", 0),
+        ("distributed", "world_size", -2),
+        ("distributed", "world_size", True),
+        ("distributed", "world_size", False),
+        ("distributed", "world_size", 2.0),
+        ("model", "width", 0),
+        ("model", "width", -8),
+        ("model", "width", True),
+        ("model", "layers", 0),
+        ("model", "layers", -1),
+        ("model", "layers", False),
+        ("model", "context", 0),
+        ("model", "context", -4),
+        ("model", "context", True),
+        ("training", "steps", 0),
+        ("training", "steps", -1),
+        ("training", "steps", True),
+    ],
+)
+def test_validate_ddp_rejects_invalid_world_size_model_or_steps(
+    section, field, bad_value
+):
+    c, b, _ = fixture()
+    c[section][field] = bad_value
+    bound = replace(b, workload_sha256=workload_digest(c))
+    with pytest.raises(ValueError):
+        bound.validate_ddp(c)

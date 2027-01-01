@@ -7,7 +7,9 @@ from dataclasses import asdict, dataclass
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
+import tempfile
 
 import torch
 from torch import nn
@@ -155,7 +157,11 @@ def evaluate(trainer, path: str):
     finally:
         model.train(was_training)
     loss = total / tokens
-    return {"loss": loss, "byte_perplexity": math.exp(loss), "tokens": tokens}
+    try:
+        byte_perplexity = math.exp(loss)
+    except OverflowError:
+        byte_perplexity = float("inf")
+    return {"loss": loss, "byte_perplexity": byte_perplexity, "tokens": tokens}
 
 
 def checkpoint_identity(trainer):
@@ -171,19 +177,34 @@ def checkpoint_identity(trainer):
 def save_checkpoint(trainer, path: str, steps: int):
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary = destination.with_suffix(destination.suffix + ".tmp")
-    torch.save(
-        {
-            "version": 1,
-            "identity": checkpoint_identity(trainer),
-            "model": trainer.model.state_dict(),
-            "optimizer": trainer.optimizer.state_dict(),
-            "cursor": trainer.data_loader.cursor,
-            "steps": steps,
-        },
-        temporary,
-    )
-    temporary.replace(destination)
+    payload = {
+        "version": 1,
+        "identity": checkpoint_identity(trainer),
+        "model": trainer.model.state_dict(),
+        "optimizer": trainer.optimizer.state_dict(),
+        "cursor": trainer.data_loader.cursor,
+        "steps": steps,
+    }
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=destination.parent,
+            prefix=f".{destination.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = handle.name
+            torch.save(payload, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, destination)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def load_checkpoint(trainer, path: str) -> int:

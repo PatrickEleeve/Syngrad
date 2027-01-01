@@ -195,7 +195,9 @@ class TorchStepReexecutor:
 
         clip_norm = float(hyper_params.get("clip_norm", 0.0) or 0.0)
         if clip_norm > 0:
-            torch.nn.utils.clip_grad_norm_(model.parameters(), clip_norm)
+            torch.nn.utils.clip_grad_norm_(
+                model.parameters(), clip_norm, error_if_nonfinite=True
+            )
         optimizer.step()
 
         from .trainer import LocalTrainer
@@ -704,9 +706,9 @@ def _tie_flipper(
 ) -> Any:
     """Forward pre-hook: make a chosen tied position win its window.
 
-    The position is raised just past the window maximum. Only the pooled
-    output travels downstream, and it moves by a float-noise-sized margin,
-    while the gradient takes that position's branch.
+    Give the selected position the original maximum and lower any competing
+    maxima just enough to break the tie. The pooled value stays unchanged
+    while the gradient takes the selected position's branch.
 
     A gate-open code (see `GATE_KEEP`) additionally lets the gradient through
     that position's ReLU: `x - x.detach()` is zero in value but carries the
@@ -721,13 +723,9 @@ def _tie_flipper(
         gates = []
         with torch.no_grad():
             windows = _windows(pool, h)
-            bump = torch.zeros_like(windows)
+            adjusted = windows.clone()
             gate_mask = torch.zeros_like(windows)
-            # Only the pooled output travels downstream, and it becomes the
-            # window maximum plus this margin: a float-noise-sized change.
-            margin = TIE_TOLERANCE * h.abs().max() / 64
-            if not margin > 0:
-                margin = torch.finfo(h.dtype).tiny
+            neg_inf = h.new_tensor(float("-inf"))
             for window, code in flips:
                 if code == GATE_KEEP:
                     continue
@@ -737,11 +735,17 @@ def _tie_flipper(
                 else:
                     position = code
                 top = windows[window].max()
-                lift = top - windows[window, position]
-                bump[window, position] = lift + margin
+                # Stepping down works even at the dtype's largest finite value.
+                # At a zero ReLU gate, keep the gap on hosts flushing subnormals.
+                below = torch.where(
+                    top == 0, -torch.finfo(h.dtype).tiny, torch.nextafter(top, neg_inf)
+                )
+                adjusted[window] = torch.minimum(windows[window], below)
+                adjusted[window, position] = top
             for window, position in gates:
                 gate_mask[window, position] = 1.0
-        out = h + _unwindow(pool, bump, h)
+        # Use the adjusted values exactly, with the input's identity gradient.
+        out = _unwindow(pool, adjusted, h) + (h - h.detach())
         if gates:
             if x is None:
                 raise RuntimeError("gate tie replayed without its ReLU input")

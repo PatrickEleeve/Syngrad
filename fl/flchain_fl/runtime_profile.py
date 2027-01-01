@@ -242,15 +242,23 @@ def determinism_self_test(trainer: Any) -> None:
     model_state = copy.deepcopy(model.state_dict())
     optimizer_state = copy.deepcopy(optimizer.state_dict())
     was_training = model.training
+    has_cursor = hasattr(trainer.data_loader, "cursor")
+    saved_cursor = getattr(trainer.data_loader, "cursor", None)
+
+    def _move_to_device(obj: Any) -> Any:
+        if isinstance(obj, torch.Tensor):
+            return obj.to(device)
+        if isinstance(obj, dict):
+            return {key: _move_to_device(value) for key, value in obj.items()}
+        if isinstance(obj, list):
+            return [_move_to_device(item) for item in obj]
+        if isinstance(obj, tuple):
+            moved = (_move_to_device(item) for item in obj)
+            return type(obj)(*moved) if hasattr(obj, "_fields") else tuple(moved)
+        return obj
+
     try:
-        batch = next(iter(trainer.data_loader))
-        if isinstance(batch, dict):
-            batch = {
-                key: value.to(device) if isinstance(value, torch.Tensor) else value
-                for key, value in batch.items()
-            }
-        elif isinstance(batch, torch.Tensor):
-            batch = batch.to(device)
+        batch = _move_to_device(next(iter(trainer.data_loader)))
         max_grad_norm = getattr(trainer.config, "max_grad_norm", None)
 
         def one_step() -> list[Any]:
@@ -261,7 +269,9 @@ def determinism_self_test(trainer: Any) -> None:
             output = model(**batch) if isinstance(batch, dict) else model(batch)
             trainer.loss_fn(output, batch).backward()
             if max_grad_norm is not None:
-                nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+                nn.utils.clip_grad_norm_(
+                    model.parameters(), max_grad_norm, error_if_nonfinite=True
+                )
             optimizer.step()
             result = [param.detach().clone() for param in model.parameters()]
             for param in model.parameters():
@@ -274,6 +284,8 @@ def determinism_self_test(trainer: Any) -> None:
         first_run = one_step()
         second_run = one_step()
     finally:
+        if has_cursor:
+            trainer.data_loader.cursor = saved_cursor
         model.load_state_dict(model_state)
         optimizer.load_state_dict(optimizer_state)
         optimizer.zero_grad(set_to_none=True)
@@ -530,10 +542,21 @@ def build_runtime_profile(
     """
     import torch
 
-    if batch_size <= 0 or max_grad_norm <= 0:
-        raise ValueError("batch_size and max_grad_norm must be positive")
-    if not 0 <= scale_log2 <= 63:
-        raise ValueError("scale_log2 must be in 0..63")
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0:
+        raise ValueError("batch_size must be a positive integer")
+    if (
+        isinstance(max_grad_norm, bool)
+        or not isinstance(max_grad_norm, (int, float))
+        or not math.isfinite(float(max_grad_norm))
+        or float(max_grad_norm) <= 0.0
+    ):
+        raise ValueError("max_grad_norm must be positive and finite")
+    if (
+        isinstance(scale_log2, bool)
+        or not isinstance(scale_log2, int)
+        or not 0 <= scale_log2 <= 63
+    ):
+        raise ValueError("scale_log2 must be an integer in 0..63")
 
     facts = torch_facts()
     optimizer_groups = []
@@ -614,6 +637,29 @@ def _is_sha256(value: Any) -> bool:
 
 def _validate_model_identity(profile: dict[str, Any]) -> None:
     identity = profile.get("model_identity")
+    if profile["model"] == "byte-lm":
+        if (
+            not isinstance(identity, dict)
+            or identity.get("family") != "byte-lm-local-v1"
+        ):
+            raise ValueError(
+                "byte-lm runtime profile must bind its byte-lm-local-v1 identity"
+            )
+        for field in ("context", "width", "heads", "layers"):
+            if type(identity.get(field)) is not int or identity[field] <= 0:
+                raise ValueError(
+                    f"byte-lm model_identity {field} must be a positive int"
+                )
+        if identity["width"] % identity["heads"] != 0:
+            raise ValueError(
+                "byte-lm model_identity width must be divisible by heads"
+            )
+        seed = identity.get("seed")
+        if type(seed) is not int or not 0 <= seed < 2**63:
+            raise ValueError(
+                "byte-lm model_identity seed must be an int in [0, 2**63)"
+            )
+        return
     if profile["model"] != "lora":
         if identity is not None:
             raise ValueError("only the lora family carries a model_identity")

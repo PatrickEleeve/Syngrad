@@ -245,14 +245,12 @@ class LocalTrainer:
                         f"{num_steps} training steps"
                     ) from None
 
-            # Move tensors to model device if batch is a dict of tensors.
+            # Move tensors to model device for dict/list/tuple/tensor batches.
             if isinstance(batch, dict):
-                batch = {
-                    k: v.to(device) if isinstance(v, torch.Tensor) else v
-                    for k, v in batch.items()
-                }
+                batch = _move_batch_to_device(batch, device)
                 batch_size = self._infer_batch_size_from_dict(batch)
             elif isinstance(batch, (list, tuple)):
+                batch = _move_batch_to_device(batch, device)
                 batch_size = (
                     len(batch[0])
                     if len(batch) > 0 and hasattr(batch[0], "__len__")
@@ -514,7 +512,11 @@ class LocalTrainer:
                 for key in sorted(state, key=str):
                     value = state[key]
                     if isinstance(value, torch.Tensor):
+                        if value.dtype == torch.bool:
+                            raise TypeError(f"optimizer state {key!r} is a bool tensor")
                         flat.extend(value.detach().reshape(-1).tolist())
+                    elif isinstance(value, bool):
+                        raise TypeError(f"optimizer state {key!r} is a bool")
                     elif isinstance(value, (int, float)):
                         flat.append(float(value))
         return flat
@@ -527,6 +529,20 @@ class LocalTrainer:
             if isinstance(v, torch.Tensor) and v.dim() > 0:
                 return v.size(0)
         return 1
+
+
+def _move_batch_to_device(obj: Any, device: Any) -> Any:
+    """Recursively move tensors inside dict/list/tuple batches to `device`."""
+    if isinstance(obj, torch.Tensor):
+        return obj.to(device)
+    if isinstance(obj, dict):
+        return {k: _move_batch_to_device(v, device) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_move_batch_to_device(item, device) for item in obj]
+    if isinstance(obj, tuple):
+        moved = (_move_batch_to_device(item, device) for item in obj)
+        return type(obj)(*moved) if hasattr(obj, "_fields") else tuple(moved)
+    return obj
 
 
 def _raw_storage_bytes(tensor: Any) -> bytes:

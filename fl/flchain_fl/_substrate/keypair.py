@@ -466,7 +466,12 @@ class Keypair:
 
         return signature
 
-    def verify(self, data: Union[ScaleBytes, bytes, str], signature: Union[bytes, str]) -> bool:
+    def verify(
+        self,
+        data: Union[ScaleBytes, bytes, str],
+        signature: Union[bytes, str],
+        allow_wrapped: bool = False,
+    ) -> bool:
         """
         Verifies data with specified signature
 
@@ -474,6 +479,8 @@ class Keypair:
         ----------
         data: data to be verified in `Scalebytes`, bytes or hex string format
         signature: signature in bytes or hex string format
+        allow_wrapped: when True, also accept PolkadotJS `<Bytes>...</Bytes>`
+            wrapped payloads. Defaults to False to preserve strict domain separation.
 
         Returns
         -------
@@ -504,15 +511,16 @@ class Keypair:
 
         verified = crypto_verify_fn(signature, data, self.public_key)
 
-        if not verified:
-            # Another attempt with the data wrapped, as discussed in https://github.com/polkadot-js/extension/pull/743
-            # Note: As Python apps are trusted sources on its own, no need to wrap data when signing from this lib
+        if not verified and allow_wrapped:
+            # Optional compatibility for PolkadotJS extension wrapped payloads
+            # (https://github.com/polkadot-js/extension/pull/743). Disabled by
+            # default to prevent domain-separation bypasses.
             verified = crypto_verify_fn(signature, b'<Bytes>' + data + b'</Bytes>', self.public_key)
 
         return verified
 
     def encrypt_message(
-        self, message: Union[bytes, str], recipient_public_key: bytes, nonce: bytes = secrets.token_bytes(24),
+        self, message: Union[bytes, str], recipient_public_key: bytes, nonce: Optional[bytes] = None,
     ) -> bytes:
         """
         Encrypts message with for specified recipient
@@ -521,7 +529,7 @@ class Keypair:
         ----------
         message: message to be encrypted, bytes or string
         recipient_public_key: recipient's public key
-        nonce: the nonce to use in the encryption
+        nonce: the nonce to use in the encryption (fresh 24-byte random nonce if omitted)
 
         Returns
         -------
@@ -532,6 +540,8 @@ class Keypair:
             raise ConfigurationError('No private key set to encrypt')
         if self.crypto_type != KeypairType.ED25519:
             raise ConfigurationError('Only ed25519 keypair type supported')
+        if nonce is None:
+            nonce = secrets.token_bytes(24)
         curve25519_public_key = nacl.bindings.crypto_sign_ed25519_pk_to_curve25519(recipient_public_key)
         recipient = nacl.public.PublicKey(curve25519_public_key)
         private_key = nacl.bindings.crypto_sign_ed25519_sk_to_curve25519(self.private_key + self.public_key)

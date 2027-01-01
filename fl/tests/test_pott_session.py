@@ -612,3 +612,71 @@ def test_worker_waits_for_pinned_dataset_before_training(tmp_path):
     authority.pop("finalized_head")
     assert "incomplete" in wait()
     assert not loader.step_indices
+
+
+def test_reused_session_clears_states_and_uses_num_leaves_minus_one(tmp_path):
+    from flchain_fl.pott import verify_merkle_path
+    from flchain_fl.trainer import LocalTrainer, TrainerConfig
+
+    torch = pytest.importorskip("torch")
+    session = _session(tmp_path)
+    model = _DemoModel(torch)
+    trainer = LocalTrainer(
+        model=model,
+        optimizer=torch.optim.SGD(model.parameters(), lr=0.1, momentum=0.9),
+        data_loader=PrfIndexLoader(_TensorDataset(torch, 8), seed=b"\x00" * 32, batch_size=2),
+        loss_fn=lambda output, batch: torch.nn.functional.mse_loss(output, batch["target"]),
+        config=TrainerConfig(max_grad_norm=1.0),
+    )
+
+    # Epoch 1: 6 steps.
+    rec1 = session.begin_round(
+        trainer, epoch=1, beacon=b"\x11" * 32, num_steps=6, dp_sigma=0.0
+    )
+    trainer.train_steps(6)
+    session.finish_round(rec1)
+
+    # Epoch 2 on the SAME session: shrinks to 2 steps.
+    rec2 = session.begin_round(
+        trainer, epoch=2, beacon=b"\x22" * 32, num_steps=2, dp_sigma=0.0
+    )
+    trainer.train_steps(2)
+    meta2 = session.finish_round(rec2)
+    assert meta2 is not None and meta2["num_leaves"] == 2
+
+    loaded = session._states.load(1, 2, 0)
+    assert sorted(loaded.keys()) == [0, 1], "stale steps from epoch 1 leaked into epoch 2"
+
+    # Even if stale extra keys exist in the state dict, _update_binding must
+    # open index num_leaves - 1 (step 1), never max(states).
+    vec_len = sum(p.numel() for p in trainer.model.parameters())
+    session.record_update(
+        2,
+        quantized_values=[0] * vec_len,
+        salts=[bytes([i % 256]) * 32 for i in range(vec_len)],
+        clip_scale=1.0,
+        num_shards=1,
+    )
+    poisoned_states = dict(loaded)
+    poisoned_states[99] = {
+        "state_before": [999.0] * vec_len,
+        "optimizer_before": [],
+        "state_after": [999.0] * vec_len,
+    }
+    binding = session._update_binding(
+        2, [0], poisoned_states, num_leaves=2, trainable_only=True
+    )
+    assert binding is not None
+    # Opening must match epoch 2's step-1 state_after, NOT step 99's 999.0.
+    assert binding["coordinates"][0]["final"]["values"][0] != 999 * (1 << session._config.scale_log2)
+
+    reveal = session.build_audit_reveal(2, [0, 1], update_coordinates=[0])
+    assert reveal["update_binding"] is not None
+    transcript = session.transcript_for(2)
+    assert transcript is not None
+    for entry in reveal["steps"]:
+        step = entry["index"]
+        path = [bytes.fromhex(h) for h in entry["leaf_path"]]
+        assert verify_merkle_path(
+            transcript.leaves[step], step, path, transcript.root(), num_leaves=2
+        )

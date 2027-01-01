@@ -61,6 +61,8 @@ __all__ = [
     "frozen_root_digest",
     "hyper_hash",
     "merkle_path",
+    "merkle_path_from_levels",
+    "merkle_tree_levels",
     "optimizer_state_hash",
     "merkle_root",
     "quantize_norm",
@@ -270,6 +272,39 @@ def merkle_root(leaves: Sequence[bytes]) -> bytes:
     return level[0]
 
 
+def merkle_tree_levels(leaves: Sequence[bytes]) -> list[list[bytes]]:
+    """Build all levels of the binary Merkle tree, bottom-first."""
+    if not leaves:
+        return []
+    levels: list[list[bytes]] = [list(leaves)]
+    while len(levels[-1]) > 1:
+        level = levels[-1]
+        nxt: list[bytes] = []
+        for start in range(0, len(level), 2):
+            left = level[start]
+            right = level[start + 1] if start + 1 < len(level) else left
+            nxt.append(_h(_DATASET_NODE_DOMAIN, left, right))
+        levels.append(nxt)
+    return levels
+
+
+def merkle_path_from_levels(
+    levels: Sequence[Sequence[bytes]], index: int
+) -> list[bytes]:
+    """Sibling hashes from `levels[0][index]` up to the root, bottom-first."""
+    if not levels or not 0 <= index < len(levels[0]):
+        return []
+    path: list[bytes] = []
+    position = int(index)
+    for level in levels[:-1]:
+        sibling = position ^ 1
+        # Odd level: the last node is paired with ITSELF (matching
+        # `merkle_root`), so its sibling is the node itself.
+        path.append(level[sibling] if sibling < len(level) else level[position])
+        position //= 2
+    return path
+
+
 def merkle_path(leaves: Sequence[bytes], index: int) -> list[bytes]:
     """Sibling hashes from `leaves[index]` up to the root, bottom-first.
 
@@ -280,41 +315,54 @@ def merkle_path(leaves: Sequence[bytes], index: int) -> list[bytes]:
     """
     if not leaves or not 0 <= index < len(leaves):
         return []
-    path: list[bytes] = []
-    level = list(leaves)
-    position = int(index)
-    while len(level) > 1:
-        sibling = position ^ 1
-        # Odd level: the last node is paired with ITSELF (matching
-        # `merkle_root`), so its sibling is the node itself.
-        path.append(level[sibling] if sibling < len(level) else level[position])
-        nxt: list[bytes] = []
-        for start in range(0, len(level), 2):
-            left = level[start]
-            right = level[start + 1] if start + 1 < len(level) else left
-            nxt.append(_h(_DATASET_NODE_DOMAIN, left, right))
-        level = nxt
-        position //= 2
-    return path
+    return merkle_path_from_levels(merkle_tree_levels(leaves), index)
 
 
 def verify_merkle_path(
-    leaf: bytes, index: int, path: Sequence[bytes], root: bytes
+    leaf: bytes,
+    index: int,
+    path: Sequence[bytes],
+    root: bytes,
+    *,
+    num_leaves: int | None = None,
 ) -> bool:
     """Recompute the root from `leaf` and its sibling path.
 
     The side of each sibling comes from the index bit, never from the proof,
-    so a prover cannot swap the order to forge a second opening.
+    so a prover cannot swap the order to forge a second opening. When
+    `num_leaves` is given, enforces exact tree depth and index bounds so an
+    internal node cannot be opened as a leaf.
     """
+    if isinstance(index, bool) or not isinstance(index, int) or index < 0:
+        return False
     node = bytes(leaf)
-    position = int(index)
+    expected_root = bytes(root)
+    if len(node) != 32 or len(expected_root) != 32:
+        return False
+    if num_leaves is not None:
+        if (
+            isinstance(num_leaves, bool)
+            or not isinstance(num_leaves, int)
+            or num_leaves <= 0
+            or index >= num_leaves
+        ):
+            return False
+        expected_depth = (num_leaves - 1).bit_length()
+        if len(path) != expected_depth:
+            return False
+    position = index
     for sibling in path:
+        sib = bytes(sibling)
+        if len(sib) != 32:
+            return False
         if position % 2 == 0:
-            node = _h(_DATASET_NODE_DOMAIN, node, bytes(sibling))
+            node = _h(_DATASET_NODE_DOMAIN, node, sib)
         else:
-            node = _h(_DATASET_NODE_DOMAIN, bytes(sibling), node)
+            node = _h(_DATASET_NODE_DOMAIN, sib, node)
         position //= 2
-    return node == bytes(root)
+    if position != 0:
+        return False
+    return node == expected_root
 
 
 def dataset_leaf(record: Any, *, salt: bytes) -> bytes:
@@ -591,6 +639,8 @@ def verify_state_chunk_opening(
     node = leaf
     position = chunk_index
     for sibling in path:
+        if len(sibling) != 32:
+            return None
         if position % 2 == 0:
             node = _h(_DATASET_NODE_DOMAIN, node, sibling)
         else:
@@ -1099,6 +1149,10 @@ class RoundStateStore:
         self._dir = directory
         os.makedirs(self._dir, exist_ok=True)
         self._steps: dict[int, dict[str, list[float]]] = {}
+
+    def clear(self) -> None:
+        """Drop any retained in-memory steps from a previous round."""
+        self._steps.clear()
 
     @staticmethod
     def would_exceed_budget(

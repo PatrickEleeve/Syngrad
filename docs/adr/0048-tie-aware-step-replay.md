@@ -32,13 +32,17 @@ cover them would give up detecting single skipped steps.
 
 ## Decision
 
-`TorchStepReexecutor.step_candidates` runs the step once, recording every
-max-pool window (non-overlapping kernels) with positions within
-`TIE_RELATIVE_GAP` = 2^-20 (about 8 float32 ulps) of the winner that are
-different points of the computation. It then re-runs the step once per combination of tied winners,
-each forced by raising the chosen position just past the window maximum.
-That changes forward values by no more than the tie gap. The auditor (check
-4) and the calibration harness accept the closest candidate.
+`TorchStepReexecutor.step_candidates` runs the step once and records ties
+between distinct points in each non-overlapping max-pool window. The gap
+from the winner must be within `TIE_TOLERANCE` (2^-17) times the largest
+input magnitude, including the pre-activation for a pool behind a ReLU.
+It then re-runs the step once per combination of tied winners. Each selected
+position takes the original window maximum. Competing maxima move down one
+representable value. At a zero gate they move to the negative normal value
+closest to zero so the tie also breaks on hosts that flush subnormals.
+This preserves the pooled value even at the largest finite input and
+routes gradients to the selected position.
+The auditor (check 4) and the calibration harness accept the closest candidate.
 
 - **Security.** Every candidate is a genuine execution of the revealed step
   on the revealed batch, so a worker can at most choose among honest

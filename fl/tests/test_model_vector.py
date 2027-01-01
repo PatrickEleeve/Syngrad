@@ -80,3 +80,36 @@ def test_flatten_trainable_state_rejects_unknown_types():
 
     with pytest.raises(TypeError):
         flatten_trainable_state(42)
+
+
+def test_apply_mean_delta_enforces_full_manifest_equality():
+    import pytest
+
+    state_a = {"a": [1.0, 2.0], "b": [3.0]}
+    state_b = {"a": [1.0], "b": [2.0, 3.0]}  # same total=3, different shapes!
+    state_c = {"x": [1.0, 2.0], "b": [3.0]}  # same total=3, different slot names!
+    _, manifest_a = flatten_state(state_a)
+    with pytest.raises(ValueError, match="layout does not match"):
+        apply_mean_delta(state_b, [0.1, 0.2, 0.3], manifest_a)
+    with pytest.raises(ValueError, match="layout does not match"):
+        apply_mean_delta(state_c, [0.1, 0.2, 0.3], manifest_a)
+
+
+def test_to_flat_list_rejects_bool_nonfinite_ragged_and_strings():
+    import pytest
+
+    with pytest.raises(TypeError):
+        flatten_state({"w": [True, 1.0]})
+    with pytest.raises(TypeError):
+        flatten_state({"w": "abc"})
+    with pytest.raises(ValueError):
+        flatten_state({"w": [1.0, float("nan")]})
+    with pytest.raises(ValueError):
+        flatten_state({"w": [float("inf")]})
+    with pytest.raises(ValueError, match="ragged"):
+        flatten_state({"w": [[1.0, 2.0], [3.0]]})
+    torch = pytest.importorskip("torch")
+    with pytest.raises(TypeError):
+        flatten_state({"w": torch.tensor([True, False])})
+    with pytest.raises(ValueError):
+        flatten_state({"w": torch.tensor([1.0, float("nan")])})

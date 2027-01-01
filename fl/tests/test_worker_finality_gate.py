@@ -337,3 +337,68 @@ def test_threshold_setup_does_not_retry_other_rejections(monkeypatch):
         _prepare(client, timeout=60.0)
     assert caught.value is rejection
     assert len(requests) == 1
+
+
+def test_prepare_threshold_unmask_rejects_duplicate_chain_pubkey(monkeypatch):
+    from flchain_fl.worker import (
+        THRESHOLD_UNMASK_PROTOCOL_VERSION,
+        _threshold_share_context,
+    )
+
+    dup_pubkey = b"\x77" * 32
+    participants = [
+        SimpleNamespace(
+            worker_id=f"worker-{i}",
+            holder_id=i + 1,
+            dh_public_key=bytes([i + 1]) * 32,
+            identity_public_key=bytes([i + 11]) * 32,
+            relay_public_key=bytes([i + 21]) * 32,
+            chain_pubkey=dup_pubkey,
+            key_binding_signature=b"\x55" * 64,
+            self_mask_commitment=bytes([i + 31]) * 32,
+        )
+        for i in range(3)
+    ]
+    response = SimpleNamespace(
+        ready=True,
+        protocol_version=THRESHOLD_UNMASK_PROTOCOL_VERSION,
+        setup_chain_round_id=2,
+        setup_attempt=1,
+        threshold=2,
+        context_id=1,
+        cohort_hash=b"\x99" * 32,
+        participants=participants,
+    )
+    client, _requests = _fake_threshold_client(
+        monkeypatch, [response], [(b"g" * 32, 2, 1)]
+    )
+    client._production_mode = False
+    monkeypatch.setattr(
+        "flchain_fl.worker._verify_threshold_chain_signature",
+        lambda *_a, **_k: True,
+    )
+    with pytest.raises(RuntimeError, match="duplicate chain_pubkey"):
+        _prepare(client, timeout=60.0)
+
+    # Unknown secret_kind must also be rejected instead of defaulting to self_mask_seed.
+    round_state = {
+        "context": SimpleNamespace(
+            genesis_hash=b"g" * 32,
+            task_id=0,
+            epoch=2,
+            shard_id=1,
+            chain_round=2,
+            attempt=1,
+        ),
+        "cohort_hash": b"\x99" * 32,
+        "threshold": 2,
+        "participants_by_id": {
+            "worker-0": {
+                "chain_pubkey": b"\x11" * 32,
+                "dh_public_key": b"\x22" * 32,
+                "identity_public_key": b"\x33" * 32,
+            }
+        },
+    }
+    with pytest.raises(ValueError, match="unknown threshold secret_kind"):
+        _threshold_share_context(round_state, "worker-0", 99)

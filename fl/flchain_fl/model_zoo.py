@@ -85,10 +85,28 @@ class MnistCNN(nn.Module if nn is not None else object):
         return self.classifier(self.features(input))
 
 
-def _open_idx(path: Path):
-    raw = path.read_bytes()
-    if raw[:2] == b"\x1f\x8b":
-        raw = gzip.decompress(raw)
+#: Cap decompressed MNIST IDX files (60k 28x28 images is ~45 MiB) to prevent
+#: gzip-bomb DoS when reading untrusted or corrupted dataset paths.
+_MAX_MNIST_IDX_BYTES = 128 * 1024 * 1024
+
+
+def _open_idx(path: Path, *, max_bytes: int = _MAX_MNIST_IDX_BYTES) -> bytes:
+    with path.open("rb") as raw_handle:
+        magic = raw_handle.read(2)
+        raw_handle.seek(0)
+        if magic == b"\x1f\x8b":
+            with gzip.GzipFile(fileobj=raw_handle, mode="rb") as gz_handle:
+                raw = gz_handle.read(max_bytes + 1)
+        else:
+            if path.stat().st_size > max_bytes:
+                raise ValueError(
+                    f"MNIST IDX file {path} exceeds {max_bytes}-byte limit"
+                )
+            raw = raw_handle.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError(
+            f"MNIST IDX payload {path} exceeds {max_bytes}-byte limit"
+        )
     return raw
 
 
@@ -117,19 +135,39 @@ def load_mnist_idx(data_dir: str | Path) -> tuple[Any, Any]:
         )
 
     image_bytes = _open_idx(images_path)
+    if len(image_bytes) < 16:
+        raise ValueError(f"truncated IDX image header in {images_path}")
     magic, count, rows, cols = struct.unpack(">IIII", image_bytes[:16])
     if magic != MNIST_IMAGE_MAGIC:
         raise ValueError(f"bad IDX image magic in {images_path}: {magic}")
+    if count <= 0 or rows <= 0 or cols <= 0:
+        raise ValueError(
+            f"invalid IDX image dimensions in {images_path}: "
+            f"count={count}, rows={rows}, cols={cols}"
+        )
+    expected_image_bytes = count * rows * cols
+    if len(image_bytes) - 16 != expected_image_bytes:
+        raise ValueError(
+            f"IDX image payload length mismatch in {images_path}: "
+            f"got {len(image_bytes) - 16}, expected {expected_image_bytes}"
+        )
     images = torch.frombuffer(
-        bytearray(image_bytes[16 : 16 + count * rows * cols]), dtype=torch.uint8
+        bytearray(image_bytes[16 : 16 + expected_image_bytes]), dtype=torch.uint8
     ).reshape(count, 1, rows, cols)
 
     label_bytes = _open_idx(labels_path)
+    if len(label_bytes) < 8:
+        raise ValueError(f"truncated IDX label header in {labels_path}")
     magic, label_count = struct.unpack(">II", label_bytes[:8])
     if magic != MNIST_LABEL_MAGIC:
         raise ValueError(f"bad IDX label magic in {labels_path}: {magic}")
     if label_count != count:
         raise ValueError(f"image/label count mismatch: {count} != {label_count}")
+    if len(label_bytes) - 8 != label_count:
+        raise ValueError(
+            f"IDX label payload length mismatch in {labels_path}: "
+            f"got {len(label_bytes) - 8}, expected {label_count}"
+        )
     labels = torch.frombuffer(
         bytearray(label_bytes[8 : 8 + label_count]), dtype=torch.uint8
     ).to(torch.int64)
@@ -276,12 +314,32 @@ def _zero_config_dropout(config: Any) -> None:
 
 def assert_no_active_dropout(model: Any) -> None:
     """Refuse a model whose forward pass can draw a random dropout mask."""
+    _require_torch()
+    dropout_types = (
+        nn.Dropout,
+        nn.Dropout1d,
+        nn.Dropout2d,
+        nn.Dropout3d,
+        nn.AlphaDropout,
+        nn.FeatureAlphaDropout,
+    )
     for name, module in model.named_modules():
-        if isinstance(module, nn.Dropout) and float(module.p) != 0.0:
+        if isinstance(module, dropout_types) and float(module.p) != 0.0:
             raise ValueError(
                 f"LoRA model has active dropout at {name or '<root>'} "
                 f"(p={module.p}); an auditor cannot replay a random mask"
             )
+        if isinstance(module, (nn.MultiheadAttention, nn.RNNBase)):
+            drop = getattr(module, "dropout", 0.0)
+            if (
+                isinstance(drop, (int, float))
+                and not isinstance(drop, bool)
+                and float(drop) != 0.0
+            ):
+                raise ValueError(
+                    f"LoRA model has active dropout at {name or '<root>'} "
+                    f"(dropout={drop}); an auditor cannot replay a random mask"
+                )
     config = getattr(model, "config", None)
     if config is not None:
         for key, value in config.to_dict().items():
@@ -490,14 +548,29 @@ def build_trainer(
         lora_base=lora_base,
         lora_revision=lora_revision,
     )
+    normalized_name = (model_name or "demo-v2").strip().lower()
+    lora_key: tuple[Any, ...] = ()
+    if normalized_name == "lora":
+        lora_key = (
+            lora_base or os.getenv("FLCHAIN_LORA_BASE", DEFAULT_LORA_BASE),
+            (
+                lora_revision
+                if lora_revision is not None
+                else (os.getenv("FLCHAIN_LORA_REVISION", "").strip() or None)
+            ),
+            os.getenv("FLCHAIN_LORA_R", "4"),
+            os.getenv("FLCHAIN_LORA_ALPHA", "8"),
+            os.getenv("FLCHAIN_LORA_DENSE", "0") == "1",
+        )
     return finish_trainer(
         trainer,
         key=(
-            (model_name or "demo-v2").strip().lower(),
+            normalized_name,
             batch_size,
             max_grad_norm,
             lora_base,
             lora_revision,
+            *lora_key,
         ),
     )
 

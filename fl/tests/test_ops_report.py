@@ -116,3 +116,49 @@ def test_report_io_failure_never_breaks_the_component(tmp_path, monkeypatch, cap
 
     output = capsys.readouterr().out
     assert output.count("ops_report_write_failed") == 1
+
+
+def test_aggregator_anomaly_and_unscored_counters_are_supported(tmp_path):
+    path = tmp_path / "ops.json"
+    writer = OpsReportWriter(path, "aggregator")
+
+    writer.increment("rounds_abandoned_statistical_anomaly")
+    writer.increment("rounds_folded_unscored_cohort", 2)
+
+    report = json.loads(path.read_text(encoding="utf-8"))
+    assert report["summary"]["rounds_abandoned_statistical_anomaly"] == 1
+    assert report["summary"]["rounds_folded_unscored_cohort"] == 2
+
+
+def test_increment_enforces_strict_int_validation(tmp_path):
+    writer = OpsReportWriter(tmp_path / "ops.json", "aggregator")
+
+    with pytest.raises(TypeError, match="integers"):
+        writer.increment("round_timeouts", 1.5)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="integers"):
+        writer.increment("round_timeouts", True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="non-negative"):
+        writer.increment("round_timeouts", -1)
+
+
+def test_corrupt_json_emits_warning_before_reset(tmp_path, capsys, caplog):
+    path = tmp_path / "ops.json"
+    path.write_text("{not valid json", encoding="utf-8")
+    writer = OpsReportWriter(path, "aggregator")
+
+    with caplog.at_level("WARNING", logger="flchain_fl.ops_report"):
+        writer.increment("round_timeouts")
+
+    output = capsys.readouterr().out
+    assert "ops_report_corrupt_reset" in output
+    assert any("Resetting corrupt ops report" in rec.message for rec in caplog.records)
+    report = json.loads(path.read_text(encoding="utf-8"))
+    assert report["summary"]["round_timeouts"] == 1
+
+    # Non-object JSON also emits a warning rather than wiping silently.
+    path.write_text("[1, 2, 3]", encoding="utf-8")
+    writer.increment("round_retries")
+    output = capsys.readouterr().out
+    assert "ops_report_corrupt_reset" in output
+    report = json.loads(path.read_text(encoding="utf-8"))
+    assert report["summary"]["round_retries"] == 1
