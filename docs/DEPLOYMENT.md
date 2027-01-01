@@ -965,7 +965,18 @@ For every v6 round, start and monitor the control plane in this order:
    `FLCHAIN_UNMASK_RELAY_STATE_FILE`. Persist admitted aggregator inputs and
    phases at the distinct absolute `FLCHAIN_AGGREGATOR_ROUND_STATE_FILE`, and
    the applied-round/model checkpoint at `AGGREGATOR_STATE_FILE`. Keep all
-   three files on private durable storage; active input, model checkpoint and
+   three files on private durable storage. Before upgrading a schema-v2
+   aggregator, stop its writers and take a consistent backup of these files
+   including SQLite WAL data. First startup migrates the round journal to
+   schema v3 in one transaction. Each stored message or completion receipt
+   identifies its shard. Shared phase and result data follow each represented
+   shard. Allow temporary space for the old and new tables and index.
+   If a round has no shard evidence or a record is inconsistent, migration
+   rolls back. Restore a consistent backup or use the previous version to
+   finish and settle those rounds before retrying. Keep the journal intact.
+   When changing the completion receipt protocol as well, drain live rounds
+   and openings under the old protocol first, as described in [COMPAT](COMPAT.md).
+   Active input, model checkpoint and
    secret-bearing unmask state are not interchangeable. On restart, reconcile
    exact hashes and context; missing or contradictory state is a fail-closed
    round, not a reason to regenerate shares, mutate the cohort, enable a legacy

@@ -197,9 +197,7 @@ class _FakeChain:
         return {"alice": 400, "bob": 800}[worker]
 
     def get_slash_count(self, worker):
-        if worker == "bob":
-            raise ConnectionError("no record")  # tolerated: contributes zero
-        return 1
+        return {"alice": 1, "bob": 0}[worker]
 
 
 def test_collect_sample_shapes_record():
@@ -211,11 +209,78 @@ def test_collect_sample_shapes_record():
         "peers": 2,
         "task_epoch": 7,
         "verified_commitments": 2,
-        # bob's slash lookup raised AFTER his reward was counted: totals keep
-        # whatever succeeded that poll.
         "reward_total": 1200,
         "slash_total": 1,
     }
+
+
+def test_collect_sample_fails_closed_on_worker_rpc_error():
+    import pytest
+
+    class _FailingSlashChain(_FakeChain):
+        def get_slash_count(self, worker):
+            if worker == "bob":
+                raise ConnectionError("rpc unavailable")
+            return 1
+
+    with pytest.raises(ConnectionError, match="rpc unavailable"):
+        collect_sample(_FailingSlashChain(), task_id=0, workers=["alice", "bob"], timestamp=123.0)
+
+
+def test_mid_run_block_regression_fails_per_step_monotonicity():
+    samples = _series()
+    # Inject a chain reset mid-run while keeping final block > initial block.
+    mid = len(samples) // 2
+    s = samples[mid]
+    samples[mid] = SoakSample(
+        timestamp=s.timestamp,
+        block_number=10,
+        finalized_number=8,
+        peers=s.peers,
+        task_epoch=s.task_epoch,
+        verified_commitments=s.verified_commitments,
+        reward_total=s.reward_total,
+        slash_total=s.slash_total,
+    )
+    assert samples[-1].block_number > samples[0].block_number
+    report = evaluate_soak(samples)
+    assert not report.passed
+    failed = {f.criterion for f in report.findings if not f.passed}
+    assert "block-monotonicity" in failed
+    assert "finality" in failed
+
+
+def test_sample_gap_aligned_with_block_stall_limit():
+    # A 400s sampling gap exceeds a 300s block-stall limit and must fail
+    # sampling-continuity even if caller passes a larger max_sample_gap_seconds.
+    samples = _series(gap_at=36 * 3600.0, gap_seconds=340.0)
+    report = evaluate_soak(
+        samples,
+        max_sample_gap_seconds=600.0,
+        max_block_stall_seconds=300.0,
+    )
+    failed = {f.criterion for f in report.findings if not f.passed}
+    assert "sampling-continuity" in failed
+
+
+def test_sample_with_error_marker_fails_integrity():
+    samples = _series()
+    s = samples[len(samples) // 2]
+    samples[len(samples) // 2] = SoakSample(
+        timestamp=s.timestamp,
+        block_number=s.block_number,
+        finalized_number=s.finalized_number,
+        peers=s.peers,
+        task_epoch=s.task_epoch,
+        verified_commitments=s.verified_commitments,
+        reward_total=s.reward_total,
+        slash_total=s.slash_total,
+        error="rpc timeout",
+    )
+    report = evaluate_soak(samples)
+    assert not report.passed
+    failed = {f.criterion for f in report.findings if not f.passed}
+    assert "sample-integrity" in failed
 
 
 def test_stalled_finality_fails_gate():

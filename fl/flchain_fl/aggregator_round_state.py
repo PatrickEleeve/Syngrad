@@ -28,7 +28,8 @@ from pathlib import Path
 from typing import Any, Mapping
 
 
-ROUND_STATE_SCHEMA_VERSION = 2
+ROUND_STATE_SCHEMA_VERSION = 3
+_LEGACY_ROUND_STATE_SCHEMA_VERSION = 2
 MAX_DURABLE_RECORD_BYTES = 8 * 1024 * 1024
 MAX_DURABLE_RECORDS = 8_000_000
 MAX_DURABLE_DATABASE_BYTES = 64 * 1024 * 1024 * 1024
@@ -57,6 +58,7 @@ class DurableRound:
     chunks: tuple[bytes, ...]
     openings: tuple[bytes, ...]
     completions: tuple[bytes, ...]
+    shard_index: int = 0
 
 
 def _canonical_json(value: Any) -> bytes:
@@ -88,6 +90,12 @@ def _task_id(value: Any) -> int:
 def _epoch(value: int) -> int:
     if type(value) is not int or not 0 <= value < 2**32:
         raise AggregatorRoundStateError("round epoch does not fit u32")
+    return value
+
+
+def _shard_index(value: int) -> int:
+    if type(value) is not int or not 0 <= value < 2**32:
+        raise AggregatorRoundStateError("round shard_index does not fit u32")
     return value
 
 
@@ -141,7 +149,12 @@ def _encode_result(result: Mapping[str, Any]) -> bytes:
         "transcript_hash",
         "aggregate_sketch_hash",
     }
-    if not isinstance(result, Mapping) or set(result) != required:
+    optional = {"shard_index"}
+    if (
+        not isinstance(result, Mapping)
+        or not required.issubset(set(result))
+        or not set(result).issubset(required | optional)
+    ):
         raise AggregatorRoundStateError("finalized round result fields are malformed")
     task_id = result["task_id"]
     epoch = result["epoch"]
@@ -160,7 +173,7 @@ def _encode_result(result: Mapping[str, Any]) -> bytes:
         raise AggregatorRoundStateError("finalized round dimensions are invalid")
     survivors = list(_members(result["survivors"], "result survivors"))
     dropped = list(_members(result["dropped"], "result dropped"))
-    encoded = {
+    encoded: dict[str, Any] = {
         "task_id": task_id,
         "epoch": epoch,
         "num_workers": num_workers,
@@ -179,6 +192,8 @@ def _encode_result(result: Mapping[str, Any]) -> bytes:
             bytes(result["aggregate_sketch_hash"])
         ).decode("ascii"),
     }
+    if "shard_index" in result:
+        encoded["shard_index"] = _shard_index(result["shard_index"])
     for field in (
         "round_seed",
         "participant_set_hash",
@@ -218,7 +233,12 @@ def _decode_result(encoded: bytes) -> dict[str, Any]:
         "transcript_hash",
         "aggregate_sketch_hash",
     }
-    if not isinstance(value, dict) or set(value) != required:
+    optional = {"shard_index"}
+    if (
+        not isinstance(value, dict)
+        or not required.issubset(set(value))
+        or not set(value).issubset(required | optional)
+    ):
         raise AggregatorRoundStateError("finalized round result fields are malformed")
 
     def decode32(field: str) -> bytes:
@@ -250,7 +270,7 @@ def _decode_result(encoded: bytes) -> dict[str, Any]:
         or type(shard_ranges) is not bool
     ):
         raise AggregatorRoundStateError("finalized round dimensions are invalid")
-    result = {
+    result: dict[str, Any] = {
         "task_id": task_id,
         "epoch": epoch,
         "num_workers": num_workers,
@@ -263,6 +283,8 @@ def _decode_result(encoded: bytes) -> dict[str, Any]:
         "transcript_hash": decode32("transcript_hash"),
         "aggregate_sketch_hash": decode32("aggregate_sketch_hash"),
     }
+    if "shard_index" in value:
+        result["shard_index"] = _shard_index(value["shard_index"])
     return result
 
 
@@ -290,10 +312,22 @@ class AggregatorRoundStateStore:
                 connection.close()
 
     def put_submission(
-        self, task_id: int, epoch: int, worker_id: str, payload: bytes
+        self,
+        task_id: int,
+        epoch: int,
+        worker_id: str,
+        payload: bytes,
+        *,
+        shard_index: int = 0,
     ) -> bool:
         return self._put_record(
-            "submission", task_id, epoch, worker_id, -1, payload
+            "submission",
+            task_id,
+            epoch,
+            worker_id,
+            -1,
+            payload,
+            shard_index=shard_index,
         )
 
     def put_chunk(
@@ -305,17 +339,38 @@ class AggregatorRoundStateStore:
         payload: bytes,
         *,
         first_chunk_at: float,
+        shard_index: int = 0,
     ) -> bool:
         inserted = self._put_record(
-            "chunk", task_id, epoch, worker_id, chunk_index, payload,
+            "chunk",
+            task_id,
+            epoch,
+            worker_id,
+            chunk_index,
+            payload,
             first_chunk_at=float(first_chunk_at),
+            shard_index=shard_index,
         )
         return inserted
 
     def put_opening(
-        self, task_id: int, epoch: int, worker_id: str, payload: bytes
+        self,
+        task_id: int,
+        epoch: int,
+        worker_id: str,
+        payload: bytes,
+        *,
+        shard_index: int = 0,
     ) -> bool:
-        return self._put_record("opening", task_id, epoch, worker_id, -1, payload)
+        return self._put_record(
+            "opening",
+            task_id,
+            epoch,
+            worker_id,
+            -1,
+            payload,
+            shard_index=shard_index,
+        )
 
     def put_opening_completion(
         self,
@@ -326,6 +381,8 @@ class AggregatorRoundStateStore:
         attempt: int,
         opening_payload: bytes,
         completion_payload: bytes,
+        *,
+        shard_index: int = 0,
     ) -> bool:
         """Atomically retain an opening and one authority-scoped receipt.
 
@@ -336,6 +393,7 @@ class AggregatorRoundStateStore:
 
         task = _task_key(task_id)
         epoch = _epoch(epoch)
+        shard = _shard_index(shard_index)
         worker_id = _worker_id(worker_id)
         completion_index = _completion_index(round_id, attempt)
         payloads = {
@@ -351,11 +409,11 @@ class AggregatorRoundStateStore:
         }
         with self._transaction() as connection:
             round_row = connection.execute(
-                "SELECT status FROM rounds WHERE task_id=? AND epoch=?",
-                (task, epoch),
+                "SELECT status FROM rounds WHERE task_id=? AND epoch=? AND shard_index=?",
+                (task, epoch, shard),
             ).fetchone()
             if round_row is None:
-                self._ensure_active_round(connection, task, epoch)
+                self._ensure_active_round(connection, task, epoch, shard)
                 status = "active"
             else:
                 status = str(round_row[0])
@@ -370,8 +428,8 @@ class AggregatorRoundStateStore:
                     raise AggregatorRoundStateError("round is durably settled")
             if status != "active" and connection.execute(
                 "SELECT 1 FROM records WHERE kind='completion' AND task_id=? "
-                "AND epoch=? AND worker_id=? LIMIT 1",
-                (task, epoch, worker_id),
+                "AND epoch=? AND shard_index=? AND worker_id=? LIMIT 1",
+                (task, epoch, shard, worker_id),
             ).fetchone() is None:
                 raise AggregatorRoundStateError(
                     "cannot add a post-finalize completion without an existing binding"
@@ -383,9 +441,9 @@ class AggregatorRoundStateStore:
                 item_index = -1 if kind == "opening" else completion_index
                 existing = connection.execute(
                     "SELECT payload,payload_hash FROM records "
-                    "WHERE kind=? AND task_id=? AND epoch=? "
+                    "WHERE kind=? AND task_id=? AND epoch=? AND shard_index=? "
                     "AND worker_id=? AND item_index=?",
-                    (kind, task, epoch, worker_id, item_index),
+                    (kind, task, epoch, shard, worker_id, item_index),
                 ).fetchone()
                 if existing is None:
                     missing.append(kind)
@@ -416,12 +474,13 @@ class AggregatorRoundStateStore:
             for kind in missing:
                 item_index = -1 if kind == "opening" else completion_index
                 connection.execute(
-                    "INSERT INTO records(kind,task_id,epoch,worker_id,item_index,"
-                    "payload,payload_hash) VALUES(?,?,?,?,?,?,?)",
+                    "INSERT INTO records(kind,task_id,epoch,shard_index,worker_id,item_index,"
+                    "payload,payload_hash) VALUES(?,?,?,?,?,?,?,?)",
                     (
                         kind,
                         task,
                         epoch,
+                        shard,
                         worker_id,
                         item_index,
                         payloads[kind],
@@ -440,9 +499,11 @@ class AggregatorRoundStateStore:
         dropped: set[str] | None,
         seed_fixed_at: float | None,
         reveal_phase_at: float | None,
+        shard_index: int = 0,
     ) -> None:
         task = _task_key(task_id)
         epoch = _epoch(epoch)
+        shard = _shard_index(shard_index)
         if round_seed is not None and len(bytes(round_seed)) != 32:
             raise AggregatorRoundStateError("round seed must be 32 bytes")
         survivor_json = (
@@ -462,10 +523,10 @@ class AggregatorRoundStateStore:
         if survivors is not None and dropped is not None and survivors & dropped:
             raise AggregatorRoundStateError("round survivor and dropped sets overlap")
         with self._transaction() as connection:
-            self._ensure_active_round(connection, task, epoch)
+            self._ensure_active_round(connection, task, epoch, shard)
             first_chunk_at = connection.execute(
-                "SELECT first_chunk_at FROM rounds WHERE task_id=? AND epoch=?",
-                (task, epoch),
+                "SELECT first_chunk_at FROM rounds WHERE task_id=? AND epoch=? AND shard_index=?",
+                (task, epoch, shard),
             ).fetchone()[0]
             phase_hash = self._phase_hash(
                 task,
@@ -476,13 +537,14 @@ class AggregatorRoundStateStore:
                 first_chunk_at,
                 seed_fixed_at,
                 reveal_phase_at,
+                shard_index=shard,
             )
             connection.execute(
                 """
                 UPDATE rounds
                    SET round_seed = ?, survivors = ?, dropped = ?,
                        seed_fixed_at = ?, reveal_phase_at = ?, phase_hash = ?
-                 WHERE task_id = ? AND epoch = ? AND status = 'active'
+                 WHERE task_id = ? AND epoch = ? AND shard_index = ? AND status = 'active'
                 """,
                 (
                     round_seed,
@@ -493,17 +555,26 @@ class AggregatorRoundStateStore:
                     phase_hash,
                     task,
                     epoch,
+                    shard,
                 ),
             )
 
     def begin_finalize(
-        self, task_id: int, epoch: int, result: Mapping[str, Any]
+        self,
+        task_id: int,
+        epoch: int,
+        result: Mapping[str, Any],
+        *,
+        shard_index: int = 0,
     ) -> None:
         task = _task_key(task_id)
         epoch = _epoch(epoch)
+        shard = _shard_index(shard_index)
         encoded = _encode_result(result)
         if result["task_id"] != task_id or result["epoch"] != epoch:
             raise AggregatorRoundStateError("finalized result round key disagrees")
+        if "shard_index" in result and int(result["shard_index"]) != shard:
+            raise AggregatorRoundStateError("finalized result shard_index disagrees")
         digest = hashlib.sha256(_RESULT_HASH_DOMAIN + encoded).digest()
         with self._transaction() as connection:
             if connection.execute(
@@ -512,8 +583,9 @@ class AggregatorRoundStateStore:
             ).fetchone() is not None:
                 raise AggregatorRoundStateError("cannot finalize a settled round")
             row = connection.execute(
-                "SELECT status, result, result_hash FROM rounds WHERE task_id=? AND epoch=?",
-                (task, epoch),
+                "SELECT status, result, result_hash FROM rounds "
+                "WHERE task_id=? AND epoch=? AND shard_index=?",
+                (task, epoch, shard),
             ).fetchone()
             if row is None:
                 raise AggregatorRoundStateError(
@@ -528,18 +600,22 @@ class AggregatorRoundStateStore:
             connection.execute(
                 """
                 UPDATE rounds SET status='finalizing', result=?, result_hash=?
-                 WHERE task_id=? AND epoch=? AND status='active'
+                 WHERE task_id=? AND epoch=? AND shard_index=? AND status='active'
                 """,
-                (encoded, digest, task, epoch),
+                (encoded, digest, task, epoch, shard),
             )
 
-    def complete_finalize(self, task_id: int, epoch: int) -> None:
+    def complete_finalize(
+        self, task_id: int, epoch: int, *, shard_index: int = 0
+    ) -> None:
         task = _task_key(task_id)
         epoch = _epoch(epoch)
+        shard = _shard_index(shard_index)
         with self._transaction() as connection:
             row = connection.execute(
-                "SELECT status, result FROM rounds WHERE task_id=? AND epoch=?",
-                (task, epoch),
+                "SELECT status, result FROM rounds "
+                "WHERE task_id=? AND epoch=? AND shard_index=?",
+                (task, epoch, shard),
             ).fetchone()
             if row is None or row[0] not in ("finalizing", "complete") or row[1] is None:
                 raise AggregatorRoundStateError(
@@ -549,25 +625,39 @@ class AggregatorRoundStateStore:
             # settlement. Large/mutable inputs can be retired after the model
             # fold, but a lost RPC response must still be re-signable.
             connection.execute(
-                "DELETE FROM records WHERE task_id=? AND epoch=? "
+                "DELETE FROM records WHERE task_id=? AND epoch=? AND shard_index=? "
                 "AND kind!='completion'",
-                (task, epoch),
+                (task, epoch, shard),
             )
             connection.execute(
-                "UPDATE rounds SET status='complete' WHERE task_id=? AND epoch=?",
-                (task, epoch),
+                "UPDATE rounds SET status='complete' "
+                "WHERE task_id=? AND epoch=? AND shard_index=?",
+                (task, epoch, shard),
             )
 
-    def delete_round(self, task_id: int, epoch: int) -> None:
+    def delete_round(
+        self, task_id: int, epoch: int, *, shard_index: int | None = None
+    ) -> None:
         task = _task_key(task_id)
         epoch = _epoch(epoch)
         with self._transaction() as connection:
-            connection.execute(
-                "DELETE FROM records WHERE task_id=? AND epoch=?", (task, epoch)
-            )
-            connection.execute(
-                "DELETE FROM rounds WHERE task_id=? AND epoch=?", (task, epoch)
-            )
+            if shard_index is None:
+                connection.execute(
+                    "DELETE FROM records WHERE task_id=? AND epoch=?", (task, epoch)
+                )
+                connection.execute(
+                    "DELETE FROM rounds WHERE task_id=? AND epoch=?", (task, epoch)
+                )
+            else:
+                shard = _shard_index(shard_index)
+                connection.execute(
+                    "DELETE FROM records WHERE task_id=? AND epoch=? AND shard_index=?",
+                    (task, epoch, shard),
+                )
+                connection.execute(
+                    "DELETE FROM rounds WHERE task_id=? AND epoch=? AND shard_index=?",
+                    (task, epoch, shard),
+                )
 
     def delete_settled(
         self,
@@ -583,16 +673,16 @@ class AggregatorRoundStateStore:
         with self._transaction() as connection:
             newly_settled = 0
             for task, epoch in normalized:
-                row = connection.execute(
+                rows = connection.execute(
                     "SELECT status FROM rounds WHERE task_id=? AND epoch=?",
                     (task, epoch),
-                ).fetchone()
-                if row is not None and row[0] not in ("complete", "active"):
+                ).fetchall()
+                if any(row[0] not in ("complete", "active") for row in rows):
                     raise AggregatorRoundStateError(
                         "cannot retire a round while finalization is ambiguous"
                     )
-                was_applied = (task, epoch) in applied or (
-                    row is not None and row[0] == "complete"
+                was_applied = (task, epoch) in applied or any(
+                    row[0] == "complete" for row in rows
                 )
                 digest = self._settled_hash(task, epoch, was_applied)
                 settled_row = connection.execute(
@@ -697,10 +787,10 @@ class AggregatorRoundStateStore:
                 raise AggregatorRoundStateError("aggregator round-state record limit exceeded")
             rows = connection.execute(
                 """
-                SELECT task_id, epoch, status, round_seed, survivors, dropped,
+                SELECT task_id, epoch, shard_index, status, round_seed, survivors, dropped,
                        first_chunk_at, seed_fixed_at, reveal_phase_at,
                        phase_hash, result, result_hash
-                  FROM rounds ORDER BY task_id, epoch
+                  FROM rounds ORDER BY task_id, epoch, shard_index
                 """
             ).fetchall()
             restored: list[DurableRound] = []
@@ -708,35 +798,48 @@ class AggregatorRoundStateStore:
                 task = bytes(row[0])
                 task_id = _task_id(task)
                 epoch = _epoch(row[1])
-                status = row[2]
+                shard = _shard_index(row[2])
+                status = row[3]
                 if status not in ("active", "finalizing", "complete"):
                     raise AggregatorRoundStateError("round status is invalid")
-                seed = None if row[3] is None else bytes(row[3])
+                seed = None if row[4] is None else bytes(row[4])
                 if seed is not None and len(seed) != 32:
                     raise AggregatorRoundStateError("stored round seed is malformed")
-                survivors = self._decode_members(row[4], "survivors")
-                dropped = self._decode_members(row[5], "dropped")
+                survivors = self._decode_members(row[5], "survivors")
+                dropped = self._decode_members(row[6], "dropped")
                 if set(survivors) & set(dropped):
                     raise AggregatorRoundStateError("stored round sets overlap")
                 expected_phase_hash = self._phase_hash(
-                    task, epoch, seed, row[4], row[5], row[6], row[7], row[8]
+                    task,
+                    epoch,
+                    seed,
+                    row[5],
+                    row[6],
+                    row[7],
+                    row[8],
+                    row[9],
+                    shard_index=shard,
                 )
-                if not isinstance(row[9], bytes) or not hmac.compare_digest(
-                    expected_phase_hash, bytes(row[9])
+                if not isinstance(row[10], bytes) or not hmac.compare_digest(
+                    expected_phase_hash, bytes(row[10])
                 ):
                     raise AggregatorRoundStateError("stored round phase hash mismatch")
                 result = None
-                if row[10] is not None:
-                    encoded_result = bytes(row[10])
+                if row[11] is not None:
+                    encoded_result = bytes(row[11])
                     expected_result_hash = hashlib.sha256(
                         _RESULT_HASH_DOMAIN + encoded_result
                     ).digest()
-                    if bytes(row[11] or b"") != expected_result_hash:
+                    if bytes(row[12] or b"") != expected_result_hash:
                         raise AggregatorRoundStateError("stored round result hash mismatch")
                     result = _decode_result(encoded_result)
                     if (result["task_id"], result["epoch"]) != (task_id, epoch):
                         raise AggregatorRoundStateError(
                             "stored round result key disagrees"
+                        )
+                    if "shard_index" in result and int(result["shard_index"]) != shard:
+                        raise AggregatorRoundStateError(
+                            "stored round result shard_index disagrees"
                         )
                 if status == "active" and result is not None:
                     raise AggregatorRoundStateError("active round has a final result")
@@ -745,10 +848,10 @@ class AggregatorRoundStateStore:
                 records = connection.execute(
                     """
                     SELECT kind, payload, payload_hash FROM records
-                     WHERE task_id=? AND epoch=?
+                     WHERE task_id=? AND epoch=? AND shard_index=?
                      ORDER BY kind, worker_id, item_index
                     """,
-                    (task, epoch),
+                    (task, epoch, shard),
                 ).fetchall()
                 grouped: dict[str, list[bytes]] = {
                     "submission": [],
@@ -779,14 +882,15 @@ class AggregatorRoundStateStore:
                         round_seed=seed,
                         survivors=survivors,
                         dropped=dropped,
-                        first_chunk_at=self._timestamp(row[6], "first_chunk_at"),
-                        seed_fixed_at=self._timestamp(row[7], "seed_fixed_at"),
-                        reveal_phase_at=self._timestamp(row[8], "reveal_phase_at"),
+                        first_chunk_at=self._timestamp(row[7], "first_chunk_at"),
+                        seed_fixed_at=self._timestamp(row[8], "seed_fixed_at"),
+                        reveal_phase_at=self._timestamp(row[9], "reveal_phase_at"),
                         result=result,
                         submissions=tuple(grouped["submission"]),
                         chunks=tuple(grouped["chunk"]),
                         openings=tuple(grouped["opening"]),
                         completions=tuple(grouped["completion"]),
+                        shard_index=shard,
                     )
                 )
             return tuple(restored)
@@ -801,11 +905,13 @@ class AggregatorRoundStateStore:
         payload: bytes,
         *,
         first_chunk_at: float | None = None,
+        shard_index: int = 0,
     ) -> bool:
         if kind not in ("submission", "chunk", "opening", "completion"):
             raise AggregatorRoundStateError("round record kind is invalid")
         task = _task_key(task_id)
         epoch = _epoch(epoch)
+        shard = _shard_index(shard_index)
         worker_id = _worker_id(worker_id)
         if type(item_index) is not int:
             raise AggregatorRoundStateError("round record index must be an integer")
@@ -824,13 +930,14 @@ class AggregatorRoundStateStore:
             raise AggregatorRoundStateError("round record size is invalid")
         digest = hashlib.sha256(payload).digest()
         with self._transaction() as connection:
-            self._ensure_active_round(connection, task, epoch)
+            self._ensure_active_round(connection, task, epoch, shard)
             existing = connection.execute(
                 """
                 SELECT payload, payload_hash FROM records
-                 WHERE kind=? AND task_id=? AND epoch=? AND worker_id=? AND item_index=?
+                 WHERE kind=? AND task_id=? AND epoch=? AND shard_index=?
+                   AND worker_id=? AND item_index=?
                 """,
-                (kind, task, epoch, worker_id, item_index),
+                (kind, task, epoch, shard, worker_id, item_index),
             ).fetchone()
             if existing is not None:
                 if bytes(existing[0]) != payload or bytes(existing[1]) != digest:
@@ -853,40 +960,53 @@ class AggregatorRoundStateStore:
                 )
             connection.execute(
                 """
-                INSERT INTO records(kind, task_id, epoch, worker_id, item_index,
-                                    payload, payload_hash)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO records(kind, task_id, epoch, shard_index, worker_id,
+                                    item_index, payload, payload_hash)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (kind, task, epoch, worker_id, item_index, payload, digest),
+                (kind, task, epoch, shard, worker_id, item_index, payload, digest),
             )
             if first_chunk_at is not None:
                 connection.execute(
                     """
                     UPDATE rounds SET first_chunk_at=COALESCE(first_chunk_at, ?),
                                       phase_hash=NULL
-                     WHERE task_id=? AND epoch=? AND status='active'
+                     WHERE task_id=? AND epoch=? AND shard_index=? AND status='active'
                     """,
-                    (float(first_chunk_at), task, epoch),
+                    (float(first_chunk_at), task, epoch, shard),
                 )
                 row = connection.execute(
                     """
                     SELECT round_seed, survivors, dropped, first_chunk_at,
                            seed_fixed_at, reveal_phase_at
-                      FROM rounds WHERE task_id=? AND epoch=?
+                      FROM rounds WHERE task_id=? AND epoch=? AND shard_index=?
                     """,
-                    (task, epoch),
+                    (task, epoch, shard),
                 ).fetchone()
                 phase_hash = self._phase_hash(
-                    task, epoch, row[0], row[1], row[2], row[3], row[4], row[5]
+                    task,
+                    epoch,
+                    row[0],
+                    row[1],
+                    row[2],
+                    row[3],
+                    row[4],
+                    row[5],
+                    shard_index=shard,
                 )
                 connection.execute(
-                    "UPDATE rounds SET phase_hash=? WHERE task_id=? AND epoch=?",
-                    (phase_hash, task, epoch),
+                    "UPDATE rounds SET phase_hash=? "
+                    "WHERE task_id=? AND epoch=? AND shard_index=?",
+                    (phase_hash, task, epoch, shard),
                 )
             return True
 
     def _ensure_active_round(
-        self, connection: sqlite3.Connection, task: bytes, epoch: int
+        self,
+        connection: sqlite3.Connection,
+        task: bytes,
+        epoch: int,
+        shard_index: int = 0,
     ) -> None:
         if connection.execute(
             "SELECT 1 FROM settled_rounds WHERE task_id=? AND epoch=?",
@@ -894,7 +1014,8 @@ class AggregatorRoundStateStore:
         ).fetchone() is not None:
             raise AggregatorRoundStateError("round is durably settled")
         row = connection.execute(
-            "SELECT status FROM rounds WHERE task_id=? AND epoch=?", (task, epoch)
+            "SELECT status FROM rounds WHERE task_id=? AND epoch=? AND shard_index=?",
+            (task, epoch, shard_index),
         ).fetchone()
         if row is not None:
             if row[0] != "active":
@@ -902,13 +1023,23 @@ class AggregatorRoundStateStore:
                     "cannot mutate a round after finalization started"
                 )
             return
-        phase_hash = self._phase_hash(task, epoch, None, None, None, None, None, None)
+        phase_hash = self._phase_hash(
+            task,
+            epoch,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            shard_index=shard_index,
+        )
         connection.execute(
             """
-            INSERT INTO rounds(task_id, epoch, status, phase_hash)
-            VALUES (?, ?, 'active', ?)
+            INSERT INTO rounds(task_id, epoch, shard_index, status, phase_hash)
+            VALUES (?, ?, ?, 'active', ?)
             """,
-            (task, epoch, phase_hash),
+            (task, epoch, shard_index, phase_hash),
         )
 
     @staticmethod
@@ -921,8 +1052,10 @@ class AggregatorRoundStateStore:
         first_chunk_at: float | None,
         seed_fixed_at: float | None,
         reveal_phase_at: float | None,
+        *,
+        shard_index: int = 0,
     ) -> bytes:
-        document = {
+        document: dict[str, Any] = {
             "task_id": bytes(task).hex(),
             "epoch": int(epoch),
             "round_seed": None if seed is None else bytes(seed).hex(),
@@ -932,6 +1065,10 @@ class AggregatorRoundStateStore:
             "seed_fixed_at": seed_fixed_at,
             "reveal_phase_at": reveal_phase_at,
         }
+        # Omit shard_index when 0 so legacy schema-v2 rows migrate with
+        # identical phase hashes while non-zero shards bind their shard key.
+        if int(shard_index) != 0:
+            document["shard_index"] = int(shard_index)
         return hashlib.sha256(_PHASE_HASH_DOMAIN + _canonical_json(document)).digest()
 
     @staticmethod
@@ -993,6 +1130,157 @@ class AggregatorRoundStateStore:
         if os.path.lexists(self.path):
             self._validate_file(self.path)
 
+    @staticmethod
+    def _v2_record_shard(kind, task, epoch, worker, index, payload, digest) -> int:
+        """Recover the key from the same messages used for durable replay."""
+        from google.protobuf.message import DecodeError
+
+        from .proto import worker_pb2
+
+        try:
+            if not 0 < len(payload) <= MAX_DURABLE_RECORD_BYTES:
+                raise ValueError("invalid record size")
+            if hashlib.sha256(payload).digest() != digest:
+                raise ValueError("record hash mismatch")
+            expected_index = -1
+            if kind == "chunk":
+                request = worker_pb2.GradientChunkRequest.FromString(payload)
+                shard = request.shard_index
+                expected_index = request.chunk_index
+            elif kind == "submission":
+                request = worker_pb2.MaskedGradientRequest.FromString(payload)
+                if not request.HasField("commitment"):
+                    raise ValueError("missing commitment")
+                shard = request.commitment.shard_index
+            elif kind == "opening":
+                request = worker_pb2.SketchOpeningRequest.FromString(payload)
+                if not request.HasField("opening"):
+                    raise ValueError("missing opening")
+                shard = request.opening.shard_index
+            elif kind == "completion":
+                # Import lazily because the service itself imports this store.
+                from .aggregator import _decode_completion_record
+
+                request, response, _ = _decode_completion_record(payload)
+                shard = response.receipt_shard_index
+                expected_index = _completion_index(
+                    response.receipt_round_id, response.receipt_attempt
+                )
+            else:
+                raise ValueError("unknown record type")
+            if (request.task_id, request.epoch, request.worker_id, expected_index) != (
+                _task_id(task), epoch, _worker_id(worker), index
+            ):
+                raise ValueError("record key mismatch")
+            return _shard_index(shard)
+        except (DecodeError, TypeError, ValueError) as exc:
+            raise AggregatorRoundStateError(
+                f"cannot determine v2 {kind} shard for task {_task_id(task)}, "
+                f"epoch {epoch}. Restore a valid backup or drain using v2 before upgrading"
+            ) from exc
+
+    @classmethod
+    def _migrate_v2_to_v3(cls, connection: sqlite3.Connection) -> None:
+        """Atomically migrate legacy schema-v2 tables to shard-keyed schema v3."""
+        connection.execute("PRAGMA foreign_keys=OFF")
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                """
+                CREATE TABLE rounds_v3 (
+                    task_id BLOB NOT NULL CHECK(length(task_id)=8),
+                    epoch INTEGER NOT NULL CHECK(epoch>=0 AND epoch<4294967296),
+                    shard_index INTEGER NOT NULL DEFAULT 0 CHECK(shard_index>=0 AND shard_index<4294967296),
+                    status TEXT NOT NULL CHECK(status IN ('active','finalizing','complete')),
+                    round_seed BLOB,
+                    survivors TEXT,
+                    dropped TEXT,
+                    first_chunk_at REAL,
+                    seed_fixed_at REAL,
+                    reveal_phase_at REAL,
+                    phase_hash BLOB,
+                    result BLOB,
+                    result_hash BLOB,
+                    PRIMARY KEY(task_id, epoch, shard_index)
+                ) WITHOUT ROWID
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE records_v3 (
+                    kind TEXT NOT NULL CHECK(kind IN ('submission','chunk','opening','completion')),
+                    task_id BLOB NOT NULL,
+                    epoch INTEGER NOT NULL,
+                    shard_index INTEGER NOT NULL DEFAULT 0 CHECK(shard_index>=0 AND shard_index<4294967296),
+                    worker_id TEXT NOT NULL,
+                    item_index INTEGER NOT NULL,
+                    payload BLOB NOT NULL,
+                    payload_hash BLOB NOT NULL CHECK(length(payload_hash)=32),
+                    PRIMARY KEY(kind, task_id, epoch, shard_index, worker_id, item_index),
+                    FOREIGN KEY(task_id, epoch, shard_index) REFERENCES rounds(task_id, epoch, shard_index)
+                        ON DELETE CASCADE
+                ) WITHOUT ROWID
+                """
+            )
+            if connection.execute("PRAGMA foreign_key_check(records)").fetchone():
+                raise AggregatorRoundStateError("orphaned v2 round records")
+            # The v2 primary key starts with kind. Index the old table for a
+            # bounded, one-record-at-a-time pass over each task and epoch.
+            connection.execute("CREATE INDEX v2_by_round ON records(task_id, epoch)")
+            for row in connection.execute(
+                "SELECT task_id, epoch, status, round_seed, survivors, dropped, "
+                "first_chunk_at, seed_fixed_at, reveal_phase_at, phase_hash, "
+                "result, result_hash FROM rounds"
+            ):
+                task, epoch, status = row[:3]
+                phase = row[3:9]
+                if cls._phase_hash(task, epoch, *phase) != row[9]:
+                    raise AggregatorRoundStateError("stored v2 round phase hash mismatch")
+                shards = set()
+                for record in connection.execute(
+                    "SELECT kind, task_id, epoch, worker_id, item_index, payload, "
+                    "payload_hash FROM records WHERE task_id=? AND epoch=?",
+                    (task, epoch),
+                ):
+                    shard = cls._v2_record_shard(*record)
+                    shards.add(shard)
+                    connection.execute(
+                        "INSERT INTO records_v3 VALUES (?,?,?,?,?,?,?,?)",
+                        (*record[:3], shard, *record[3:]),
+                    )
+                if not shards:
+                    raise AggregatorRoundStateError(
+                        f"no shard evidence for v2 task {_task_id(task)}, epoch {epoch}. "
+                        "Drain the round using v2 before upgrading"
+                    )
+                # The v2 phase and result cover the entire epoch. Preserve
+                # their contents and bind each phase hash to its new key.
+                for shard in sorted(shards):
+                    phase_hash = cls._phase_hash(task, epoch, *phase, shard_index=shard)
+                    connection.execute(
+                        "INSERT INTO rounds_v3 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (task, epoch, shard, status, *phase, phase_hash, *row[10:]),
+                    )
+            connection.execute("DROP TABLE records")
+            connection.execute("DROP TABLE rounds")
+            connection.execute("ALTER TABLE rounds_v3 RENAME TO rounds")
+            connection.execute("ALTER TABLE records_v3 RENAME TO records")
+            connection.execute(
+                "UPDATE metadata SET value=? WHERE key='schema_version'",
+                (str(ROUND_STATE_SCHEMA_VERSION),),
+            )
+            if connection.execute("PRAGMA foreign_key_check").fetchone():
+                raise AggregatorRoundStateError(
+                    "aggregator round-state v2->v3 migration failed foreign-key check"
+                )
+            connection.execute("COMMIT")
+        except Exception:
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
+            raise
+        finally:
+            connection.execute("PRAGMA foreign_keys=ON")
+
     def _open(self) -> None:
         try:
             connection = sqlite3.connect(
@@ -1010,52 +1298,61 @@ class AggregatorRoundStateStore:
             connection.execute(
                 f"PRAGMA max_page_count={MAX_DURABLE_DATABASE_BYTES // page_size}"
             )
-            connection.executescript(
+            connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS metadata (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
-                ) WITHOUT ROWID;
-                CREATE TABLE IF NOT EXISTS rounds (
-                    task_id BLOB NOT NULL CHECK(length(task_id)=8),
-                    epoch INTEGER NOT NULL CHECK(epoch>=0 AND epoch<4294967296),
-                    status TEXT NOT NULL CHECK(status IN ('active','finalizing','complete')),
-                    round_seed BLOB,
-                    survivors TEXT,
-                    dropped TEXT,
-                    first_chunk_at REAL,
-                    seed_fixed_at REAL,
-                    reveal_phase_at REAL,
-                    phase_hash BLOB,
-                    result BLOB,
-                    result_hash BLOB,
-                    PRIMARY KEY(task_id, epoch)
-                ) WITHOUT ROWID;
-                CREATE TABLE IF NOT EXISTS records (
-                    kind TEXT NOT NULL CHECK(kind IN ('submission','chunk','opening','completion')),
-                    task_id BLOB NOT NULL,
-                    epoch INTEGER NOT NULL,
-                    worker_id TEXT NOT NULL,
-                    item_index INTEGER NOT NULL,
-                    payload BLOB NOT NULL,
-                    payload_hash BLOB NOT NULL CHECK(length(payload_hash)=32),
-                    PRIMARY KEY(kind, task_id, epoch, worker_id, item_index),
-                    FOREIGN KEY(task_id, epoch) REFERENCES rounds(task_id, epoch)
-                        ON DELETE CASCADE
-                ) WITHOUT ROWID;
-                CREATE TABLE IF NOT EXISTS settled_rounds (
-                    task_id BLOB NOT NULL CHECK(length(task_id)=8),
-                    epoch INTEGER NOT NULL CHECK(epoch>=0 AND epoch<4294967296),
-                    applied INTEGER NOT NULL CHECK(applied IN (0,1)),
-                    settled_hash BLOB NOT NULL CHECK(length(settled_hash)=32),
-                    PRIMARY KEY(task_id, epoch)
-                ) WITHOUT ROWID;
+                ) WITHOUT ROWID
                 """
             )
             existing = connection.execute(
                 "SELECT value FROM metadata WHERE key='schema_version'"
             ).fetchone()
+            if existing == (str(_LEGACY_ROUND_STATE_SCHEMA_VERSION),):
+                self._migrate_v2_to_v3(connection)
+                existing = (str(ROUND_STATE_SCHEMA_VERSION),)
             if existing is None:
+                connection.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS rounds (
+                        task_id BLOB NOT NULL CHECK(length(task_id)=8),
+                        epoch INTEGER NOT NULL CHECK(epoch>=0 AND epoch<4294967296),
+                        shard_index INTEGER NOT NULL DEFAULT 0 CHECK(shard_index>=0 AND shard_index<4294967296),
+                        status TEXT NOT NULL CHECK(status IN ('active','finalizing','complete')),
+                        round_seed BLOB,
+                        survivors TEXT,
+                        dropped TEXT,
+                        first_chunk_at REAL,
+                        seed_fixed_at REAL,
+                        reveal_phase_at REAL,
+                        phase_hash BLOB,
+                        result BLOB,
+                        result_hash BLOB,
+                        PRIMARY KEY(task_id, epoch, shard_index)
+                    ) WITHOUT ROWID;
+                    CREATE TABLE IF NOT EXISTS records (
+                        kind TEXT NOT NULL CHECK(kind IN ('submission','chunk','opening','completion')),
+                        task_id BLOB NOT NULL,
+                        epoch INTEGER NOT NULL,
+                        shard_index INTEGER NOT NULL DEFAULT 0 CHECK(shard_index>=0 AND shard_index<4294967296),
+                        worker_id TEXT NOT NULL,
+                        item_index INTEGER NOT NULL,
+                        payload BLOB NOT NULL,
+                        payload_hash BLOB NOT NULL CHECK(length(payload_hash)=32),
+                        PRIMARY KEY(kind, task_id, epoch, shard_index, worker_id, item_index),
+                        FOREIGN KEY(task_id, epoch, shard_index) REFERENCES rounds(task_id, epoch, shard_index)
+                            ON DELETE CASCADE
+                    ) WITHOUT ROWID;
+                    CREATE TABLE IF NOT EXISTS settled_rounds (
+                        task_id BLOB NOT NULL CHECK(length(task_id)=8),
+                        epoch INTEGER NOT NULL CHECK(epoch>=0 AND epoch<4294967296),
+                        applied INTEGER NOT NULL CHECK(applied IN (0,1)),
+                        settled_hash BLOB NOT NULL CHECK(length(settled_hash)=32),
+                        PRIMARY KEY(task_id, epoch)
+                    ) WITHOUT ROWID;
+                    """
+                )
                 connection.execute(
                     "INSERT INTO metadata(key,value) VALUES('schema_version',?)",
                     (str(ROUND_STATE_SCHEMA_VERSION),),

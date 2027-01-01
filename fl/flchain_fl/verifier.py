@@ -45,11 +45,13 @@ when checkpoint loss evaluation is explicitly enabled
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import urlparse
 
 from .config import normalize_deployment_mode
 from .ops_report import OpsReportWriter
@@ -64,6 +66,63 @@ __all__ = [
     "fetch_verified_checkpoint",
     "participant_root_from_accounts",
 ]
+
+_BLOCKED_DA_HOSTS = frozenset(
+    {
+        "metadata",
+        "metadata.goog",
+        "metadata.google.internal",
+        "instance-data",
+        "169.254.169.254",
+        "169.254.170.2",
+        "100.100.100.200",
+        "fd00:ec2::254",
+    }
+)
+
+
+def _validate_da_url(url: str) -> str:
+    """Allow only http(s) URLs and reject cloud metadata / link-local SSRF targets."""
+    parsed = urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(
+            f"DA URL scheme {parsed.scheme!r} is not allowed; only http(s) is permitted"
+        )
+    hostname = (parsed.hostname or "").rstrip(".").lower()
+    if not hostname:
+        raise ValueError("DA URL must include a hostname")
+    if hostname in _BLOCKED_DA_HOSTS:
+        raise ValueError(f"DA URL host {hostname!r} is blocked (metadata SSRF)")
+    try:
+        addr = ipaddress.ip_address(hostname)
+    except ValueError:
+        addr = None
+    if addr is not None:
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        if (
+            addr.is_link_local
+            or addr.is_unspecified
+            or addr.is_multicast
+            or str(addr) in _BLOCKED_DA_HOSTS
+        ):
+            raise ValueError(
+                f"DA URL IP {hostname!r} is blocked (link-local/metadata SSRF)"
+            )
+    return url.rstrip("/")
+
+
+def _validate_da_key(key: str) -> str:
+    """Reject traversal, absolute paths, null bytes, or backslash separators."""
+    if not isinstance(key, str) or not key or "\x00" in key or "\\" in key:
+        raise ValueError(f"invalid DA object key: {key!r}")
+    if key.startswith("/"):
+        raise ValueError(f"DA object key must be relative: {key!r}")
+    parts = PurePosixPath(key).parts
+    if not parts or any(part in ("..", "") for part in parts):
+        raise ValueError(f"DA object key escapes root: {key!r}")
+    return key
 
 
 class DAFetcher:
@@ -82,7 +141,7 @@ class DAFetcher:
     ) -> None:
         if not base_url and not base_dir:
             raise ValueError("DAFetcher needs a base_url or base_dir")
-        self._base_url = base_url.rstrip("/") if base_url else None
+        self._base_url = _validate_da_url(base_url) if base_url else None
         self._base_dir = Path(base_dir).expanduser() if base_dir else None
         self.backend_name = str(
             backend_name or ("local" if self._base_dir is not None else "s3")
@@ -108,16 +167,35 @@ class DAFetcher:
         ``_base_dir``) must not be able to OOM the verifier: read at most
         the cap plus one byte and fail closed past it.
         """
+        safe_key = _validate_da_key(key)
         limit = DA_FETCH_MAX_BYTES + 1
         if self._base_dir is not None:
-            with open(self._base_dir / key, "rb") as handle:
+            base_resolved = self._base_dir.resolve(strict=False)
+            target = (self._base_dir / safe_key).resolve(strict=False)
+            if target == base_resolved or not target.is_relative_to(base_resolved):
+                raise ValueError(f"DA object key {key!r} escapes base_dir")
+            with open(target, "rb") as handle:
                 data = handle.read(limit)
         else:
             import urllib.request
 
-            with urllib.request.urlopen(
-                f"{self._base_url}/{key}", timeout=10
-            ) as response:
+            target_url = _validate_da_url(f"{self._base_url}/{safe_key}")
+
+            class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, req, fp, code, msg, headers, newurl):
+                    _validate_da_url(newurl)
+                    return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+            opener = urllib.request.OpenerDirector()
+            for handler in (
+                urllib.request.HTTPHandler(),
+                urllib.request.HTTPSHandler(),
+                _SafeRedirectHandler(),
+                urllib.request.HTTPErrorProcessor(),
+                urllib.request.HTTPDefaultErrorHandler(),
+            ):
+                opener.add_handler(handler)
+            with opener.open(target_url, timeout=10) as response:
                 data = response.read(limit)
         if len(data) > DA_FETCH_MAX_BYTES:
             raise ValueError(
@@ -193,6 +271,7 @@ class RoundVerifier:
         loss_evaluator: Any | None = None,
         shard_index: int = 0,
         prevote_report_budget_seconds: float = 15.0,
+        postvote_report_timeout_seconds: float | None = None,
         block_time_seconds: float = 3.0,
         vote_safety_blocks: int = 4,
     ) -> None:
@@ -232,9 +311,15 @@ class RoundVerifier:
         # at most ``prevote_report_budget_seconds``, and never closer than
         # ``vote_safety_blocks`` to the phase deadline (when known).
         self._prevote_budget = max(0.0, float(prevote_report_budget_seconds))
+        self._postvote_timeout = (
+            max(0.0, float(postvote_report_timeout_seconds))
+            if postvote_report_timeout_seconds is not None
+            else max(5.0, self._prevote_budget)
+        )
         self._block_time = max(0.0, float(block_time_seconds))
         self._vote_safety_blocks = max(0, int(vote_safety_blocks))
         self._eval_executor: Any | None = None
+        self._inflight_eval: Any | None = None
 
     def _check_da(
         self, round_id: int, attempt: int, proposal: dict[str, Any]
@@ -429,7 +514,7 @@ class RoundVerifier:
 
         # --- sketch dimension (the strong, chain-recomputable one) --------
         if participants:
-            total: list[int] | None = []
+            total: list[int] | None = None
             for account in participants:
                 record = openings.get(str(account))
                 if record is None or (
@@ -439,7 +524,10 @@ class RoundVerifier:
                     total = None
                     break
                 sketch = [int(value) for value in record.get("sketch", [])]
-                if not total:
+                if not sketch:
+                    total = None
+                    break
+                if total is None:
                     total = list(sketch)
                 elif len(total) != len(sketch):
                     total = None
@@ -581,18 +669,23 @@ class RoundVerifier:
             return None
         if self._shard_index:
             self._task_num_shards()  # prime the chain-read cache here
+        raw_epoch = state.get("task_epoch")
         return {
             "round_id": int(state["round_id"]),
             "attempt": int(state["attempt"]),
             "declared": declared,
             "phase_deadline": state.get("phase_deadline"),
+            "epoch": int(raw_epoch) if raw_epoch is not None else None,
         }
 
     def _evaluate_target(self, target: dict[str, Any]) -> tuple[int, bytes] | None:
         """DA fetch + model evaluation. Touches no chain client, so it may
         run on the background evaluation thread."""
         checkpoint = self._fetch_verified_checkpoint(
-            target["round_id"], target["attempt"], target["declared"]
+            target["round_id"],
+            target["attempt"],
+            target["declared"],
+            epoch=target.get("epoch"),
         )
         if checkpoint is None:
             return None
@@ -614,7 +707,12 @@ class RoundVerifier:
             return None
 
     def _fetch_verified_checkpoint(
-        self, round_id: int, attempt: int, declared_manifest_hash: bytes
+        self,
+        round_id: int,
+        attempt: int,
+        declared_manifest_hash: bytes,
+        *,
+        epoch: int | None = None,
     ) -> Any | None:
         return fetch_verified_checkpoint(
             self._da_fetcher,
@@ -624,6 +722,7 @@ class RoundVerifier:
             shard_index=self._shard_index,
             manifest_hash=declared_manifest_hash,
             num_shards=self._task_num_shards() if self._shard_index else 0,
+            epoch=epoch,
         )
 
     def _window_is_this_shards(self, checkpoint: Any) -> bool:
@@ -695,11 +794,45 @@ class RoundVerifier:
         if not verdict.approve and vote_result == "challenged":
             self._ops_report.increment("round_challenges")
         if deferred is not None:
-            # The evaluation outlived its pre-vote budget: report once it
-            # finishes (best effort; may lose the settlement race).
-            evaluation = deferred.result()
-            if evaluation is not None:
-                self._submit_loss_report(key, evaluation)
+            # The evaluation outlived its pre-vote budget: wait up to a
+            # bounded post-vote timeout so a wedged evaluator cannot hang the
+            # verifier daemon indefinitely.
+            from concurrent.futures import TimeoutError as FutureTimeout
+
+            try:
+                evaluation = deferred.result(timeout=self._postvote_timeout)
+            except FutureTimeout:
+                self._inflight_eval = deferred
+                print(
+                    json.dumps(
+                        {
+                            "event": "verifier_loss_report_timeout",
+                            "task_id": self._task_id,
+                            "round_id": key[0],
+                            "attempt": key[1],
+                            "timeout_seconds": round(self._postvote_timeout, 3),
+                        }
+                    ),
+                    flush=True,
+                )
+            except Exception as exc:  # noqa: BLE001 - never crash after voting
+                self._inflight_eval = None
+                print(
+                    json.dumps(
+                        {
+                            "event": "verifier_loss_eval_error",
+                            "task_id": self._task_id,
+                            "round_id": key[0],
+                            "attempt": key[1],
+                            "error": str(exc)[:200],
+                        }
+                    ),
+                    flush=True,
+                )
+            else:
+                self._inflight_eval = None
+                if evaluation is not None:
+                    self._submit_loss_report(key, evaluation)
         elif retry_report:
             # Fallback only: the pre-vote submission itself failed.
             self._report_round_loss(key)
@@ -742,6 +875,11 @@ class RoundVerifier:
             # A subclass replaced the evaluation hook: honour it as-is
             # (synchronously — its thread safety is unknown).
             return self._report_round_loss(key), None
+        if self._inflight_eval is not None and not self._inflight_eval.done():
+            # A previous post-vote evaluation is still wedged on the single
+            # worker thread; skip enqueueing more work until it drains.
+            return False, None
+        self._inflight_eval = None
         target = self._loss_eval_target(key)
         if target is None:
             return False, None
@@ -753,6 +891,7 @@ class RoundVerifier:
                 max_workers=1, thread_name_prefix="verifier-loss-eval"
             )
         future = self._eval_executor.submit(self._evaluate_target, target)
+        self._inflight_eval = future
         from concurrent.futures import TimeoutError as FutureTimeout
 
         try:
@@ -772,6 +911,7 @@ class RoundVerifier:
                 flush=True,
             )
             return False, future
+        self._inflight_eval = None
         if evaluation is None:
             return False, None
         return self._submit_loss_report(key, evaluation), None
@@ -937,6 +1077,7 @@ def fetch_verified_checkpoint(
     shard_index: int,
     manifest_hash: bytes,
     num_shards: int = 0,
+    epoch: int | None = None,
 ) -> Any | None:
     """Fetch one round's DA checkpoint through the chain-anchored hash chain.
 
@@ -960,7 +1101,14 @@ def fetch_verified_checkpoint(
         manifest = DataAvailabilityManifest.from_json(raw)
     except Exception:
         return None
-    if int(getattr(manifest, "shard_index", 0)) != int(shard_index):
+    if (
+        int(getattr(manifest, "task_id", -1)) != int(task_id)
+        or int(getattr(manifest, "round_id", -1)) != int(round_id)
+        or int(getattr(manifest, "attempt", -1)) != int(attempt)
+        or int(getattr(manifest, "shard_index", 0)) != int(shard_index)
+    ):
+        return None
+    if epoch is not None and int(getattr(manifest, "epoch", -1)) != int(epoch):
         return None
     payload, status = fetch_manifest_checkpoint(
         fetcher,
@@ -977,13 +1125,19 @@ def fetch_verified_checkpoint(
     except Exception:
         return None
     # Per-shard rounds (phase 5): the (hash-chain-verified) checkpoint must
-    # belong to THIS shard's round; from_json already enforced the
-    # window-confinement invariant on windowed payloads. Confinement is only
-    # enforced on payloads that DECLARE a window, so a shard round could
+    # belong to THIS task, epoch, and shard's round; from_json already enforced
+    # the window-confinement invariant on windowed payloads. Confinement is
+    # only enforced on payloads that DECLARE a window, so a shard round could
     # publish an unwindowed (or foreign-range) checkpoint and move
     # coordinates belonging to other shards: require the window, and require
     # it to be THIS shard's slice.
-    if int(getattr(checkpoint, "shard_index", 0)) != int(shard_index):
+    if (
+        int(getattr(checkpoint, "task_id", -1)) != int(task_id)
+        or int(getattr(checkpoint, "shard_index", 0)) != int(shard_index)
+        or int(getattr(checkpoint, "epoch", -1)) != int(getattr(manifest, "epoch", -1))
+    ):
+        return None
+    if epoch is not None and int(getattr(checkpoint, "epoch", -1)) != int(epoch):
         return None
     if int(shard_index) and not checkpoint_window_is_shards(
         checkpoint, int(shard_index), int(num_shards)

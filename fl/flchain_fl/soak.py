@@ -22,8 +22,8 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_MIN_HOURS = 72.0
-DEFAULT_MAX_SAMPLE_GAP_SECONDS = 600.0
 DEFAULT_MAX_BLOCK_STALL_SECONDS = 300.0
+DEFAULT_MAX_SAMPLE_GAP_SECONDS = DEFAULT_MAX_BLOCK_STALL_SECONDS
 DEFAULT_MIN_PEERS = 1
 DEFAULT_MAX_PEER_OUTAGE_SECONDS = 300.0
 DEFAULT_MAX_FINALITY_LAG_BLOCKS = 120  # ~6 min of 3s blocks
@@ -41,9 +41,11 @@ class SoakSample:
     verified_commitments: int
     reward_total: int
     slash_total: int
+    error: str | None = None
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "SoakSample":
+        raw_error = raw.get("error")
         return cls(
             timestamp=float(raw["timestamp"]),
             block_number=int(raw["block_number"]),
@@ -53,6 +55,7 @@ class SoakSample:
             verified_commitments=int(raw.get("verified_commitments", 0)),
             reward_total=int(raw.get("reward_total", 0)),
             slash_total=int(raw.get("slash_total", 0)),
+            error=str(raw_error) if raw_error is not None else None,
         )
 
 
@@ -63,18 +66,18 @@ def collect_sample(
     workers: list[str] | None = None,
     timestamp: float | None = None,
 ) -> dict[str, Any]:
-    """Take one soak sample from a live chain (used by the collector CLI)."""
+    """Take one soak sample from a live chain (used by the collector CLI).
+
+    Fail-closed: RPC errors on worker reward/slash queries propagate rather
+    than being silently coerced to zero, so a flaky collector reconnects
+    instead of writing bogus zero totals that corrupt economics evidence.
+    """
     workers = workers or []
     reward_total = 0
     slash_total = 0
     for worker in workers:
-        try:
-            reward_total += int(chain_client.get_reward_balance(worker))
-            slash_total += int(chain_client.get_slash_count(worker))
-        except Exception:
-            # A worker with no on-chain record yet contributes zero; the gate
-            # cares about the totals ever increasing, not per-poll perfection.
-            continue
+        reward_total += int(chain_client.get_reward_balance(worker))
+        slash_total += int(chain_client.get_slash_count(worker))
     finalized_fn = getattr(chain_client, "get_finalized_block_number", None)
     return {
         "timestamp": time.time() if timestamp is None else float(timestamp),
@@ -149,6 +152,17 @@ def evaluate_soak(
     duration_seconds = ordered[-1].timestamp - ordered[0].timestamp
     duration_hours = duration_seconds / 3600.0
 
+    error_samples = [s for s in ordered if s.error]
+    if error_samples:
+        findings.append(
+            SoakFinding(
+                "sample-integrity",
+                False,
+                f"{len(error_samples)} sample(s) recorded collection errors "
+                f"(first: {error_samples[0].error})",
+            )
+        )
+
     findings.append(
         SoakFinding(
             "duration",
@@ -157,6 +171,12 @@ def evaluate_soak(
         )
     )
 
+    # A sampling gap longer than max_block_stall_seconds could hide a block
+    # stall exceeding the limit, so align the effective gap cap with the stall
+    # threshold.
+    effective_max_gap = min(
+        float(max_sample_gap_seconds), float(max_block_stall_seconds)
+    )
     worst_gap = max(
         later.timestamp - earlier.timestamp
         for earlier, later in zip(ordered, ordered[1:])
@@ -164,8 +184,8 @@ def evaluate_soak(
     findings.append(
         SoakFinding(
             "sampling-continuity",
-            worst_gap <= max_sample_gap_seconds,
-            f"worst sampling gap {worst_gap:.0f}s (limit {max_sample_gap_seconds:.0f}s) — "
+            worst_gap <= effective_max_gap,
+            f"worst sampling gap {worst_gap:.0f}s (limit {effective_max_gap:.0f}s) — "
             "a longer gap means the collector itself was down and the run is not continuous",
         )
     )
@@ -188,13 +208,19 @@ def evaluate_soak(
         )
     )
 
-    if ordered[-1].block_number < ordered[0].block_number:
+    block_regressions = [
+        (earlier.block_number, later.block_number)
+        for earlier, later in zip(ordered, ordered[1:])
+        if later.block_number < earlier.block_number
+    ]
+    if block_regressions:
+        first_from, first_to = block_regressions[0]
         findings.append(
             SoakFinding(
                 "block-monotonicity",
                 False,
-                f"best block went backwards: {ordered[0].block_number} -> "
-                f"{ordered[-1].block_number} (chain reset mid-run?)",
+                f"best block went backwards: {first_from} -> {first_to} "
+                f"({len(block_regressions)} step regression(s); chain reset mid-run?)",
             )
         )
 
@@ -227,12 +253,26 @@ def evaluate_soak(
 
     if require_finality:
         finalized_advanced = ordered[-1].finalized_number - ordered[0].finalized_number
+        finalized_regressions = [
+            (earlier.finalized_number, later.finalized_number)
+            for earlier, later in zip(ordered, ordered[1:])
+            if later.finalized_number < earlier.finalized_number
+        ]
         worst_lag = max(sample.block_number - sample.finalized_number for sample in ordered)
         findings.append(
             SoakFinding(
                 "finality",
-                finalized_advanced > 0 and worst_lag <= max_finality_lag_blocks,
-                f"finalized advanced {finalized_advanced} blocks; worst best-to-finalized "
+                finalized_advanced > 0
+                and not finalized_regressions
+                and worst_lag <= max_finality_lag_blocks,
+                f"finalized advanced {finalized_advanced} blocks"
+                + (
+                    f"; finalized regressed {finalized_regressions[0][0]} -> "
+                    f"{finalized_regressions[0][1]}"
+                    if finalized_regressions
+                    else ""
+                )
+                + f"; worst best-to-finalized "
                 f"lag {worst_lag} (limit {max_finality_lag_blocks}) — a stalled GRANDPA "
                 "voter set shows up here even while blocks keep being authored",
             )

@@ -999,3 +999,170 @@ def test_security_manifest_without_checkpoint_is_not_available(tmp_path):
     verdict = RoundVerifier(client, 0, da_fetcher=DAFetcher(base_dir=str(tmp_path))).check_round()
     assert verdict.dimensions["da"] == "mismatch"
     assert verdict.approve is False
+
+
+def test_da_fetcher_blocks_path_traversal_symlink_and_ssrf_schemes(tmp_path):
+    from flchain_fl.verifier import DAFetcher
+
+    da_dir = tmp_path / "da"
+    da_dir.mkdir()
+    outside = tmp_path / "secret.txt"
+    outside.write_text("top-secret", encoding="utf-8")
+    escape_link = da_dir / "escape.json"
+    escape_link.symlink_to(outside)
+
+    fetcher = DAFetcher(base_dir=str(da_dir))
+    for bad_key in ("../secret.txt", "/etc/passwd", "escape.json", "a/../../secret.txt", "bad\\key"):
+        with pytest.raises(ValueError):
+            fetcher.fetch(bad_key)
+
+    for bad_url in (
+        "file:///etc/passwd",
+        "ftp://example.com/da",
+        "http://169.254.169.254/latest/meta-data",
+        "http://metadata.google.internal/computeMetadata/v1",
+        "http://[::ffff:169.254.169.254]/latest",
+        "http://[fe80::1]/da",
+    ):
+        with pytest.raises(ValueError):
+            DAFetcher(base_url=bad_url)
+
+
+def test_fetch_verified_checkpoint_rejects_mismatched_identity_fields(tmp_path):
+    from flchain_fl.da_checkpoint import RoundCheckpoint
+    from flchain_fl.da_manifest import build_round_manifest
+    from flchain_fl.verifier import DAFetcher, fetch_verified_checkpoint
+
+    def _store_manifest(task_id, round_id, attempt, epoch, cp_task_id, cp_epoch, key_round=1):
+        cp_bytes = RoundCheckpoint(
+            task_id=cp_task_id,
+            epoch=cp_epoch,
+            checkpoint_cid="cid",
+            rounds_aggregated=1,
+            vector_length=2,
+            model="demo",
+            accumulated_delta=[0.1, 0.2],
+            round_delta=[0.1, 0.2],
+        ).to_canonical_json()
+        manifest, objects = build_round_manifest(
+            task_id=task_id,
+            round_id=round_id,
+            attempt=attempt,
+            epoch=epoch,
+            transcript_bytes=b"{}",
+            checkpoint_bytes=cp_bytes,
+            checkpoint_cid="cid",
+            replicas=["local"],
+        )
+        for key, payload in objects.items():
+            # Place under the queried round/task/attempt key to model replay.
+            rewritten = (
+                key.replace(f"task-{task_id}", "task-0")
+                .replace(f"round-{round_id}", f"round-{key_round}")
+                .replace(f"attempt-{attempt}", "attempt-1")
+            )
+            path = tmp_path / rewritten
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(payload)
+        return manifest.manifest_hash()
+
+    fetcher = DAFetcher(base_dir=str(tmp_path))
+    # Valid baseline succeeds.
+    valid_hash = _store_manifest(0, 1, 1, 1, 0, 1)
+    assert (
+        fetch_verified_checkpoint(
+            fetcher,
+            task_id=0,
+            round_id=1,
+            attempt=1,
+            shard_index=0,
+            manifest_hash=valid_hash,
+            epoch=1,
+        )
+        is not None
+    )
+
+    # Mismatched manifest task_id, round_id, attempt, epoch, or checkpoint task_id -> None.
+    for args in (
+        (9, 1, 1, 1, 0, 1),  # manifest.task_id mismatch
+        (0, 2, 1, 1, 0, 1),  # manifest.round_id mismatch
+        (0, 1, 2, 1, 0, 1),  # manifest.attempt mismatch
+        (0, 1, 1, 9, 0, 9),  # manifest.epoch mismatch vs expected epoch=1
+        (0, 1, 1, 1, 9, 1),  # checkpoint.task_id mismatch
+    ):
+        bad_hash = _store_manifest(*args)
+        assert (
+            fetch_verified_checkpoint(
+                fetcher,
+                task_id=0,
+                round_id=1,
+                attempt=1,
+                shard_index=0,
+                manifest_hash=bad_hash,
+                epoch=1,
+            )
+            is None
+        )
+
+
+def test_verifier_handles_empty_sketch_cleanly():
+    client = InMemoryChainClient()
+    client.create_task(0, "aa" * 32)
+    client.bond_aggregator()
+    client.crank_round(0)
+    epoch = client.get_task_epoch(0)
+    client.submit_commitment(0, {"epoch": epoch, "worker_id": "w1"})
+    client.submit_commitment(0, {"epoch": epoch, "worker_id": "w2"})
+    client.close_commits(0)
+    client.finalize_seed(0)
+    client.submit_openings(0, [{"value": 3}, {"value": -2}], worker_id="w1")
+    client.submit_openings(0, [{"value": 5}, {"value": 1}], worker_id="w2")
+    client.close_openings(0)
+    sketch_hash = aggregate_sketch_hash([wrap_i128(5), wrap_i128(1)])
+    _propose(client, 0, sketch_hash)
+
+    # Inject an empty sketch for w1: must NOT be silently skipped by `if not total:`.
+    original_openings = client.get_round_openings
+
+    def openings_with_empty(task_id, **kwargs):
+        data = original_openings(task_id, **kwargs)
+        data["w1"] = dict(data["w1"], sketch=[])
+        return data
+
+    client.get_round_openings = openings_with_empty
+    verdict = RoundVerifier(client, 0).check_round()
+    assert verdict.dimensions["sketch"] == "unverified"
+    assert verdict.approve is None
+
+
+def test_deferred_loss_evaluation_is_bounded_by_postvote_timeout(tmp_path):
+    import threading
+    import time
+    from flchain_fl.verifier import DAFetcher
+
+    release = threading.Event()
+
+    class _WedgedEvaluator(_RecordingEvaluator):
+        def evaluate(self, checkpoint):
+            release.wait(10.0)
+            return super().evaluate(checkpoint)
+
+    client, round_id = _proposed_v2_round(tmp_path)
+    verifier = RoundVerifier(
+        client,
+        0,
+        da_fetcher=DAFetcher(base_dir=str(tmp_path)),
+        loss_evaluator=_WedgedEvaluator(),
+        prevote_report_budget_seconds=0.05,
+        postvote_report_timeout_seconds=0.05,
+    )
+    started = time.monotonic()
+    try:
+        verdict = verifier.run_once()
+        elapsed = time.monotonic() - started
+        assert verdict.approve is True
+        assert elapsed < 2.0  # bounded — did not hang waiting for wedged evaluator
+        assert client.get_round(0)["phase"] == "Finalized"
+        assert verifier._inflight_eval is not None
+    finally:
+        release.set()
